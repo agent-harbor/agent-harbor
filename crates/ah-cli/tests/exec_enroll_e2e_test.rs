@@ -111,15 +111,8 @@ fn write_exec_script(dir: &Path, client: &CertifiedKey, ca: &CertifiedKey) -> Re
         key_path.display(),
         ca_path.display()
     );
-    std::fs::write(&script_path, script).context("write exec script")?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script_path)?.permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(&script_path, perms)?;
-    }
+    ah_test_process_tree::write_executable_with_mode(&script_path, script, 0o700)
+        .context("write exec script")?;
 
     Ok(script_path)
 }

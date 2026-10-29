@@ -1,0 +1,12 @@
+{
+  "description": "A schemaVersion beyond 2^53 - 1 (here beyond u64 too) is not a number every implementation reads alike: malformed, and the only diagnostic.",
+  "definitionText": "{\"id\": \"w\", \"schemaVersion\": 100000000000000000000, \"body\": {\"kind\": \"lambda\", \"id\": \"x\"}}",
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "schemaVersion"
+      }
+    ]
+  }
+}

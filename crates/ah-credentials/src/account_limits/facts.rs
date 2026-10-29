@@ -60,7 +60,7 @@ pub const RELOGIN_LEAD_TIME_MINUTES: i64 = 30;
 /// The largest stored credential this module reads (a browser session with
 /// many cookies is the largest legitimate payload). A bigger file is treated
 /// as unreadable rather than loaded.
-const MAX_CREDENTIAL_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_CREDENTIAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The largest factor sidecar read; sidecars are a few hundred bytes.
 const MAX_FACTOR_SIDECAR_BYTES: u64 = 64 * 1024;
@@ -569,7 +569,7 @@ fn signed_in_state(
     SignedInState::Unknown
 }
 
-pub(super) fn kind_fact(kind: CredentialKind) -> CredentialKindFact {
+pub(crate) fn kind_fact(kind: CredentialKind) -> CredentialKindFact {
     match kind {
         CredentialKind::StaticKey => CredentialKindFact::StaticKey,
         CredentialKind::LongLivedIssuedToken => CredentialKindFact::LongLivedIssuedToken,
@@ -658,7 +658,7 @@ fn access_token_jwt(payload: &Value) -> Option<&str> {
 /// ([RFC 7515 §7.1](https://www.rfc-editor.org/rfc/rfc7515#section-7.1)),
 /// decoded without verifying the signature: only times and a plan name are
 /// read from them, and nothing is trusted for access.
-fn jwt_claims(token: &str) -> Option<Value> {
+pub fn jwt_claims(token: &str) -> Option<Value> {
     if token.len() > MAX_JWT_BYTES {
         return None;
     }

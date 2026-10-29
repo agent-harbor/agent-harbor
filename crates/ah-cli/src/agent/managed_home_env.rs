@@ -107,6 +107,7 @@ pub fn managed_home_toolchain_dirs(agent_home: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_test_paths::platform_absolute as abs;
     use std::collections::HashMap;
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -115,63 +116,68 @@ mod tests {
         move |key| map.get(key).cloned()
     }
 
-    fn as_map(env: Vec<(String, String)>) -> HashMap<String, String> {
-        env.into_iter().collect()
+    /// The environment as paths, so that an expected path matches whichever
+    /// separator the platform joins with (`C:/home/dev` joined with `.cache`
+    /// is `C:/home/dev\.cache` on Windows).
+    fn as_map(env: Vec<(String, String)>) -> HashMap<String, PathBuf> {
+        env.into_iter().map(|(key, value)| (key, PathBuf::from(value))).collect()
+    }
+
+    /// `(XDG_CACHE_HOME, <unix_path>)`, `unix_path` absolute on this platform.
+    fn xdg_cache_home(unix_path: &str) -> HashMap<String, PathBuf> {
+        HashMap::from([(XDG_CACHE_HOME.to_string(), PathBuf::from(abs(unix_path)))])
     }
 
     /// The measured case: the developer leaves `XDG_CACHE_HOME` unset. The agent
     /// must get the developer's `$HOME/.cache`, which is what the developer's
     /// own processes resolve, and no invented tool-specific variable.
+    ///
+    /// The paths are absolute on the platform the test runs on. On Windows this
+    /// fails if a drive-qualified `HOME` is not taken for an absolute one (the
+    /// managed home then kept every build cache).
     #[test]
+    #[serial_test::parallel(env)]
     fn unset_xdg_cache_home_resolves_to_the_launchers_home_cache() {
-        let env = as_map(developer_cache_env(env_of(&[("HOME", "/home/dev")])));
-        assert_eq!(
-            env,
-            HashMap::from([(XDG_CACHE_HOME.to_string(), "/home/dev/.cache".to_string())])
-        );
+        let env = as_map(developer_cache_env(env_of(&[("HOME", &abs("/home/dev"))])));
+        assert_eq!(env, xdg_cache_home("/home/dev/.cache"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_launcher_locations_are_passed_on() {
         let env = as_map(developer_cache_env(env_of(&[
-            ("HOME", "/home/dev"),
-            ("XDG_CACHE_HOME", "/srv/cache"),
-            ("CARGO_HOME", "/home/dev/.cache/ah/cargo-home"),
-            ("RUSTUP_HOME", "/opt/rustup"),
-            ("GOPATH", "/home/dev/go"),
+            ("HOME", &abs("/home/dev")),
+            ("XDG_CACHE_HOME", &abs("/srv/cache")),
+            ("CARGO_HOME", &abs("/home/dev/.cache/ah/cargo-home")),
+            ("RUSTUP_HOME", &abs("/opt/rustup")),
+            ("GOPATH", &abs("/home/dev/go")),
         ])));
+        let expected = |unix_path: &str| Some(PathBuf::from(abs(unix_path)));
+        assert_eq!(env.get("XDG_CACHE_HOME").cloned(), expected("/srv/cache"));
         assert_eq!(
-            env.get("XDG_CACHE_HOME").map(String::as_str),
-            Some("/srv/cache")
+            env.get("CARGO_HOME").cloned(),
+            expected("/home/dev/.cache/ah/cargo-home")
         );
-        assert_eq!(
-            env.get("CARGO_HOME").map(String::as_str),
-            Some("/home/dev/.cache/ah/cargo-home")
-        );
-        assert_eq!(
-            env.get("RUSTUP_HOME").map(String::as_str),
-            Some("/opt/rustup")
-        );
-        assert_eq!(env.get("GOPATH").map(String::as_str), Some("/home/dev/go"));
+        assert_eq!(env.get("RUSTUP_HOME").cloned(), expected("/opt/rustup"));
+        assert_eq!(env.get("GOPATH").cloned(), expected("/home/dev/go"));
     }
 
     /// A relative or non-normalized value is not a location the launcher's own
     /// tools would agree on; it is dropped rather than resolved against the
     /// agent's working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn relative_values_are_not_passed_on() {
         let env = as_map(developer_cache_env(env_of(&[
-            ("HOME", "/home/dev"),
+            ("HOME", &abs("/home/dev")),
             ("XDG_CACHE_HOME", "relative/cache"),
-            ("CARGO_HOME", "/home/dev/../etc"),
+            ("CARGO_HOME", &abs("/home/dev/../etc")),
         ])));
-        assert_eq!(
-            env,
-            HashMap::from([(XDG_CACHE_HOME.to_string(), "/home/dev/.cache".to_string())])
-        );
+        assert_eq!(env, xdg_cache_home("/home/dev/.cache"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_home_and_no_cache_dir_sets_nothing() {
         assert!(developer_cache_env(env_of(&[])).is_empty());
     }

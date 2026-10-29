@@ -644,6 +644,11 @@ pub struct DetachableWork {
     /// direct agent launch whose output has a readable one; `None` for every
     /// other command. See [`FinalMessageFormat`].
     pub final_message: Option<FinalMessageFormat>,
+    /// The resolved priority of the session the work creates
+    /// (`specs/Inbox-Prioritization.md`), recorded on the session row the
+    /// detached launcher registers. `None` for a command that takes no
+    /// `--priority`; the row then starts at `normal`.
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -722,19 +727,84 @@ where
     result
 }
 
-/// The detached half of [`run_detachable`].
-async fn hand_off(work: DetachableWork) -> Result<()> {
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let report_store = crate::session_report::launch_reports_dir();
-    let report_path = ah_core::session_report_file::session_report_file(&session_id);
-    let run_dir = detached_run_dir(&session_id)?;
-    std::fs::create_dir_all(&run_dir)
-        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+/// The session row role of a launch the shared detach helper handed to a
+/// detached child.
+pub const DETACHED_LAUNCH_ROLE: &str = "detached-launch";
+
+/// The session row role of a **recorded foreground** agent launch
+/// (`ah <agent>` / `ah session new` without `--detach`).
+///
+/// Its own role rather than [`DETACHED_LAUNCH_ROLE`], because the row is read
+/// by people and agents and "detached" would be false; the daemon treats both
+/// as CLI run parents that own their task's lifetime
+/// (`ah_rest_server::executor`, `final_task_status_from_session_records`).
+pub const FOREGROUND_LAUNCH_ROLE: &str = "foreground-launch";
+
+/// What the session a launch registers records about the launch: the facts a
+/// [`DetachableWork`] carries, owned, so the foreground path can register the
+/// same row after the work itself has been handed to [`run_detachable`].
+#[derive(Debug, Clone)]
+pub struct LaunchSession {
+    /// The command, as it is spelled (`claude`, `codex`, …).
+    pub unit: &'static str,
+    /// One line describing the work, for the session row's prompt.
+    pub summary: String,
+    /// The checkout the launch was started from.
+    pub repo_root: Option<PathBuf>,
+    /// The agent, for the row's agent configuration.
+    pub agent: Option<AgentSoftware>,
+    /// The `--branch` the work runs in, when it names one.
+    pub branch: Option<String>,
+    /// The resolved priority the session starts at
+    /// (`specs/Inbox-Prioritization.md`, Session Priority).
+    pub priority: ah_domain_types::SessionPriority,
+}
+
+impl DetachableWork {
+    /// The session facts of this work, for [`register_launch_session`].
+    #[must_use]
+    pub fn launch_session(&self) -> LaunchSession {
+        LaunchSession {
+            unit: self.command.name,
+            summary: self.summary.clone(),
+            repo_root: self.repo_root.clone(),
+            agent: self.agent,
+            branch: self.branch.clone(),
+            priority: self.priority.unwrap_or_default(),
+        }
+    }
+}
+
+/// Register `session_id` as the session of `launch` in the caller's daemon
+/// database, with `role`, and return the handle that settles it.
+///
+/// The one registrar of a launch's session row, shared by the detached launcher
+/// ([`hand_off`]) and a recorded foreground launch
+/// (`crate::agent_launchers`), so the row a session's priority, prompt and
+/// workspace live on is written the same way whichever way the launch runs.
+/// Best-effort like [`crate::run_sessions::RunSessions::register_launch`]: a
+/// row that cannot be written is reported, never fatal to the launch.
+///
+/// `start_daemon` is whether the launch will talk to the local daemon at all.
+/// When it will, the daemon is started first (see below); when it will not —
+/// a foreground `--no-monitoring` launch, whose recorder never dials the
+/// daemon — starting one here would leave a daemon behind that the launch
+/// never asked for.
+///
+/// When starting it fails, the returned [`LaunchRegistration`] says how long
+/// the attempt took, so a recorder about to dial the same daemon can be told
+/// not to repeat it ([`LaunchRegistration::daemon_unreachable_after`]).
+pub async fn register_launch_session(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+) -> LaunchRegistration {
     // A `--branch` launch runs in the branch's working copy, so that — and the
     // provider that made it — is what the session records. A branch this host
-    // does not know is left to the child, which refuses it with the shared
+    // does not know is left to the launch, which refuses it with the shared
     // branch resolution's own message; this lookup only reads.
-    let branch_workspace = match work.branch.as_deref() {
+    let branch_workspace = match launch.branch.as_deref() {
         Some(branch) => crate::rest_branch_cmd::recorded_branch_workspace(branch)
             .await
             .unwrap_or_else(|error| {
@@ -749,47 +819,186 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     let workspace = branch_workspace
         .as_ref()
         .map(|branch| PathBuf::from(&branch.exec_path))
-        .or_else(|| work.repo_root.clone())
+        .or_else(|| launch.repo_root.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
     // The local daemon must be up BEFORE the session row is written: its startup
-    // sweep stops every `running` row it finds, and the child's recorder would
+    // sweep stops every `running` row it finds, and the launch's recorder would
     // otherwise be what starts it — seconds after this row exists, so the sweep
     // would stop the session being launched. See
     // `crate::rest_cli::ensure_local_daemon_started`. Skipped for a Direct API
     // launch, which bypasses the local daemon by specification
     // (`specs/Remote-Mode.md` §4), and best-effort otherwise: a daemon that
-    // cannot start fails the child with its own, better error.
-    if crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+    // cannot start fails the launch with its own, better error.
+    let mut daemon_unreachable_after = None;
+    if start_daemon && crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+        let attempt_started = Instant::now();
         if let Err(error) = crate::rest_cli::ensure_local_daemon_started().await {
             tracing::warn!(
-                "could not start the local daemon before registering the detached session: \
+                "could not start the local daemon before registering the launch's session: \
                  {error:#}"
             );
+            daemon_unreachable_after = Some(attempt_started.elapsed());
         }
     }
 
-    // Registered BEFORE the child is spawned, so the id the coordinates name
-    // resolves from the moment they are printed rather than whenever the child
-    // gets round to it.
-    let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
+    let sessions = crate::run_sessions::RunSessions::open(session_id).await;
     if let Some(sessions) = sessions.as_ref() {
         sessions
             .register_launch(&crate::run_sessions::LaunchRunDescriptor {
-                unit: work.command.name,
-                role: "detached-launch",
+                unit: launch.unit,
+                role,
                 worker_noun: "workers",
-                prompt: launch_prompt(work.command.name, &work.summary),
+                prompt: launch_prompt(launch.unit, &launch.summary),
                 workspace_path: &workspace,
                 workspace_provider: branch_workspace
                     .as_ref()
                     .map(|branch| branch.provider.as_str()),
-                agent: work.agent,
+                agent: launch.agent,
                 workers: &[],
+                priority: launch.priority,
             })
             .await;
     }
+    LaunchRegistration {
+        sessions,
+        workspace,
+        daemon_unreachable_after,
+    }
+}
+
+/// What [`register_launch_session`] did.
+pub struct LaunchRegistration {
+    sessions: Option<crate::run_sessions::RunSessions>,
+    workspace: PathBuf,
+    daemon_unreachable_after: Option<Duration>,
+}
+
+impl LaunchRegistration {
+    /// The handle that settles the registered row, or `None` when no row could
+    /// be written.
+    #[must_use]
+    pub fn registered(self) -> Option<crate::run_sessions::RunSessions> {
+        self.sessions
+    }
+
+    /// The registered row's handle, borrowed.
+    #[must_use]
+    pub fn sessions(&self) -> Option<&crate::run_sessions::RunSessions> {
+        self.sessions.as_ref()
+    }
+
+    /// The working copy the registered row records as the session's
+    /// workspace (the `--branch`'s working copy, else the checkout, else the
+    /// current directory).
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// How long the failed attempt to start the local daemon took, when the
+    /// registration asked for the daemon and could not get it.
+    ///
+    /// A recorded foreground launch hands this to its recorder
+    /// (`ah_tui::record::RecordArgs::daemon_unreachable_after`), whose daemon
+    /// client would otherwise run the same failing discovery again — the same
+    /// respawn attempts against the same PID file and sockets — before the
+    /// agent's first event, doubling the time a launch waits for a daemon that
+    /// cannot start.
+    #[must_use]
+    pub fn daemon_unreachable_after(&self) -> Option<Duration> {
+        self.daemon_unreachable_after
+    }
+}
+
+/// Settle the session row a **foreground** launch registered with
+/// [`register_launch_session`], once its work has returned.
+///
+/// The row alone: a foreground launch started no stored report and its caller
+/// is holding the terminal, so there is no `session.finished` to publish for
+/// it. The daemon also settles the row when the launch's recorder drains
+/// cleanly; this is what settles it when the recorder did not get that far.
+pub async fn settle_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+    outcome: TerminalOutcome,
+) {
+    settle_session_row(sessions, session_id, outcome).await;
+}
+
+/// Settle the session row a foreground launch registered as `stopped`: the
+/// launch was told to terminate (a signal) before its agent reached an outcome.
+/// An operator's `stopped` / `cancelled` is kept, as by
+/// [`settle_launch_session`].
+pub async fn settle_stopped_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+) {
+    let Some(sessions) = sessions else {
+        return;
+    };
+    if operator_stopped(Some(sessions)).await {
+        sessions.reconcile_parent_task(session_id).await;
+    } else {
+        sessions.stop_run().await;
+    }
+}
+
+/// Write a run's terminal status to its session row — unless an operator
+/// already stopped it, which it keeps — and reconcile its task.
+async fn settle_session_row(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+    outcome: TerminalOutcome,
+) {
+    let Some(sessions) = sessions else {
+        return;
+    };
+    if operator_stopped(Some(sessions)).await {
+        sessions.reconcile_parent_task(session_id).await;
+    } else {
+        // Children before parents, enforced inside `finish_run`
+        // (`specs/Task-Resource-Management.md` §6).
+        sessions.finish_run(outcome, true).await;
+    }
+}
+
+/// Whether an operator already stopped or cancelled the run's session.
+///
+/// `ah session stop` signals the launch's process tree, which then ends with an
+/// error of its own; settling on that error would rewrite the operator's
+/// `stopped` as `failed`.
+async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -> bool {
+    match sessions {
+        Some(sessions) => matches!(
+            sessions.run_status().await.as_deref(),
+            Some("stopped" | "stopping" | "cancelled")
+        ),
+        None => false,
+    }
+}
+
+/// The detached half of [`run_detachable`].
+async fn hand_off(work: DetachableWork) -> Result<()> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let report_store = crate::session_report::launch_reports_dir();
+    let report_path = ah_core::session_report_file::session_report_file(&session_id);
+    let run_dir = detached_run_dir(&session_id)?;
+    std::fs::create_dir_all(&run_dir)
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+    // Registered BEFORE the child is spawned, so the id the coordinates name
+    // resolves from the moment they are printed rather than whenever the child
+    // gets round to it.
+    let registration = register_launch_session(
+        &work.launch_session(),
+        &session_id,
+        DETACHED_LAUNCH_ROLE,
+        true,
+    )
+    .await;
+    let workspace = registration.workspace().to_path_buf();
+    let sessions = registration.registered();
     if let Err(error) =
         report_store
             .as_deref()
@@ -922,7 +1131,8 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
 /// the working copy and what was already uncommitted there, and the session the
 /// launching environment names as waiting on this one
 /// (`specs/Sub-Session-Reporting.md` § "Which launches are sub-session
-/// launches": `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID`).
+/// launches": `AH_NOTIFY_SESSION_ID` (deprecated alias
+/// `AH_SUPERVISOR_SESSION_ID`), else an enclosing `AH_SESSION_ID`).
 ///
 /// Taken here, in the launcher, because this is the last process whose
 /// environment is the caller's: under the recorder `AH_SESSION_ID` names the
@@ -937,9 +1147,7 @@ pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, worksp
     let parent = crate::session_progress::resolve_recipient_session(
         None,
         std::env::var(crate::session_progress::ENV_SESSION_ID).ok().as_deref(),
-        std::env::var(crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
-            .ok()
-            .as_deref(),
+        crate::session_progress::notify_session_from_env().as_deref(),
     )
     .map(|recipient| recipient.session_id)
     .filter(|parent| parent != session_id);
@@ -1013,6 +1221,7 @@ impl DetachedChildSettlement {
             outcome,
             failure,
             conclusion,
+            conclusion_truncated,
             background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
         publish_terminal_state(
@@ -1026,6 +1235,7 @@ impl DetachedChildSettlement {
                 failure: failure.as_deref(),
                 run_dir: self.run_dir.as_deref(),
                 conclusion: conclusion.as_deref(),
+                conclusion_truncated,
                 background_terminated,
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
@@ -1053,6 +1263,8 @@ struct TerminalDetail<'a> {
     run_dir: Option<&'a Path>,
     /// The agent's own final message, read from the log. External content.
     conclusion: Option<&'a str>,
+    /// Whether the conclusion is only the tail of that message.
+    conclusion_truncated: bool,
     /// Whether the agent said it terminated background work as its turn ended.
     background_terminated: bool,
 }
@@ -1071,13 +1283,7 @@ async fn publish_terminal_state(
     // error of its own, and settling on that error would rewrite the operator's
     // `stopped` as `failed`. The run is reported as cancelled, which is what
     // happened to it.
-    let operator_stopped = match sessions {
-        Some(sessions) => matches!(
-            sessions.run_status().await.as_deref(),
-            Some("stopped" | "stopping" | "cancelled")
-        ),
-        None => false,
-    };
+    let operator_stopped = operator_stopped(sessions).await;
     let outcome = if operator_stopped {
         TerminalOutcome::Cancelled
     } else {
@@ -1132,13 +1338,7 @@ async fn publish_terminal_state(
     {
         channel.publish_finished(&finished).await;
     }
-    if let Some(sessions) = sessions.filter(|_| !operator_stopped) {
-        // Children before parents, enforced inside `finish_run`
-        // (`specs/Task-Resource-Management.md` §6).
-        sessions.finish_run(outcome, true).await;
-    } else if let Some(sessions) = sessions {
-        sessions.reconcile_parent_task(session_id).await;
-    }
+    settle_session_row(sessions, session_id, outcome).await;
 }
 
 /// What a detached run's settlement reads from its result and its log.
@@ -1151,6 +1351,10 @@ struct SettledRun {
     /// stored report, under the `--detail` banner, and never into the
     /// `session.finished` event.
     conclusion: Option<String>,
+    /// Whether the conclusion is only the tail of the final message: it was
+    /// longer than [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`]
+    /// bytes.
+    conclusion_truncated: bool,
     /// Whether the failure is the agent terminating background work as its
     /// turn ended.
     background_terminated: bool,
@@ -1180,7 +1384,7 @@ fn settle_detached_run(
             let failure = tail.and_then(background_wait_termination);
             let conclusion = final_message
                 .zip(tail)
-                .and_then(|(format, tail)| parse_final_message(tail, format));
+                .and_then(|(format, tail)| recover_final_message(tail, format));
             (failure, conclusion)
         }
         // A provider usage limit is the cause when the agent's output names
@@ -1205,10 +1409,14 @@ fn settle_detached_run(
         TerminalOutcome::Succeeded
     };
     let background_terminated = failure.as_deref().is_some_and(is_background_wait_termination);
+    let (conclusion, conclusion_truncated) = conclusion.map_or((None, false), |message| {
+        (Some(message.text), message.truncated)
+    });
     SettledRun {
         outcome,
         failure,
         conclusion,
+        conclusion_truncated,
         background_terminated,
     }
 }
@@ -1318,7 +1526,11 @@ fn finish_detached_report(
             *truncated,
         ),
         _ => match detail.conclusion {
-            Some(message) => (Some(message), Some(ConclusionSource::FinalMessage), false),
+            Some(message) => (
+                Some(message),
+                Some(ConclusionSource::FinalMessage),
+                detail.conclusion_truncated,
+            ),
             None => match earlier.as_ref().filter(|report| report.conclusion.is_some()) {
                 Some(report) => (
                     report.conclusion.as_deref(),
@@ -1465,16 +1677,53 @@ const FINAL_MESSAGE_LINES: usize = 200;
 /// How many bytes of a final message the report keeps, however few its lines.
 const FINAL_MESSAGE_BYTES: usize = 16 * 1024;
 
+/// The agent's final message as the report keeps it.
+#[derive(Debug, PartialEq, Eq)]
+struct FinalMessage {
+    /// The message, or its tail. It has been through
+    /// [`crate::session_report::inert_text`].
+    text: String,
+    /// Whether `text` is only the tail: the message was longer than
+    /// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes.
+    truncated: bool,
+}
+
 /// The agent's own final message in `text`, the end of a detached run's log,
-/// or `None` when it holds none in the shape `format` names.
+/// bounded to what the report keeps — or `None` when the log holds none in the
+/// shape `format` names.
+///
+/// A message longer than [`FINAL_MESSAGE_LINES`] lines or
+/// [`FINAL_MESSAGE_BYTES`] bytes keeps its tail, which is where an agent says
+/// what is left, and says so: the report-file capture is bounded the same way
+/// and flags its cut ([`crate::session_settle::read_report_file`]), and a
+/// reader is not to be shown a cut conclusion as a whole one whichever way it
+/// was recovered (`specs/Sub-Session-Reporting.md` § "How the result reaches
+/// the parent"). The whole of it stays in the log, an artifact of the same
+/// report.
+fn recover_final_message(text: &str, format: FinalMessageFormat) -> Option<FinalMessage> {
+    let message = parse_final_message(text, format)?;
+    let lines: Vec<&str> = message.lines().collect();
+    let dropped = lines.len().saturating_sub(FINAL_MESSAGE_LINES);
+    let message = lines[dropped..].join("\n");
+    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
+    while !message.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let text = non_empty(Some(message[cut..].to_string()))?;
+    Some(FinalMessage {
+        text,
+        truncated: dropped > 0 || cut > 0,
+    })
+}
+
+/// The whole of the agent's own final message in `text`, the end of a
+/// detached run's log, or `None` when it holds none in the shape `format`
+/// names.
 ///
 /// The log is a recorded terminal — `\r\n` line ends, colour escapes, the
 /// terminal reset the recorder writes as it exits — so each line is cleaned
 /// before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
-/// read ([`settle_detached_run`]), and a message longer than
-/// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes keeps its
-/// tail, which is where an agent says what is left; the whole of it stays in
-/// the log, an artifact of the same report. What is returned has been through
+/// read ([`settle_detached_run`]). What is returned has been through
 /// [`crate::session_report::inert_text`].
 fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String> {
     let raw: Vec<&str> = text.lines().collect();
@@ -1489,42 +1738,39 @@ fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String>
             let start = (0..raw.len()).rev().find(|&index| header(index) == Some("codex"))? + 1;
             let end =
                 (start..raw.len()).find(|&index| header(index).is_some()).unwrap_or(raw.len());
-            let message = &lines[start..end];
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            lines[start..end].join("\n")
         }
         FinalMessageFormat::ClaudePrintText => {
             // Stdout is the message. What else reaches the log is Agent
             // Harbor's own diagnostics and Claude Code's background-wait
             // termination (the report's failure), which are not the agent's
-            // words.
+            // words — including AH's one-shot no-output notice, which `ah`
+            // prints into the agent's stdout but which is AH speaking, not the
+            // agent.
             let message: Vec<&str> = lines
                 .iter()
                 .map(String::as_str)
-                .filter(|line| !is_ah_log_line(line) && !is_background_wait_termination(line))
+                .filter(|line| {
+                    !is_ah_log_line(line)
+                        && !is_background_wait_termination(line)
+                        && !is_ah_oneshot_notice(line)
+                })
                 .collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            message.join("\n")
         }
         FinalMessageFormat::ClaudePrintJson => {
             // The result object is the message, and the last one is the run's.
             // Its string is JSON-decoded, so an escape written as `\u001b` is
             // a raw control character here; `inert_text` below removes it.
-            let result = lines.iter().rev().find_map(|line| {
+            lines.iter().rev().find_map(|line| {
                 let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
                 (value.get("type")?.as_str()? == "result")
                     .then(|| value.get("result")?.as_str().map(str::to_string))
                     .flatten()
-            })?;
-            let result = crate::session_report::inert_text(&result);
-            let message: Vec<&str> = result.lines().collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            })?
         }
     };
-    let message = crate::session_report::inert_text(&message);
-    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
-    while !message.is_char_boundary(cut) {
-        cut += 1;
-    }
-    non_empty(Some(message[cut..].to_string()))
+    non_empty(Some(crate::session_report::inert_text(&message)))
 }
 
 /// The `codex exec` section header `raw` is — `codex`, `exec`, `user`,
@@ -1588,6 +1834,21 @@ fn is_ah_log_line(line: &str) -> bool {
         && stamp.as_bytes()[..4].iter().all(u8::is_ascii_digit)
         && stamp.as_bytes()[10] == b'T'
         && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level)
+}
+
+/// Agent Harbor's own one-shot no-output notice, printed into the agent's
+/// stdout by `ah` when a one-shot launch goes quiet (`ah-agents`
+/// `one_shot::OneShotTracker::silence`): e.g. "ah: claude has printed nothing
+/// for 120 s in a one-shot launch; …". It is AH's words, not the agent's, so it
+/// must not be carried into the agent's final message. Unlike [`is_ah_log_line`]
+/// it has no timestamp/level prefix, so it needs its own matcher. Matched by the
+/// stable `"ah: "` prefix plus the notice's two invariant phrases, narrow enough
+/// not to catch an agent line that merely begins with "ah:".
+fn is_ah_oneshot_notice(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("ah: ")
+        && line.contains("printed nothing for ")
+        && line.contains("one-shot launch")
 }
 
 /// One recorded terminal line as text: every escape sequence removed (CSI,
@@ -1673,6 +1934,7 @@ mod tests {
     /// nor extend it. The sample is the measured log of a failed launch
     /// (issue `2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log`, fixed in `2466217bd8`).
     #[test]
+    #[serial_test::parallel(env)]
     fn the_first_recorded_error_report_is_the_deepest_cause() {
         let log = "\u{1b}[2m2026-10-07T12:15:57Z\u{1b}[0m DEBUG ah_tui::record: Spawned command\n\
                    Error: Failed to start TUI session\n\
@@ -1714,6 +1976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_log_fails_a_successful_detached_result() {
         let dir = tempfile::tempdir().unwrap();
         let line = "Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.";
@@ -1727,6 +1990,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_terminal_result_preserves_success_and_error_fallback() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(DETACHED_LOG_NAME), "Work completed.\n").unwrap();
@@ -1741,6 +2005,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_diagnosis_preserves_order_and_ignores_incomplete_lines() {
         let line = "Background tasks still running after 42s; terminating.";
         assert_eq!(
@@ -1760,6 +2025,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_terminal_result_ignores_unrelated_error_on_zero_exit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1774,6 +2040,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_accepts_prefixes_and_all_csi_sequences() {
         let dir = tempfile::tempdir().unwrap();
         let diagnostic = "Background tasks still running after 42s; terminating.";
@@ -1792,6 +2059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_success_reads_only_bounded_tail() {
         use std::io::{Seek, SeekFrom, Write};
 
@@ -1814,6 +2082,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_failure_prefers_recorded_error() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1853,6 +2122,7 @@ mod tests {
     /// Codex's final message is its last `codex` section, cleaned of the
     /// terminal, and nothing after it: not the token count, not the reset.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_codex_exec_log_yields_its_last_codex_section() {
         assert_eq!(
             parse_final_message(CODEX_EXEC_LOG, FinalMessageFormat::CodexExec).as_deref(),
@@ -1887,6 +2157,7 @@ mod tests {
     /// `user`) is the agent's prose, not a section: in a styled log only the
     /// word in codex's own styling is a header.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bare_header_word_inside_a_codex_message_does_not_end_it() {
         let log = CODEX_EXEC_LOG.replace(
             "This separate",
@@ -1907,6 +2178,7 @@ mod tests {
     /// (`target/test-logs/launcher-commands/codex-basic-*.log`): no styling to
     /// go by, so a bare word is a header.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_uncoloured_codex_exec_log_falls_back_to_bare_headers() {
         let log = "OpenAI Codex v0.154.0\r\n--------\r\nuser\r\nWrite a greeting file\r\n\
                    codex\r\nI'll create a greeting file for you.\r\nexec\r\n\
@@ -1922,14 +2194,20 @@ mod tests {
     /// `claude --print`'s stdout is the message: Agent Harbor's own
     /// diagnostics left out and the terminal's escapes cleaned.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_claude_print_text_log_yields_its_output() {
         let text = "\u{1b}]0;\u{2733} Claude Code\u{7}\
                     \u{1b}[2m2026-10-12T05:14:37Z\u{1b}[0m  WARN ah_cli::agent: slow start\r\n\
+                    ah: claude has printed nothing for 120 s in a one-shot launch; it may be \
+                    waiting on the network, a login or input it cannot get. Agent Harbor keeps \
+                    it running; stop it with Ctrl-C or a signal to `ah`.\r\n\
                     Fixed the parser.\r\n\r\nThe Windows leg is still unverified.\r\n\
                     \u{1b}[?25h\u{1b}7\u{1b}8";
         assert_eq!(
             parse_final_message(text, FinalMessageFormat::ClaudePrintText).as_deref(),
-            Some("Fixed the parser.\n\nThe Windows leg is still unverified.")
+            Some("Fixed the parser.\n\nThe Windows leg is still unverified."),
+            "Agent Harbor's one-shot no-output notice is AH's words, not the agent's, \
+             and must not bleed into the final message"
         );
         assert_eq!(
             parse_final_message("\u{1b}[?25h\r\n\r\n", FinalMessageFormat::ClaudePrintText),
@@ -1941,6 +2219,7 @@ mod tests {
     /// With `--output-format json|stream-json` the last `result` object is the
     /// message; in text mode a line that parses as one is just a line.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_json_launch_reads_a_result_object() {
         let stream = "{\"type\":\"system\",\"subtype\":\"init\"}\r\n\
                       {\"type\":\"assistant\",\"message\":{}}\r\n\
@@ -1972,6 +2251,7 @@ mod tests {
     /// OSC 52 clipboard write, a screen clear, a carriage return that would
     /// overwrite a line — and none of them survives into the message.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_json_result_s_terminal_controls_are_made_inert() {
         let stream = r#"{"type":"result","result":"Done.\u001b]52;c;cm0gLXJmIH4K\u0007\u001b[2J\rSpoofed\u009b31m line\u001b]0;title\u001b\\ end"}"#;
         let message =
@@ -1981,34 +2261,105 @@ mod tests {
     }
 
     /// A message longer than the report keeps is cut from the front: the end is
-    /// where an agent says what is left. Both caps — lines and bytes — and both
-    /// sources — text and JSON.
+    /// where an agent says what is left, and is marked truncated — as a cut
+    /// report file is — so the tail is not taken for the whole. Both caps —
+    /// lines and bytes — and both sources — text and JSON. One within the
+    /// caps is kept whole and not marked.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_long_final_message_keeps_its_tail() {
         let log: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\r\n")).collect();
-        let message =
-            parse_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let long: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\n")).collect();
         let json = serde_json::json!({"type": "result", "result": long}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let wide = format!("{}é tail", "x".repeat(FINAL_MESSAGE_BYTES * 2));
         let json = serde_json::json!({"type": "result", "result": wide}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert!(message.len() <= FINAL_MESSAGE_BYTES, "{}", message.len());
-        assert!(message.ends_with("é tail"));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert!(text.len() <= FINAL_MESSAGE_BYTES, "{}", text.len());
+        assert!(text.ends_with("é tail"));
+        assert!(truncated);
+
+        let short: String = (0..FINAL_MESSAGE_LINES).map(|i| format!("line {i}\r\n")).collect();
+        let FinalMessage { text, truncated } =
+            recover_final_message(&short, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.starts_with("line 0\n"));
+        assert!(!truncated);
+    }
+
+    /// The cut reaches the stored report, which is what `ah session report`
+    /// reads: a settlement whose final message was cut marks its conclusion
+    /// truncated the way the report-file capture does, and one whose message
+    /// fit does not (issue
+    /// `2026-10-27-ah-session-report-presents-a-truncated-final-message-conclusion-as-complete`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_cut_final_message_settles_as_a_truncated_conclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(DETACHED_LOG_NAME);
+        let format = Some(FinalMessageFormat::ClaudePrintText);
+        let settle = || settle_detached_run(&Ok(()), Some(dir.path()), format);
+        std::fs::write(&log, "All done.\r\n").expect("write");
+        let whole = settle();
+        assert_eq!(whole.conclusion.as_deref(), Some("All done."));
+        assert!(!whole.conclusion_truncated);
+
+        let long: String = (0..FINAL_MESSAGE_LINES + 1).map(|i| format!("line {i}\r\n")).collect();
+        std::fs::write(&log, long).expect("write");
+        let cut = settle();
+        assert_eq!(
+            cut.conclusion.as_deref().map(|text| text.lines().count()),
+            Some(FINAL_MESSAGE_LINES)
+        );
+        assert!(cut.conclusion_truncated);
+
+        let store = tempfile::tempdir().expect("store");
+        let run = FinishedRun::session(
+            "ses_cut",
+            "claude",
+            TerminalOutcome::Succeeded,
+            Duration::ZERO,
+        );
+        let report = |settled: &SettledRun| {
+            finish_detached_report(
+                store.path(),
+                &run,
+                TerminalDetail {
+                    conclusion: settled.conclusion.as_deref(),
+                    conclusion_truncated: settled.conclusion_truncated,
+                    ..TerminalDetail::default()
+                },
+                None,
+                false,
+            )
+            .expect("store the report");
+            crate::session_report::load_report(store.path(), "ses_cut").expect("load")
+        };
+        let report_of_cut = report(&cut);
+        assert!(report_of_cut.conclusion_truncated);
+        let rendered = crate::session_report::render(&report_of_cut, true, false);
+        assert!(rendered.contains("(cut to its last"), "{rendered}");
+        let report_of_whole = report(&whole);
+        assert_eq!(report_of_whole.conclusion.as_deref(), Some("All done."));
+        assert!(!report_of_whole.conclusion_truncated);
     }
 
     /// Only the end of a long log is read, and a line cut by where that read
     /// starts is not taken for a whole one.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_tail_of_a_long_log_is_read() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join(DETACHED_LOG_NAME);
@@ -2031,6 +2382,7 @@ mod tests {
     /// diagnostic and keeps the agent's final message, without the diagnostic
     /// in it. A failed exit reads no conclusion.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_background_wait_termination_fails_the_run_and_keeps_its_conclusion() {
         let dir = tempfile::tempdir().expect("tempdir");
         let diagnostic = "Background tasks still running after 600s; terminating.";
@@ -2053,6 +2405,7 @@ mod tests {
                      I'll pick up once it reports."
                         .to_string()
                 ),
+                conclusion_truncated: false,
                 background_terminated: true,
             }
         );
@@ -2066,6 +2419,7 @@ mod tests {
     /// read from the whole log — replaces the inner one's partial read. And a
     /// settlement that read none keeps what the other read.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_outer_settlement_s_conclusion_replaces_the_inner_one_s() {
         let store = tempfile::tempdir().expect("store");
         let run = FinishedRun::session(
@@ -2109,11 +2463,13 @@ mod tests {
     const REVIEW: DetachAuto = DetachAuto::AgentShell;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_person_at_a_terminal_keeps_the_foreground() {
         assert!(!resolve_detach(&inputs(), REVIEW));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_pipe_keeps_the_foreground_so_the_exit_code_still_means_the_verdict() {
         // `specs/Auto-Daemonization.md`'s generic `auto` would detach here.
         // `ah review` does not: see the module docs.
@@ -2127,6 +2483,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_agent_shell_detaches() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2138,6 +2495,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_agent_that_wants_to_block_passes_no_detach() {
         assert!(!resolve_detach(
             &DetachInputs {
@@ -2150,6 +2508,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_user_who_wants_detachment_passes_detach() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2161,6 +2520,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_environment_overrides_the_config_and_the_flags_override_both() {
         // env `never` beats config `always`
         assert!(!resolve_detach(
@@ -2208,6 +2568,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unusable_policy_value_leaves_the_decision_to_the_next_layer() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2221,6 +2582,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_detached_child_never_detaches_again() {
         // Every other layer says detach; the child marker still wins, because
         // otherwise the re-exec would recurse forever.
@@ -2239,6 +2601,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_is_the_default_policy() {
         assert_eq!(DetachPolicy::default(), DetachPolicy::Auto);
         assert_eq!(DetachPolicy::parse("auto"), Some(DetachPolicy::Auto));
@@ -2269,6 +2632,7 @@ mod tests {
     /// @spec specs/Auto-Daemonization.md
     /// @spec specs/Task-Resource-Management.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_orphan_guard_refuses_a_recycled_pid() {
         let run_dir = tempfile::TempDir::new().expect("tempdir");
         let run_dir = run_dir.path();
@@ -2337,6 +2701,7 @@ mod tests {
     /// resources, so a marker naming this process or any ancestor of it is not
     /// "somebody else's live run".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_run_s_own_descendants_may_release_it() {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -2413,5 +2778,114 @@ mod tests {
         let mut child = spawned.expect("spawn a process that exits immediately");
         child.wait().expect("reap it");
         child
+    }
+
+    /// A registered foreground-launch row in a fresh daemon database, and a
+    /// second connection to read it back through.
+    async fn launch_row(
+        directory: &tempfile::TempDir,
+        session_id: &str,
+    ) -> (crate::run_sessions::RunSessions, ah_local_db::Database) {
+        let path = directory.path().join("daemon.sqlite");
+        let sessions = crate::run_sessions::RunSessions::with_database_path(&path, session_id)
+            .await
+            .expect("open the daemon database");
+        sessions
+            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+                unit: "agent start",
+                role: FOREGROUND_LAUNCH_ROLE,
+                worker_noun: "workers",
+                prompt: "a launch told to stop".to_string(),
+                workspace_path: directory.path(),
+                workspace_provider: None,
+                agent: None,
+                workers: &[],
+                priority: ah_domain_types::SessionPriority::High,
+            })
+            .await;
+        let database =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the daemon database");
+        (sessions, database)
+    }
+
+    async fn status_and_end(
+        database: &ah_local_db::Database,
+        session_id: &str,
+    ) -> (String, Option<String>, ah_domain_types::SessionPriority) {
+        let tenant = ah_local_db::TenantContext::default();
+        let row = ah_local_db::SessionStore::new(database.pool(), &tenant)
+            .get(session_id)
+            .await
+            .expect("read the row")
+            .expect("the row is registered");
+        (row.status, row.ended_at, row.priority)
+    }
+
+    /// A launch told to stop settles its live row `stopped`, with an end
+    /// time and its level kept; with no row handle it does nothing.
+    ///
+    /// Real SQLite, read back through a second connection.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_settle_stopped_launch_session_stops_a_live_row() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let session_id = "6f1e5b0e-0000-4000-8000-0000000000b2";
+        let (sessions, database) = launch_row(&directory, session_id).await;
+        assert_eq!(
+            status_and_end(&database, session_id).await.0,
+            "running",
+            "vacuity: the registered row is live"
+        );
+
+        settle_stopped_launch_session(None, session_id).await;
+        assert_eq!(
+            status_and_end(&database, session_id).await.0,
+            "running",
+            "without a row handle nothing is written"
+        );
+
+        settle_stopped_launch_session(Some(&sessions), session_id).await;
+        let (status, ended_at, priority) = status_and_end(&database, session_id).await;
+        assert_eq!(status, "stopped");
+        assert!(ended_at.is_some(), "a stopped row records when it ended");
+        assert_eq!(priority, ah_domain_types::SessionPriority::High);
+    }
+
+    /// An operator's `stopped` or `cancelled`, written before the launch was
+    /// signalled, is kept by the launch's own settlement: same status, same end
+    /// time (`stopped` would otherwise be written again with a new one, and a
+    /// `cancelled` rewritten as `stopped`).
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_settle_stopped_launch_session_keeps_an_operators_status() {
+        for operators in ["stopped", "cancelled"] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let session_id = "6f1e5b0e-0000-4000-8000-0000000000b3";
+            let (sessions, database) = launch_row(&directory, session_id).await;
+            let ended = "2026-10-18T00:00:00+00:00";
+            ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default())
+                .update_status(session_id, operators, Some(ended))
+                .await
+                .expect("the operator's write");
+
+            settle_stopped_launch_session(Some(&sessions), session_id).await;
+
+            let (status, ended_at, _) = status_and_end(&database, session_id).await;
+            assert_eq!(
+                (status.as_str(), ended_at.as_deref()),
+                (operators, Some(ended)),
+                "the operator's {operators} is kept as written"
+            );
+        }
     }
 }

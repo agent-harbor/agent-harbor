@@ -33,6 +33,7 @@ SUPPORTED AGENTS
   ah gemini      Google Gemini
   ah goose       Goose
   ah grok        Grok Build
+  ah muse        Muse Code
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -104,7 +105,14 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
-  --account <NAME>        Credential account for authentication
+  --account <NAME>        Credential account for authentication. With
+                           `--home-isolation host` it is projected without
+                           writing the caller's HOME. Without it, a host-home
+                           launch picks an active stored account by the
+                           selection policy, never by prompting, and keeps
+                           the agent's own login when there is none
+                           ([Credentials-Management.md](../Credentials-Management.md)
+                           §"Stored accounts with the host HOME").
   --llm-api <ALIAS|URL>   LLM API endpoint: URL, [[llm-provider]] name, or built-in alias
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
@@ -220,6 +228,40 @@ EXAMPLES
   ah session prompt "$session" "Read the auth crate and summarize it."
 ```
 
+### Permission posture
+
+Agent Harbor launches every local agent CLI with that agent's own permission
+prompts bypassed, with or without its OS sandbox, `--no-sandbox` included
+(owner decision 2026-10-16). Agent Harbor is the policy owner for the process
+tree, and a direct launch exists to run unattended, including
+non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
+
+| Agent         | Bypass argument                              |
+| ------------- | -------------------------------------------- |
+| `ah claude`   | `--dangerously-skip-permissions`             |
+| `ah agy`      | `--dangerously-skip-permissions`             |
+| `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
+| `ah grok`     | `--always-approve`                           |
+| `ah muse`     | `--approval-mode never --disable-sandbox`    |
+| `ah amp`      | `--dangerously-allow-all`                    |
+| `ah opencode` | none                                         |
+
+OpenCode gets no bypass argument from Agent Harbor: its default permission
+set already allows its tools, and an operator who wants its `--auto` passes it
+after `--`. Grok also gets `--always-approve` when launched non-interactively
+under a sandbox. Muse also gets `--approval-judge off` (its LLM approval judge
+would otherwise settle approvals Agent Harbor never sees) and
+`--trust-workspace` (for this run only); its `--llm-api` becomes Muse's
+`--base-url`, its key travels only as `META_API_KEY`, and it always runs in a
+synthetic HOME ([Muse.md](../3rd-Party-Agents/Muse.md)).
+
+The bypass appears on the agent's argv exactly once. When the arguments after
+`--` already contain the same argument (`--flag` or `--flag=value`, before any
+inner `--`), Agent Harbor omits its own copy and the operator's spelling is the
+one the agent parses, because some agent CLIs reject a repeated flag. A
+wrapper that always adds an agent's bypass argument after `--` therefore needs
+no per-launcher special case.
+
 ### Arguments after `--`
 
 Everything after the first `--` is handed to the agent CLI **verbatim**: each
@@ -251,12 +293,164 @@ and `ah code` follow the same rule.
   of the agent's options take values, so it errs toward finding a model choice,
   which only ever withholds Agent Harbor's.
 - **Permission bypass.** Arguments after `--` do not suppress the permission
-  bypass an unsandboxed launch adds.
+  bypass Agent Harbor adds (§"Permission posture"), but they are never doubled
+  by it: when they already contain the agent's bypass argument, as `--flag` or
+  `--flag=value`, Agent Harbor does not add its own copy.
 - **Refused where there is no agent command line.** With `--acp` (including the
   ACP launch an empty start selects), `--cloud`, or a Direct API base URL, the
   launch has no agent argv to carry them, so it is refused before anything is
   provisioned rather than run without them. The refusal states the count of
   arguments, not their text, since they may hold a credential.
+
+### One-shot launches fail fast
+
+A **one-shot launch** takes one prompt, prints one answer and exits, with
+nobody at the agent's terminal. A launch is one-shot when it has
+`--non-interactive`, or when the arguments after `--` select the agent's own
+one-shot mode (before any inner `--`):
+
+| Agent         | One-shot arguments          |
+| ------------- | --------------------------- |
+| `ah codex`    | `exec` (or its alias `e`)   |
+| `ah opencode` | `run`                       |
+| `ah claude`   | `-p`, `--print`             |
+| `ah grok`     | `-p`, `--single`            |
+| `ah muse`     | `exec`                      |
+| `ah agy`      | `-p`, `--print`, `--prompt` |
+| `ah amp`      | `-x`, `--execute`           |
+
+A stdin that is not a terminal is not a signal either way: a wrapper commonly
+gives `ah` a pseudo-terminal, and an interactive launch may be fed from a pipe
+([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
+
+Nobody can answer a login prompt in a one-shot launch, so it must not wait at
+one, and it must not be sent to a provider with a credential that cannot work.
+It fails before or soon after the agent starts, with a message that names the
+agent and says how to log in. No setting turns this on or off; an interactive
+launch is never affected.
+
+**Before the agent starts** (`ah agent start`, at the point every local
+launch passes through, after a stored account has been chosen and projected;
+a launch through the remote LLM proxy is not checked, since its credential is
+the proxy's):
+
+- **Codex** with no credential of its own against the real provider is
+  refused: no usable `OPENAI_API_KEY`/`CODEX_API_KEY`, no `auth.json` login in
+  the Codex home the launch reads, and no registry account. The message is:
+
+  ```text
+  codex: no login found (checked OPENAI_API_KEY/CODEX_API_KEY, $CODEX_HOME/auth.json or ~/.codex/auth.json, registry accounts); run `codex login` or `ah credentials add codex`
+  ```
+
+  Placeholder keys are not credentials.
+  A launch pointed at an endpoint of the caller's own (`--llm-api`, a base URL
+  other than `api.openai.com` or `chatgpt.com`) authenticates however that
+  endpoint does and is not refused, nor is a hermetic test's capture scenario
+  key (`AH_REQUEST_CAPTURE_CODEX_API_KEY`,
+  [LLM-Request-Capture.md § Codex keeps its own authentication](../LLM-Request-Capture.md#codex-keeps-its-own-authentication)).
+
+- **agy** with the host HOME is refused only when it definitively has no
+  login: the OS keyring answers that it has no entry (service `gemini`,
+  account `antigravity`), or there is no D-Bus session bus at all (no
+  `DBUS_SESSION_BUS_ADDRESS` and no `$XDG_RUNTIME_DIR/bus`, so agy cannot
+  reach a keyring either), **and** both token files are missing or invalid.
+  A keyring that is locked, does not answer in time, or is disabled for Agent
+  Harbor (`AH_DISABLE_KEYCHAIN_FALLBACK`) may still hold the login, so the
+  launch starts and the output watch below covers it. A keyring entry is
+  presence enough and is not read, so a keyring-only login is never refused.
+  The message lists each location checked with its reason and ends "run
+  `agy` once on this host and complete its browser sign-in". The check runs
+  after account selection: a host-home launch given a stored agy account
+  (explicit or chosen without a prompt) runs agy with the account's mirrored
+  HOME, which is kept off the keyring, so it checks that HOME's two token
+  files only
+  ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
+  The CLI stack's token file is the one in the data root agy's
+  `--app_data_dir` selects (the last one: `$HOME/.gemini/<value>/antigravity-oauth-token`,
+  cleaned lexically; without the flag `antigravity-cli`), since agy reads its
+  login there. A launch with a stored
+  account whose `--app_data_dir` names a data root the account is not placed
+  in (anything but `antigravity-cli`, `antigravity` and `antigravity-ide`) is
+  refused before agy starts: "agy: --app_data_dir=<root> makes agy read its
+  login from that data root, where Agent Harbor does not place the stored agy
+  account this launch uses (...); drop --app_data_dir or name one of those".
+  A refused launch releases the account's projection at once.
+  An isolated agy launch reads its managed home and is not checked here, nor
+  is agy's own `--llm-api` backend.
+- **OpenCode** with no provider credential is a valid setup: it uses the
+  OpenCode Zen free models. The launch starts and first prints:
+
+  ```text
+  ah: warning: opencode has no provider credential (checked OPENCODE_AUTH_CONTENT, OpenCode's auth.json and the provider API-key variables); it will use OpenCode Zen free models over the network
+  ```
+
+  Provider settings in OpenCode's `opencode.json` are not inspected.
+
+- **amp** is not checked before it starts. Where a logged-in Amp keeps its
+  login is not established (Agent Harbor knows `AMP_API_KEY` and
+  `secrets.json`; current builds may also use other files or the keyring),
+  and a refusal based on a guess would stop a working login.
+
+**While the agent runs** (the recorder, so for a recorded launch): the
+recorder watches the agent's terminal output.
+
+- **A login prompt.** When the agent prints its login prompt, the recorder
+  stops the agent (`SIGTERM`, then `SIGKILL` after the usual grace) and the
+  launch exits non-zero with "ah: <agent> has no login on this host; <how to
+  log in>". Recognised: agy's "Please visit the URL to log in" (agy 1.3.5)
+  and "Please visit the following URL to authorize" (seen from a newer agy on
+  a fleet host), with the remedy "run `agy` once on this host and complete
+  its browser sign-in"; amp's "No API key found. Starting login flow", its
+  device URL `ampcode.com/auth/cli/device` and the
+  `/user_management/authorize/device` path, with the remedy "run `amp login`
+  on this host, or export AMP_API_KEY (an Amp access token)". The prompts are matched with terminal escapes
+  removed and across reads. A `--no-record` launch has no recorder and is not
+  watched.
+- **Silence.** When a one-shot launch has printed nothing visible for 120 s
+  (a fixed limit, not a setting), what happens depends on whether the
+  agent's one-shot mode streams its output:
+  - `opencode run` prints every part of its turn as the part completes (each
+    tool call, each text part), so 120 s without a byte means no step
+    completed. The recorder stops the agent (`SIGTERM`, then `SIGKILL`) and
+    the launch exits non-zero with "ah: opencode printed nothing for 120 s
+    in a one-shot launch; it was waiting on its model provider's first
+    response (...). Agent Harbor stopped it. ..." The second fleet matrix
+    measured opencode printing nothing until the caller's 300 s timeout.
+  - Every other one-shot mode (`claude -p`, `codex exec`, `agy -p`, `amp -x`,
+    `grok -p`) prints its answer only at the end of the turn, so a long turn
+    is silent while it works. The recorder says so once on stderr (when no
+    viewer owns the terminal) and in its log, and keeps the agent running.
+
+  Silence is the only liveness signal used. Model traffic seen by request
+  capture is not: capture is not on for every launch, and a single
+  long-running model request shows no traffic either.
+
+A one-shot launch's stdin is never a pipe nobody closes. `opencode run` reads
+stdin to its end whenever it is not a terminal and appends it to the message,
+so its adapter gives a non-interactive launch a closed stdin. On a direct
+launch the agent's stdin is the recorder's pseudo-terminal, or with
+`--no-record` the caller's own stdin.
+
+### One-shot launches end after the answer
+
+A one-shot launch takes exactly the turn its prompt starts. Nothing Agent
+Harbor adds may start another turn or add text to the answer, which is the
+caller's result:
+
+- No `ah agent monitor` bootstrap
+  ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)): the
+  monitor runs under Claude Code's `Monitor` tool, and `claude -p` waits for
+  that background watch and answers its expiry and its events with new
+  turns. The second fleet matrix measured `claude -p` answering "hi" and then
+  running 77 s of turns re-arming the monitor.
+- No Active Proxy note appended to the agent's responses, and no TUI
+  injection of queued events.
+- The notification hook stays: it adds context to a tool call of the running
+  turn and starts nothing.
+
+The live Anti-Halting Monitor still supervises the commands the agent runs;
+its conclusions reach a one-shot launch only through the hook. This applies
+to every one-shot launch as defined above, `--non-interactive` included.
 
 ### Claude print-mode completion
 

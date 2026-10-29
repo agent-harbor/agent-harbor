@@ -343,24 +343,12 @@ impl AgentExecutor for CopilotAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting GitHub Copilot CLI version");
 
-        // `kill_on_drop`, as every other adapter's probe: a caller that
-        // abandons the probe (a timeout, an aborted task) must not leave a
-        // hung binary running.
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -855,6 +843,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -966,6 +956,7 @@ mod tests {
 
     /// Verifies version parsing from "copilot version X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "copilot version 1.2.3";
         let result = CopilotAgent::parse_version(output);
@@ -976,6 +967,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "1.2.3";
         let result = CopilotAgent::parse_version(output);
@@ -987,6 +979,7 @@ mod tests {
 
     /// Verifies version parsing with commit hash on second line.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_commit() {
         let output = "0.0.341\nCommit: 5725358";
         let result = CopilotAgent::parse_version(output);
@@ -999,6 +992,7 @@ mod tests {
     /// Output with no version in it is an error, never a placeholder version:
     /// a recording stamps whatever this returns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_without_a_version_is_an_error() {
         assert!(CopilotAgent::parse_version("copilot: command not found").is_err());
         assert!(CopilotAgent::parse_version("").is_err());
@@ -1006,6 +1000,7 @@ mod tests {
 
     /// Verifies agent name returns "copilot-cli".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = CopilotAgent::new();
         assert_eq!(agent.name(), "copilot-cli");
@@ -1013,6 +1008,7 @@ mod tests {
 
     /// Verifies config directory is ~/.copilot under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = CopilotAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1022,6 +1018,7 @@ mod tests {
 
     /// Verifies credential_paths includes gh hosts.yml path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_credential_paths() {
         let agent = CopilotAgent::new();
         let paths = agent.credential_paths();
@@ -1034,6 +1031,7 @@ mod tests {
 
     /// Verifies onboarding skip config file created with trusted folders.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_setup_skip_onboarding_config_creates_file() {
         let agent = CopilotAgent::new();
         let temp = tempfile::TempDir::new().unwrap();
@@ -1743,6 +1741,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1872,6 +1872,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1930,6 +1932,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;

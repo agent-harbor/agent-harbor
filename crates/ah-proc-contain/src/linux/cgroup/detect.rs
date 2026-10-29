@@ -230,9 +230,13 @@ pub fn clone_into_cgroup_available(cgroup_path: &Path) -> bool {
     };
 
     // CLONE_INTO_CGROUP requires the cgroup_fd to be a directory file descriptor.
-    // We set up clone_args to probe the kernel, but we don't actually want to
-    // create a child process. Setting stack to null with a size of 0 should
-    // cause the syscall to fail with EINVAL before actually cloning.
+    //
+    // NOTE, and it is the whole reason the child branch below exists: a null
+    // stack with a size of 0 does NOT make this syscall fail. clone3(2)
+    // documents `stack == NULL` with `stack_size == 0` as the fork-like form,
+    // and the kernel honours it, so this probe really does create a child —
+    // which returns *here*, inside a capability probe, in the middle of
+    // whatever program called it.
     //
     // The goal is to distinguish between:
     // - ENOSYS: clone3 not available at all
@@ -281,8 +285,8 @@ pub fn clone_into_cgroup_available(cgroup_path: &Path) -> bool {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const SYS_CLONE3: libc::c_long = 0; // Unsupported architecture
 
-    // Safety: We're making a syscall that will fail due to invalid stack pointer.
-    // The kernel will not actually create a child process.
+    // Safety: a clone3 probe. On success this really does fork, and both
+    // branches are handled immediately below.
     #[allow(unused_unsafe)]
     let result = unsafe {
         libc::syscall(
@@ -291,6 +295,27 @@ pub fn clone_into_cgroup_available(cgroup_path: &Path) -> bool {
             std::mem::size_of::<CloneArgs>(),
         )
     };
+
+    // The child branch. A capability probe must never let a duplicate of the
+    // process it is probing run on: measured on Linux 6.18, this probe forked
+    // the calling test process, and the duplicate then ran the rest of that
+    // test and removed the temporary directory the original was still using.
+    // `_exit` rather than `exit` or a `return`, so none of the probed
+    // process's destructors, `atexit` handlers or buffered streams run a
+    // second time.
+    if result == 0 {
+        // SAFETY: `_exit` is async-signal-safe and is the only correct thing
+        // this surprise child can do.
+        unsafe { libc::_exit(0) };
+    }
+    // The parent branch of a probe that did fork: reap the child, so a
+    // capability probe never leaves a zombie behind either.
+    if result > 0 {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `result` is the pid the call above created, and nothing
+        // else in this function waits.
+        unsafe { libc::waitpid(libc::pid_t::try_from(result).unwrap_or(-1), &mut status, 0) };
+    }
 
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
 
@@ -302,8 +327,8 @@ pub fn clone_into_cgroup_available(cgroup_path: &Path) -> bool {
     // - EPERM (1): permission denied but feature exists
 
     let available = if result >= 0 {
-        // Somehow succeeded - this shouldn't happen with our invalid args,
-        // but if it did, the feature is definitely available
+        // It succeeded, which is the normal outcome: the kernel accepted
+        // CLONE_INTO_CGROUP with this cgroup, so the feature is available.
         true
     } else {
         match errno {
@@ -433,6 +458,7 @@ mod tests {
 
     /// Test that CgroupCapabilities default is all false.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_default() {
         let caps = CgroupCapabilities::default();
         assert!(!caps.cgroup_v2_available);
@@ -446,6 +472,7 @@ mod tests {
 
     /// Test has_full_containment requires all critical features.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_full_containment() {
         let caps = CgroupCapabilities {
             cgroup_v2_available: true,
@@ -471,6 +498,7 @@ mod tests {
 
     /// Test has_partial_containment requirements.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_partial_containment() {
         let caps = CgroupCapabilities {
             cgroup_v2_available: true,
@@ -496,6 +524,7 @@ mod tests {
 
     /// Test cgroup_v2_available with non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_v2_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_v2_available(path));
@@ -503,6 +532,7 @@ mod tests {
 
     /// Test cgroup_v2_writable with non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_v2_writable_nonexistent() {
         let root = Path::new("/nonexistent/cgroup/path");
         let test = Path::new("/nonexistent/cgroup/path/test");
@@ -511,6 +541,7 @@ mod tests {
 
     /// Test freeze detection on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_freeze_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_freeze_available(path));
@@ -518,6 +549,7 @@ mod tests {
 
     /// Test kill detection on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_kill_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_kill_available(path));
@@ -526,6 +558,7 @@ mod tests {
     /// Integration test for cgroup v2 detection.
     /// This test is ignored by default as it requires actual cgroup v2 support.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_cgroup_v2_detection_integration() {
         let root = Path::new(CGROUP_ROOT);
@@ -545,6 +578,7 @@ mod tests {
     /// This test is ignored by default as it requires actual cgroup v2 support
     /// and typically root privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_detect_capabilities_integration() {
         let root = Path::new(CGROUP_ROOT);
@@ -553,5 +587,93 @@ mod tests {
         println!("Detected capabilities: {caps:?}");
         println!("  Full containment: {}", caps.has_full_containment());
         println!("  Partial containment: {}", caps.has_partial_containment());
+    }
+
+    /// A capability probe must not fork the process it is probing.
+    ///
+    /// `clone_into_cgroup_available` asks the kernel whether it accepts
+    /// `CLONE_INTO_CGROUP` by issuing the syscall, and `clone3` with
+    /// `stack == NULL` and `stack_size == 0` is the documented *fork-like*
+    /// form — so the probe really does create a child, and that child returns
+    /// inside the probe. It must leave before any of the caller's code runs a
+    /// second time.
+    ///
+    /// This test is shaped like the failure that found the defect: the line is
+    /// appended **after** the probe returns, so a duplicate process that ran
+    /// on would append a second one. (Measured on Linux 6.18: the probe forked
+    /// a test process, and the duplicate then ran the rest of that test and
+    /// removed the temporary directory the original was still using.)
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn the_clone3_probe_does_not_fork_its_caller() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let marker = dir.path().join("ran-once");
+
+        // The probe must be given a cgroup the kernel will actually accept,
+        // or it fails before cloning and this test proves nothing. That means
+        // an empty LEAF cgroup: `CLONE_INTO_CGROUP` is refused for the root
+        // of the hierarchy, which is why pointing the probe at
+        // `/sys/fs/cgroup` passes whatever the probe does.
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|body| {
+            body.lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .map(|p| Path::new(CGROUP_ROOT).join(p.trim().trim_start_matches('/')))
+        });
+        let leaf = own.map(|own| own.join(format!(".ah-clone3-probe-{}", std::process::id())));
+        let leaf = match &leaf {
+            Some(leaf) if std::fs::create_dir_all(leaf).is_ok() => leaf.as_path(),
+            _ => {
+                // No delegated cgroup here, so no leaf to clone into. Assert
+                // the two statements agree rather than passing silently.
+                assert!(
+                    !cgroup_v2_writable(Path::new(CGROUP_ROOT), Path::new(CGROUP_ROOT)),
+                    "a writable cgroup v2 hierarchy but no leaf could be created"
+                );
+                return;
+            }
+        };
+        struct Leaf<'a>(&'a Path);
+        impl Drop for Leaf<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(self.0);
+            }
+        }
+        let _leaf = Leaf(leaf);
+
+        let available = clone_into_cgroup_available(leaf);
+        assert!(
+            available,
+            "the probe could not use the leaf cgroup {}, so this test would prove nothing",
+            leaf.display()
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&marker)
+            .expect("marker");
+        writeln!(file, "{}", std::process::id()).expect("write the marker");
+        drop(file);
+        // A forked duplicate reaches the line above a moment later.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let body = std::fs::read_to_string(&marker).expect("read the marker");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "the clone3 capability probe forked its caller: {lines:?}"
+        );
+        assert_eq!(lines[0], std::process::id().to_string());
+
+        // And it left no child behind, zombie or otherwise.
+        let mut status: libc::c_int = 0;
+        // SAFETY: a non-blocking wait for any child of this process.
+        let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        assert!(
+            waited <= 0,
+            "the clone3 capability probe left child {waited} behind"
+        );
     }
 }

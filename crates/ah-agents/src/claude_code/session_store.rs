@@ -313,6 +313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn slug_replaces_every_non_alphanumeric_character() {
         assert_eq!(slug("/home/u/project"), "-home-u-project");
         assert_eq!(slug("/home/u/my.repo"), "-home-u-my-repo");
@@ -329,6 +330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn slug_maps_non_ascii_per_utf16_code_unit() {
         // One BMP character (two UTF-8 bytes) is one code unit: one `-`.
         assert_eq!(slug("/tmp/café"), "-tmp-caf-");
@@ -340,6 +342,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn long_slug_is_truncated_with_claude_codes_hash() {
         // Reproduced from Claude Code 2.1.300: this 259-character working
         // directory is stored under a 207-character directory ending `-8am42f`.
@@ -366,6 +369,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn project_dir_is_derived_from_the_canonical_cwd() {
         let temp = tempfile::tempdir().expect("temp dir");
         let real = temp.path().join("real.dir");
@@ -392,6 +396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn config_dir_honors_claude_config_dir_then_home() {
         let store = ClaudeSessionStore::from_env_value(
             Some("/cfg/claude".into()),
@@ -410,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn install_is_atomic_and_never_reuses_an_id_from_any_project() {
         let temp = tempfile::tempdir().expect("temp dir");
         let store = ClaudeSessionStore::new(temp.path().join("cfg"));
@@ -454,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resume_command_quotes_the_cwd_for_a_posix_shell() {
         let id = "7d3c6a52-1f0e-4b7a-9b1e-2a6f0c1d9e11";
         let cwd = Path::new("/nonexistent/it's a dir/$HOME");

@@ -110,6 +110,27 @@ export function parseGuiTokenOutput(stdout: string): GuiCredential {
   return { url: url.href.endsWith('/') ? url.href : `${url.href}/`, token: record.token };
 }
 
+/** The Electron integration tests' seam: see {@link guiTokenWithWebuiUrlEnabled}. */
+export const GUI_TOKEN_WITH_WEBUI_URL_ENV = 'AH_GUI_TOKEN_WITH_WEBUI_URL';
+
+/**
+ * Whether the window loaded from a `WEBUI_URL` override obtains the GUI token
+ * as in production (`AH_GUI_TOKEN_WITH_WEBUI_URL=1`), so an Electron test
+ * against the mock server can see which requests carry it.
+ *
+ * Never in a packaged build: `WEBUI_URL` can name any page, and the token
+ * would then sign that page's requests to the daemon's data endpoints (the
+ * header is added to the window's requests by destination, whoever wrote the
+ * page that sends them). Only an unpackaged (development or test) build
+ * honours the seam.
+ */
+export function guiTokenWithWebuiUrlEnabled(
+  env: Readonly<Record<string, string | undefined>>,
+  isPackaged: boolean,
+): boolean {
+  return !isPackaged && env[GUI_TOKEN_WITH_WEBUI_URL_ENV] === '1';
+}
+
 /** Runs a command and resolves with its stdout. Injectable for tests. */
 export type CommandRunner = (program: string, args: string[]) => Promise<string>;
 

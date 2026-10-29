@@ -29,6 +29,14 @@
 //! `Provenance::changes` — the same input `ah_extensions::floor` consumes for
 //! `extensions.default`. This module reads that and nothing else, so the floor cannot
 //! disagree with `ah config <key> --explain` about who asked for what.
+//!
+//! That history is recorded *after* pins mask values out, so it is complete only
+//! because no untrusted layer can pin a security-critical key: `config-core`
+//! refuses a `repo`/`repo-user` pin on one (`PinRefusal::SecurityCritical`), and
+//! applies such a layer's other pins only to keys it sets
+//! (`specs/Configuration.md` §"Non-overridable pins (generalized)"). A trusted
+//! pin's masking is the pin working; an untrusted one would hide a stricter
+//! request from a higher layer before the floor saw it.
 
 use ah_config_types::policy_floor::{
     Constraint, FloorRefusal, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
@@ -375,6 +383,14 @@ impl ClampedConsumerKeys {
         self.boolean_verdict(SecurityCriticalKey::CredentialsNativeProjection)
     }
 
+    /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the
+    /// session's full LLM traffic in its AHR file. `NoOpinion` is the key's default
+    /// (off); a repository scope cannot turn it on by itself, and a third-party grant
+    /// makes a request for it `Refused`.
+    pub fn llm_traffic_capture(&self) -> FloorVerdict {
+        self.boolean_verdict(SecurityCriticalKey::MonitoringRecordLlmTrafficInAhr)
+    }
+
     /// The five sandbox keys the lattice clamps, substituted into `config`.
     ///
     /// **M17 residual 1.** The sweep is over an explicit list because these five are
@@ -600,6 +616,7 @@ mod tests {
     /// scope *did* set arrives with its scope and its value, and that a key no
     /// scope set arrives empty rather than fabricated.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_the_reader_actually_reads_provenance() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),
@@ -653,6 +670,7 @@ mod tests {
 
     /// An explicit `null` in a layer is an absence, not a request.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_a_null_layer_value_is_not_a_request() {
         let prov = provenance_with(&[("sandbox.debug", Scope::Repo, json!(null))]);
         let requests = key_requests_from_provenance(&prov);
@@ -676,6 +694,7 @@ mod tests {
     /// Secret-source flattening reaches both host-reading source kinds and skips
     /// the inline literals.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_secret_sources_flatten_files_and_env_but_not_inline_values() {
         let prov = provenance_with(&[(
             "secret-shielding.secrets",
@@ -708,6 +727,7 @@ mod tests {
     /// The gate refuses a hostile repo configuration under a grant, and the same
     /// configuration with the grant removed is not refused by the grant floor.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_gate_refuses_under_a_grant_and_the_control_does_not() {
         let hostile = provenance_with(&[
             ("sandbox.mode", Scope::Repo, json!("disabled")),
@@ -755,9 +775,80 @@ mod tests {
         );
     }
 
+    /// **An untrusted pin cannot weaken the floor** (Plugin Framework X10 slice
+    /// 2a review). The floor reads `Provenance::changes`, which the engine
+    /// records *after* pins mask values out, so a repository pin used to remove
+    /// a stricter request from a higher layer before the floor saw it: here the
+    /// database repository layer's (case 1) or the flags' (case 2)
+    /// `sandbox.debug = false` vanished and the floor honoured the user's
+    /// `true`. Driven through the real resolution, so the engine's pin rule and
+    /// this reader are tested together.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor() {
+        crate::unit_test_log::logged(
+            "t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor",
+            |log| {
+                use config_core::InjectedLayer;
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = config_core::paths::Paths {
+                    system: dir.path().join("system.toml"),
+                    user: dir.path().join("user.toml"),
+                    repo: None,
+                    repo_user: None,
+                    cli_config: None,
+                };
+                let user = InjectedLayer::new(Scope::User, json!({"sandbox": {"debug": true}}));
+                let cases = [
+                    (
+                        "repo sets and pins the key; db-repo is stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(
+                                Scope::Repo,
+                                json!({"enforced": ["sandbox.debug"], "sandbox": {"debug": true}}),
+                            ),
+                            InjectedLayer::new(Scope::DbRepo, json!({"sandbox": {"debug": false}})),
+                        ],
+                        None,
+                    ),
+                    (
+                        "repo pins the table it does not set; flags are stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(Scope::Repo, json!({"enforced": ["sandbox"]})),
+                        ],
+                        Some(json!({"sandbox": {"debug": false}})),
+                    ),
+                ];
+                for (what, injected, flags) in cases {
+                    let resolved =
+                        config_core::load_all_with_injected(&paths, flags.as_ref(), &injected)
+                            .map_err(|e| e.to_string())?;
+                    let rows =
+                        explain_rows(&evaluate(&resolved.provenance, SessionPolicy::UNRESTRICTED));
+                    let row = rows
+                        .iter()
+                        .find(|row| row.key == "sandbox.debug")
+                        .ok_or("no sandbox.debug row")?;
+                    log.line(format!("{what}: {row:?}"));
+                    log.ensure(
+                        row.effective.as_deref() == Some("false"),
+                        format!(
+                            "{what}: the floor's effective sandbox.debug is {:?}",
+                            row.effective
+                        ),
+                    )?;
+                }
+                Ok(())
+            },
+        );
+    }
+
     /// The explain rows carry the three columns the deliverable names, and a
     /// refused row carries **no** effective value.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_explain_rows_separate_requested_from_effective() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),

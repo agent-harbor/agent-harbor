@@ -1,7 +1,10 @@
 # Inbox Prioritization
 
 > **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
-> 2026-10-21. Nothing here is implemented. Option names,
+> 2026-10-21. Implemented so far: session priority, the
+> surface catalog and warmth function, and the REST server's warmth estimate
+> (milestones M0 to M2 of
+> `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
 > on 2026-10-13; keeping a cache warm through a fork is under investigation
 > ([Keeping the cache warm](#keeping-the-cache-warm-experimental)).
@@ -105,7 +108,19 @@ warm") and so that the cache boost can be defined as one step.
   `SessionEvent::PriorityChanged { from, to, by }` timeline event and broadcast over
   SSE, so every open view updates.
 - Priority is stored on the session record and survives daemon restarts and session
-  resumes.
+  resumes. A local launch writes that record before its agent starts — a detached
+  launch before its child, a recorded foreground launch before its recorder — so
+  every session a session list or the inbox shows has one. A launch that is not
+  recorded (`--no-record`, or `ah agent start`) runs inside a session record
+  something else holds, when one exists: its launcher's or a remote server's,
+  created with the level, or that of the task manager its recorder reports to.
+  Under a recorder that reports to the local daemon, with no row yet, the launch
+  registers the row with its own level and settles it when its agent exits or a
+  stop signal ends the run
+  ([CLI/server.md](CLI/server.md#signals-and-exit-status)). Run on its own it
+  creates no session anything can list, so it cannot store a level: it validates
+  the level and warns that it is not stored
+  ([CLI/session.md](CLI/session.md#ah-session-new)).
 
 ### Surfaces
 
@@ -135,12 +150,13 @@ pub struct CacheWarmth {
     pub state: WarmthState,              // warm | expiring | cold | neutral | unknown
     pub deadline: Option<DateTime<Utc>>, // when the cached prefix is expected to expire
     pub confidence: WarmthConfidence,    // exact | estimated | learned
-    pub surface: SurfaceId,              // row of the surface catalog (below)
+    pub surface: Option<SurfaceId>,      // catalog row (below); None: no row matches
     pub ttl_secs: Option<u64>,
     pub anchor: Option<DateTime<Utc>>,   // start of the last session-tied request
     pub prefix_tokens: Option<u64>,
     pub stake: Option<Stake>,            // what expiry adds to the next turn (internal)
-    pub source: WarmthSource,            // agent | provider | capture | learned | activity
+    pub source: Option<WarmthSource>,    // agent | provider | capture | learned | activity
+                                         // (None: nothing to estimate from)
 }
 
 pub enum Stake {
@@ -188,8 +204,10 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
    states none, the surface catalog's default applies.
 4. **Learned.** For a `learned` surface, the lifetime is fitted from observed pairs
    of (idle gap before a request, whether that request hit) for the same surface and
-   model, across all sessions of the installation. Until 20 such pairs exist the
-   catalog default applies, 5 minutes unless the table says otherwise.
+   model, across all sessions of the organization (an installation's single
+   default organization locally; a hosted deployment never pools one tenant's
+   timing into another's). Until 20 such pairs exist the catalog default
+   applies, 5 minutes unless the table says otherwise.
 5. **Activity only.** Without capture or agent reports, the anchor is the timestamp
    of the last agent activity event before the turn ended. That is later than the
    true anchor, so the deadline is moved earlier by the catalog's
@@ -199,15 +217,27 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
 
 The surface is identified from the provider host, the model, the agent and its
 version, and the authentication mode of the session's credentials account
-(subscription or API key). The catalog is versioned data,
+(subscription or API key), together with the account's plan and plan state and what
+the anchor request itself asked of the cache (explicit markers or implicit caching,
+OpenAI retention). The catalog is versioned data,
 `crates/ah-llm-cost/data/cache-surfaces.toml`, beside the price table. Each row
 names its match rules, mechanism, default lifetime, expiry semantics (sliding or
-fixed), timer class and evidence. Its rows mirror the lifetime table and are updated
-with it.
+fixed), timer class, what a cold resume costs (tokens, latency or nothing), fork
+keep-warm status and evidence. The loader refuses a row without evidence, an unknown
+timer class, and match rules of two rows that one session could both match, so a
+session is on at most one surface; a session no row describes is `unknown`. Its
+rows mirror the lifetime table and are updated with it; a unit test keeps the two
+in step.
 
 Plan state can change the surface. A Claude Code subscription that starts drawing
 on usage credits drops the main conversation to a 5-minute lifetime; Agent Harbor
-reads that from the account's `RateLimitInfo` and re-evaluates the estimate.
+reads that from the account's `RateLimitInfo` windows and re-evaluates the
+estimate. The account draws on credits while a plan window is spent and its
+`overage` window (`anthropic-ratelimit-unified-overage-*`, see
+[Account Limits Dashboard](Account-Limits-Dashboard.md)) still allows requests.
+That is the rule observed in the Claude Code 2.1.300 bundle: unified status
+`rejected` with overage status `allowed` or `allowed_warning`. It has not yet been
+checked against a live response.
 
 ### Invalidation
 
@@ -252,6 +282,45 @@ The REST server keeps the estimate on each session, recomputes it on every
 `cacheWarmth` on session list and detail responses and as a `cache_warmth` SSE event
 whenever the state or deadline changes. Clients count down from `deadline`
 locally; the server does not push once a second.
+
+How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
+
+- **Inputs.** The tracker is told of every event the session store publishes.
+  A captured `LlmRequest` adds a request (its timestamp is the request's start,
+  where the capture measured it); an agent activity event (thought, tool call or
+  result, file edit or read, plan update, turn completion, or the agent parking
+  for the user at the end of its turn) moves the activity-only anchor; a status change recomputes. A session the tracker has
+  not seen is rebuilt from its history (the store's events and its recording)
+  on its first event or read.
+- **Surface identification inputs.** The host is the one the capture reported
+  for the session, else the host of the session's own endpoint
+  (`llmProvider.baseUrl`), else its agent's provider host. The model is the
+  request's, or for activity alone the session's configured model. The auth
+  mode is API key when the session names its own endpoint and key, else the mode
+  of the request's serving credentials account (its limit provider in the
+  credential registry), else API key when the server hands the agent its
+  provider's API-key variable. The plan state is read from the account's
+  recorded limit windows and re-read whenever they change.
+- **Timed transitions.** Each session has exactly one pending wake-up, at the
+  instant its state next changes on its own: where the reach margin begins
+  while it is `warm`, the deadline while it is `expiring`, none after. The
+  server's clock is injectable, so tests move it instead of waiting.
+- **Wire shape.** `cacheWarmth` carries `state`, `deadline`, `confidence`,
+  `surface`, `ttlSecs`, `anchor`, `prefixTokens` and `source`, never the stake.
+  The SSE update is a frame of event type `cache_warmth` on
+  `GET /api/v1/sessions/{id}/events`, with data
+  `{ "sessionId": ..., "cacheWarmth": { ... } }` and no event id: it is derived
+  state, so it is neither persisted on the timeline nor replayed.
+- **Activity margin.** The catalog's `activity_margin_secs` is 60 seconds: the
+  time an ordinary streamed reply takes, by which the last activity event trails
+  the start of the turn's last request.
+- **Learned samples.** When a session-tied request on a `learned` surface
+  follows another whose prefix the provider stored, the pair (gap between their
+  starts, whether the later one read the cache) is recorded per organization
+  (`cache_gap_samples`), keyed by the request, so a replayed history records
+  nothing twice. The newest 5,000 per organization feed the fit. They are
+  recorded by the local daemon and the open server; the real-hosted plane keeps
+  them in memory only.
 
 ## Next-Item Selector
 

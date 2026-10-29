@@ -685,6 +685,9 @@ pub struct ContractGrants {
     /// Credential references released to the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_refs: Option<Vec<String>>,
+    /// Sensitive data sources the run may read (SDS7); absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sources: Option<Vec<String>>,
     /// Credential references released to the materialization of the closure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materialization_credentials: Vec<String>,

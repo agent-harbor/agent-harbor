@@ -389,6 +389,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mechanisms_follow_the_specified_preference() {
         assert_eq!(
             select_fork_mechanism(&ParentRuntime::ClaudeCodeCli),
@@ -422,6 +423,7 @@ mod tests {
     /// natively rather than reconstructed, and an agent with no mechanism is
     /// refused up front.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_parent_without_a_native_fork_falls_back_only_where_one_works() {
         // codex-acp answers session/fork with "Method not found"; its session
         // is a Codex thread, forked from its rollout.
@@ -497,6 +499,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unadvertised_acp_fork_must_be_probed() {
         assert_eq!(
             select_fork_mechanism(&acp(true, None)),
@@ -517,6 +520,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stable_names_and_placements() {
         assert_eq!(
             ForkMechanism::AcpSessionFork.placement(),

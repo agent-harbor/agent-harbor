@@ -456,3 +456,116 @@ async fn events_ahr_contiguous_after_daemon_restart() {
     let _ = client.close().await;
     stop_flag.store(true, Ordering::SeqCst);
 }
+
+/// A recorder opened inside the backoff window of a daemon discovery its
+/// launcher already failed (`DaemonSessionClient::defer_discovery_after_failure`,
+/// how a foreground launch hands its failed daemon start to its recorder)
+/// keeps every event it is given meanwhile, starts no daemon until the window
+/// — sized to the failed start's cost, not to the client's own 100 ms first
+/// step — has passed, and then delivers all of them, in order and once each,
+/// to the daemon that comes up.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#lifecycle
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn deferred_recorder_delivers_queued_events_to_a_daemon_that_comes_up_later() {
+    /// What the launcher's failed daemon start cost, as it reports it.
+    const FAILED_START: Duration = Duration::from_millis(1500);
+    /// Past the client's own first backoff steps (100 and 200 ms), inside
+    /// [`FAILED_START`].
+    const INSIDE_THE_WINDOW: Duration = Duration::from_millis(400);
+    /// How long the in-process daemon may take to come up, and its events to
+    /// land, once the window has passed. Generous because a cold daemon start
+    /// in a loaded full-suite run took over 10 s; nothing here is timed
+    /// against it.
+    const LOADED_HOST_BUDGET: Duration = Duration::from_secs(60);
+
+    let mut log = ReconnectFailureLog::new("deferred-recorder-delivers-queued-events");
+    let env = TestEnv::new();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let inproc = make_inproc_daemon(
+        env.pid_file.clone(),
+        env.control_sock.clone(),
+        env.task_manager_sock.clone(),
+        env.recordings_dir.clone(),
+        counter.clone(),
+        stop_flag.clone(),
+    );
+    let session_id = "deferred-session";
+    let mut client = DaemonSessionClient::open_for_tests(
+        session_id.to_string(),
+        env.pid_file.clone(),
+        env.control_sock.clone(),
+        inproc,
+    );
+    client.set_overall_timeout_for_tests(INITIAL_DAEMON_STARTUP_TIMEOUT);
+    client.defer_discovery_after_failure(FAILED_START);
+    let deferred_at = Instant::now();
+
+    // Inside the window: the events are kept, and no daemon is started.
+    assert!(
+        client.send(SessionEvent::status(SessionStatus::Running, 1)).await.is_err(),
+        "inside the window the daemon is not dialed"
+    );
+    tokio::time::sleep(INSIDE_THE_WINDOW).await;
+    assert!(
+        client.send(SessionEvent::status(SessionStatus::Running, 2)).await.is_err(),
+        "still inside the window {INSIDE_THE_WINDOW:?} later"
+    );
+    writeln!(
+        log.file,
+        "spawns_inside_window={}",
+        counter.load(Ordering::SeqCst)
+    )
+    .expect("write window test log");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "no discovery runs inside a window sized to the failed start ({FAILED_START:?})"
+    );
+
+    // Once the window has passed, the next send starts the daemon and the
+    // queued events go first.
+    tokio::time::sleep_until(deferred_at + FAILED_START + Duration::from_millis(100)).await;
+    client.set_overall_timeout_for_tests(LOADED_HOST_BUDGET);
+    client
+        .send(SessionEvent::status(SessionStatus::Running, 3))
+        .await
+        .expect("after the window the daemon is started and reached");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "one discovery, after the window"
+    );
+
+    let path = events_ahr_path(&env.recordings_dir, session_id);
+    let path_clone = path.clone();
+    let saw_three = wait_until(
+        move || reconstruct_session_events(&path_clone).map(|v| v.len() >= 3).unwrap_or(false),
+        LOADED_HOST_BUDGET,
+    )
+    .await;
+    let events = reconstruct_session_events(&path).unwrap_or_default();
+    writeln!(log.file, "events={events:#?}").expect("write events test log");
+    assert!(
+        saw_three,
+        "the two queued events and the third reach the daemon: {events:?}"
+    );
+    let timestamps: Vec<u64> = events
+        .iter()
+        .map(|event| match event {
+            SessionEvent::Status(status) => status.timestamp,
+            other => panic!("unexpected event variant: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        timestamps,
+        vec![1, 2, 3],
+        "every event queued while the daemon was unreachable arrives, in order, once"
+    );
+
+    let _ = client.close().await;
+    stop_flag.store(true, Ordering::SeqCst);
+}

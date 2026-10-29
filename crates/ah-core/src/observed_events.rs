@@ -490,6 +490,27 @@ pub const UNNAMED_TOOL: &str = "unknown";
 /// event, that holds the ID of the call the result completes.
 pub const TOOL_EXECUTION_ID_ARG: &str = "tool_execution_id";
 
+/// The key, in the `args` of a [`ObservedEventKind::tool_result_without_call`]
+/// event, that says where its call is, when the source says so
+/// ([`ObservedEventKind::with_call_outside_this_file`]). Its only value is
+/// [`CALL_OUTSIDE_THIS_FILE`].
+pub const TOOL_CALL_LOCATION_ARG: &str = "call_location";
+
+/// The [`TOOL_CALL_LOCATION_ARG`] of a result whose source names the record
+/// that held its call, and that record is not in the file the result was
+/// read from: the call is in another transcript (a Claude Code sub-agent or
+/// fork continuing its parent's call), or the agent removed the record from
+/// the file (Claude Code tombstones an abandoned streaming attempt's
+/// messages). `specs/Native-Session-Migration.md` R2, "Results without
+/// their call".
+pub const CALL_OUTSIDE_THIS_FILE: &str = "outside-this-file";
+
+/// The key, in the `args` of a result whose call is outside its file
+/// ([`TOOL_CALL_LOCATION_ARG`]), of the source's ID of the record that held
+/// the call (Claude Code's `sourceToolAssistantUUID`), for a reader that
+/// reconciles the result with the transcript holding it.
+pub const TOOL_CALL_RECORD_ARG: &str = "call_record";
+
 /// The key, in the `metadata` of an [`ObservedEventKind::SessionInfo`]
 /// event, that holds the URL of the pull request the native session is
 /// linked to (Claude Code's `pr-link` record, `prUrl`). Such a `SessionInfo`
@@ -534,15 +555,55 @@ impl ObservedEventKind {
         }
     }
 
+    /// Say that this [`Self::tool_result_without_call`]'s call is outside
+    /// the file it was read from, in the record the source names
+    /// `call_record` ([`CALL_OUTSIDE_THIS_FILE`], [`TOOL_CALL_RECORD_ARG`]).
+    /// Any other event is returned unchanged.
+    #[must_use]
+    pub fn with_call_outside_this_file(mut self, call_record: impl Into<String>) -> Self {
+        if self.tool_result_call_id().is_some() {
+            if let Self::ToolExecution { args, .. } = &mut self {
+                if let Some(args) = args.as_object_mut() {
+                    args.insert(
+                        TOOL_CALL_LOCATION_ARG.to_string(),
+                        CALL_OUTSIDE_THIS_FILE.into(),
+                    );
+                    args.insert(TOOL_CALL_RECORD_ARG.to_string(), call_record.into().into());
+                }
+            }
+        }
+        self
+    }
+
     /// The call ID of a [`Self::tool_result_without_call`] event: a
-    /// `ToolExecution` whose `args` is exactly one string
-    /// [`TOOL_EXECUTION_ID_ARG`]. `None` for every other event.
+    /// `ToolExecution` whose `args` hold a string [`TOOL_EXECUTION_ID_ARG`]
+    /// and nothing else but, optionally, where the call is
+    /// ([`Self::with_call_outside_this_file`]). `None` for every other event.
     pub fn tool_result_call_id(&self) -> Option<&str> {
         let Self::ToolExecution { args, .. } = self else {
             return None;
         };
-        let args = args.as_object().filter(|args| args.len() == 1)?;
-        args.get(TOOL_EXECUTION_ID_ARG)?.as_str()
+        let args = args.as_object()?;
+        let located = match args.get(TOOL_CALL_LOCATION_ARG) {
+            None => args.len() == 1,
+            Some(location) => {
+                location.as_str() == Some(CALL_OUTSIDE_THIS_FILE)
+                    && args.get(TOOL_CALL_RECORD_ARG).is_some_and(serde_json::Value::is_string)
+                    && args.len() == 3
+            }
+        };
+        located.then(|| args.get(TOOL_EXECUTION_ID_ARG)?.as_str()).flatten()
+    }
+
+    /// The record that held the call of a [`Self::tool_result_without_call`]
+    /// whose call is outside its file ([`Self::with_call_outside_this_file`]).
+    /// `None` for every other event.
+    pub fn tool_result_call_outside_this_file(&self) -> Option<&str> {
+        self.tool_result_call_id()?;
+        let Self::ToolExecution { args, .. } = self else {
+            return None;
+        };
+        args.get(TOOL_CALL_RECORD_ARG)?.as_str()
     }
 
     /// Whether this is a [`Self::SessionInfo`] that names the session: a
@@ -644,6 +705,8 @@ pub enum AgentType {
     OpenCode,
     /// xAI Grok Build CLI agent
     Grok,
+    /// Meta Muse Code CLI agent (`muse`)
+    Muse,
     /// Google's Gemini CLI agent
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
@@ -652,6 +715,21 @@ pub enum AgentType {
     Copilot,
     /// Google AntiGravity CLI agent
     AntiGravity,
+    /// Anysphere's Cursor: the Cursor CLI (`cursor-agent`) and the Cursor IDE's
+    /// agent conversations (read-only native session format)
+    Cursor,
+    /// GitHub Copilot Chat in VS Code (and VS Code Insiders): the chat
+    /// sessions VS Code persists under `User/workspaceStorage/*/chatSessions`
+    /// (read-only native session format). Distinct from [`AgentType::Copilot`],
+    /// the Copilot CLI and its `session-state` event logs.
+    CopilotChat,
+    /// Codeium's Windsurf IDE: its Cascade conversations,
+    /// `~/.codeium/windsurf/cascade/<id>.pb` (read-only native session format)
+    Windsurf,
+    /// Zed's agent panel: its threads in `threads/threads.db` (and the
+    /// legacy LMDB store before it) and its text threads (read-only native
+    /// session format)
+    Zed,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -667,10 +745,15 @@ impl AgentType {
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
             AgentType::Grok => "Grok Build",
+            AgentType::Muse => "Muse Code",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
             AgentType::AntiGravity => "AntiGravity",
+            AgentType::Cursor => "Cursor",
+            AgentType::CopilotChat => "GitHub Copilot Chat",
+            AgentType::Windsurf => "Windsurf",
+            AgentType::Zed => "Zed",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }
@@ -761,6 +844,7 @@ mod tests {
     /// A result kept without its call carries the call's ID where a reader
     /// finds it, and no other `ToolExecution` is mistaken for one.
     #[test]
+    #[serial_test::parallel(env)]
     fn tool_result_without_call_names_its_call() {
         let kind = ObservedEventKind::tool_result_without_call(
             UNNAMED_TOOL,
@@ -790,8 +874,79 @@ mod tests {
         assert_eq!(message.tool_result_call_id(), None);
     }
 
+    /// FSA2m: a result whose call is outside its file says so, names the
+    /// record that held the call, and still names its call. A plain result
+    /// without its call says nothing of where the call is, and a call whose
+    /// own arguments happen to use the same keys is not mistaken for one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_result_whose_call_is_outside_its_file_says_where_it_is() {
+        let kind = ObservedEventKind::tool_result_without_call(
+            UNNAMED_TOOL,
+            "toolu_call",
+            ToolResult::error("interrupted"),
+        )
+        .with_call_outside_this_file("record-of-the-call");
+        assert_eq!(kind.tool_result_call_id(), Some("toolu_call"));
+        assert_eq!(
+            kind.tool_result_call_outside_this_file(),
+            Some("record-of-the-call")
+        );
+        let ObservedEventKind::ToolExecution { args, .. } = &kind else {
+            panic!("expected a ToolExecution, got {kind:?}");
+        };
+        assert_eq!(
+            args,
+            &serde_json::json!({
+                TOOL_EXECUTION_ID_ARG: "toolu_call",
+                TOOL_CALL_LOCATION_ARG: CALL_OUTSIDE_THIS_FILE,
+                TOOL_CALL_RECORD_ARG: "record-of-the-call",
+            })
+        );
+
+        let plain = ObservedEventKind::tool_result_without_call(
+            UNNAMED_TOOL,
+            "toolu_call",
+            ToolResult::success("ok"),
+        );
+        assert_eq!(plain.tool_result_call_outside_this_file(), None);
+        let message = ObservedEventKind::UserMessage {
+            content: "hi".into(),
+        };
+        assert!(
+            matches!(
+                message.with_call_outside_this_file("r"),
+                ObservedEventKind::UserMessage { content } if content == "hi"
+            ),
+            "only a result without its call takes a location"
+        );
+        let call = ObservedEventKind::ToolExecution {
+            tool_name: "Read".into(),
+            args: serde_json::json!({ "file_path": "/work/demo.rs" }),
+            result: ToolResult::success("fn main() {}"),
+            duration_ms: 3,
+        };
+        let unchanged = serde_json::to_value(&call).expect("serialize the call");
+        assert_eq!(
+            serde_json::to_value(call.with_call_outside_this_file("r"))
+                .expect("serialize the call"),
+            unchanged,
+            "a call with its own arguments takes no location"
+        );
+        let lookalike = ObservedEventKind::ToolExecution {
+            tool_name: "Read".into(),
+            args: serde_json::json!({ TOOL_EXECUTION_ID_ARG: "x",
+                TOOL_CALL_LOCATION_ARG: "somewhere", TOOL_CALL_RECORD_ARG: "r" }),
+            result: ToolResult::success(""),
+            duration_ms: 0,
+        };
+        assert_eq!(lookalike.tool_result_call_id(), None);
+        assert_eq!(lookalike.tool_result_call_outside_this_file(), None);
+    }
+
     /// Test creating a timeline and adding events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_timeline_construction() {
         // Create session metadata
         let metadata = SessionMetadata::new(
@@ -892,6 +1047,7 @@ mod tests {
 
     /// Test that all ObservedEventKind variants serialize and deserialize correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_kinds_serialization() {
         // Test ToolExecution
         let tool_exec = ObservedEventKind::ToolExecution {
@@ -1055,6 +1211,7 @@ mod tests {
     /// Test serialization of new ObservedEventKind variants (UserMessage, SessionInfo,
     /// SubAgentStart, SubAgentEnd).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_new_event_kinds_serialization() {
         // Test UserMessage
         let user_msg = ObservedEventKind::UserMessage {
@@ -1163,6 +1320,7 @@ mod tests {
 
     /// Test LlmRequest serialization roundtrip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_request_serialization() {
         let llm_request = ObservedEventKind::LlmRequest {
             model: "claude-sonnet-4-20250514".to_string(),
@@ -1221,6 +1379,7 @@ mod tests {
 
     /// Test ObservedEvent cwd field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_cwd() {
         let event = ObservedEvent::new(
             "test-cwd".to_string(),
@@ -1261,6 +1420,7 @@ mod tests {
 
     /// Test ToolResult helper methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_result_helpers() {
         let success = ToolResult::success("Operation completed");
         assert_eq!(success.content, "Operation completed");
@@ -1273,6 +1433,7 @@ mod tests {
 
     /// Test ObservedEvent methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_methods() {
         let mut event = ObservedEvent::new(
             "test-event".to_string(),
@@ -1307,12 +1468,15 @@ mod tests {
 
     /// Test AgentType methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type_methods() {
         assert_eq!(AgentType::ClaudeCode.display_name(), "Claude Code");
         assert_eq!(AgentType::Codex.display_name(), "Codex");
         assert_eq!(AgentType::Goose.display_name(), "Goose");
         assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
         assert_eq!(AgentType::Grok.display_name(), "Grok Build");
+        assert_eq!(AgentType::Muse.display_name(), "Muse Code");
+        assert_eq!(serde_json::to_string(&AgentType::Muse).unwrap(), "\"muse\"");
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1330,6 +1494,7 @@ mod tests {
 
     /// Test AgentType serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type_serialization() {
         let agents = vec![
             AgentType::ClaudeCode,
@@ -1337,6 +1502,7 @@ mod tests {
             AgentType::Goose,
             AgentType::OpenCode,
             AgentType::Grok,
+            AgentType::Muse,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];
@@ -1351,6 +1517,7 @@ mod tests {
 
     /// Test FileModificationType serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_modification_type_serialization() {
         let types = vec![
             FileModificationType::Created,
@@ -1372,6 +1539,7 @@ mod tests {
 
     /// Test timeline matched/unmatched event filtering.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_timeline_event_filtering() {
         let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/tmp"));
         let mut timeline = ObservedEventTimeline::new(AgentType::MockAgent, metadata);
@@ -1423,6 +1591,7 @@ mod tests {
 
     /// Test full ObservedEventTimeline serialization round-trip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_full_timeline_serialization() {
         let metadata = SessionMetadata::new("session-123".to_string(), PathBuf::from("/workspace"))
             .with_agent_version("2.0.0")

@@ -313,6 +313,96 @@ pub struct ReconcileFleetResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Federated-Remote-Daemon M1: ask the daemon for the state of its persistent
+/// upstream connections, one per enabled `[servers.<name>]` entry
+/// (`specs/Remote-Mode.md` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetServerConnectionsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetServerConnectionsRequest`].
+///
+/// `result_json` is a JSON-encoded `Result<Vec<ServerConnectionStatus>, String>`
+/// (the row type lives in `ah-server`, which owns the pool). A daemon with no
+/// connection pool answers `Err(...)`, so a caller can tell "no servers
+/// configured" (an empty list) from "this daemon keeps no upstream
+/// connections". Rows never carry a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetServerConnectionsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
+/// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
+/// Elevation").
+///
+/// The daemon elevates its upstream subscription for the session while at
+/// least one local subscriber holds one, fans the frames out to every
+/// subscriber, and closes the upstream streams as soon as the last one
+/// unsubscribes or its control connection closes. Frames arrive as
+/// [`SessionStreamFramePush`]es carrying the acknowledged `subscription_id`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsRequest {
+    pub request_id: u64,
+    /// The remote session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the daemon looks it up
+    /// in its index of remote sessions.
+    pub server: Vec<u8>,
+}
+
+/// Reply to [`SubscribeSessionEventsRequest`]: the subscription and the
+/// server it was resolved to when `ok`, the refusal in `error` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub subscription_id: u64,
+    pub server: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// Server-pushed: one frame of an elevated session subscription.
+/// `frame_json` is a JSON-encoded `ElevatedFrame` (the type lives in
+/// `ah-server`, which owns the elevation).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionStreamFramePush {
+    pub subscription_id: u64,
+    pub frame_json: Vec<u8>,
+}
+
+/// End an elevated session subscription of this connection.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsRequest {
+    pub request_id: u64,
+    pub subscription_id: u64,
+}
+
+/// Reply to [`UnsubscribeSessionEventsRequest`]; `ok` is `false` for a
+/// subscription this connection does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+}
+
+/// Federated-Remote-Daemon M2: ask for the daemon's index of remote sessions.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetRemoteSessionsRequest`]. `result_json` is a JSON-encoded
+/// `Result<RemoteSessionsSnapshot, String>` (the type lives in `ah-server`);
+/// a daemon with no connection pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
 pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
 /// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token. It
@@ -365,6 +455,61 @@ impl std::fmt::Debug for MintUiCredentialResponse {
     }
 }
 
+/// Account Limits Dashboard AL2c: ask the daemon for the limit-ingest
+/// capability of a session's capture wrapper
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", sink (b)). The answer is a session capability token that grants no
+/// data source and names `limit_accounts`, the accounts whose limit
+/// observations the wrapper may post to
+/// `POST /api/v1/account-limits/observations:batch`, and the URL of the
+/// daemon's token-only session listener. Like [`MintUiCredentialRequest`],
+/// only this request mints one, and the daemon answers it only for a peer it
+/// attests as unsandboxed: a sandboxed agent cannot mint a token for an
+/// account its launcher did not name.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintSessionCapabilityRequest {
+    pub request_id: u64,
+    /// The session's id (`AH_SESSION_ID`).
+    pub session_id: Vec<u8>,
+    /// The accounts (`<agent>:<name>`), each UTF-8.
+    pub limit_accounts: Vec<Vec<u8>>,
+    /// `true`: the token lives only while this control connection is open
+    /// (the daemon revokes it when the connection closes), for a launcher
+    /// that waits for its sandboxed agent and holds the connection until
+    /// then. `false`: the token expires a day after minting, for a launcher
+    /// that replaces itself with the sandbox (macOS) and so cannot hold one.
+    pub bind_to_connection: bool,
+}
+
+/// Reply to [`MintSessionCapabilityRequest`]: the token and the session
+/// listener's URL (`http://127.0.0.1:<port>/api/v1`) when `ok`, the refusal
+/// reason in `error` otherwise.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintSessionCapabilityResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    /// The token. Never rendered by `Debug`.
+    pub token: Vec<u8>,
+    pub session_url: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+// Manual `Debug`, for the reason given at `MintUiCredentialResponse`.
+impl std::fmt::Debug for MintSessionCapabilityResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintSessionCapabilityResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field(
+                "token",
+                &format_args!("[REDACTED; {} bytes]", self.token.len()),
+            )
+            .field("session_url", &String::from_utf8_lossy(&self.session_url))
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -411,6 +556,11 @@ pub enum ControlRequest {
     SendPrompt(SendPromptRequest),
     ReconcileFleet(ReconcileFleetRequest),
     MintUiCredential(MintUiCredentialRequest),
+    MintSessionCapability(MintSessionCapabilityRequest),
+    GetServerConnections(GetServerConnectionsRequest),
+    SubscribeSessionEvents(SubscribeSessionEventsRequest),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest),
+    GetRemoteSessions(GetRemoteSessionsRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -440,6 +590,14 @@ pub enum ControlResponse {
     SendPrompt(SendPromptResponse),
     ReconcileFleet(ReconcileFleetResponse),
     MintUiCredential(MintUiCredentialResponse),
+    MintSessionCapability(MintSessionCapabilityResponse),
+    GetServerConnections(GetServerConnectionsResponse),
+    SubscribeSessionEvents(SubscribeSessionEventsResponse),
+    /// Server-pushed: a frame of the subscription acknowledged by
+    /// `SubscribeSessionEvents`.
+    SessionStreamFrame(SessionStreamFramePush),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse),
+    GetRemoteSessions(GetRemoteSessionsResponse),
 }
 
 impl ControlRequest {
@@ -463,6 +621,11 @@ impl ControlRequest {
             ControlRequest::SendPrompt(r) => r.request_id,
             ControlRequest::ReconcileFleet(r) => r.request_id,
             ControlRequest::MintUiCredential(r) => r.request_id,
+            ControlRequest::MintSessionCapability(r) => r.request_id,
+            ControlRequest::GetServerConnections(r) => r.request_id,
+            ControlRequest::SubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::UnsubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::GetRemoteSessions(r) => r.request_id,
         }
     }
 
@@ -583,6 +746,7 @@ mod tests {
     /// SDS5: the UI-credential exchange round-trips, and a reply's `Debug`
     /// rendering (used on unexpected-reply paths) never carries the secret.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn mint_ui_credential_round_trips_and_debug_redacts_the_secret() {
         round_trip_request(ControlRequest::MintUiCredential(MintUiCredentialRequest {
             request_id: 9,
@@ -601,7 +765,153 @@ mod tests {
         assert!(rendered.contains("REDACTED"), "{rendered}");
     }
 
+    /// Account Limits AL2c: the limit-ingest capability exchange round-trips,
+    /// it is a new variant after every existing one (an older peer decodes
+    /// every earlier request unchanged), and a reply's `Debug` rendering never
+    /// carries the token.
     #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn mint_session_capability_round_trips_and_debug_redacts_the_token() {
+        round_trip_request(ControlRequest::MintSessionCapability(
+            MintSessionCapabilityRequest {
+                request_id: 11,
+                session_id: b"session-fixture".to_vec(),
+                limit_accounts: vec![b"claude:work-fixture".to_vec()],
+                bind_to_connection: true,
+            },
+        ))
+        .await;
+        let reply = MintSessionCapabilityResponse {
+            request_id: 11,
+            ok: true,
+            token: b"invented-ingest-token".to_vec(),
+            session_url: b"http://127.0.0.1:40000/api/v1".to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintSessionCapability(reply.clone())).await;
+        let rendered = format!("{:?}", ControlResponse::MintSessionCapability(reply));
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+        assert!(rendered.contains("127.0.0.1:40000"), "{rendered}");
+        // The union tag of the existing variants is unchanged: the new
+        // variant is appended after `MintUiCredential`.
+        let ui = ControlRequest::MintUiCredential(MintUiCredentialRequest {
+            request_id: 1,
+            kind: UI_CREDENTIAL_GUI_TOKEN,
+        })
+        .as_ssz_bytes();
+        let ingest = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            limit_accounts: Vec::new(),
+            bind_to_connection: false,
+        })
+        .as_ssz_bytes();
+        assert_eq!(ingest[0], ui[0] + 1);
+    }
+
+    /// Federated-Remote-Daemon M1: the upstream-connection status exchange
+    /// round-trips and is appended after every existing variant, so an older
+    /// peer decodes every earlier request and reply unchanged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_server_connections_round_trips_as_the_last_variant() {
+        let request =
+            ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id: 12 });
+        assert_eq!(request.request_id(), 12);
+        round_trip_request(request.clone()).await;
+        let reply = GetServerConnectionsResponse {
+            request_id: 12,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        };
+        round_trip_response(ControlResponse::GetServerConnections(reply.clone())).await;
+
+        let previous_request =
+            ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+                request_id: 1,
+                session_id: Vec::new(),
+                limit_accounts: Vec::new(),
+                bind_to_connection: false,
+            })
+            .as_ssz_bytes();
+        assert_eq!(request.as_ssz_bytes()[0], previous_request[0] + 1);
+        let previous_reply =
+            ControlResponse::MintSessionCapability(MintSessionCapabilityResponse {
+                request_id: 1,
+                ok: false,
+                token: Vec::new(),
+                session_url: Vec::new(),
+                error: Vec::new(),
+            })
+            .as_ssz_bytes();
+        assert_eq!(
+            ControlResponse::GetServerConnections(reply).as_ssz_bytes()[0],
+            previous_reply[0] + 1
+        );
+    }
+
+    /// Federated-Remote-Daemon M2: the elevated-subscription and remote-index
+    /// exchanges round-trip and are appended after `GetServerConnections`,
+    /// so every earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_subscription_variants_round_trip_after_get_server_connections() {
+        let subscribe = ControlRequest::SubscribeSessionEvents(SubscribeSessionEventsRequest {
+            request_id: 13,
+            session_id: b"s-1".to_vec(),
+            server: b"hub".to_vec(),
+        });
+        let unsubscribe =
+            ControlRequest::UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest {
+                request_id: 14,
+                subscription_id: 7,
+            });
+        let remote = ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 15 });
+        for (request, id) in [(&subscribe, 13), (&unsubscribe, 14), (&remote, 15)] {
+            assert_eq!(request.request_id(), id);
+            round_trip_request(request.clone()).await;
+        }
+        let previous =
+            ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        assert_eq!(subscribe.as_ssz_bytes()[0], previous + 1);
+        assert_eq!(unsubscribe.as_ssz_bytes()[0], previous + 2);
+        assert_eq!(remote.as_ssz_bytes()[0], previous + 3);
+
+        let replies = [
+            ControlResponse::SubscribeSessionEvents(SubscribeSessionEventsResponse {
+                request_id: 13,
+                ok: true,
+                subscription_id: 7,
+                server: b"hub".to_vec(),
+                error: Vec::new(),
+            }),
+            ControlResponse::SessionStreamFrame(SessionStreamFramePush {
+                subscription_id: 7,
+                frame_json: br#"{"kind":"ended"}"#.to_vec(),
+            }),
+            ControlResponse::UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse {
+                request_id: 14,
+                ok: true,
+            }),
+            ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+                request_id: 15,
+                result_json: br#"{"Ok":{}}"#.to_vec(),
+            }),
+        ];
+        let previous = ControlResponse::GetServerConnections(GetServerConnectionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_task_request_round_trip() {
         round_trip_request(ControlRequest::LaunchTask(LaunchTaskRequest {
             request_id: 42,
@@ -611,6 +921,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_task_response_round_trip() {
         round_trip_response(ControlResponse::LaunchTask(LaunchTaskResponse {
             request_id: 42,
@@ -620,6 +931,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_initial_tasks_round_trip() {
         round_trip_request(ControlRequest::GetInitialTasks(GetInitialTasksRequest {
             request_id: 1,
@@ -634,6 +946,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn save_draft_round_trip() {
         round_trip_request(ControlRequest::SaveDraftTask(SaveDraftRequest {
             request_id: 7,
@@ -652,6 +965,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_clear_round_trip() {
         round_trip_request(ControlRequest::StopTask(StopTaskRequest {
             request_id: 11,
@@ -676,6 +990,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn set_mcp_config_path_round_trip() {
         round_trip_request(ControlRequest::SetMcpConfigPath(SetMcpConfigPathRequest {
             request_id: 3,
@@ -696,6 +1011,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn subscribe_and_event_round_trip() {
         round_trip_request(ControlRequest::SubscribeTaskEvents(
             SubscribeTaskEventsRequest {
@@ -719,12 +1035,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn ping_pong_round_trip() {
         round_trip_request(ControlRequest::Ping(123)).await;
         round_trip_response(ControlResponse::Pong(123)).await;
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn send_prompt_round_trip() {
         round_trip_request(ControlRequest::SendPrompt(SendPromptRequest {
             request_id: 7,
@@ -740,6 +1058,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_external_session_round_trip() {
         round_trip_request(ControlRequest::RegisterExternalSession(
             RegisterExternalSessionRequest {
@@ -771,6 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_round_trip() {
         round_trip_request(ControlRequest::PrepareSession(PrepareSessionRequest {
             request_id: 401,
@@ -785,6 +1105,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_arena_workspace_round_trip() {
         round_trip_request(ControlRequest::CleanupArenaWorkspace(
             CleanupArenaWorkspaceRequest {
@@ -803,6 +1124,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_commands_round_trip() {
         round_trip_request(ControlRequest::LaunchCommands(LaunchCommandsRequest {
             request_id: 403,
@@ -817,6 +1139,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_workspace_round_trip() {
         round_trip_request(ControlRequest::PrepareWorkspace(PrepareWorkspaceRequest {
             request_id: 501,
@@ -844,6 +1167,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_workspace_round_trip() {
         round_trip_request(ControlRequest::CleanupWorkspace(CleanupWorkspaceRequest {
             request_id: 601,
@@ -861,6 +1185,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn open_session_socket_tunnel_round_trip() {
         round_trip_request(ControlRequest::OpenSessionSocketTunnel(
             OpenSessionSocketTunnelRequest {
@@ -889,6 +1214,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn error_round_trip() {
         round_trip_response(ControlResponse::Error(ErrorResponse {
             request_id: 5,

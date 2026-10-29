@@ -375,6 +375,7 @@ mod tests {
     /// An answer is kept per (server, workspace) pair and read back exactly;
     /// another server or workspace sees nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_answer_is_kept_per_server_and_workspace() {
         let (_dir, cache) = cache();
         assert_eq!(cache.kept_answer(SERVER, UID), None, "empty at first");
@@ -396,6 +397,7 @@ mod tests {
     /// A backoff lasts exactly one window, keeps the kept answer, and a
     /// later answer ends it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_backoff_lasts_one_window_and_an_answer_ends_it() {
         let (_dir, cache) = cache();
         cache.record_answer(SERVER, UID, &fragment(true), 1_000).expect("record");
@@ -432,6 +434,7 @@ mod tests {
     /// A deadline further ahead than one window (the clock was set back) is
     /// not honored.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deadline_beyond_one_window_is_not_honored() {
         let (_dir, cache) = cache();
         cache.record_unreachable(SERVER, UID, "no answer", 10_000).expect("unreachable");
@@ -441,6 +444,7 @@ mod tests {
     /// An identical answer is not rewritten within the refresh interval; a
     /// different one is, and so is an identical one after it.
     #[test]
+    #[serial_test::parallel(env)]
     fn identical_answers_are_not_rewritten_on_every_command() {
         let (_dir, cache) = cache();
         cache.record_answer(SERVER, UID, &fragment(true), 1_000).expect("record");
@@ -467,6 +471,7 @@ mod tests {
 
     /// Forgetting drops the answer and the backoff; forgetting nothing is fine.
     #[test]
+    #[serial_test::parallel(env)]
     fn forgetting_drops_everything() {
         let (_dir, cache) = cache();
         cache.forget(SERVER, UID).expect("forget nothing");
@@ -483,6 +488,7 @@ mod tests {
     /// holds is merged, not silently dropped until the answer expires. A
     /// fragment of another subsystem is left as it is.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_pre_rename_kept_answer_is_read_in_the_extensions_spelling() {
         let (_dir, cache) = cache();
         let legacy = vec![
@@ -517,6 +523,7 @@ mod tests {
     /// A corrupt file, a file of another format version, and a file that
     /// names another pair are all ignored.
     #[test]
+    #[serial_test::parallel(env)]
     fn unreadable_or_foreign_files_are_ignored() {
         let (_dir, cache) = cache();
         cache.record_answer(SERVER, UID, &fragment(true), 1_000).expect("record");
@@ -544,6 +551,7 @@ mod tests {
     /// The file name is a digest: an identity that looks like a path cannot
     /// place the file outside the cache directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hostile_identity_cannot_shape_the_path() {
         let (_dir, cache) = cache();
         let hostile = "../../escape";
@@ -557,6 +565,7 @@ mod tests {
     /// after its confirmation, and not at all when its confirmation lies
     /// further ahead than one backoff window (the clock was set back).
     #[test]
+    #[serial_test::parallel(env)]
     fn a_kept_answer_stands_in_for_a_bounded_time() {
         let kept = KeptAnswer {
             fragments: fragment(true),
@@ -586,6 +595,7 @@ mod tests {
     /// whatever the directory's mode was before.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_cache_is_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt as _;
         let (_dir, cache) = cache();
@@ -601,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn times_render_as_rfc_3339() {
         assert_eq!(render_time(0), "1970-01-01T00:00:00+00:00");
     }

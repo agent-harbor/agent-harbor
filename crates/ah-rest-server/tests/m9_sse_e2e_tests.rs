@@ -166,6 +166,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
+        priority: Default::default(),
+        allowed_tools: None,
     };
 
     // Create a broadcast channel for this session

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 /// source on a continuation line, so a per-line assertion passes while the
 /// secret is being written.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn agent_home_ownership_check_does_not_log_the_registry_source() {
     use std::io::Write as _;
     use tracing::instrument::WithSubscriber as _;
@@ -119,7 +120,9 @@ async fn agent_home_ownership_check_does_not_log_the_registry_source() {
 /// * unix: `dirs::home_dir()` reads `$HOME`, so the old body resolved the
 ///   *decoy* rather than the home the caller actually asked for.
 #[test]
+#[serial_test::serial(env)]
 fn ah_managed_state_root_stays_inside_an_isolated_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let isolated = tempfile::TempDir::new().expect("isolated home");
     let decoy = tempfile::TempDir::new().expect("decoy home");
 
@@ -158,7 +161,9 @@ fn ah_managed_state_root_stays_inside_an_isolated_home() {
 /// override most harnesses and the review path use, and collapsing it into
 /// the home lookup would break session isolation.
 #[test]
+#[serial_test::serial(env)]
 fn ah_managed_state_root_prefers_an_explicit_ah_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let ah_home = tempfile::TempDir::new().expect("ah home");
     let other = tempfile::TempDir::new().expect("other home");
 
@@ -175,7 +180,9 @@ fn ah_managed_state_root_prefers_an_explicit_ah_home() {
 /// AH's state at the process cwd, which is how "my agent HOME appeared in
 /// the middle of my repo" bugs happen.
 #[test]
+#[serial_test::serial(env)]
 fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let isolated = tempfile::TempDir::new().expect("isolated home");
 
     std::env::set_var("AH_HOME", "");
@@ -202,6 +209,7 @@ fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
 /// planner must use the agent behind the adapter.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
     let claude = egress_agent_software(AgentSoftware::Acp, Some("claude-code-acp"));
     assert_eq!(
@@ -234,6 +242,7 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
 /// its host, no scheme/port/path) is the LLM egress host.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_llm_host_from_explicit_api_server() {
     let hosts =
         llm_endpoint_egress_hosts(Some("http://localhost:8080/v1"), &[], AgentSoftware::Codex);
@@ -255,6 +264,7 @@ fn eg3_llm_host_from_explicit_api_server() {
 /// non-default provider is honoured (accurate for e.g. OpenRouter accounts).
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_llm_host_from_base_url_env() {
     let hosts = llm_endpoint_egress_hosts(
         None,
@@ -273,6 +283,7 @@ fn eg3_llm_host_from_base_url_env() {
 /// or any other, and nothing for an endpoint elsewhere.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn host_loopback_ports_are_only_the_llm_endpoints_own() {
     assert_eq!(
         llm_endpoint_host_loopback_ports(Some("http://10.0.2.2:36127/v1"), &[]),
@@ -316,6 +327,7 @@ fn host_loopback_ports_are_only_the_llm_endpoints_own() {
 /// production shape.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_llm_host_falls_back_to_agent_default_provider() {
     assert_eq!(
         llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude),
@@ -331,6 +343,7 @@ fn eg3_llm_host_falls_back_to_agent_default_provider() {
 /// the firewall is active, and dedupes case-insensitively.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_base_allowlist_includes_llm_host_when_firewall_active() {
     let extras = vec!["mcp.vendor.example".to_string()];
     let llm = vec!["api.anthropic.com".to_string()];
@@ -355,6 +368,7 @@ fn eg3_base_allowlist_includes_llm_host_when_firewall_active() {
 /// be silently forced onto the deny-by-default dynamic path.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_base_allowlist_stays_empty_when_firewall_inactive() {
     let assembled = assemble_base_egress_allowlist(&[], &["api.anthropic.com".to_string()], false);
     assert!(
@@ -368,6 +382,7 @@ fn eg3_base_allowlist_stays_empty_when_firewall_inactive() {
 /// real agent launched with only the domain knob can reach its model.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_dynamic_domains_only_still_admits_llm_host() {
     let assembled = assemble_base_egress_allowlist(&[], &["api.anthropic.com".to_string()], true);
     assert_eq!(assembled, vec!["api.anthropic.com".to_string()]);
@@ -379,6 +394,7 @@ fn eg3_dynamic_domains_only_still_admits_llm_host() {
 /// general egress.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
     let _log = create_test_log("eg3-network-isolated-llm-uplink");
 
@@ -417,6 +433,7 @@ fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
 /// stop agreeing about what a default launch gets.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn a_failure_in_a_restricted_egress_sandbox_is_not_blamed_on_egress() {
     let plan = sandbox_egress_plan(false, false, &[], &["api.anthropic.com".to_string()]);
     assert!(
@@ -438,6 +455,7 @@ fn a_failure_in_a_restricted_egress_sandbox_is_not_blamed_on_egress() {
 /// cause is in the error chain the headline sits above.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn a_sandbox_with_no_egress_says_so_as_a_note_not_as_the_cause() {
     let plan = sandbox_egress_plan(false, false, &[], &[]);
     assert!(
@@ -468,7 +486,9 @@ fn a_sandbox_with_no_egress_says_so_as_a_note_not_as_the_cause() {
 /// @tag ah-cli ssh-remote-sessions m12 gap1
 /// @spec specs/SSH-Remote-Sessions.md
 #[test]
+#[serial_test::serial(env)]
 fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let fs_shim = "/lib/libagentharborfs_interpose_shim.so";
     let cmdtrace_shim = Path::new("/lib/libah_command_trace_shim.so");
 
@@ -511,6 +531,7 @@ fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
     let pid = crate::daemon::DaemonPidFile {
         pid: std::process::id(),
@@ -527,6 +548,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -540,6 +562,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
     let pid = crate::daemon::DaemonPidFile {
         pid: std::process::id(),
@@ -553,6 +576,7 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -562,6 +586,7 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() {
     let opts = vm_session_daemon_options_for(
         PathBuf::from("/opt/agent-harbor/bin/ah"),
@@ -632,8 +657,9 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn vm_session_daemon_context_preserves_ah_home_paths_across_internal_env_scrub() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
     let _home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
     let _pid = EnvVarGuard::remove("AH_DAEMON_PID_FILE");
@@ -669,6 +695,7 @@ fn vm_session_daemon_context_preserves_ah_home_paths_across_internal_env_scrub()
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("server.pid");
@@ -686,6 +713,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         },
     )
     .expect("write pid file");
@@ -710,6 +738,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn qemu_guest_callback_rewrites_loopback_daemon_urls_to_host_gateway() {
     let args = vm_orch_test_args("vm", "qemu", "linux");
 
@@ -728,6 +757,7 @@ fn qemu_guest_callback_rewrites_loopback_daemon_urls_to_host_gateway() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn qemu_guest_callback_preserves_non_loopback_daemon_urls() {
     let args = vm_orch_test_args("vm", "qemu", "linux");
 
@@ -738,6 +768,7 @@ fn qemu_guest_callback_preserves_non_loopback_daemon_urls() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn non_qemu_guest_callback_preserves_loopback_daemon_urls() {
     let args = vm_orch_test_args("vm", "tart", "macos");
 
@@ -748,8 +779,9 @@ fn non_qemu_guest_callback_preserves_loopback_daemon_urls() {
 }
 
 #[test]
-#[serial_test::serial(remote_session_task_label_env)]
+#[serial_test::serial(env, remote_session_task_label_env)]
 fn remote_session_task_label_uses_recorder_task_prompt_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-session-task-label-env");
     let _guard = EnvVarGuard::set(RECORD_TASK_PROMPT_ENV, "  ah review security reviewer  ");
 
@@ -761,8 +793,9 @@ fn remote_session_task_label_uses_recorder_task_prompt_env() {
 }
 
 #[test]
-#[serial_test::serial(remote_session_task_label_env)]
+#[serial_test::serial(env, remote_session_task_label_env)]
 fn remote_session_task_label_omits_blank_recorder_task_prompt_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-session-task-label-blank-env");
     let _guard = EnvVarGuard::set(RECORD_TASK_PROMPT_ENV, "   \n\t  ");
 
@@ -774,6 +807,7 @@ fn remote_session_task_label_omits_blank_recorder_task_prompt_env() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_session_owner_ids_do_not_treat_foreground_review_session_as_task() {
     let log = create_test_log("vm-session-owner-ids-foreground-review");
     let _failure_log = FailureLog(log.clone());
@@ -812,6 +846,7 @@ fn vm_session_owner_ids_do_not_treat_foreground_review_session_as_task() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn remote_session_prompt_uses_resolved_launch_config_prompt() {
     let _log = create_test_log("remote-session-prompt-config");
     let mut args = vm_orch_test_args("vm", "qemu", "linux");
@@ -826,6 +861,7 @@ fn remote_session_prompt_uses_resolved_launch_config_prompt() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn remote_session_prompt_falls_back_to_agent_args_prompt() {
     let _log = create_test_log("remote-session-prompt-args-fallback");
     let mut args = vm_orch_test_args("vm", "qemu", "linux");
@@ -949,6 +985,7 @@ fn append_test_log(path: &Path, message: &str) {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn agent_completion_reports_retryable_workspace_cleanup_failure() {
     let log = create_test_log("agent-completion-reports-workspace-cleanup-failure");
     let _failure_log = FailureLog(log.clone());
@@ -982,6 +1019,7 @@ fn agent_completion_reports_retryable_workspace_cleanup_failure() {
 /// still fails the launch, with both failures visible.
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn a_launch_ends_with_the_agents_status_even_when_its_workspace_stays() {
     use std::os::unix::process::ExitStatusExt;
 
@@ -1032,6 +1070,7 @@ fn a_launch_ends_with_the_agents_status_even_when_its_workspace_stays() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries() {
     let log_path = create_test_log("sandbox-process-environment-allowlist");
     let parent = vec![
@@ -1172,7 +1211,8 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 /// Three claims the M6 socket design rests on, each of which was a measured
 /// surprise rather than a guess:
 ///
-///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are
+///   1. `AH_NOTIFY_SESSION_ID` (with its deprecated alias
+///      `AH_SUPERVISOR_SESSION_ID`) and `AH_SUPERVISOR_DAEMON_DB_PATH` are
 ///      dropped by the allowlist. That is the defect
 ///      `issues/2026-10-04-...-sandbox-env-allowlist.md` recorded, and it is
 ///      asserted as *intended* here: the fix narrowed the capability instead
@@ -1193,8 +1233,13 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 /// @tag unit
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let parent = vec![
+        (
+            crate::session_progress::ENV_NOTIFY_SESSION_ID.to_string(),
+            "ses_super".to_string(),
+        ),
         (
             crate::session_progress::ENV_SUPERVISOR_SESSION_ID.to_string(),
             "ses_super".to_string(),
@@ -1212,6 +1257,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let environment = build_sandbox_process_environment(parent, std::iter::empty());
     let as_map: BTreeMap<_, _> = environment.into_iter().collect();
     for dropped in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
         crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
@@ -1224,6 +1270,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     }
 
     for carried in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
     ] {
@@ -1251,9 +1298,8 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn project_just_launcher_enters_nix_before_justfile_evaluation() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let log_path = create_test_log("project-just-launcher-nix-reentry");
     let fixture = tempfile::TempDir::new().expect("create just launcher fixture");
     let fake_bin = fixture.path().join("bin");
@@ -1261,10 +1307,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
 
     let write_executable = |name: &str, contents: &str| {
         let path = fake_bin.join(name);
-        std::fs::write(&path, contents).expect("write fake executable");
-        let mut permissions = std::fs::metadata(&path).expect("stat fake executable").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("chmod fake executable");
+        ah_test_process_tree::write_executable(&path, contents).expect("write fake executable");
         path
     };
     let fake_just = write_executable(
@@ -1351,6 +1394,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn prepared_capture_output_dir_is_materialized_for_sandbox_mounts() {
     let log_path = create_test_log("prepared-capture-output-dir-sandbox-mounts");
     let temp = tempfile::TempDir::new().expect("create capture output fixture");
@@ -1418,6 +1462,7 @@ async fn vm_starting_point_image_missing(_image: String) -> anyhow::Result<bool>
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn remote_starting_point_lifecycle_log_uses_daemon_register_and_unsequenced_event() {
     let _log = create_test_log("remote-starting-point-lifecycle-log");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1479,6 +1524,7 @@ async fn remote_starting_point_lifecycle_log_uses_daemon_register_and_unsequence
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_acp_launcher_registers_a_dedicated_prompt_subscriber() {
     let log = create_test_log("direct-acp-prompt-subscriber-registration");
     let _failure_log = FailureLog(log.clone());
@@ -1502,6 +1548,7 @@ async fn direct_acp_launcher_registers_a_dedicated_prompt_subscriber() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_acp_launcher_keeps_prompt_subscriber_until_terminal_publication()
 -> anyhow::Result<()> {
     struct RevocationSignal(Option<tokio::sync::oneshot::Sender<()>>);
@@ -1580,6 +1627,7 @@ async fn direct_acp_launcher_keeps_prompt_subscriber_until_terminal_publication(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_acp_launcher_accepts_legacy_task_manager_eof() -> anyhow::Result<()> {
     let log = create_test_log("direct-acp-legacy-terminal-publication-fallback");
     let _failure_log = FailureLog(log.clone());
@@ -1596,6 +1644,7 @@ async fn direct_acp_launcher_accepts_legacy_task_manager_eof() -> anyhow::Result
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_acp_launcher_rejects_eof_after_publication_capability() -> anyhow::Result<()> {
     let log = create_test_log("direct-acp-terminal-publication-missing-ack");
     let _failure_log = FailureLog(log.clone());
@@ -1616,6 +1665,7 @@ async fn direct_acp_launcher_rejects_eof_after_publication_capability() -> anyho
 }
 
 #[tokio::test(start_paused = true)]
+#[serial_test::parallel(env)]
 async fn direct_acp_launcher_bounds_terminal_publication_ack_wait() {
     let log = create_test_log("direct-acp-terminal-publication-ack-timeout");
     let _failure_log = FailureLog(log.clone());
@@ -1643,6 +1693,7 @@ async fn direct_acp_launcher_bounds_terminal_publication_ack_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+#[serial_test::parallel(env)]
 async fn direct_acp_task_manager_write_is_bounded_when_peer_stalls() {
     let log = create_test_log("direct-acp-task-manager-write-timeout");
     let _failure_log = FailureLog(log.clone());
@@ -1665,6 +1716,7 @@ async fn direct_acp_task_manager_write_is_bounded_when_peer_stalls() {
 }
 
 #[tokio::test(start_paused = true)]
+#[serial_test::parallel(env)]
 async fn direct_acp_prompt_dispatch_is_bounded_when_agent_stalls() {
     let log = create_test_log("direct-acp-prompt-dispatch-timeout");
     let _failure_log = FailureLog(log.clone());
@@ -1700,6 +1752,7 @@ async fn direct_acp_prompt_dispatch_is_bounded_when_agent_stalls() {
 /// @tag cli
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     let log = create_test_log("direct-noninteractive-acp-no-prompt-subscriber");
     let _failure_log = FailureLog(log.clone());
@@ -1744,6 +1797,7 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
@@ -1795,6 +1849,7 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
 
 /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
 #[test]
+#[serial_test::parallel(env)]
 fn test_parse_bool() {
     assert!(parse_bool("true").unwrap());
     assert!(!parse_bool("false").unwrap());
@@ -1809,6 +1864,7 @@ fn test_parse_bool() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn monitoring_capabilities_json_documents_enabled_and_disabled_modes() {
     let captured: serde_json::Value =
         serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Captured))
@@ -1842,6 +1898,7 @@ fn monitoring_capabilities_json_documents_enabled_and_disabled_modes() {
 /// under its env-var name; launch must recognize it as a subscription token
 /// (proxy path) and as a setup-token (env projection path).
 #[test]
+#[serial_test::parallel(env)]
 fn minted_claude_setup_token_account_is_a_subscription_credential() {
     let log = create_test_log("minted-setup-token-proxy");
     let _failure = FailureLog(log.clone());
@@ -1874,6 +1931,7 @@ fn minted_claude_setup_token_account_is_a_subscription_credential() {
 /// A stored Gemini OAuth account is written back out as the files the
 /// Gemini CLI reads, and an existing per-home settings.json survives.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn gemini_oauth_account_projects_cli_files() {
     let log = create_test_log("gemini-oauth-projection");
     let _failure = FailureLog(log.clone());
@@ -1918,6 +1976,7 @@ async fn gemini_oauth_account_projects_cli_files() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_credential_info_extracts_codex_subscription_account() {
     let credentials = serde_json::json!({
         "auth_mode": "oauth_subscription",
@@ -1980,6 +2039,7 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
 /// explicit choice, which specs/Configuration.md § Quality-first model
 /// defaults ranks above the policy.
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_model_mappings_pass_an_explicit_model_through() {
     for (provider_kind, requested_models) in [
         (
@@ -2023,6 +2083,7 @@ fn proxy_model_mappings_pass_an_explicit_model_through() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     let oauth_credentials = serde_json::json!({
         "claudeAiOauth": {
@@ -2063,6 +2124,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
     for (agent, credentials, expected_provider, expected_header) in [
         (
@@ -2147,6 +2209,7 @@ fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
     let _log = create_test_log("grok-proxy-credential-auth-modes");
 
@@ -2190,6 +2253,7 @@ fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     let cursor_credentials = serde_json::json!({
         "cursorAuth/accessToken": "cursor-access-token",
@@ -2247,6 +2311,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
     let oauth_credentials = serde_json::json!({
         "security": {
@@ -2269,6 +2334,7 @@ fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn proxy_alternate_compatibility_preserves_subscription_billing_mode() {
     assert!(AgentStartArgs::proxy_alternate_is_compatible(
         ProxyProviderKind::OpenAi,
@@ -2365,6 +2431,7 @@ fn clear_request_capture_env() -> Vec<EnvVarGuard> {
 #[test]
 #[serial_test::serial(env)]
 fn request_capture_enabled_by_default_without_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-enabled-by-default");
     let _env = clear_request_capture_env();
     // A notification socket is what a recorded launch has; it does not
@@ -2393,6 +2460,7 @@ fn request_capture_enabled_by_default_without_env() {
 #[test]
 #[serial_test::serial(env)]
 fn request_capture_env_zero_disables_default_capture() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-env-zero-disables-default");
     let _env = clear_request_capture_env();
 
@@ -2450,6 +2518,7 @@ fn request_capture_env_zero_disables_default_capture() {
 #[test]
 #[serial_test::serial(env)]
 fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-default-own-endpoint");
     let _env = clear_request_capture_env();
 
@@ -2475,6 +2544,7 @@ fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
 #[test]
 #[serial_test::serial(env)]
 fn antigravity_custom_llm_api_enables_capture_without_global_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("antigravity-custom-api-request-capture");
     let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
     let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
@@ -2523,6 +2593,7 @@ fn antigravity_custom_llm_api_enables_capture_without_global_env() {
 #[test]
 #[serial_test::serial(env)]
 fn agent_start_request_capture_codex_home_avoids_temp_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let temp_home = tempfile::TempDir::new().expect("temp home");
     let _home = EnvVarGuard::set_path("HOME", temp_home.path());
     let _xdg_cache_home = EnvVarGuard::remove("XDG_CACHE_HOME");
@@ -2543,6 +2614,7 @@ fn agent_start_request_capture_codex_home_avoids_temp_home() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn agent_start_default_agent_is_parseable() {
     #[derive(Parser)]
     struct Wrapper {
@@ -2557,6 +2629,7 @@ fn agent_start_default_agent_is_parseable() {
 
 /// Verifies --acp-agent-cmd flag parses binary path and arguments.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn parse_acp_agent_cmd_flag() {
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -2597,7 +2670,9 @@ async fn parse_acp_agent_cmd_flag() {
 /// Grok does not perform background memory work between title generation
 /// and the main inference request.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn direct_grok_launcher_prepares_no_memory_headless_command() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     #[derive(Parser)]
@@ -2659,6 +2734,7 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn sub_session_reporting_launch_contract() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
     #[derive(Parser)]
     struct Wrapper {
@@ -2679,7 +2755,10 @@ async fn sub_session_reporting_launch_contract() {
     let _real_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
     let _db = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", &home.path().join("daemon.db"));
     let _recordings = EnvVarGuard::set_path("AH_RECORDINGS_DIR", &home.path().join("recordings"));
+    // The deprecated alias as the only recipient input: it must still name
+    // the waiting parent.
     let _parent = EnvVarGuard::set("AH_SUPERVISOR_SESSION_ID", "waiting-parent");
+    let _notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     let _enclosing = EnvVarGuard::remove("AH_SESSION_ID");
     let _runner = EnvVarGuard::remove("AH_TASK_MANAGER_SOCKET");
     let _launch_context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -2791,6 +2870,7 @@ async fn sub_session_reporting_launch_contract() {
         );
     }
     let _no_parent = EnvVarGuard::remove("AH_SUPERVISOR_SESSION_ID");
+    let _no_notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     for &software in AgentSoftware::all() {
         for id in [None, Some("child-claude")] {
             let mut config = AgentLaunchConfig::new(home.path()).prompt("unchanged");
@@ -2976,7 +3056,9 @@ async fn sub_session_reporting_launch_contract() {
 ///      incident recorded on `build_agent_config`, where tests overwrote a
 ///      real `~/.codex/config.toml`. Tests must never name it.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn home_isolation_host_uses_real_home_without_copying_credentials() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     #[derive(Parser)]
@@ -3046,8 +3128,12 @@ const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"
 enum ExpectedCodexCaptureAuth {
     /// The caller's credential and Codex home are kept.
     Native,
-    /// The hermetic placeholder route (fresh home, non-secret key).
-    Placeholder,
+    /// Nothing to keep (HL11): a one-shot launch is refused before it starts
+    /// with the no-login message, and an interactive one is wrapped exactly as
+    /// [`Self::Native`], with no key, no base URL and no `CODEX_HOME`.
+    NothingToKeep,
+    /// The hermetic scenario-key route (fresh home, the test's key).
+    ScenarioKey,
 }
 
 /// One case of `codex_capture_preserves_native_auth_and_codex_home`.
@@ -3081,13 +3167,19 @@ struct CodexCaptureCase {
 /// only through `HTTPS_PROXY`, and `auth.json` is untouched. Before the fix
 /// every case got a fresh, empty `CODEX_HOME` and the `ah-mock-api-key`
 /// placeholder, which is what made a real captured Codex run fail with
-/// `401 Unauthorized`. The negative controls keep the placeholder route when
-/// there is nothing to keep, or when a test chose a scenario key.
+/// `401 Unauthorized`. A test's scenario key keeps the pinned-key route.
+///
+/// HL11 (the first fleet matrix): with nothing to keep, capture used to pin
+/// Codex to `api.openai.com` with `ah-mock-api-key`, which a real launch sent
+/// to OpenAI (401). Now a one-shot launch with nothing to keep is refused
+/// with the no-login message, and an interactive one gets no key and no base
+/// URL; this fails with the mock fallback restored in `codex_capture_auth`.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn codex_capture_preserves_native_auth_and_codex_home() {
-    use ExpectedCodexCaptureAuth::{Native, Placeholder};
+    let _env = crate::test_env::EnvSnapshot::take();
+    use ExpectedCodexCaptureAuth::{Native, NothingToKeep, ScenarioKey};
 
     let log_path = create_test_log("codex-capture-preserves-native-auth");
     let _failure_log = FailureLog(log_path.clone());
@@ -3138,22 +3230,22 @@ async fn codex_capture_preserves_native_auth_and_codex_home() {
             expected: Native,
         },
         CodexCaptureCase {
-            name: "negative control: no credential at all",
+            name: "no credential at all",
             home_isolation: "host",
             home_auth: None,
             explicit_codex_home_auth: None,
             exported_api_key: None,
             scenario_api_key: None,
-            expected: Placeholder,
+            expected: NothingToKeep,
         },
         CodexCaptureCase {
-            name: "negative control: placeholder-only auth.json",
+            name: "placeholder-only auth.json",
             home_isolation: "host",
             home_auth: Some(PLACEHOLDER_ONLY_CODEX_AUTH),
             explicit_codex_home_auth: None,
             exported_api_key: Some("ah-mock-api-key"),
             scenario_api_key: None,
-            expected: Placeholder,
+            expected: NothingToKeep,
         },
         CodexCaptureCase {
             name: "negative control: a test chose a scenario key",
@@ -3162,7 +3254,7 @@ async fn codex_capture_preserves_native_auth_and_codex_home() {
             explicit_codex_home_auth: None,
             exported_api_key: None,
             scenario_api_key: Some("test-key-main_agent"),
-            expected: Placeholder,
+            expected: ScenarioKey,
         },
     ];
     for case in &cases {
@@ -3175,7 +3267,6 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     use super::super::account_resolution::ResolvedCredentials;
     use crate::agent_launchers::request_capture_codex_api_key;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[derive(Parser)]
     struct Wrapper {
@@ -3194,9 +3285,8 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         std::fs::create_dir_all(dir).expect("create case directory");
     }
     let codex = bin.join("codex");
-    std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n").expect("write codex stand-in");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-        .expect("make codex stand-in executable");
+    ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n")
+        .expect("write codex stand-in");
     let placeholder_file = bin.join("named-only");
     std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
 
@@ -3242,7 +3332,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         Some(key) => EnvVarGuard::set("OPENAI_API_KEY", key),
         None => EnvVarGuard::remove("OPENAI_API_KEY"),
     };
-    // Restored after the case: the placeholder route still exports these into
+    // Restored after the case: the scenario-key route still exports these into
     // this process, which must not leak into the next case.
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
     let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
@@ -3254,34 +3344,62 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         .map(|path| std::fs::read(path).expect("read auth.json"))
         .collect();
     let session_id = format!("hl3-codex-capture-{}", uuid::Uuid::new_v4());
-    let wrapper = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--home-isolation",
-        case.home_isolation,
-        "--working-copy",
-        "in-place",
-        "--cwd",
-        workspace.to_str().expect("utf-8 workspace"),
-        "--session-id",
-        &session_id,
-        "--prompt",
-        "hello",
-        "--non-interactive",
-    ]);
-    let config = wrapper
-        .args
-        .build_agent_config(
-            AgentSoftware::Codex,
-            &ResolvedCredentials::EnvironmentFallback,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+    let parse = |one_shot: bool| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            case.home_isolation,
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            workspace.to_str().expect("utf-8 workspace"),
+            "--session-id",
+            &session_id,
+            "--prompt",
+            "hello",
+        ];
+        if one_shot {
+            argv.push("--non-interactive");
+        }
+        Wrapper::parse_from(argv)
+    };
     let agent = ah_agents::codex();
-    let (cmd, wrapped) = wrapper
-        .args
-        .prepare_agent_command_with_optional_request_capture(&agent, AgentSoftware::Codex, config)
+    let agent = &agent;
+    let prepare = |wrapper: Wrapper| async move {
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+        wrapper
+            .args
+            .prepare_agent_command_with_optional_request_capture(
+                agent,
+                AgentSoftware::Codex,
+                config,
+            )
+            .await
+    };
+    if case.expected == ExpectedCodexCaptureAuth::NothingToKeep {
+        let refusal = prepare(parse(true))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: a one-shot launch with nothing to keep is refused"));
+        assert_eq!(
+            refusal.to_string(),
+            ah_agents::codex::NO_LOGIN_REFUSAL,
+            "{name}: the refusal names what was checked and how to log in"
+        );
+    }
+    // A launch with nothing to keep is otherwise checked interactively, where
+    // Codex shows its own login.
+    let one_shot = case.expected != ExpectedCodexCaptureAuth::NothingToKeep;
+    let (cmd, wrapped) = prepare(parse(one_shot))
         .await
         .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
 
@@ -3344,7 +3462,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         .collect();
 
     match case.expected {
-        ExpectedCodexCaptureAuth::Native => {
+        ExpectedCodexCaptureAuth::Native | ExpectedCodexCaptureAuth::NothingToKeep => {
             assert!(
                 overriding_templates.is_empty(),
                 "{name}: the wrapper must not replace Codex's key or provider origin: \
@@ -3393,16 +3511,16 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
                 ),
             }
         }
-        ExpectedCodexCaptureAuth::Placeholder => {
-            let key = request_capture_codex_api_key();
+        ExpectedCodexCaptureAuth::ScenarioKey => {
+            let key = request_capture_codex_api_key().expect("the case sets a scenario key");
             assert!(
                 overriding_templates.contains(&format!("OPENAI_API_KEY={key}").as_str()),
-                "{name}: the placeholder route pins the scenario/placeholder key: \
+                "{name}: the scenario-key route pins the scenario key: \
                  {overriding_templates:?}"
             );
             assert!(
                 in_capture_home,
-                "{name}: the placeholder route reads a fresh AH-owned Codex home: \
+                "{name}: the scenario-key route reads a fresh AH-owned Codex home: \
                  {effective_codex_home:?}"
             );
         }
@@ -3423,6 +3541,238 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     }
 }
 
+/// HL11 invariant: no launch Agent Harbor builds hands a known placeholder
+/// key ([`ah_agents::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]) to a real
+/// provider. A placeholder may appear in the agent's environment, the capture
+/// wrapper's child-environment templates or the argv only together with a base
+/// URL, and only when every base URL there is loopback or the capture MITM
+/// (`{mitm_addr}`).
+///
+/// Each agent with a host-home launcher runs with an empty temporary HOME (no
+/// credential anywhere, nothing exported), capture on, interactively and
+/// one-shot, through the real `build_agent_config` and
+/// `prepare_agent_command_with_optional_request_capture`; the agent binaries
+/// are stand-ins that only answer `--version`, and the proxy and shim are
+/// named placeholder files, as in `codex_capture_preserves_native_auth_and_codex_home`.
+/// A refused launch carries nothing and passes. The first fleet matrix's Codex
+/// launch broke this (`api.openai.com` with `ah-mock-api-key`), and the test
+/// fails with the mock fallback restored in `codex_capture_auth`.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+    use std::io::Write as _;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    const BASE_URL_VARS: &[&str] = &[
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "CODEX_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "XAI_BASE_URL",
+        "GROK_BASE_URL",
+        "AMP_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+    ];
+    fn local(url: &str) -> bool {
+        if url.contains("{mitm_addr}") {
+            return true;
+        }
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+    }
+
+    let log_path = create_test_log("no-launch-hands-a-placeholder-to-a-real-provider");
+    let _failure_log = FailureLog(log_path.clone());
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let ah_home = root.path().join("ah-home");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    for dir in [&home, &ah_home, &workspace, &bin] {
+        std::fs::create_dir_all(dir).expect("create directory");
+    }
+    let stand_in = bin.join("agent");
+    ah_test_process_tree::write_executable(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n")
+        .expect("write stand-in");
+    let placeholder_file = bin.join("named-only");
+    std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
+
+    let _home = EnvVarGuard::set_path("HOME", &home);
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &home);
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+    let _proxy = EnvVarGuard::set_path("AH_LLM_API_PROXY_BIN", &placeholder_file);
+    let _legacy_proxy = EnvVarGuard::remove("LLM_API_PROXY");
+    let _shim = EnvVarGuard::set_path("AH_CMDTRACE_SHIM_PATH", &placeholder_file);
+    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+    let _origins = EnvVarGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9");
+    let _out_dir = EnvVarGuard::set_path("AH_REQUEST_CAPTURE_OUT_DIR", &root.path().join("out"));
+    let _socket = EnvVarGuard::set_path("AH_NOTIFICATION_SOCKET", &root.path().join("n.sock"));
+    let _keyring = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+    let mut removed = Vec::new();
+    for key in [
+        "AH_REQUEST_CAPTURE_ROUTES",
+        "AH_REQUEST_CAPTURE_ROUTE",
+        "AH_REQUEST_CAPTURE_BACKEND",
+        "AH_REQUEST_CAPTURE_CODEX_API_KEY",
+        "AH_SESSION_ID",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "XAI_API_KEY",
+        "AMP_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENCODE_AUTH_CONTENT",
+        "OPENCODE_CONFIG_CONTENT",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .into_iter()
+    .chain(BASE_URL_VARS.iter().copied())
+    {
+        removed.push(EnvVarGuard::remove(key));
+    }
+
+    let agents = [
+        (AgentSoftware::Codex, "codex", "AH_CODEX_BINARY"),
+        (AgentSoftware::Claude, "claude", "AH_CLAUDE_BINARY"),
+        (AgentSoftware::Grok, "grok", "AH_GROK_BINARY"),
+        (AgentSoftware::Opencode, "opencode", "AH_OPENCODE_BINARY"),
+        (AgentSoftware::Amp, "amp", "AH_AMP_BINARY"),
+        (AgentSoftware::AntiGravity, "agy", "AH_ANTIGRAVITY_BINARY"),
+    ];
+    let mut checked = 0;
+    for (software, name, binary_env) in agents {
+        let _binary = EnvVarGuard::set_path(binary_env, &stand_in);
+        for one_shot in [false, true] {
+            let case = format!("{name} one_shot={one_shot}");
+            let mut argv = vec![
+                "cmd",
+                "--agent",
+                name,
+                "--home-isolation",
+                "host",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                workspace.to_str().expect("utf-8 workspace"),
+                "--prompt",
+                "hello",
+            ];
+            if one_shot {
+                argv.push("--non-interactive");
+            }
+            let wrapper = Wrapper::parse_from(argv);
+            let config = match wrapper
+                .args
+                .build_agent_config(software, &ResolvedCredentials::EnvironmentFallback)
+                .await
+            {
+                Ok(config) => config,
+                Err(error) => {
+                    writeln!(
+                        std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                        "{case}: config refused: {error:#}"
+                    )
+                    .expect("append log");
+                    continue;
+                }
+            };
+            let agent =
+                local_agent_executor(software).unwrap_or_else(|| panic!("{case}: no executor"));
+            let (cmd, _wrapped) = match wrapper
+                .args
+                .prepare_agent_command_with_optional_request_capture(
+                    agent.as_ref(),
+                    software,
+                    config,
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    writeln!(
+                        std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                        "{case}: launch refused: {error:#}"
+                    )
+                    .expect("append log");
+                    continue;
+                }
+            };
+            checked += 1;
+            let std_cmd = cmd.as_std();
+            // Every assignment the agent can see that Agent Harbor made: the
+            // command's own environment (it inherits nothing placeholder-like,
+            // since nothing was exported), the wrapper's templates, and argv.
+            let mut assignments: Vec<(String, String)> = std_cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    Some((
+                        key.to_string_lossy().into_owned(),
+                        value?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect();
+            let args: Vec<String> =
+                std_cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            for pair in args.windows(2) {
+                if pair[0] == "--child-env-template" {
+                    if let Some((key, value)) = pair[1].split_once('=') {
+                        assignments.push((key.to_string(), value.to_string()));
+                    }
+                }
+            }
+            let placeholders: Vec<String> = assignments
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .chain(args.iter().cloned())
+                .filter(|text| {
+                    ah_agents::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS
+                        .iter()
+                        .any(|placeholder| text.contains(placeholder))
+                })
+                .collect();
+            let base_urls: Vec<&String> = assignments
+                .iter()
+                .filter(|(key, _)| BASE_URL_VARS.contains(&key.as_str()))
+                .map(|(_, value)| value)
+                .collect();
+            writeln!(
+                std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                "{case}: program={:?}\nplaceholders={placeholders:?}\nbase_urls={base_urls:?}\n",
+                std_cmd.get_program()
+            )
+            .expect("append log");
+            if !placeholders.is_empty() {
+                assert!(
+                    !base_urls.is_empty() && base_urls.iter().all(|url| local(url)),
+                    "{case}: a placeholder ({placeholders:?}) reaches the agent with base URLs \
+                     {base_urls:?}, so it would be presented to a real provider"
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 6,
+        "most launches must actually be built for the invariant to mean anything (built \
+         {checked}); see the log"
+    );
+}
+
 /// An agent launched into its AH-managed home gets the launcher's cache
 /// locations (`specs/Credentials-Management.md` § "Developer Caches In An
 /// AH-Managed Home"): the launcher exports them into its own environment,
@@ -3437,6 +3787,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn isolated_agent_command_keeps_the_launchers_cache_dirs() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     #[derive(Parser)]
@@ -3530,6 +3881,7 @@ async fn isolated_agent_command_keeps_the_launchers_cache_dirs() {
 /// managed home keeps them as an unsandboxed one does.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
     let parent = [
         ("XDG_CACHE_HOME", "/home/dev/.cache"),
@@ -3557,8 +3909,9 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
 
 /// Exercise launch resolution, not just the native-policy helper.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn native_codex_configuration_wins_unless_ah_model_is_explicit() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("native-codex-launch-precedence");
     use super::super::account_resolution::ResolvedCredentials;
     #[derive(Parser)]
@@ -3595,8 +3948,9 @@ async fn native_codex_configuration_wins_unless_ah_model_is_explicit() {
 
 /// Every native launch without an explicit model uses the shared policy.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn agent_start_uses_shared_quality_model_defaults() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("agent-start-quality-model-defaults");
     let home = tempfile::tempdir().unwrap();
     let _home = EnvVarGuard::set_path("HOME", home.path());
@@ -3643,8 +3997,9 @@ async fn agent_start_uses_shared_quality_model_defaults() {
 
 /// Real native configuration must take precedence over the shared policy.
 #[test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 fn native_model_policy_preserves_configured_provider_and_model() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("native-model-precedence");
     let home = tempfile::tempdir().unwrap();
     let _codex_home = EnvVarGuard::remove("CODEX_HOME");
@@ -3652,6 +4007,10 @@ fn native_model_policy_preserves_configured_provider_and_model() {
     let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
     let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
     let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+    let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+    // OpenCode's policy model needs a credential for its provider (HL8,
+    // `opencode_policy_model_requires_matching_credential`).
+    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
     let config = AgentLaunchConfig::new(home.path())
         .working_dir(home.path())
         .copy_credentials(false);
@@ -3714,6 +4073,7 @@ fn native_model_policy_preserves_configured_provider_and_model() {
 
 /// Verifies custom LLM API launches do not depend on ambient stored credentials.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn custom_llm_api_uses_placeholder_credentials_without_copying() {
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -3762,8 +4122,9 @@ async fn custom_llm_api_uses_placeholder_credentials_without_copying() {
 /// Verifies explicit stored accounts are copied for custom endpoints without
 /// exporting the hermetic placeholder API key.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn custom_llm_api_with_account_copies_credentials_without_placeholder() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("custom-llm-api-account");
@@ -3841,8 +4202,9 @@ async fn custom_llm_api_with_account_copies_credentials_without_placeholder() {
 /// Verifies an implicit stored account with a corrupted key file does not
 /// abort launches that can fall back to environment credentials.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn implicit_stored_account_with_corrupt_key_falls_back_to_environment() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("implicit-corrupt-account-fallback");
@@ -3915,8 +4277,9 @@ async fn implicit_stored_account_with_corrupt_key_falls_back_to_environment() {
 /// Verifies explicit `--account` remains strict when the selected key file
 /// is corrupted.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn explicit_stored_account_with_corrupt_key_still_errors() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("explicit-corrupt-account-error");
@@ -3986,8 +4349,9 @@ async fn explicit_stored_account_with_corrupt_key_still_errors() {
 }
 
 #[tokio::test]
-#[serial_test::serial(grok_credentials_env)]
+#[serial_test::serial(env, grok_credentials_env)]
 async fn test_grok_managed_home_projection() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("grok-managed-home-projection");
@@ -4077,8 +4441,9 @@ async fn test_grok_managed_home_projection() {
 }
 
 #[tokio::test]
-#[serial_test::serial(grok_credentials_env)]
+#[serial_test::serial(env, grok_credentials_env)]
 async fn test_grok_api_key_managed_home_sets_xai_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("grok-api-key-managed-home-env");
@@ -4155,8 +4520,9 @@ async fn test_grok_api_key_managed_home_sets_xai_env() {
 /// Verifies remote VM/devcontainer launches serialize only scoped
 /// credential material for the selected agent.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn remote_credentials_for_config_uses_agent_home_file_and_allowlisted_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-scoped-payload");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4211,8 +4577,9 @@ async fn remote_credentials_for_config_uses_agent_home_file_and_allowlisted_env(
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_skips_placeholder_codex_host_auth_file() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-placeholder-codex-auth");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4262,8 +4629,9 @@ async fn remote_credentials_for_config_skips_placeholder_codex_host_auth_file() 
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_keeps_non_placeholder_codex_host_auth_file() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-real-codex-auth");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4304,8 +4672,9 @@ async fn remote_credentials_for_config_keeps_non_placeholder_codex_host_auth_fil
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_keeps_codex_oauth_when_api_key_placeholder() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-codex-placeholder-plus-oauth");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4344,8 +4713,9 @@ async fn remote_credentials_for_config_keeps_codex_oauth_when_api_key_placeholde
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_codex_rejects_a_host_only_api_key_file_path() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("remote-codex-host-api-key-file");
     let _failure_log = FailureLog(log.clone());
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
@@ -4385,8 +4755,9 @@ async fn remote_codex_rejects_a_host_only_api_key_file_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_drops_placeholder_env_when_file_is_usable() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-drop-placeholder-env-with-file");
     let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
     let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "test-api-key");
@@ -4425,8 +4796,9 @@ async fn remote_credentials_for_config_drops_placeholder_env_when_file_is_usable
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_rejects_codex_placeholder_env_without_custom_api() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-codex-placeholder-env");
     let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4448,8 +4820,9 @@ async fn remote_credentials_for_config_rejects_codex_placeholder_env_without_cus
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_rejects_claude_placeholder_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-claude-placeholder-env");
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-api-key");
     let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
@@ -4469,8 +4842,9 @@ async fn remote_credentials_for_config_rejects_claude_placeholder_env() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_rejects_gemini_placeholder_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-gemini-placeholder-env");
     let _gemini_key = EnvVarGuard::set("GEMINI_API_KEY", "ah-mock-api-key");
     let _google_key = EnvVarGuard::remove("GOOGLE_API_KEY");
@@ -4490,8 +4864,9 @@ async fn remote_credentials_for_config_rejects_gemini_placeholder_env() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_allows_codex_placeholder_for_custom_api() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-codex-placeholder-custom-api");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -4516,8 +4891,9 @@ async fn remote_credentials_for_config_allows_codex_placeholder_for_custom_api()
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_allows_qwen_custom_api_placeholder() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-qwen-placeholder-custom-api");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
@@ -4542,8 +4918,9 @@ async fn remote_credentials_for_config_allows_qwen_custom_api_placeholder() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_rejects_qwen_generic_placeholder_with_custom_api() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-qwen-generic-placeholder-custom-api");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
@@ -4638,8 +5015,9 @@ fn selected_projected_claude_config(home: &Path) -> AgentLaunchConfig {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn managed_proxy_claude_key_suppresses_ambient_aliases_in_remote_payload() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("managed-proxy-claude-remote-credential-precedence");
     let _failure_log = FailureLog(log.clone());
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key");
@@ -4722,8 +5100,9 @@ async fn managed_proxy_claude_key_suppresses_ambient_aliases_in_remote_payload()
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_claude_environment_fallback_preserves_transportable_aliases_exactly() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("remote-claude-environment-fallback-aliases");
     let _failure_log = FailureLog(log.clone());
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key");
@@ -4807,6 +5186,7 @@ async fn remote_claude_environment_fallback_preserves_transportable_aliases_exac
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn configured_remote_copilot_identity_preserves_the_provider_credential_role() {
     let log = create_test_log("remote-copilot-independent-credential-roles");
     let _failure_log = FailureLog(log.clone());
@@ -4843,6 +5223,7 @@ async fn configured_remote_copilot_identity_preserves_the_provider_credential_ro
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn configured_remote_credentials_are_suppressed_by_role_for_every_supported_agent() {
     struct Case {
         agent: AgentSoftware,
@@ -4953,8 +5334,9 @@ fn configured_remote_credentials_are_suppressed_by_role_for_every_supported_agen
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn host_only_claude_key_file_does_not_bypass_selected_account_preflight() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("selected-claude-host-key-file-preflight");
     let _failure_log = FailureLog(log.clone());
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
@@ -5010,8 +5392,9 @@ async fn host_only_claude_key_file_does_not_bypass_selected_account_preflight() 
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn selected_claude_oauth_refresh_precedes_starting_point_and_updates_payload() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::Mutex;
 
     let log = create_test_log("selected-claude-refresh-before-starting-point");
@@ -5073,8 +5456,9 @@ async fn selected_claude_oauth_refresh_precedes_starting_point_and_updates_paylo
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_claude_oauth_refresh_failure_is_redacted_and_blocks_starting_point() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::Mutex;
 
     let log = create_test_log("remote-claude-refresh-failure");
@@ -5113,8 +5497,9 @@ async fn remote_claude_oauth_refresh_failure_is_redacted_and_blocks_starting_poi
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn environment_fallback_claude_file_retains_ambient_auth_precedence() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let log = create_test_log("environment-fallback-claude-precedence");
@@ -5166,8 +5551,9 @@ async fn environment_fallback_claude_file_retains_ambient_auth_precedence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn selected_claude_projection_is_authoritative_over_ambient_auth() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let log = create_test_log("selected-claude-projection-precedence");
@@ -5251,6 +5637,7 @@ async fn selected_claude_projection_is_authoritative_over_ambient_auth() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture() {
     use std::sync::Mutex;
 
@@ -5313,8 +5700,9 @@ async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture()
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn proxied_vm_selected_claude_refreshes_before_proxy_capture_and_starting_point() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::Mutex;
 
     let log = create_test_log("proxied-vm-selected-claude-refresh-order");
@@ -5472,8 +5860,9 @@ async fn proxied_vm_selected_claude_refreshes_before_proxy_capture_and_starting_
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn proxied_vm_run_rejects_expired_access_only_claude_before_proxy_request() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -5567,8 +5956,9 @@ async fn proxied_vm_run_rejects_expired_access_only_claude_before_proxy_request(
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn selected_minimal_claude_oauth_skips_unnecessary_typed_refresh() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let log = create_test_log("selected-minimal-claude-skips-refresh");
@@ -5612,8 +6002,9 @@ async fn selected_minimal_claude_oauth_skips_unnecessary_typed_refresh() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn selected_claude_oauth_preserves_explicit_launch_auth_and_access_only_tokens() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let log = create_test_log("selected-claude-explicit-and-access-only");
@@ -5775,8 +6166,9 @@ async fn selected_claude_oauth_preserves_explicit_launch_auth_and_access_only_to
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn vm_launch_rejects_expired_selected_claude_before_starting_point_resolution() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("vm-expired-selected-claude-before-starting-point");
     let _failure_log = FailureLog(log.clone());
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
@@ -5806,8 +6198,9 @@ async fn vm_launch_rejects_expired_selected_claude_before_starting_point_resolut
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn devcontainer_launch_rejects_expired_selected_claude_before_starting_point_resolution() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("devcontainer-expired-selected-claude-before-starting-point");
     let _failure_log = FailureLog(log.clone());
     let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
@@ -5843,8 +6236,9 @@ async fn devcontainer_launch_rejects_expired_selected_claude_before_starting_poi
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn vm_launch_checks_credentials_before_starting_point_resolution() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("vm-credential-preflight-before-starting-point");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -5881,8 +6275,9 @@ async fn vm_launch_checks_credentials_before_starting_point_resolution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn devcontainer_launch_checks_credentials_before_starting_point_resolution() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("devcontainer-credential-preflight-before-starting-point");
     let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
@@ -5921,8 +6316,9 @@ async fn devcontainer_launch_checks_credentials_before_starting_point_resolution
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn vm_launch_rejects_claude_placeholder_before_starting_point_resolution() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("vm-claude-placeholder-before-starting-point");
     let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "mock-key");
     let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
@@ -5953,8 +6349,9 @@ async fn vm_launch_rejects_claude_placeholder_before_starting_point_resolution()
 }
 
 #[tokio::test]
-#[serial_test::serial(grok_credentials_env)]
+#[serial_test::serial(env, grok_credentials_env)]
 async fn remote_grok_projects_auth_from_grok_home_without_forwarding_the_host_path() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("remote-grok-home-credential-projection");
     let _failure_log = FailureLog(log.clone());
     let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
@@ -5993,8 +6390,9 @@ async fn remote_grok_projects_auth_from_grok_home_without_forwarding_the_host_pa
 }
 
 #[tokio::test]
-#[serial_test::serial(grok_credentials_env)]
+#[serial_test::serial(env, grok_credentials_env)]
 async fn remote_credentials_for_config_allows_grok_legacy_api_key_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-grok-legacy-env");
     let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
     let _grok_home = EnvVarGuard::remove("GROK_HOME");
@@ -6030,8 +6428,9 @@ async fn remote_credentials_for_config_allows_grok_legacy_api_key_env() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_falls_back_to_host_claude_credentials_when_copying() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-host-claude-fallback");
     let host_home = tempfile::TempDir::new().expect("temp host home should be created");
     let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -6070,8 +6469,9 @@ async fn remote_credentials_for_config_falls_back_to_host_claude_credentials_whe
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_skips_expired_claude_oauth_without_refresh() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-expired-claude-oauth");
     let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
     let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
@@ -6116,8 +6516,9 @@ async fn remote_credentials_for_config_skips_expired_claude_oauth_without_refres
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_credentials_for_config_keeps_refreshable_expired_claude_oauth() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-credentials-refreshable-claude-oauth");
     let host_home = tempfile::TempDir::new().expect("temp host home should be created");
     let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -6158,6 +6559,7 @@ async fn remote_credentials_for_config_keeps_refreshable_expired_claude_oauth() 
 /// agent-specific model from `AgentLaunchConfig` instead of the generic
 /// CLI flag, and normalize Codex model IDs the same way as local launches.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn remote_model_for_config_uses_resolved_agent_model() {
     let _log = create_test_log("remote-model-resolved-agent-model");
     let home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -6174,8 +6576,9 @@ async fn remote_model_for_config_uses_resolved_agent_model() {
 /// setting when AH was not asked to choose a model, avoiding wholesale
 /// projection of host `config.toml` into the remote executor.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn remote_model_for_config_reads_codex_native_model_only() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-model-codex-native-config");
     let home = tempfile::TempDir::new().expect("temp agent home should be created");
     let _home = EnvVarGuard::set_path("HOME", home.path());
@@ -6209,8 +6612,9 @@ trust_level = "trusted"
 /// caller's account-compatible Codex model without projecting host-specific
 /// project trust entries into the remote executor.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn remote_model_for_config_falls_back_to_host_codex_model_for_isolated_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("remote-model-host-codex-fallback");
     let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
     let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -6249,8 +6653,9 @@ trust_level = "trusted"
 /// managed HOME is not overwritten by stale registry state on the next
 /// launch of the same stored account.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn stored_account_preserves_refreshed_agent_home_credentials() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("stored-account-preserves-agent-home-refresh");
@@ -6454,8 +6859,9 @@ impl AgyAccountLaunchFixture {
 /// file under `HOME`), owner-only, and marks the OS keyring unavailable in
 /// the managed home so agy cannot read or overwrite the host login.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("agy-account-projection");
     let _failure_log = FailureLog(log.clone());
     let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
@@ -6512,9 +6918,13 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
     }
     let projection_marker: serde_json::Value =
         read_json_fixture(&AgentStartArgs::agent_home_projection_marker_path(&home));
+    // Compared as a path: on Windows the marker spells it with the platform
+    // separator before the file name, and the launcher reads it back with
+    // `Path` equality (`projection_marker_matches_account`), which treats `/`
+    // and `\` alike there.
     assert_eq!(
-        projection_marker["credential_path"],
-        ".gemini/antigravity-cli/antigravity-oauth-token"
+        projection_marker["credential_path"].as_str().map(Path::new),
+        Some(Path::new(".gemini/antigravity-cli/antigravity-oauth-token"))
     );
 
     // The adapter launches agy with HOME and GEMINI_DIR such that the two
@@ -6553,8 +6963,9 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
 /// A token agy rotated during a session is re-imported at the next launch
 /// whichever of its two stacks wrote it, and is then projected into both.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn agy_account_reimports_a_token_rotated_into_either_file() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("agy-account-reimport");
     let _failure_log = FailureLog(log.clone());
     let fx =
@@ -6628,15 +7039,22 @@ async fn agy_account_reimports_a_token_rotated_into_either_file() {
 /// The agy projection target and its mirror are agy-only: every other
 /// agent keeps its native path and gains no mirror.
 #[test]
+#[serial_test::parallel(env)]
 fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
     let _log = create_test_log("agent-home-credential-paths");
     assert_eq!(
         AgentStartArgs::agent_home_credential_relative_path(AgentSoftware::AntiGravity),
         PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
     );
+    // The login stack's file, then the CLI stack's file in the data roots
+    // `--app_data_dir` names routinely (HL13).
     assert_eq!(
         AgentStartArgs::agent_home_credential_mirror_relative_paths(AgentSoftware::AntiGravity),
-        vec![PathBuf::from(".gemini/jetski-standalone-oauth-token")]
+        vec![
+            PathBuf::from(".gemini/jetski-standalone-oauth-token"),
+            PathBuf::from(".gemini/antigravity/antigravity-oauth-token"),
+            PathBuf::from(".gemini/antigravity-ide/antigravity-oauth-token"),
+        ]
     );
     for (agent, expected) in [
         (AgentSoftware::Claude, ".claude/.credentials.json"),
@@ -6664,8 +7082,9 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
 /// token-file paths, and a file holding no usable login is not sent. A
 /// no-account launch falls back to the host's agy token files.
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn remote_agy_credential_files_cover_both_token_paths() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("remote-agy-credential-files");
     let _failure_log = FailureLog(log.clone());
     let host_home = tempfile::TempDir::new().expect("host home");
@@ -6695,7 +7114,9 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         paths,
         [
             ".gemini/antigravity-cli/antigravity-oauth-token",
-            ".gemini/jetski-standalone-oauth-token"
+            ".gemini/jetski-standalone-oauth-token",
+            ".gemini/antigravity/antigravity-oauth-token",
+            ".gemini/antigravity-ide/antigravity-oauth-token",
         ]
     );
     for file in &files {
@@ -6715,7 +7136,11 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &fallback)
             .await
             .expect("remote files");
-    assert_eq!(files.len(), 2, "host fallback must cover both token paths");
+    assert_eq!(
+        files.len(),
+        4,
+        "host fallback must cover every token path (two stacks, three data roots)"
+    );
     for file in &files {
         let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
         assert_eq!(sent, host_token, "{}", file.relative_path);
@@ -6726,8 +7151,9 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
 /// Verifies startup can import a host-home credential refreshed outside AH
 /// even when file mtimes alone would make the registry copy look newer.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn stored_account_imports_fresher_host_credentials_on_startup() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("stored-account-imports-host-refresh");
@@ -6827,8 +7253,9 @@ async fn stored_account_imports_fresher_host_credentials_on_startup() {
 /// Verifies an unattributed host credential is not imported when it could
 /// belong to another active account for the same agent.
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn stored_account_skips_ambiguous_host_credentials_with_multiple_accounts() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("stored-account-skips-ambiguous-host-refresh");
@@ -6938,6 +7365,7 @@ async fn stored_account_skips_ambiguous_host_credentials_with_multiple_accounts(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn prunes_redundant_native_session_artifacts_without_removing_credentials() {
     let _log = create_test_log("agent-home-session-artifact-prune");
     let home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -6980,6 +7408,7 @@ async fn prunes_redundant_native_session_artifacts_without_removing_credentials(
 #[test]
 #[serial_test::serial(env)]
 fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("agent-home-session-artifact-preserve-env");
     let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
     let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
@@ -7010,7 +7439,54 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// Muse campaign M5: a supervised Muse run's session logs go together with
+/// the index that lists them; the credential, settings and installed
+/// plugins stay.
 #[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_muse_session_logs_with_their_index_without_removing_auth() {
+    let _log = create_test_log("muse-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".config/muse/auth.json"),
+        home.path().join(".config/muse/settings.json"),
+        home.path().join(".local/share/muse/plugins/installed.json"),
+    ];
+    let pruned = [
+        home.path().join(
+            ".local/share/muse/sessions/2026/10/27/01a17e1a-cd87-76d1-a186-dd70af55880e/session.jsonl",
+        ),
+        home.path().join(".local/share/muse/session-index.db"),
+        home.path().join(".local/share/muse/session-index.db-wal"),
+        home.path().join(".local/share/muse/rewind-progress-v2/01a17e1a.log"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::Muse, home.path()).await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(
+        report.removed_paths, 4,
+        "sessions/, the index, its WAL, rewind-progress-v2/"
+    );
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+    assert_eq!(
+        crate::agent::start::notification_agent_type(AgentSoftware::Muse),
+        Some(ah_core::AgentType::Muse)
+    );
+}
+
+#[tokio::test]
+#[serial_test::parallel(env)]
 async fn prunes_multifile_opencode_session_artifacts_without_removing_auth() {
     let _log = create_test_log("opencode-session-artifact-prune");
     let home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -7078,6 +7554,7 @@ async fn prunes_multifile_opencode_session_artifacts_without_removing_auth() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn native_session_cleanup_does_not_follow_symlinked_ancestors() {
     let _log = create_test_log("agent-home-session-artifact-prune-symlink");
     let home = tempfile::TempDir::new().expect("temp agent home should be created");
@@ -7139,8 +7616,9 @@ async fn native_session_cleanup_does_not_follow_symlinked_ancestors() {
 }
 
 #[tokio::test]
-#[serial_test::serial(remote_credential_home)]
+#[serial_test::serial(env, remote_credential_home)]
 async fn claude_stored_account_projects_credentials_for_dynamic_helper() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("claude-dynamic-helper-projection");
@@ -7225,6 +7703,7 @@ async fn claude_stored_account_projects_credentials_for_dynamic_helper() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("codex-stored-account-api-key-precedence");
     let _failure_log = FailureLog(log.clone());
     let host_home = tempfile::TempDir::new().unwrap();
@@ -7384,6 +7863,7 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
 
 /// Verifies explicit API keys win over the custom-endpoint placeholder.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn custom_llm_api_key_wins_over_placeholder_credentials() {
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -7422,6 +7902,7 @@ async fn custom_llm_api_key_wins_over_placeholder_credentials() {
 
 /// Verifies explicit accounts still opt in to stored credentials with custom endpoints.
 #[test]
+#[serial_test::parallel(env)]
 fn custom_llm_api_only_skips_implicit_stored_credentials() {
     let _log = create_test_log("custom-llm-api-skip-resolution");
 
@@ -7463,7 +7944,9 @@ fn custom_llm_api_only_skips_implicit_stored_credentials() {
 
 /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.
 #[test]
+#[serial_test::serial(env)]
 fn prepend_path_var_dedupes() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let path = PathBuf::from("/tmp/libah_command_trace_shim.so");
     std::env::set_var(
         "LD_PRELOAD",
@@ -7474,7 +7957,9 @@ fn prepend_path_var_dedupes() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let dir = tempfile::tempdir().unwrap();
     let shim = dir.path().join(if cfg!(target_os = "macos") {
         "libah_command_trace_shim.dylib"
@@ -7530,7 +8015,9 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
 
 /// Verifies find_command_trace_shim prefers AH_CMDTRACE_SHIM_PATH override.
 #[test]
+#[serial_test::serial(env)]
 fn find_shim_prefers_override() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let dir = tempfile::tempdir().unwrap();
     let shim = dir.path().join("libah_command_trace_shim.so");
     std::fs::write(&shim, b"shim").unwrap();
@@ -7549,6 +8036,7 @@ fn find_shim_prefers_override() {
 
 /// Tests MCP config path with tilde expands to home directory.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_mcp_config_tilde_expansion() {
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -7569,6 +8057,8 @@ async fn test_mcp_config_tilde_expansion() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -7580,6 +8070,8 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -7611,6 +8103,7 @@ async fn test_mcp_config_tilde_expansion() {
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -7631,11 +8124,16 @@ async fn test_mcp_config_tilde_expansion() {
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -7646,6 +8144,9 @@ async fn test_mcp_config_tilde_expansion() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -7675,6 +8176,7 @@ async fn test_mcp_config_tilde_expansion() {
 
 /// Tests MCP config with absolute path loads servers correctly.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_mcp_config_absolute_path() {
     use super::super::account_resolution::ResolvedCredentials;
     use std::io::Write;
@@ -7700,6 +8202,8 @@ async fn test_mcp_config_absolute_path() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -7711,6 +8215,8 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -7742,6 +8248,7 @@ async fn test_mcp_config_absolute_path() {
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -7762,11 +8269,16 @@ async fn test_mcp_config_absolute_path() {
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -7777,6 +8289,9 @@ async fn test_mcp_config_absolute_path() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -7807,6 +8322,7 @@ async fn test_mcp_config_absolute_path() {
 /// via prompt response matching and translation. Re-parsing raw JSON here with
 /// recursive scanning could find false `stopReason` values in content blocks.
 #[test]
+#[serial_test::parallel(env)]
 fn raw_acp_message_is_not_re_classified_as_status() {
     // end_turn stop reason — previously mapped to Paused, now returns None.
     let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
@@ -7896,6 +8412,7 @@ fn raw_acp_message_is_not_re_classified_as_status() {
 /// The deprecated `raw_acp_terminal_session_status` classification function still works
 /// correctly in isolation — these tests verify the helper for reference.
 #[test]
+#[serial_test::parallel(env)]
 fn raw_acp_terminal_session_status_helper_still_classifies_correctly() {
     // end_turn → Paused
     assert_eq!(
@@ -7940,6 +8457,7 @@ fn raw_acp_terminal_session_status_helper_still_classifies_correctly() {
 
 /// Tests --task-executor CLI flag parses native value correctly.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_cli_parsing_native() {
     #[derive(Parser)]
     struct Wrapper {
@@ -7963,6 +8481,7 @@ fn test_task_executor_cli_parsing_native() {
 
 /// Tests --task-executor CLI flag parses agent-harbor value correctly.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_cli_parsing_agent_harbor() {
     #[derive(Parser)]
     struct Wrapper {
@@ -7986,6 +8505,7 @@ fn test_task_executor_cli_parsing_agent_harbor() {
 
 /// Tests --task-executor defaults to native when not specified.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_cli_default() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8007,6 +8527,7 @@ fn test_task_executor_cli_default() {
 
 /// Tests the documented --allow-vms sandbox flag parses for legacy agent start.
 #[test]
+#[serial_test::parallel(env)]
 fn test_allow_vms_cli_parsing() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8031,6 +8552,7 @@ fn test_allow_vms_cli_parsing() {
 
 /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_cli_parsing_auto() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8056,6 +8578,7 @@ fn test_nodejs_interpreter_cli_parsing_auto() {
 
 /// Tests --nodejs-interpreter CLI flag parses electron value correctly.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_cli_parsing_electron() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8081,6 +8604,7 @@ fn test_nodejs_interpreter_cli_parsing_electron() {
 
 /// Tests --nodejs-interpreter CLI flag parses custom path correctly.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_cli_parsing_path() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8109,6 +8633,7 @@ fn test_nodejs_interpreter_cli_parsing_path() {
 
 /// Tests --nodejs-interpreter defaults to auto when not specified.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_cli_default() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8136,6 +8661,7 @@ fn test_nodejs_interpreter_cli_default() {
 
 /// Tests validation warns when nodejs-interpreter is set with native executor.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_validation_warning_nodejs_with_native() {
     let config = TaskExecutorConfig {
         task_executor: TaskExecutorEngine::Native,
@@ -8151,6 +8677,7 @@ fn test_task_executor_validation_warning_nodejs_with_native() {
 
 /// Tests validation passes with agent-harbor executor and nodejs-interpreter.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_validation_valid_agent_harbor() {
     let config = TaskExecutorConfig {
         task_executor: TaskExecutorEngine::AgentHarbor,
@@ -8165,6 +8692,7 @@ fn test_task_executor_validation_valid_agent_harbor() {
 
 /// Tests validation passes with native executor and auto interpreter (no warning).
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_validation_native_auto() {
     let config = TaskExecutorConfig {
         task_executor: TaskExecutorEngine::Native,
@@ -8179,6 +8707,7 @@ fn test_task_executor_validation_native_auto() {
 
 /// Tests validation fails when custom path does not exist.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_validation_invalid_path() {
     let config = TaskExecutorConfig {
         task_executor: TaskExecutorEngine::AgentHarbor,
@@ -8197,6 +8726,7 @@ fn test_task_executor_validation_invalid_path() {
 
 /// Tests task_executor_config() builds correct configuration from CLI args.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_config_building() {
     #[derive(Parser)]
     struct Wrapper {
@@ -8225,6 +8755,7 @@ fn test_task_executor_config_building() {
 
 /// Tests TaskExecutorEngine display names are correct.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_engine_display() {
     assert_eq!(TaskExecutorEngine::Native.display_name(), "Native");
     assert_eq!(
@@ -8237,6 +8768,7 @@ fn test_task_executor_engine_display() {
 
 /// Tests NodejsInterpreter display format is correct.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_display() {
     assert_eq!(NodejsInterpreter::Auto.to_string(), "auto");
     assert_eq!(NodejsInterpreter::Electron.to_string(), "electron");
@@ -8248,6 +8780,7 @@ fn test_nodejs_interpreter_display() {
 
 /// Tests TaskExecutorEngine::uses_loop_driver() returns correct values.
 #[test]
+#[serial_test::parallel(env)]
 fn test_task_executor_uses_loop_driver() {
     assert!(!TaskExecutorEngine::Native.uses_loop_driver());
     assert!(TaskExecutorEngine::AgentHarbor.uses_loop_driver());
@@ -8255,6 +8788,7 @@ fn test_task_executor_uses_loop_driver() {
 
 /// Tests NodejsInterpreter helper methods.
 #[test]
+#[serial_test::parallel(env)]
 fn test_nodejs_interpreter_helpers() {
     assert!(NodejsInterpreter::Auto.is_auto());
     assert!(!NodejsInterpreter::Electron.is_auto());
@@ -8273,6 +8807,90 @@ fn test_nodejs_interpreter_helpers() {
     assert_eq!(NodejsInterpreter::Auto.as_path(), None);
 }
 
+/// A launch whose session-row registration **failed** still installed its
+/// stop-signal handling before it tried, and that handling acts on a stop
+/// signal by itself (ending the launch by it) until it is taken over. A
+/// launch that re-runs itself — the `--sandbox` relaunch, a branch-view
+/// re-run — takes it over first (`AgentStartArgs::take_launch_stop_signals`),
+/// so that its own handling stops the scope or tears down the view before the
+/// launch ends. It used to reach the handling only through the row, so with
+/// no row the watcher kept acting and a `SIGTERM` killed the launch halfway.
+///
+/// Through the real handoff (`LaunchAdoption::after_registration` with no
+/// row, `hand_to`), a real `SIGTERM` to this process: the re-run site gets the
+/// handling, the signal arrives in its receiver, and this process lives.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_its_re_run() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from(["cmd", "--agent", "claude"]).args;
+    let pending = crate::agent::launch_wait::PendingStopSignals::install().expect("install");
+    let adoption = crate::session_priority::LaunchAdoption::after_registration(Some(pending), None);
+    adoption.hand_to(&mut args);
+    assert!(
+        args.adopted_session_row.is_none(),
+        "vacuity: the registration failed, so there is no row"
+    );
+    let mut taken = args
+        .take_launch_stop_signals()
+        .await
+        .expect("the re-run site takes the handling over with no row");
+    assert!(
+        args.take_launch_stop_signals().await.is_none(),
+        "handed over once"
+    );
+    // SAFETY: a plain signal to this process (nextest runs each test in one
+    // of its own), whose stop signals are handled.
+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    let received = tokio::time::timeout(std::time::Duration::from_secs(10), taken.signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(
+        received.signal,
+        libc::SIGTERM,
+        "the re-run site has the signal; the watcher did not end the launch"
+    );
+}
+
+/// The command supervisor's pid a launch is named on macOS
+/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
+/// installs its stop-signal handling and scrubbed before the agent starts: an
+/// agent, its tools, or an `ah` launch the agent makes that inherited it would
+/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
+/// Through the production scrub, with the value the supervisor exports.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    assert_eq!(
+        ah_proc_contain::walk::tree_signal_sender(),
+        Some(4242),
+        "vacuity: the launch reads the supervisor it runs under"
+    );
+    scrub_internal_env_vars();
+    assert_eq!(
+        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        None,
+        "the supervisor's pid does not reach the agent"
+    );
+}
+
 /// DS-159: `run()` scrubs AH-internal environment variables so they don't
 /// leak to agent-spawned child processes.
 ///
@@ -8282,7 +8900,9 @@ fn test_nodejs_interpreter_helpers() {
 /// variables from the environment, and that `INTERNAL_ENV_VARS` covers the
 /// known campaign-hijack variables.
 #[test]
+#[serial_test::serial(env)]
 fn agent_start_removes_internal_env_vars() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _log = tempfile::tempfile().expect("create isolated agent-start test log");
 
     let sentinel = "ds159-test-sentinel";
@@ -8358,6 +8978,9 @@ fn agent_start_removes_internal_env_vars() {
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
         crate::notification_drain::ENV_SANDBOX_SESSION_ID,
+        // SDS7: the daemon's data-source grant is a launch input, never the
+        // agent's (a nested launch must not inherit the enclosing grant).
+        crate::agent::data_source_grant::DATA_SOURCE_GRANT_ENV,
     ];
     for var in &expected {
         assert!(
@@ -8389,7 +9012,9 @@ fn agent_start_removes_internal_env_vars() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn acp_socket_forwarding_requires_direct_socket_opt_in() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let _direct = EnvVarGuard::remove("AH_TASK_MANAGER_DIRECT_SOCKET");
     assert!(
         !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
@@ -8428,6 +9053,7 @@ fn acp_socket_forwarding_requires_direct_socket_opt_in() {
 /// @tag recorder
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
     let log = create_test_log("recorded-acp-direct-route");
     let sockets = tempfile::tempdir().expect("socket dir");
@@ -8504,6 +9130,7 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
 /// @tag acp
 /// @tag recorder
 #[test]
+#[serial_test::parallel(env)]
 fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
     let log = create_test_log("recorded-acp-event-route");
     let pid_file = PathBuf::from("/run/ah/server.pid");
@@ -8554,6 +9181,7 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
 /// @tag recorder
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() {
     let log = create_test_log("recorded-acp-daemon-sockets");
     let dir = tempfile::tempdir().expect("daemon directory");
@@ -8569,6 +9197,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         fleet: None,
         acp_sock: None,
         task_manager_sock: Some(custom.clone()),
+        build: None,
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
@@ -8651,6 +9280,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_acp_socket_launch_prepares_grok_env_and_preserves_config_env() {
     let _log = create_test_log("direct-acp-grok-env");
     let home = tempfile::tempdir().expect("home tempdir");
@@ -8732,6 +9362,7 @@ async fn direct_acp_socket_launch_prepares_grok_env_and_preserves_config_env() {
 /// @tag unit
 /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_detects_git_worktrees() {
     use std::path::Path;
 
@@ -8760,6 +9391,7 @@ fn test_is_already_isolated_workspace_detects_git_worktrees() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_detects_agentharborfs() {
     use std::path::Path;
 
@@ -8786,6 +9418,7 @@ fn test_is_already_isolated_workspace_detects_agentharborfs() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_detects_zfs() {
     use std::path::Path;
 
@@ -8814,6 +9447,7 @@ fn test_is_already_isolated_workspace_detects_zfs() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_detects_btrfs() {
     use std::path::Path;
 
@@ -8833,6 +9467,7 @@ fn test_is_already_isolated_workspace_detects_btrfs() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_rejects_regular_paths() {
     use std::path::Path;
 
@@ -8881,6 +9516,7 @@ fn test_is_already_isolated_workspace_rejects_regular_paths() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_rejects_similar_patterns() {
     use std::path::Path;
 
@@ -8935,6 +9571,7 @@ fn test_is_already_isolated_workspace_rejects_similar_patterns() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_is_already_isolated_workspace_different_home_paths() {
     use std::path::Path;
 
@@ -8981,8 +9618,9 @@ fn test_is_already_isolated_workspace_different_home_paths() {
 /// @tag unit
 #[test]
 #[cfg(unix)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_is_already_isolated_workspace_trusts_a_branch_claim_only_inside_its_view() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let root = tempfile::TempDir::new().expect("temp root");
     let source = root.path().join("source/repo");
     let clone = root.path().join("clone/repo");
@@ -9022,8 +9660,9 @@ fn test_is_already_isolated_workspace_trusts_a_branch_claim_only_inside_its_view
 /// @tag unit
 #[test]
 #[cfg(unix)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_a_branch_claim_at_its_provider_path_needs_the_launchers_fingerprint() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let root = tempfile::TempDir::new().expect("temp root");
     let source = root.path().join("source/repo");
     let other = root.path().join("other");
@@ -9067,6 +9706,7 @@ fn test_a_branch_claim_at_its_provider_path_needs_the_launchers_fingerprint() {
 /// @tag ah-cli
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_rerun_arguments_pass_cwd_on_absolute() {
     let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
     let cwd = Path::new("/home/u/ws/repo");
@@ -9103,8 +9743,9 @@ fn test_rerun_arguments_pass_cwd_on_absolute() {
 /// @tag ah-cli
 /// @tag unit
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_a_rerun_reports_the_workspace_its_outer_launch_prepared() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let clone = PathBuf::from("/tmp/ah-zfs-clones/clone/repo");
     let _guard = EnvVarGuard::remove(super::RERUN_PREPARED_WORKSPACE_ENV);
     super::hand_prepared_workspace_to_rerun(&PreparedWorkspace {
@@ -9155,8 +9796,9 @@ fn test_a_rerun_reports_the_workspace_its_outer_launch_prepared() {
 /// @tag unit
 #[test]
 #[cfg(unix)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_the_launched_agents_directories_exist_on_the_host_before_a_view() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::TempDir::new().expect("temp home");
     let _home = EnvVarGuard::set_path(ah_core::AH_TEST_HOME_ENV, home.path());
@@ -9187,6 +9829,7 @@ fn test_the_launched_agents_directories_exist_on_the_host_before_a_view() {
 /// @tag workspace
 /// @tag unit
 #[test]
+#[serial_test::parallel(env)]
 fn test_isolation_path_patterns_completeness() {
     // Verify all expected patterns are present
     assert!(
@@ -9225,6 +9868,7 @@ fn test_isolation_path_patterns_completeness() {
 /// Verify `--starting-point clean` preserves repository context for the
 /// workspace prepare subprocess.
 #[test]
+#[serial_test::parallel(env)]
 fn test_cli_agent_start_starting_point_clean() {
     let _log = create_test_log("agent-start-starting-point-clean-selector");
     let result = super::resolve_agent_starting_point(
@@ -9242,6 +9886,7 @@ fn test_cli_agent_start_starting_point_clean() {
 /// Verify `--starting-point dirty` preserves repository context for the
 /// workspace prepare subprocess.
 #[test]
+#[serial_test::parallel(env)]
 fn test_cli_agent_start_starting_point_dirty() {
     let _log = create_test_log("agent-start-starting-point-dirty-selector");
     let result = super::resolve_agent_starting_point(
@@ -9259,6 +9904,7 @@ fn test_cli_agent_start_starting_point_dirty() {
 /// Verify the auto-select behaviour: explicit `--starting-point auto` is
 /// preserved while omitting both flags keeps the legacy default.
 #[test]
+#[serial_test::parallel(env)]
 fn test_cli_agent_start_starting_point_auto() {
     let _log = create_test_log("agent-start-starting-point-auto-selector");
     // Explicit --starting-point auto
@@ -9285,6 +9931,7 @@ fn test_cli_agent_start_starting_point_auto() {
 /// (clap prevents both from being supplied, but the resolver should still
 /// be robust to it.)
 #[test]
+#[serial_test::parallel(env)]
 fn test_cli_agent_start_from_snapshot_priority() {
     let _log = create_test_log("agent-start-from-snapshot-priority");
     let result = super::resolve_agent_starting_point(
@@ -9301,6 +9948,7 @@ fn test_cli_agent_start_from_snapshot_priority() {
 
 /// Verify `--starting-point <specific-id>` passes through the ID verbatim.
 #[test]
+#[serial_test::parallel(env)]
 fn test_cli_agent_start_starting_point_specific() {
     let _log = create_test_log("agent-start-starting-point-specific-selector");
     let specific_id = "sp-abc-123-deadbeef";
@@ -9319,6 +9967,7 @@ fn test_cli_agent_start_starting_point_specific() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn materialized_starting_point_output_retains_artifact_and_build_metadata() {
     let _log = create_test_log("materialized-starting-point-output-retains-metadata");
     let output = serde_json::json!({
@@ -9353,6 +10002,7 @@ fn materialized_starting_point_output_retains_artifact_and_build_metadata() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn materialized_starting_point_output_rejects_missing_or_unknown_provenance() {
     let _log = create_test_log("materialized-starting-point-output-rejects-invalid-metadata");
     let missing_identity = serde_json::json!({
@@ -9471,6 +10121,7 @@ fn cli_layer4_record(spec: CliLayer4RecordSpec<'_>) -> StartingPointRecord {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn db_selected_starting_point_without_immutable_identity_fails_closed() {
     let _log =
         create_test_log("db-selected-starting-point-without-immutable-identity-fails-closed");
@@ -9495,6 +10146,7 @@ fn db_selected_starting_point_without_immutable_identity_fails_closed() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn db_selected_starting_point_provider_must_match_launch_backend() {
     let _log = create_test_log("db-selected-starting-point-provider-matches-launch-backend");
     let record = cli_layer4_record(CliLayer4RecordSpec {
@@ -9517,6 +10169,7 @@ fn db_selected_starting_point_provider_must_match_launch_backend() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn remote_starting_point_image_reference_selects_runtime_compatible_records() {
     let _log = create_test_log("remote-starting-point-image-reference-selects-runtime-compatible");
     let repo_url = "https://example.invalid/cli-selector.git";
@@ -9591,6 +10244,7 @@ fn remote_starting_point_image_reference_selects_runtime_compatible_records() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_auto_starting_point_uses_existing_layer4_image() {
     let _log = create_test_log("devcontainer-auto-starting-point-uses-existing-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9626,6 +10280,7 @@ async fn devcontainer_auto_starting_point_uses_existing_layer4_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_auto_stale_layer4_image_is_rematerialized() {
     let _log = create_test_log("devcontainer-auto-stale-layer4-image-rematerialized");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9654,6 +10309,7 @@ async fn devcontainer_auto_stale_layer4_image_is_rematerialized() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_auto_starting_point_no_match_materializes_clean_image() {
     let _log = create_test_log("devcontainer-auto-starting-point-no-match-materializes-clean");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9687,6 +10343,7 @@ async fn devcontainer_auto_starting_point_no_match_materializes_clean_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_default_starting_point_no_match_materializes_clean_image() {
     let _log = create_test_log("devcontainer-default-starting-point-no-match-materializes-clean");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9717,6 +10374,7 @@ async fn devcontainer_default_starting_point_no_match_materializes_clean_image()
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_auto_starting_point_query_error_fails_closed() {
     let _log = create_test_log("devcontainer-auto-starting-point-query-error-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9747,6 +10405,7 @@ async fn devcontainer_auto_starting_point_query_error_fails_closed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_clean_starting_point_uses_existing_layer4_image() {
     let _log = create_test_log("devcontainer-clean-starting-point-uses-existing-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9782,6 +10441,7 @@ async fn devcontainer_clean_starting_point_uses_existing_layer4_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_clean_starting_point_no_match_materializes_launch_image() {
     let _log = create_test_log("devcontainer-clean-starting-point-no-match-materializes");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9815,6 +10475,7 @@ async fn devcontainer_clean_starting_point_no_match_materializes_launch_image() 
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_clean_starting_point_query_error_fails_closed() {
     let _log = create_test_log("devcontainer-clean-starting-point-query-error-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9848,6 +10509,7 @@ async fn devcontainer_clean_starting_point_query_error_fails_closed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_dirty_starting_point_validates_delta_through_materializer() {
     let _log =
         create_test_log("devcontainer-dirty-starting-point-validates-delta-through-materializer");
@@ -9892,6 +10554,7 @@ async fn devcontainer_dirty_starting_point_validates_delta_through_materializer(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_dirty_starting_point_materializer_error_propagates() {
     let _log = create_test_log("devcontainer-dirty-starting-point-materializer-error");
     let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9932,6 +10595,7 @@ async fn devcontainer_dirty_starting_point_materializer_error_propagates() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_from_snapshot_fails_closed_without_remote_provider_bridge() {
     let _log = create_test_log("devcontainer-from-snapshot-fails-closed");
     let error = super::resolve_devcontainer_starting_point_image_with(
@@ -9952,6 +10616,7 @@ async fn devcontainer_from_snapshot_fails_closed_without_remote_provider_bridge(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_specific_starting_point_uses_exact_layer4_image() {
     let _log = create_test_log("devcontainer-specific-starting-point-uses-exact-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9987,6 +10652,7 @@ async fn devcontainer_specific_starting_point_uses_exact_layer4_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_specific_stale_layer4_image_fails_closed() {
     let _log = create_test_log("devcontainer-specific-stale-layer4-image-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10022,6 +10688,7 @@ async fn devcontainer_specific_stale_layer4_image_fails_closed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn devcontainer_specific_starting_point_failures_do_not_materialize() {
     let _log = create_test_log("devcontainer-specific-starting-point-failures");
 
@@ -10077,6 +10744,7 @@ async fn devcontainer_specific_starting_point_failures_do_not_materialize() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn legacy_vm_starting_point_build_on_miss_is_scoped_to_linux_local_backends() {
     let _log = create_test_log("legacy-vm-starting-point-runtime-scope");
     assert_eq!(
@@ -10128,6 +10796,7 @@ fn legacy_vm_starting_point_build_on_miss_is_scoped_to_linux_local_backends() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_auto_starting_point_uses_existing_layer4_image_without_vm_name() {
     let _log = create_test_log("vm-auto-starting-point-uses-existing-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10165,6 +10834,7 @@ async fn vm_auto_starting_point_uses_existing_layer4_image_without_vm_name() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_auto_starting_point_no_match_materializes_clean_image() {
     let _log = create_test_log("vm-auto-starting-point-no-match-materializes-clean");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10199,6 +10869,7 @@ async fn vm_auto_starting_point_no_match_materializes_clean_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_default_starting_point_no_match_materializes_clean_image() {
     let _log = create_test_log("vm-default-starting-point-no-match-materializes-clean");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10230,6 +10901,7 @@ async fn vm_default_starting_point_no_match_materializes_clean_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_auto_starting_point_stale_existing_image_materializes_replacement() {
     let _log = create_test_log("vm-auto-starting-point-stale-existing-image-materializes");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10266,6 +10938,7 @@ async fn vm_auto_starting_point_stale_existing_image_materializes_replacement() 
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_auto_starting_point_query_error_fails_closed() {
     let _log = create_test_log("vm-auto-starting-point-query-error-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10297,6 +10970,7 @@ async fn vm_auto_starting_point_query_error_fails_closed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_clean_starting_point_uses_existing_layer4_image() {
     let _log = create_test_log("vm-clean-starting-point-uses-existing-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10334,6 +11008,7 @@ async fn vm_clean_starting_point_uses_existing_layer4_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_clean_starting_point_no_match_materializes_temporary_vm_image() {
     let _log = create_test_log("vm-clean-starting-point-no-match-materializes");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10369,6 +11044,7 @@ async fn vm_clean_starting_point_no_match_materializes_temporary_vm_image() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_clean_starting_point_stale_existing_image_materializes_replacement() {
     let _log = create_test_log("vm-clean-starting-point-stale-existing-image-materializes");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10406,6 +11082,7 @@ async fn vm_clean_starting_point_stale_existing_image_materializes_replacement()
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_clean_starting_point_query_error_fails_closed() {
     let _log = create_test_log("vm-clean-starting-point-query-error-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10440,6 +11117,7 @@ async fn vm_clean_starting_point_query_error_fails_closed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_clean_starting_point_rejects_existing_vm_name() {
     let _log = create_test_log("vm-clean-starting-point-rejects-existing-vm-name");
     let error = super::resolve_vm_starting_point_image_with(
@@ -10461,6 +11139,7 @@ async fn vm_clean_starting_point_rejects_existing_vm_name() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_dirty_starting_point_rejects_existing_vm_name_before_selection() {
     let _log = create_test_log("vm-dirty-starting-point-rejects-existing-vm-name");
     let error = super::resolve_vm_starting_point_image_with(
@@ -10482,6 +11161,7 @@ async fn vm_dirty_starting_point_rejects_existing_vm_name_before_selection() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_specific_starting_point_uses_exact_layer4_image_without_vm_name() {
     let _log = create_test_log("vm-specific-starting-point-uses-exact-layer4-image");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10519,6 +11199,7 @@ async fn vm_specific_starting_point_uses_exact_layer4_image_without_vm_name() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_specific_starting_point_stale_image_fails_closed_without_materializing() {
     let _log = create_test_log("vm-specific-starting-point-stale-image-fails-closed");
     let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10556,6 +11237,7 @@ async fn vm_specific_starting_point_stale_image_fails_closed_without_materializi
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_specific_starting_point_failures_do_not_materialize() {
     let _log = create_test_log("vm-specific-starting-point-failures");
 
@@ -10612,6 +11294,7 @@ async fn vm_specific_starting_point_failures_do_not_materialize() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_dirty_starting_point_validates_delta_through_materializer() {
     let _log = create_test_log("vm-dirty-starting-point-validates-delta-through-materializer");
     let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10657,6 +11340,7 @@ async fn vm_dirty_starting_point_validates_delta_through_materializer() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_dirty_starting_point_materializer_error_propagates() {
     let _log = create_test_log("vm-dirty-starting-point-materializer-error");
     let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10737,6 +11421,7 @@ fn legacy_starting_point_vm_orchestrator() -> Option<(&'static str, &'static str
 /// exists to remove, and one that only shows up as a confusing assertion
 /// message far away from the cause.
 #[test]
+#[serial_test::parallel(env)]
 fn locally_supported_vm_orchestrator_reaches_the_legacy_starting_point_resolver() {
     match legacy_starting_point_vm_orchestrator() {
         Some((orchestrator, guest_os)) => {
@@ -10779,6 +11464,8 @@ fn vm_orch_test_args(
     vm_guest_os: &str,
 ) -> AgentStartArgs {
     AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -10790,6 +11477,8 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -10821,6 +11510,7 @@ fn vm_orch_test_args(
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -10841,11 +11531,16 @@ fn vm_orch_test_args(
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -10856,6 +11551,9 @@ fn vm_orch_test_args(
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     }
 }
 
@@ -10912,7 +11610,9 @@ async fn spawn_create_task_probe_server(
 /// task on that remote server (a POST landing on the `--api-base-url` host)
 /// and never spawns a local daemon or runs the local executor.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn test_api_base_url_agent_start_dispatches_remotely() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
@@ -10979,6 +11679,7 @@ async fn test_api_base_url_agent_start_dispatches_remotely() {
 /// The remote request faithfully carries the invocation's prompt, agent,
 /// and model; an empty prompt is refused before any network call.
 #[test]
+#[serial_test::parallel(env)]
 fn direct_remote_task_request_carries_agent_prompt_and_model() {
     let mut args = vm_orch_test_args("local", "auto", "auto");
     args.agent = AgentSoftware::Claude;
@@ -11007,6 +11708,7 @@ fn direct_remote_task_request_carries_agent_prompt_and_model() {
 /// Direct dispatch must refuse isolation options it cannot represent before
 /// creating a task that would execute with weaker server defaults.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11060,6 +11762,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
 /// Omitting this field lets the remote executor default to in-place writes
 /// even when the caller selected an isolated working copy.
 #[test]
+#[serial_test::parallel(env)]
 fn direct_remote_preserves_working_copy_isolation() {
     let log = create_test_log("direct-remote-working-copy");
     let _failure_log = FailureLog(log.clone());
@@ -11112,6 +11815,7 @@ const IMAGE_ARTIFACT_STARTING_POINT_ID: &str =
     "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7";
 
 #[test]
+#[serial_test::parallel(env)]
 fn image_artifact_starting_point_ids_are_distinguished_from_snapshot_ids() {
     let log = create_test_log("image-artifact-starting-point-id-shape");
     let _failure_log = FailureLog(log.clone());
@@ -11136,6 +11840,7 @@ fn image_artifact_starting_point_ids_are_distinguished_from_snapshot_ids() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
     let log = create_test_log("vm-selectors-refused-on-local-target");
     let _failure_log = FailureLog(log.clone());
@@ -11168,6 +11873,7 @@ fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
     let log = create_test_log("vm-selectors-refused-on-host-target");
     let _failure_log = FailureLog(log.clone());
@@ -11193,6 +11899,7 @@ fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
     let log = create_test_log("vm-selectors-refused-on-devcontainer-target");
     let _failure_log = FailureLog(log.clone());
@@ -11215,6 +11922,7 @@ fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_selectors_with_vm_target_are_accepted_and_dispatch_to_the_vm() {
     let log = create_test_log("vm-selectors-accepted-on-vm-target");
     let _failure_log = FailureLog(log.clone());
@@ -11234,6 +11942,7 @@ fn vm_selectors_with_vm_target_are_accepted_and_dispatch_to_the_vm() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
     let log = create_test_log("image-artifact-starting-point-refused-on-local-target");
     let _failure_log = FailureLog(log.clone());
@@ -11269,6 +11978,7 @@ fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn image_artifact_starting_point_is_accepted_by_both_image_backed_targets() {
     let log = create_test_log("image-artifact-starting-point-accepted-on-image-targets");
     let _failure_log = FailureLog(log.clone());
@@ -11297,6 +12007,7 @@ fn image_artifact_starting_point_is_accepted_by_both_image_backed_targets() {
 /// `agent/workspace.rs` handles `auto`/`clean`/`dirty`), so they must keep
 /// working on a host-local target.
 #[test]
+#[serial_test::parallel(env)]
 fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
     let log = create_test_log("starting-point-modes-accepted-on-local-target");
     let _failure_log = FailureLog(log.clone());
@@ -11320,6 +12031,7 @@ fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
     let log = create_test_log("non-local-sandbox-type-without-sandbox-refused");
     let _failure_log = FailureLog(log.clone());
@@ -11344,8 +12056,9 @@ fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(review_credential_env)]
+#[serial_test::serial(env, review_credential_env)]
 async fn projected_credential_storage_resolves_across_private_ah_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let log = create_test_log("projected-credential-storage-override");
     let projection_root = tempfile::tempdir().expect("projection root");
     let private_ah_home = tempfile::tempdir().expect("private AH_HOME");
@@ -11432,6 +12145,7 @@ async fn projected_credential_storage_resolves_across_private_ah_home() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn remote_sandboxes_skip_host_workspace_preparation() {
     let vm = vm_orch_test_args("vm", "qemu", "linux");
     assert!(
@@ -11453,6 +12167,7 @@ fn remote_sandboxes_skip_host_workspace_preparation() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn devcontainer_lr2_fallback_fails_before_vm_provisioning() {
     let args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
 
@@ -11470,6 +12185,7 @@ fn devcontainer_lr2_fallback_fails_before_vm_provisioning() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn qemu_lr2_fallback_fails_before_vm_provisioning() {
     let args = vm_orch_test_args("vm", "qemu", "linux");
 
@@ -11487,6 +12203,7 @@ fn qemu_lr2_fallback_fails_before_vm_provisioning() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn qemu_vm_orchestrator_is_not_hardcoded_as_unimplemented() {
     let args = vm_orch_test_args("vm", "qemu", "linux");
 
@@ -11511,6 +12228,7 @@ fn qemu_vm_orchestrator_is_not_hardcoded_as_unimplemented() {
 /// (per-host readiness is a runtime `NotAvailable`, not a construction
 /// failure), so this always resolves to the gosti orchestrator.
 #[test]
+#[serial_test::parallel(env)]
 fn gosti_vm_orchestrator_selects_the_gosti_binding() {
     let args = vm_orch_test_args("vm", "gosti", "linux");
 
@@ -11528,6 +12246,7 @@ fn gosti_vm_orchestrator_selects_the_gosti_binding() {
 /// to QEMU on Linux, never gosti. `create_vm_orchestrator` for the default
 /// `auto`/`qemu` tokens never yields a gosti orchestrator.
 #[test]
+#[serial_test::parallel(env)]
 fn default_vm_orchestrator_is_not_gosti() {
     for token in ["qemu", "auto"] {
         let args = vm_orch_test_args("vm", token, "linux");
@@ -11545,6 +12264,7 @@ fn default_vm_orchestrator_is_not_gosti() {
 /// the QEMU/Tart contract. A regression here would wrongly route gosti
 /// sessions through the legacy provisioning gate.
 #[test]
+#[serial_test::parallel(env)]
 fn gosti_does_not_support_legacy_linux_vm_starting_points() {
     for guest in ["linux", "auto", "macos"] {
         assert!(
@@ -11555,6 +12275,7 @@ fn gosti_does_not_support_legacy_linux_vm_starting_points() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn temporary_vm_cleanup_watchdog_args_target_hidden_vm_command() {
     let vm_id = "ah-agent-temporary-123".to_string();
     let args = temporary_vm_cleanup_watchdog_args(&vm_id, "qemu", 12345);
@@ -11576,6 +12297,7 @@ fn temporary_vm_cleanup_watchdog_args_target_hidden_vm_command() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn collect_output_file_wire_path_rejects_workspace_escape() {
     let _log = create_test_log("collect-output-file-path-validation");
 
@@ -11599,6 +12321,7 @@ fn collect_output_file_wire_path_rejects_workspace_escape() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn persist_collected_output_files_writes_under_cwd() {
     use base64::Engine as _;
 
@@ -11625,6 +12348,7 @@ async fn persist_collected_output_files_writes_under_cwd() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn persist_collected_output_files_refuses_symlinked_leaf() {
     use base64::Engine as _;
 
@@ -11666,6 +12390,7 @@ async fn persist_collected_output_files_refuses_symlinked_leaf() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn persist_collected_output_files_refuses_symlinked_parent() {
     use base64::Engine as _;
 
@@ -11701,6 +12426,7 @@ async fn persist_collected_output_files_refuses_symlinked_parent() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn vm_session_error_response_still_persists_collected_output_files() {
     use base64::Engine as _;
 
@@ -11736,6 +12462,7 @@ async fn vm_session_error_response_still_persists_collected_output_files() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn remote_vm_session_launch_omits_host_cwd() {
     let host_cwd = PathBuf::from("/home/user/agent-harbor");
 
@@ -11788,6 +12515,7 @@ fn remote_vm_session_launch_omits_host_cwd() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_recipe_guest_workdir_uses_project_build_root_without_host_path() {
     let root = tempfile::tempdir().expect("temp project root");
     let ah_dir = root.path().join(".ah");
@@ -11833,6 +12561,7 @@ tags = ["latest"]
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn vm_session_runtime_env_uses_project_recipe_output_env() {
     let root = tempfile::tempdir().expect("temp project root");
     let ah_dir = root.path().join(".ah");
@@ -11876,6 +12605,7 @@ AH_AGENT_NIX_DEVELOP = "always"
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn devcontainer_session_runtime_env_uses_project_recipe_output_env() {
     let root = tempfile::tempdir().expect("temp project root");
     let ah_dir = root.path().join(".ah");
@@ -11954,6 +12684,7 @@ fn host_has_qemu_kvm() -> bool {
 /// `--vm-orchestrator` validation accepts the new `tart` value and
 /// rejects unknown ones.
 #[test]
+#[serial_test::parallel(env)]
 fn test_vm_orchestrator_validate_accepts_tart() {
     let args = vm_orch_test_args("vm", "tart", "auto");
     args.validate_args()
@@ -12003,6 +12734,7 @@ fn test_vm_orchestrator_validate_accepts_tart() {
 /// `--vm-guest-os` validation accepts `auto`, `macos`, `linux` and rejects
 /// anything else.
 #[test]
+#[serial_test::parallel(env)]
 fn test_vm_guest_os_validate_accepts_supported_values() {
     for guest in ["auto", "macos", "linux"] {
         let args = vm_orch_test_args("vm", "tart", guest);
@@ -12024,6 +12756,7 @@ fn test_vm_guest_os_validate_accepts_supported_values() {
 /// installed the call must fail with a Tart-specific error message. No
 /// other outcome is permitted.
 #[test]
+#[serial_test::parallel(env)]
 fn test_create_vm_orchestrator_explicit_tart_macos_guest() {
     let args = vm_orch_test_args("vm", "tart", "macos");
     let result = args.create_vm_orchestrator();
@@ -12064,6 +12797,7 @@ fn test_create_vm_orchestrator_explicit_tart_macos_guest() {
 /// Explicit `--vm-orchestrator tart --vm-guest-os linux`: must produce the
 /// Linux-ARM Tart variant when Tart is installed.
 #[test]
+#[serial_test::parallel(env)]
 fn test_create_vm_orchestrator_explicit_tart_linux_guest() {
     let args = vm_orch_test_args("vm", "tart", "linux");
     let result = args.create_vm_orchestrator();
@@ -12106,6 +12840,7 @@ fn test_create_vm_orchestrator_explicit_tart_linux_guest() {
 /// "if a tart-* orchestrator was returned, then we're on macOS with
 /// tart available" — i.e. Tart is never returned where it shouldn't be.
 #[test]
+#[serial_test::parallel(env)]
 fn test_create_vm_orchestrator_auto_prefers_tart_for_macos_guest() {
     let args = vm_orch_test_args("vm", "auto", "macos");
     let result = args.create_vm_orchestrator();
@@ -12221,6 +12956,7 @@ fn test_create_vm_orchestrator_auto_prefers_tart_for_macos_guest() {
 /// macOS hosts" caveat), only falling through to Tart's Linux-ARM
 /// variant if Lima is absent.
 #[test]
+#[serial_test::parallel(env)]
 fn test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos() {
     let args = vm_orch_test_args("vm", "auto", "linux");
     let result = args.create_vm_orchestrator();
@@ -12348,7 +13084,9 @@ fn test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos() {
 /// process-level sandbox regression additionally exercises run() and its helper.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::serial(env)]
 fn r6_settlement_survives_the_launch_environment_scrub() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use crate::session_report::{load_report, reports_dir, start_report};
     use sandbox_core::process::workload_observation::WorkloadObservation;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
@@ -12421,6 +13159,7 @@ fn r6_settlement_survives_the_launch_environment_scrub() {
 
 /// Proven pre-agent errors are AH's account in both concise reports and events.
 #[test]
+#[serial_test::parallel(env)]
 fn r6_pre_agent_failure_has_trusted_provenance() {
     use ah_notification_routing::{FinishedRun, TerminalOutcome, finished_summary};
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
@@ -12563,6 +13302,7 @@ impl AgentExecutor for VersionProbeAgent {
 /// "unknown", and either way the hook launch carries no version — which the
 /// adapters treat as unverified and degrade.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
     let timeout = std::time::Duration::from_millis(200);
     let hung = VersionProbeAgent::new(VersionProbeBehaviour::Hangs);
@@ -12592,9 +13332,21 @@ async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
     assert_eq!(launch.agent_version, None);
 }
 
+/// The daemon database the notification-binding tests hand a launch: a
+/// fictional `/var/lib/ah/daemon.sqlite`, absolute on the platform the tests
+/// run on. The binding makes its database absolute, and a rooted Unix path
+/// is not absolute on Windows (it would gain the current drive), so a Unix
+/// spelling would assert something else there.
+fn fixture_daemon_database() -> PathBuf {
+    PathBuf::from(ah_test_paths::platform_absolute(
+        "/var/lib/ah/daemon.sqlite",
+    ))
+}
+
 /// Only agents with a hook contract are probed, and only when there is an
 /// `ah` binary for the hook to run; each request probes the agent once.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_notification_hook_launch_probes_only_hook_agents() {
     let agent = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.64.0"));
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
@@ -12613,11 +13365,7 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
         0,
         "nothing to install, so nothing is probed"
     );
-    let binding = notification_hook_binding(
-        Some("ses_01"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    );
+    let binding = notification_hook_binding(Some("ses_01"), Ok(fixture_daemon_database()), "org_a");
     assert!(binding.is_some());
     let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah, binding.clone())
         .await
@@ -12636,6 +13384,7 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
 /// readers to its **own** session: binding before adopting the minted id would
 /// have the child's hook drain, and its monitor stream, the parent's queue.
 #[test]
+#[serial_test::parallel(env)]
 fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     #[derive(Parser)]
     struct Wrapper {
@@ -12646,11 +13395,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
         Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
     let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
     let binding = args
-        .bind_launch_session(
-            &config,
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-            "org_a",
-        )
+        .bind_launch_session(&config, Ok(fixture_daemon_database()), "org_a")
         .expect("bindable");
     assert_eq!(binding.session_id(), "ses_child");
     assert_eq!(args.session_id.as_deref(), Some("ses_child"));
@@ -12660,7 +13405,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     let binding = top_level
         .bind_launch_session(
             &AgentLaunchConfig::new("/home/agent"),
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            Ok(fixture_daemon_database()),
             "org_a",
         )
         .expect("bindable");
@@ -12680,15 +13425,12 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
 /// a ledger in the session's capture directory, and a version the hook probe
 /// already read is reused rather than probed again.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
-    let binding = notification_hook_binding(
-        Some("ses_m9"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
     let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
@@ -12738,13 +13480,10 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert_eq!(launch.command, spec.command);
     assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
     assert_eq!(spec.tool.name, "Monitor");
-    assert_eq!(
-        spec.database,
-        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
-    );
+    assert_eq!(spec.database, Some(fixture_daemon_database()));
     assert!(
         spec.command.contains("--session=ses_m9")
-            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.contains(&format!("--database={}", binding.database().display()))
             && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
         "{}",
         spec.command
@@ -12817,14 +13556,11 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 /// probe, and the spec names the session, the daemon database and a ledger in
 /// the session's capture directory.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
-    let binding = notification_hook_binding(
-        Some("ses_m5"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m5"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
 
     let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
     assert!(
@@ -12857,7 +13593,7 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
     assert_eq!(spec.agent, "codex");
     assert_eq!(spec.agent_version.as_deref(), Some("0.162.0"));
     assert_eq!(spec.session_id, "ses_m5");
-    assert_eq!(spec.database, PathBuf::from("/var/lib/ah/daemon.sqlite"));
+    assert_eq!(spec.database, fixture_daemon_database());
     let ledger = spec.ledger.as_ref().expect("a ledger");
     assert!(
         ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
@@ -12931,17 +13667,22 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
 /// the agent's working directory; anything that cannot be bound leaves the
 /// hook unbound (its environment fallback) instead of failing the launch.
 #[test]
+#[serial_test::parallel(env)]
 fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
     let binding = notification_hook_binding(
         Some("ses_01"),
-        Ok(PathBuf::from("/custom/ah-home/daemon.sqlite")),
+        Ok(PathBuf::from(ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite",
+        ))),
         "org_a",
     )
     .expect("bound");
     assert_eq!(binding.session_id(), "ses_01");
     assert_eq!(
         binding.database(),
-        std::path::Path::new("/custom/ah-home/daemon.sqlite")
+        std::path::Path::new(&ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite"
+        ))
     );
     assert_eq!(
         binding.tenant(),
@@ -12993,6 +13734,7 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
 /// @tag unit
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
     use crate::notification_drain::{DrainResponse, request_drain};
 
@@ -13040,6 +13782,7 @@ async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() 
 /// @tag unit
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
     use crate::notification_drain::{
         DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
@@ -13095,6 +13838,7 @@ async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
 /// @tag unit
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
     use crate::notification_drain::{
         DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_MONITOR_SOCKET,
@@ -13154,6 +13898,7 @@ async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
 /// never one inherited from an enclosing launch.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     use ah_agents::notification_capability::{
         BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
@@ -13355,6 +14100,7 @@ fn model_arguments<'a>(argv: &'a [String], spellings: &[&str]) -> Vec<(&'a str, 
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn passthrough_model_argument_suppresses_policy_model() {
+    let _env = crate::test_env::EnvSnapshot::take();
     for case in PASSTHROUGH_CASES {
         for spelling in case.model_spellings {
             for ah_flags in [&[][..], &["--model", "ah-explicit-model"][..]] {
@@ -13407,6 +14153,7 @@ async fn passthrough_model_argument_suppresses_policy_model() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn passthrough_without_model_keeps_agent_harbor_model() {
+    let _env = crate::test_env::EnvSnapshot::take();
     for case in PASSTHROUGH_CASES {
         for passthrough in [
             &["--verbose"][..],
@@ -13443,6 +14190,7 @@ async fn passthrough_without_model_keeps_agent_harbor_model() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let passthrough = [
         "--permission-mode",
         "plan",
@@ -13517,12 +14265,108 @@ async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
     }
 }
 
+/// HL8: each of the six host-home agents' permission-bypass argument, as
+/// specs/CLI/direct-launchers.md §"Permission posture" names it. `None` is
+/// OpenCode, for which Agent Harbor adds none; `--auto` is the operator's own
+/// spelling, which must still arrive exactly once.
+const PERMISSION_POSTURE_CASES: &[(AgentSoftware, &str, Option<&str>, &str)] = &[
+    (
+        AgentSoftware::Claude,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Codex,
+        "--dangerously-bypass-approvals-and-sandbox",
+        Some("--dangerously-bypass-approvals-and-sandbox"),
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::AntiGravity,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "GEMINI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Grok,
+        "--always-approve",
+        Some("--always-approve"),
+        "XAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Amp,
+        "--dangerously-allow-all",
+        Some("--dangerously-allow-all"),
+        "AMP_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Opencode,
+        "--auto",
+        None,
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+];
+
+/// How many argv elements before the first bare `--` spell `flag`, as
+/// `--flag` or `--flag=value`. Counted here rather than with
+/// `ah_agents::passthrough_args`, the code under test.
+fn flag_occurrences(argv: &[String], flag: &str) -> usize {
+    let inline = format!("{flag}=");
+    argv.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter(|arg| arg.as_str() == flag || arg.starts_with(&inline))
+        .count()
+}
+
+/// HL8: a direct launch, which always runs without Agent Harbor's own
+/// permission prompts (owner decision 2026-10-16), carries each agent's
+/// permission-bypass argument exactly once: Agent Harbor's copy when the
+/// arguments after `--` omit it, and only the operator's when they already
+/// supply it, as `--flag` or `--flag=value`. OpenCode gets none from Agent
+/// Harbor, and the operator's `--auto` arrives once.
+///
+/// Fails with the de-duplication removed from any adapter (the flag appears
+/// twice for that agent).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn unsandboxed_launch_permission_posture_matches_spec() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    for (agent, flag, ah_bypass, fake_credential) in PERMISSION_POSTURE_CASES {
+        let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &["--verbose"]).await;
+        assert_eq!(
+            flag_occurrences(&argv, flag),
+            usize::from(ah_bypass.is_some()),
+            "{agent:?} without the flag after `--`: Agent Harbor's bypass must appear \
+             {} time(s); argv: {argv:?}",
+            usize::from(ah_bypass.is_some()),
+        );
+
+        for operator in [flag.to_string(), format!("{flag}=true")] {
+            let passthrough = [operator.as_str(), "--verbose"];
+            let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &passthrough).await;
+            assert_eq!(
+                flag_occurrences(&argv, flag),
+                1,
+                "{agent:?} with {operator:?} after `--`: the bypass must appear exactly once; \
+                 argv: {argv:?}"
+            );
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough),
+                "{agent:?}: the operator's spelling must be the one that reaches the agent; \
+                 argv: {argv:?}"
+            );
+        }
+    }
+}
+
 /// Self-Hosted-Fleet M6: `--split` only places the attachment `--attach`
 /// makes, and `--attach` needs a server target; both are refused before
 /// anything is sent anywhere. The binary-level counterpart is
 /// `test_agent_start_split_without_attach_is_refused`
 /// (`tests/session_attach_placement_m6.rs`).
 #[test]
+#[serial_test::parallel(env)]
 fn test_attach_flag_rules_are_enforced() {
     use crate::session_attach_placement::AttachSplit;
     let err = AgentStartArgs::validate_attach_flags(false, Some(AttachSplit::None), true)
@@ -13564,8 +14408,9 @@ fn test_attach_flag_rules_are_enforced() {
 /// fixture failed any of the four earlier filters (shape compatibility,
 /// account attribution, freshness, or byte-equality) and would prove nothing.
 #[tokio::test]
-#[serial_test::serial(review_credential_env)]
+#[serial_test::serial(env, review_credential_env)]
 async fn a_setup_token_account_ignores_a_fresher_host_credential() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let fixture = host_credential_precedence_fixture("setup-token-account").await;
     let account = fixture
         .account
@@ -13594,8 +14439,9 @@ async fn a_setup_token_account_ignores_a_fresher_host_credential() {
 /// the import at all, so the sibling test's `is_none()` is attributable to
 /// the recorded kind rather than to a fixture that never qualified.
 #[tokio::test]
-#[serial_test::serial(review_credential_env)]
+#[serial_test::serial(env, review_credential_env)]
 async fn an_unclassified_account_still_imports_a_fresher_host_credential() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let fixture = host_credential_precedence_fixture("unclassified-account").await;
     assert!(
         fixture.account.credential_kind.is_none(),
@@ -13717,14 +14563,11 @@ async fn host_credential_precedence_fixture(name: &str) -> HostCredentialPrecede
 /// decline is still a decision for the session, so the recorder never takes
 /// one from the agent; only a launch without a session binding has none.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() {
     use ah_domain_types::tui_inject::InjectionBoundary;
-    let binding = notification_hook_binding(
-        Some("ses_m6"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m6"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
     let binding = &binding;
     async fn decide(
         agent: AgentSoftware,
@@ -13898,6 +14741,7 @@ async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() 
 /// and `send_tui_inject_decision` reports the recorder's answer; with no
 /// recorder socket nothing is sent.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socket() {
     use ah_domain_types::tui_inject::{DECISION_PROTOCOL, InjectionBoundary, TuiInjectDecision};
     let scratch = tempfile::tempdir().expect("tempdir");
@@ -13963,6 +14807,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
 /// passed.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
     let token = "invented-session-token";
@@ -14012,6 +14857,118 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     );
 }
 
+/// Account Limits Dashboard AL2c: a sandboxed capture wrapper's limit-ingest
+/// listener crosses the Linux sandbox only as `AH_DAEMON_SESSION_URL` does
+/// (SDS5): with a slirp uplink, a loopback `http` URL is rewritten to the
+/// slirp host address and its port becomes a per-port exception, the token
+/// riding along unchanged; without an uplink, or for any other URL, both
+/// variables are dropped, so the wrapper records nothing rather than
+/// reaching a host it was not allowed to.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let token = "invented-ingest-token-al2c";
+    let env_with = |url: &str| {
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(), url.to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string(),
+            ),
+        ]
+    };
+
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, true), Some(41733));
+    assert_eq!(
+        env,
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string()
+            ),
+        ]
+    );
+
+    let only_path = vec![("PATH".to_string(), "/usr/bin".to_string())];
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, false), None);
+    assert_eq!(env, only_path, "no uplink: both variables are dropped");
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let mut env = env_with(not_opened);
+        assert_eq!(
+            carry_limit_ingest_into_sandbox(&mut env, true),
+            None,
+            "{not_opened}"
+        );
+        assert_eq!(env, only_path, "{not_opened}");
+    }
+
+    let mut untouched = only_path.clone();
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut untouched, true), None);
+    assert_eq!(
+        untouched, only_path,
+        "a launch that records nothing is unchanged"
+    );
+}
+
+/// Account Limits Dashboard AL2c, the default network posture: a default
+/// `ah claude` launch (no `--allow-network`) whose agent's LLM endpoint is
+/// its provider's default gets the restricted slirp uplink from the egress
+/// planner, so the ingest listener crosses as its per-port exception there
+/// too, not only under `--allow-network`. The plan is the one
+/// `sandbox_egress_plan` produces from the hosts `llm_endpoint_egress_hosts`
+/// derives, as the sandbox arm computes it. The integration test runs with
+/// `--allow-network` (a hermetic fixture provider cannot pass the default
+/// DNS allowlist), so this cell is what pins the default posture's half;
+/// that a per-port exception is reachable through the restricted uplink is
+/// `remote_llm_proxy_e2e.rs`'s `e2e_remote_proxy_works_under_default_linux_sandbox`.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn the_ingest_url_crosses_the_default_posture_sandbox() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let hosts = llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude);
+    assert!(
+        !hosts.is_empty(),
+        "premise: the default provider host is known"
+    );
+    let plan = sandbox_egress_plan(false, false, &[], &hosts);
+    let mut env = vec![
+        (
+            ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string(),
+        ),
+        (
+            ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+            "invented-ingest-token-al2c".to_string(),
+        ),
+    ];
+    assert_eq!(
+        carry_limit_ingest_into_sandbox(&mut env, plan.allow_internet),
+        Some(41733),
+        "the default posture carries the listener as a per-port exception"
+    );
+    assert_eq!(
+        env[0].1,
+        format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+    );
+}
+
 /// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
 /// the `/prepare-session` binding of a stored-account launch the daemon
 /// registry tracks, so the proxy's passive limit recorder attributes the
@@ -14029,8 +14986,9 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
 /// @tag ah-cli
 /// @tag unit
 #[tokio::test]
-#[serial_test::serial(custom_llm_api_env)]
+#[serial_test::serial(env, custom_llm_api_env)]
 async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
+    let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
     let _log = create_test_log("proxy-binding-device-id");
@@ -14093,6 +15051,30 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
     assert_eq!(untracked.device_id, None);
     assert_eq!(untracked.database, None);
 
+    // AL9: an untracked launch still names the daemon database once it
+    // exists, so the proxy's cached reset fallback can read the account
+    // limits store; it records nothing (no device id) and persists no
+    // ledger (no session id).
+    let daemon_database = temp_dir.path().join("daemon-untracked.sqlite");
+    args.launch_affinity.daemon_database = Some(daemon_database.clone());
+    let not_created = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        not_created.database, None,
+        "no database file, nothing to read"
+    );
+    std::fs::write(&daemon_database, b"").expect("create the daemon database file");
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        untracked.database.as_deref(),
+        Some(daemon_database.as_path())
+    );
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.session_id, None);
+
     args.launch_affinity.registry = Some(SessionRegistryRef {
         database: temp_dir.path().join("daemon.sqlite"),
         session_id: "ses-al2-device-fixture".to_string(),
@@ -14110,7 +15092,7 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
     let wire = serde_json::to_value(&binding).expect("the binding serializes");
     assert_eq!(wire["device_id"], serde_json::json!(expected));
     let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
-        serde_json::from_value(wire).expect("the proxy decodes the binding");
+        serde_json::from_value(wire.clone()).expect("the proxy decodes the binding");
     assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
 
     // The id is stable: a second launch of this device stamps the same id.
@@ -14118,4 +15100,1818 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
         .proxy_session_account_binding(&materials, &resolved, None)
         .expect("a stored-account launch has a binding");
     assert_eq!(again.device_id, binding.device_id);
+
+    // AL26: without a breakage outbox lease (the consent gate is off) the
+    // binding carries no outbox coordinates.
+    assert_eq!(binding.breakage_outbox, None);
+    assert!(wire.get("breakage_outbox").is_none(), "{wire}");
+}
+
+/// Account Limits Dashboard AL26 (closes AL22's deviation 4): a launch that
+/// holds a breakage outbox lease (the consent gate is on) hands its
+/// prepared proxy session the lease's coordinates in the `/prepare-session`
+/// binding, only when the session records limits (a device id); the token is
+/// not printed by the binding's `Debug`, and the proxy decodes it. A launch
+/// the daemon registry does not track (no device id) gets none, lease or
+/// not. All values are invented.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn test_al26_the_prepared_session_binding_carries_the_breakage_outbox_only_with_a_recorder() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    const TOKEN: &str = "invented-al26-gui-token-6b1f";
+    let _log = create_test_log("proxy-binding-breakage-outbox");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+    let account = ah_credentials::Account::new(
+        "al26-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al26-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al26-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+    args.launch_affinity.breakage_outbox_lease = Some(
+        crate::breakage_reports_cmd::BreakageOutboxLease::fixture("http://127.0.0.1:4711", TOKEN),
+    );
+
+    // Untracked: no device id, so no recorder and no coordinates.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.breakage_outbox, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al26-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert!(binding.device_id.is_some());
+    let coordinates = binding.breakage_outbox.clone().expect("the lease's coordinates");
+    assert_eq!(coordinates.base_url, "http://127.0.0.1:4711");
+    assert_eq!(coordinates.token, TOKEN);
+    assert!(
+        !format!("{binding:?}").contains(TOKEN),
+        "the binding's Debug never prints the token"
+    );
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.breakage_outbox, Some(coordinates.clone()));
+
+    // The review's security finding: `/prepare-session` is plain HTTP, so
+    // the coordinates go only to a proxy on this host. A proxy URL naming
+    // another machine (documentation addresses and an invented name), or not
+    // plain loopback http, gets the binding without them; a loopback proxy
+    // gets them.
+    for remote in [
+        "http://192.0.2.10:18080",
+        "http://proxy.example.invalid:18080",
+        "https://127.0.0.1:18080",
+        "http://[2001:db8::1]:18080",
+        "not a url",
+    ] {
+        assert!(
+            !AgentStartArgs::proxy_may_report_breakage(remote),
+            "{remote}"
+        );
+        let binding = args
+            .proxy_session_account_binding_for(remote, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(binding.breakage_outbox, None, "{remote}");
+        assert!(
+            binding.device_id.is_some(),
+            "{remote}: the rest of the binding stays"
+        );
+    }
+    for local in [
+        "http://127.0.0.1:18080",
+        "http://localhost:18080/",
+        "http://[::1]:18080",
+    ] {
+        assert!(AgentStartArgs::proxy_may_report_breakage(local), "{local}");
+        let binding = args
+            .proxy_session_account_binding_for(local, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(
+            binding.breakage_outbox.as_ref(),
+            Some(&coordinates),
+            "{local}"
+        );
+    }
+
+    // Negative control: no lease (the gate is off), no coordinates.
+    args.launch_affinity.breakage_outbox_lease = None;
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.breakage_outbox, None);
+}
+
+/// Account Limits Dashboard AL2b: the account the capture wrapper's limit
+/// recorder attributes a launch's traffic to is the stored account whose
+/// credential the launch projected into the agent's home
+/// ([`AgentStartArgs::build_agent_config_projecting`]). An account the launch
+/// SELECTED — no `--account`, as on the operator's ordinary launches — is
+/// projected and reported like a named one, for Claude and for Codex, and
+/// so is a `--home-isolation host` launch's account, which HL5 projects into
+/// an AH-owned projection home. An implicit account whose credential is
+/// unreadable is not: its agent falls back to the environment's credential,
+/// which must not be attributed to the account. All accounts and credentials are invented.
+#[tokio::test]
+#[serial_test::serial(env, remote_credential_home)]
+async fn the_limit_recorder_is_given_the_projected_account_selected_or_named() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("al2b-projected-account");
+    let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
+    let host_home = tempfile::TempDir::new().expect("temp host HOME");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+    let stored = |name: &str, agent: ah_credentials::AgentSoftware| {
+        ah_credentials::Account::new(name.to_string(), agent)
+    };
+    let claude = stored("work-selected-al2b", ah_credentials::AgentSoftware::Claude);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &claude,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": "invented-al2b-access",
+            "refreshToken": "invented-al2b-refresh",
+            "expiresAt": 4_102_444_800_000_u64,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Claude fixture credential");
+    let codex = stored("work-codex-al2b", ah_credentials::AgentSoftware::Codex);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &codex,
+        &serde_json::json!({ "OPENAI_API_KEY": "invented-al2b-codex-key" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Codex fixture credential");
+    let launch = |agent: &str, extra: &[&str]| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            agent,
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    let projected =
+        |args: AgentStartArgs, agent: AgentSoftware, account: &ah_credentials::Account| {
+            let account = account.clone();
+            async move {
+                args.build_agent_config_projecting(
+                    agent,
+                    &ResolvedCredentials::Account(Box::new(account)),
+                )
+                .await
+                .expect("the config builds")
+                .1
+            }
+        };
+
+    // ---- selected (no --account) and named: the account is reported ----
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &claude)
+            .await
+            .as_deref(),
+        Some("work-selected-al2b"),
+        "a selected Claude account is the recorder's account"
+    );
+    assert_eq!(
+        projected(
+            launch("claude", &["--account", "work-selected-al2b"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a named Claude account likewise"
+    );
+    assert_eq!(
+        projected(launch("codex", &[]), AgentSoftware::Codex, &codex).await.as_deref(),
+        Some("work-codex-al2b"),
+        "a selected Codex account is the recorder's account"
+    );
+
+    // ---- nothing projected: nothing to attribute ----
+    assert_eq!(
+        projected(
+            launch("claude", &["--home-isolation", "host"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a host-home launch projects the selected account into its AH-owned projection \
+         home (HL5), and its traffic carries that account"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    let unreadable = stored(
+        "work-unreadable-al2b",
+        ah_credentials::AgentSoftware::Claude,
+    );
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &unreadable).await,
+        None,
+        "an implicit account without a readable credential falls back to the environment's \
+         credential, which is not the account's"
+    );
+    let (_, environment) = launch("claude", &[])
+        .build_agent_config_projecting(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("the config builds");
+    assert_eq!(
+        environment, None,
+        "an environment-credential launch projects nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HL5: stored accounts with the host HOME
+// (`specs/Credentials-Management.md` § "Stored accounts with the host HOME")
+// ---------------------------------------------------------------------------
+
+/// The account each HL5 case selects, and the marker its credential carries.
+/// None of these is a real credential.
+const HL5_CLAUDE_OAUTH_TOKEN: &str = "sk-ant-oat01-hl5-account-oauth-marker";
+const HL5_CLAUDE_SETUP_TOKEN: &str = "sk-ant-oat01-hl5-account-setup-marker";
+const HL5_CODEX_ACCESS_TOKEN: &str = "hl5-account-codex-access-marker";
+const HL5_CODEX_API_KEY: &str = "sk-hl5-account-codex-key-marker";
+const HL5_GROK_API_KEY: &str = "xai-hl5-account-grok-key-marker";
+/// What every ambient credential variable holds in the precedence test.
+const HL5_AMBIENT: &str = "hl5-ambient-caller-credential";
+
+/// One HL5 launch case: the agent, the account it selects, and how the
+/// account's credential must reach the agent.
+#[derive(Clone, Copy, Debug)]
+struct Hl5Case {
+    agent: AgentSoftware,
+    account: &'static str,
+    /// The variable carrying the account's credential to the agent and the
+    /// value it must hold; `None` for a carrier that is a config directory.
+    env_carrier: Option<(&'static str, &'static str)>,
+    /// The config-directory variable naming the projection home's agent
+    /// directory (`CODEX_HOME`, `GROK_HOME`), if any.
+    dir_carrier: Option<&'static str>,
+}
+
+const HL5_CASES: &[Hl5Case] = &[
+    Hl5Case {
+        agent: AgentSoftware::Claude,
+        account: "hl5-claude-oauth",
+        env_carrier: Some(("ANTHROPIC_AUTH_TOKEN", HL5_CLAUDE_OAUTH_TOKEN)),
+        dir_carrier: None,
+    },
+    Hl5Case {
+        agent: AgentSoftware::Claude,
+        account: "hl5-claude-setup",
+        env_carrier: Some(("CLAUDE_CODE_OAUTH_TOKEN", HL5_CLAUDE_SETUP_TOKEN)),
+        dir_carrier: None,
+    },
+    Hl5Case {
+        agent: AgentSoftware::Codex,
+        account: "hl5-codex-chatgpt",
+        env_carrier: None,
+        dir_carrier: Some("CODEX_HOME"),
+    },
+    Hl5Case {
+        agent: AgentSoftware::Codex,
+        account: "hl5-codex-key",
+        env_carrier: Some(("OPENAI_API_KEY", HL5_CODEX_API_KEY)),
+        dir_carrier: Some("CODEX_HOME"),
+    },
+    Hl5Case {
+        agent: AgentSoftware::Grok,
+        account: "hl5-grok-key",
+        env_carrier: Some(("XAI_API_KEY", HL5_GROK_API_KEY)),
+        dir_carrier: Some("GROK_HOME"),
+    },
+];
+
+/// The stored credential of each HL5 account. Two accounts per agent, so a
+/// fresher host file can never be attributed to one of them by default.
+fn hl5_accounts() -> Vec<(&'static str, AgentSoftware, serde_json::Value)> {
+    vec![
+        (
+            "hl5-claude-oauth",
+            AgentSoftware::Claude,
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": HL5_CLAUDE_OAUTH_TOKEN,
+                "refreshToken": "sk-ant-ort01-hl5-account-refresh",
+                "expiresAt": 4_102_444_800_000_u64,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }}),
+        ),
+        (
+            "hl5-claude-setup",
+            AgentSoftware::Claude,
+            serde_json::json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": HL5_CLAUDE_SETUP_TOKEN,
+                "token_kind": "setup-token"
+            }),
+        ),
+        (
+            "hl5-codex-chatgpt",
+            AgentSoftware::Codex,
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "access_token": HL5_CODEX_ACCESS_TOKEN,
+                    "id_token": "hl5-account-codex-id",
+                    "refresh_token": "hl5-account-codex-refresh",
+                    "account_id": "hl5-account"
+                },
+                "last_refresh": "2026-10-01T00:00:00Z"
+            }),
+        ),
+        (
+            "hl5-codex-key",
+            AgentSoftware::Codex,
+            serde_json::json!({"auth_mode": "apikey", "OPENAI_API_KEY": HL5_CODEX_API_KEY}),
+        ),
+        (
+            "hl5-grok-key",
+            AgentSoftware::Grok,
+            serde_json::json!({"api_key": HL5_GROK_API_KEY, "credential_source": "XAI_API_KEY"}),
+        ),
+        (
+            "hl5-grok-other",
+            AgentSoftware::Grok,
+            serde_json::json!({"api_key": "xai-hl5-other-account", "credential_source": "XAI_API_KEY"}),
+        ),
+    ]
+}
+
+/// A temporary real HOME holding the agents' own (fake) host logins, and a
+/// temporary `AH_HOME` holding the HL5 stored accounts.
+struct Hl5Fixture {
+    home: tempfile::TempDir,
+    ah_home: tempfile::TempDir,
+    work: tempfile::TempDir,
+    _guards: Vec<EnvVarGuard>,
+}
+
+impl Hl5Fixture {
+    async fn new() -> Self {
+        Self::with_accounts(hl5_accounts(), &[]).await
+    }
+
+    /// The fixture with `accounts` in the registry and `host_files` (relative
+    /// path, contents) added to the agents' own logins in the HOME.
+    async fn with_accounts(
+        accounts: Vec<(&'static str, AgentSoftware, serde_json::Value)>,
+        host_files: &[(&str, &str)],
+    ) -> Self {
+        let home = tempfile::tempdir().expect("temp real HOME");
+        let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+        let work = tempfile::tempdir().expect("temp working directory");
+        let guards = vec![
+            EnvVarGuard::set_path("_AH_TEST_HOME", home.path()),
+            EnvVarGuard::set_path("HOME", home.path()),
+            EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+            EnvVarGuard::remove("CODEX_HOME"),
+            EnvVarGuard::remove("GROK_HOME"),
+            EnvVarGuard::remove("AH_CLAUDE_CREDENTIALS_JSON_FILE"),
+            EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+            EnvVarGuard::remove("OPENAI_BASE_URL"),
+            EnvVarGuard::remove("OPENAI_API_BASE"),
+            EnvVarGuard::remove("CODEX_API_BASE"),
+            EnvVarGuard::remove("ANTHROPIC_BASE_URL"),
+            EnvVarGuard::remove("XDG_DATA_HOME"),
+            EnvVarGuard::remove("XDG_CONFIG_HOME"),
+            EnvVarGuard::remove("XDG_STATE_HOME"),
+            EnvVarGuard::remove("OPENCODE_AUTH_CONTENT"),
+            EnvVarGuard::remove("AMP_API_KEY"),
+        ];
+        // The agents' own logins in the caller's HOME.
+        for (relative, contents) in [
+            (
+                ".claude/.credentials.json",
+                r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-hl5-host-login","refreshToken":"sk-ant-ort01-hl5-host","expiresAt":4102444800000,"scopes":["user:inference"]}}"#,
+            ),
+            (".claude.json", r#"{"hasCompletedOnboarding":true}"#),
+            (
+                ".codex/auth.json",
+                r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"hl5-host-codex-login","id_token":"i","refresh_token":"r","account_id":"hl5-host"}}"#,
+            ),
+            (".codex/config.toml", "model = \"hl5-host-model\"\n"),
+            (
+                ".grok/auth.json",
+                r#"{"api_key":"xai-hl5-host-login","credential_source":"XAI_API_KEY"}"#,
+            ),
+        ]
+        .into_iter()
+        .chain(host_files.iter().copied())
+        {
+            let path = home.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create host dir");
+            std::fs::write(&path, contents).expect("write host login");
+        }
+        // The stored accounts, written after the host files so the registry
+        // copy is never the older one.
+        let config = ah_credentials::CredentialsConfig::default();
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        for (name, agent, credentials) in accounts {
+            let account = ah_credentials::Account::new(name.to_string(), agent);
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &credentials,
+                None,
+                None,
+            )
+            .await
+            .expect("write stored account credentials");
+            registry.add_account(account).await.expect("register stored account");
+        }
+        registry.save().await.expect("save the account registry");
+        Self {
+            home,
+            ah_home,
+            work,
+            _guards: guards,
+        }
+    }
+
+    /// Every file under the agents' native paths in the temporary HOME, with
+    /// its bytes; directories are listed too, so a created one shows.
+    fn host_agent_state(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(path: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            let Ok(metadata) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            if metadata.is_dir() {
+                out.insert(path.to_path_buf(), None);
+                for entry in std::fs::read_dir(path).expect("read dir").flatten() {
+                    walk(&entry.path(), out);
+                }
+            } else {
+                out.insert(
+                    path.to_path_buf(),
+                    Some(std::fs::read(path).expect("read file")),
+                );
+            }
+        }
+        let mut state = BTreeMap::new();
+        for native in [
+            ".claude",
+            ".claude.json",
+            ".codex",
+            ".grok",
+            ".config",
+            ".local",
+            ".gemini",
+        ] {
+            walk(&self.home.path().join(native), &mut state);
+        }
+        // The one thing a host-home non-interactive launch may put in the
+        // real home: its transient stdin prompt file under
+        // `<agent dir>/agent-harbor-prompts`, which the launch's wrapper
+        // deletes (`write_prompt_stdin_file` in `ah_agents::claude` and
+        // `ah_agents::codex`). It is no credential.
+        let prompts = [".claude", ".codex"]
+            .map(|dir| self.home.path().join(dir).join("agent-harbor-prompts"));
+        state.retain(|path, _| !prompts.iter().any(|prompts| path.starts_with(prompts)));
+        state
+    }
+
+    fn projection_root(&self) -> PathBuf {
+        self.ah_home.path().join(host_home_projection::HOST_HOME_PROJECTIONS_DIR)
+    }
+
+    /// The projection homes under the temporary `AH_HOME`.
+    fn projection_homes(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.projection_root())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Run the real resolution, `build_agent_config` and the agent's adapter
+    /// for `ah <agent> --home-isolation host [--account <account>]`.
+    async fn launch(
+        &self,
+        agent: AgentSoftware,
+        account: Option<&str>,
+    ) -> (AgentLaunchConfig, tokio::process::Command) {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+        let mut argv = vec![
+            "cmd".to_string(),
+            "--agent".to_string(),
+            agent.cli_arg().to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            self.work.path().to_string_lossy().into_owned(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--non-interactive".to_string(),
+        ];
+        if let Some(account) = account {
+            argv.extend(["--account".to_string(), account.to_string()]);
+        }
+        let wrapper = Wrapper::parse_from(argv);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?} {account:?}: config builds: {error:#}"));
+        let executor = ah_agents::agent_by_name(agent.cli_arg()).expect("adapter");
+        let cmd = executor
+            .prepare_launch(config.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?} {account:?}: launch prepares: {error}"));
+        (config, cmd)
+    }
+}
+
+/// What the agent process would see for `name`: the command's own setting
+/// (`None` when it removes the variable), else the inherited value. Blank
+/// counts as unset, as it does for the agent CLIs.
+fn hl5_effective_env(cmd: &tokio::process::Command, name: &str) -> Option<String> {
+    let value = match cmd.as_std().get_envs().find(|(key, _)| *key == OsStr::new(name)) {
+        Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+        None => std::env::var(name).ok(),
+    };
+    value.filter(|value| !value.trim().is_empty())
+}
+
+/// The paths created, removed or rewritten between two
+/// [`Hl5Fixture::host_agent_state`] snapshots.
+fn hl5_changed_paths(
+    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+    after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Vec<PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+#[cfg(unix)]
+fn hl5_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+/// HL5: a host-home `--account` launch of claude, codex and grok projects
+/// the account into an AH-owned projection home and the agent's environment,
+/// and leaves the temporary HOME's native credential paths byte-identical.
+///
+/// Before HL5 the launch refused (`--home-isolation host cannot use stored
+/// credential account`), which fails every case at `build_agent_config`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_account_projection_never_writes_real_home() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("hl5-host-home-account-projection");
+    let fixture = Hl5Fixture::new().await;
+    let before = fixture.host_agent_state();
+
+    for case in HL5_CASES {
+        let (config, cmd) = fixture.launch(case.agent, Some(case.account)).await;
+        let context = format!("{:?} account {}", case.agent, case.account);
+        assert_eq!(
+            config.home_dir,
+            fixture.home.path(),
+            "{context}: the agent keeps the caller's HOME"
+        );
+
+        let homes = fixture.projection_homes();
+        assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");
+        let projection = &homes[0];
+        let credential = projection.join(AgentStartArgs::agent_home_credential_relative_path(
+            case.agent,
+        ));
+        assert!(credential.is_file(), "{context}: projected credential file");
+
+        if let Some((name, value)) = case.env_carrier {
+            assert_eq!(
+                hl5_effective_env(&cmd, name).as_deref(),
+                Some(value),
+                "{context}: the account reaches the agent through {name}"
+            );
+        }
+        if let Some(name) = case.dir_carrier {
+            let dir = hl5_effective_env(&cmd, name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("{context}: {name} names the projection"));
+            assert_eq!(
+                dir,
+                credential.parent().expect("agent dir"),
+                "{context}: {name} is the projection home's agent directory"
+            );
+            if case.agent == AgentSoftware::Codex {
+                let entries: Vec<_> = std::fs::read_dir(&dir)
+                    .expect("read CODEX_HOME")
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect();
+                assert_eq!(
+                    entries,
+                    vec![std::ffi::OsString::from("auth.json")],
+                    "{context}: the projected CODEX_HOME holds only auth.json"
+                );
+            }
+        }
+        if case.agent == AgentSoftware::Codex {
+            let projected: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&credential).expect("read projection"))
+                    .expect("projected JSON");
+            let stored = hl5_accounts()
+                .into_iter()
+                .find(|(name, _, _)| *name == case.account)
+                .map(|(_, _, credentials)| credentials)
+                .expect("stored credentials");
+            assert_eq!(projected, stored, "{context}: auth.json is the account's");
+        }
+        #[cfg(unix)]
+        {
+            for dir in [
+                fixture.projection_root(),
+                projection.clone(),
+                credential.parent().expect("agent dir").to_path_buf(),
+            ] {
+                assert_eq!(
+                    hl5_mode(&dir),
+                    0o700,
+                    "{context}: {} is 0700",
+                    dir.display()
+                );
+            }
+            assert_eq!(
+                hl5_mode(&credential),
+                0o600,
+                "{context}: credential is 0600"
+            );
+        }
+
+        let changed = hl5_changed_paths(&before, &fixture.host_agent_state());
+        assert!(
+            changed.is_empty(),
+            "{context}: the caller's native agent paths changed during the launch: {changed:?}"
+        );
+
+        // The session ends: the projection home goes.
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(
+            fixture.projection_homes().is_empty(),
+            "{context}: the projection home is removed when the session ends"
+        );
+        let changed = hl5_changed_paths(&before, &fixture.host_agent_state());
+        assert!(changed.is_empty(), "{context}: after release: {changed:?}");
+    }
+}
+
+/// HL6: what the agy, opencode and amp accounts of
+/// `host_home_account_projection_covers_agy_opencode_amp` hold.
+const HL6_OPENCODE_ANTHROPIC_KEY: &str = "sk-ant-api03-hl6-account-opencode-marker";
+const HL6_OPENCODE_OPENAI_KEY: &str = "sk-hl6-account-opencode-openai-marker";
+const HL6_AMP_KEY: &str = "sgamp_user_hl6-account-amp-marker";
+
+fn hl6_accounts() -> Vec<(&'static str, AgentSoftware, serde_json::Value)> {
+    vec![
+        (
+            // OpenCode's own `auth.json` shape.
+            "hl6-opencode-native",
+            AgentSoftware::Opencode,
+            serde_json::json!({"anthropic": {"type": "api", "key": HL6_OPENCODE_ANTHROPIC_KEY}}),
+        ),
+        (
+            // A provider key in the shape Agent Harbor's store also accepts.
+            "hl6-opencode-key",
+            AgentSoftware::Opencode,
+            serde_json::json!({"OPENAI_API_KEY": HL6_OPENCODE_OPENAI_KEY}),
+        ),
+        (
+            "hl6-opencode-oauth",
+            AgentSoftware::Opencode,
+            serde_json::json!({"anthropic": {
+                "type": "oauth",
+                "refresh": "hl6-account-opencode-refresh",
+                "access": "hl6-account-opencode-access",
+                "expires": 4_102_444_800_000_u64
+            }}),
+        ),
+        (
+            "hl6-amp",
+            AgentSoftware::Amp,
+            serde_json::json!({"apiKey@https://ampcode.com/": HL6_AMP_KEY}),
+        ),
+        (
+            "hl6-amp-other",
+            AgentSoftware::Amp,
+            serde_json::json!({"AMP_API_KEY": "sgamp_user_hl6-other-account"}),
+        ),
+        (
+            // agy's own `StoredToken` shape, as `ah credentials import agy`
+            // stores it.
+            "hl6-agy",
+            AgentSoftware::AntiGravity,
+            serde_json::json!({
+                "auth_method": "consumer",
+                "token": {
+                    "access_token": "ya29.hl6-account-agy-marker",
+                    "refresh_token": "1//hl6-account-agy-refresh",
+                    "token_type": "Bearer",
+                    "expiry": "2100-01-01T00:00:00Z"
+                }
+            }),
+        ),
+    ]
+}
+
+/// The agents' own (fake) logins in the HL6 fixture's HOME.
+const HL6_HOST_FILES: &[(&str, &str)] = &[
+    (
+        ".local/share/opencode/auth.json",
+        r#"{"openai":{"type":"api","key":"sk-hl6-host-login"}}"#,
+    ),
+    (
+        ".local/share/amp/secrets.json",
+        r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl6-host-login"}"#,
+    ),
+    (
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        r#"{"auth_method":"consumer","token":{"access_token":"ya29.hl6-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}}"#,
+    ),
+    // agy state of the caller's, which the projection links.
+    (
+        ".gemini/antigravity-cli/installation_id",
+        "hl12-host-install",
+    ),
+    (".gemini/config/projects/default.json", "{}"),
+];
+
+/// HL6: a host-home `--account` launch of opencode or amp carries the
+/// account through a carrier the agent reads, agy runs with a mirrored HOME
+/// (HL12, [`hl12_agy_host_home_projection`]), and an OpenCode OAuth login
+/// (which OpenCode refreshes by rewriting `auth.json` under the real HOME) is
+/// refused with the typed error naming the agent and the reason.
+/// The temporary HOME's native paths stay byte-identical throughout.
+///
+/// - opencode: `OPENCODE_AUTH_CONTENT` holds the account as OpenCode's
+///   `auth.json` content (OpenCode 1.19 `Auth.all` reads it instead of the
+///   file), from a native-shaped and from a provider-key account; the key
+///   variable of the account's provider is blanked against an exported one;
+///   the policy model follows the account's provider, not the HOME's login.
+/// - amp: `AMP_API_KEY` is the account's token, over an exported one.
+/// - The same accounts in an isolated launch land where the agent reads them
+///   in the managed home: OpenCode's `.local/share/opencode/auth.json` (its
+///   `XDG_DATA_HOME`), and `AMP_API_KEY`; never `.credentials/<agent>.json`.
+///
+/// Before HL6 every host-home case was refused ("no credential carrier"),
+/// and the isolated launch wrote `.credentials/opencode.json`, which
+/// OpenCode never reads.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_account_projection_covers_agy_opencode_amp() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("hl6-host-home-account-projection");
+    let fixture = Hl5Fixture::with_accounts(hl6_accounts(), HL6_HOST_FILES).await;
+    let _ambient = [
+        EnvVarGuard::set("ANTHROPIC_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::set("OPENAI_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::set("AMP_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT"),
+        EnvVarGuard::remove("OPENCODE_MODEL"),
+        EnvVarGuard::remove("OPENCODE_CONFIG"),
+    ];
+    let before = fixture.host_agent_state();
+
+    // opencode and amp: projected through their carriers.
+    for (account, provider, key) in [
+        (
+            "hl6-opencode-native",
+            "anthropic",
+            HL6_OPENCODE_ANTHROPIC_KEY,
+        ),
+        ("hl6-opencode-key", "openai", HL6_OPENCODE_OPENAI_KEY),
+    ] {
+        let (config, cmd) = fixture.launch(AgentSoftware::Opencode, Some(account)).await;
+        let context = format!("opencode account {account}");
+        assert_eq!(
+            config.home_dir,
+            fixture.home.path(),
+            "{context}: caller's HOME"
+        );
+        let content: serde_json::Value = serde_json::from_str(
+            &hl5_effective_env(&cmd, "OPENCODE_AUTH_CONTENT")
+                .unwrap_or_else(|| panic!("{context}: OPENCODE_AUTH_CONTENT is set")),
+        )
+        .expect("OPENCODE_AUTH_CONTENT is JSON");
+        assert_eq!(
+            content,
+            serde_json::json!({provider: {"type": "api", "key": key}}),
+            "{context}: the account, as OpenCode's auth.json content"
+        );
+        let provider_var = ah_agents::opencode::provider_env_keys(provider)[0];
+        assert_eq!(
+            hl5_effective_env(&cmd, provider_var),
+            None,
+            "{context}: the exported {provider_var} is blanked beside the account"
+        );
+        assert!(
+            config
+                .model
+                .as_deref()
+                .is_some_and(|model| model.starts_with(&format!("{provider}/"))),
+            "{context}: the policy model follows the account's provider, not the HOME's \
+             login: {:?}",
+            config.model
+        );
+        let homes = fixture.projection_homes();
+        assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");
+        #[cfg(unix)]
+        {
+            let credential = homes[0].join(AgentStartArgs::agent_home_credential_relative_path(
+                AgentSoftware::Opencode,
+            ));
+            assert_eq!(
+                hl5_mode(&credential),
+                0o600,
+                "{context}: credential is 0600"
+            );
+            assert_eq!(hl5_mode(&homes[0]), 0o700, "{context}: projection is 0700");
+        }
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "{context}: the caller's native agent paths changed"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(fixture.projection_homes().is_empty(), "{context}: released");
+    }
+    {
+        let (config, cmd) = fixture.launch(AgentSoftware::Amp, Some("hl6-amp")).await;
+        assert_eq!(config.home_dir, fixture.home.path(), "amp: caller's HOME");
+        assert_eq!(
+            hl5_effective_env(&cmd, "AMP_API_KEY").as_deref(),
+            Some(HL6_AMP_KEY),
+            "amp: AMP_API_KEY is the account's token, not the exported one"
+        );
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "amp: the caller's native agent paths changed"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+
+    #[cfg(unix)]
+    hl12_agy_host_home_projection(&fixture, &before).await;
+    // agy's session state now lives in the caller's HOME, as it would after
+    // any host-home agy launch.
+    let before = fixture.host_agent_state();
+
+    // An OpenCode OAuth login: the typed refusal, before anything is written.
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    for (agent, account, reason) in [(
+        AgentSoftware::Opencode,
+        "hl6-opencode-oauth",
+        "OpenCode OAuth login",
+    )] {
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            agent.cli_arg(),
+            "--home-isolation",
+            "host",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--account",
+            account,
+        ]);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let error = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .expect_err("the projection is refused");
+        let refusal = error
+            .downcast_ref::<host_home_projection::HostHomeProjectionRefusal>()
+            .unwrap_or_else(|| panic!("{agent:?}: a typed refusal, got {error:#}"));
+        assert_eq!(refusal.agent, agent);
+        let message = error.to_string();
+        assert!(
+            message.contains(agent.display_name()) && message.contains(account),
+            "{agent:?}: the refusal names the agent and the account: {message}"
+        );
+        assert!(message.contains(reason), "{agent:?}: the reason: {message}");
+        assert!(
+            fixture.projection_homes().is_empty(),
+            "{agent:?}: nothing projected"
+        );
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "{agent:?}: the caller's native agent paths changed"
+        );
+    }
+
+    // The same accounts in an isolated launch.
+    for (agent, account) in [
+        (AgentSoftware::Opencode, "hl6-opencode-key"),
+        (AgentSoftware::Amp, "hl6-amp"),
+    ] {
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            agent.cli_arg(),
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--account",
+            account,
+        ]);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?}: isolated config builds: {error:#}"));
+        let managed = config.home_dir.clone();
+        assert_ne!(managed, fixture.home.path(), "{agent:?}: a managed home");
+        assert!(
+            !managed.join(format!(".credentials/{}.json", agent.cli_arg())).exists(),
+            "{agent:?}: nothing goes to the unread .credentials/<agent>.json"
+        );
+        let cmd = ah_agents::agent_by_name(agent.cli_arg())
+            .expect("adapter")
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?}: launch prepares: {error}"));
+        match agent {
+            AgentSoftware::Opencode => {
+                let auth: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(managed.join(".local/share/opencode/auth.json"))
+                        .expect("the managed home's OpenCode auth.json"),
+                )
+                .expect("auth.json is JSON");
+                assert_eq!(
+                    auth,
+                    serde_json::json!({"openai": {"type": "api", "key": HL6_OPENCODE_OPENAI_KEY}}),
+                    "opencode: the managed home's auth.json is the account's"
+                );
+                assert_eq!(
+                    hl5_effective_env(&cmd, "XDG_DATA_HOME").map(PathBuf::from),
+                    Some(managed.join(".local/share")),
+                    "opencode reads the managed home's data directory"
+                );
+                assert_eq!(
+                    hl5_effective_env(&cmd, "OPENCODE_AUTH_CONTENT"),
+                    None,
+                    "opencode: nothing overrides the managed auth.json"
+                );
+            }
+            _ => assert_eq!(
+                hl5_effective_env(&cmd, "AMP_API_KEY").as_deref(),
+                Some(HL6_AMP_KEY),
+                "amp: AMP_API_KEY is the account's token in an isolated launch too"
+            ),
+        }
+    }
+    assert!(
+        hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+        "the caller's native agent paths changed"
+    );
+}
+
+/// HL12: a host-home `--account` launch of agy (refused before HL12) runs agy
+/// with a HOME of its own that mirrors the caller's: the caller's entries are
+/// links, `.gemini` holds the account's two token files (0600) and fresh
+/// keyring markers, and the caller's own agy login is not linked, read or
+/// written. When the launch is released, a token agy rotated is re-imported
+/// into the account, the state agy created is moved into the caller's HOME,
+/// the caller's login is byte-identical and the projection is gone.
+#[cfg(unix)]
+async fn hl12_agy_host_home_projection(
+    fixture: &Hl5Fixture,
+    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) {
+    let host = fixture.home.path();
+    let host_login = host.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let host_login_before = std::fs::read(&host_login).expect("the caller's agy login");
+    let (config, cmd) = fixture.launch(AgentSoftware::AntiGravity, Some("hl6-agy")).await;
+    assert_eq!(
+        config.home_dir, host,
+        "agy: the launch's home is the caller's"
+    );
+    let homes = fixture.projection_homes();
+    assert_eq!(homes.len(), 1, "agy: one projection home: {homes:?}");
+    let projection = &homes[0];
+    let agy_home = projection.join("home");
+    assert_eq!(
+        hl5_effective_env(&cmd, "HOME").map(PathBuf::from),
+        Some(agy_home.clone()),
+        "agy runs with the projection's mirror of the caller's HOME"
+    );
+    assert_eq!(
+        hl5_effective_env(&cmd, "GEMINI_DIR").map(PathBuf::from),
+        Some(agy_home.join(".gemini")),
+        "agy's GEMINI_DIR is its HOME's"
+    );
+    assert_eq!(
+        std::fs::read_link(agy_home.join(".gemini")).ok(),
+        Some(PathBuf::from("../.gemini")),
+        "agy's .gemini is the projection's"
+    );
+    for (entry, target) in [
+        (agy_home.join(".claude"), host.join(".claude")),
+        (agy_home.join(".local"), host.join(".local")),
+        (
+            projection.join(".gemini/config"),
+            host.join(".gemini/config"),
+        ),
+        (
+            projection.join(".gemini/antigravity-cli/installation_id"),
+            host.join(".gemini/antigravity-cli/installation_id"),
+        ),
+    ] {
+        assert_eq!(
+            std::fs::read_link(&entry).ok(),
+            Some(target),
+            "agy: {} links the caller's entry",
+            entry.display()
+        );
+    }
+    for login in [
+        agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        agy_home.join(".gemini/jetski-standalone-oauth-token"),
+        // The data roots `agy --app_data_dir` names routinely (HL13).
+        agy_home.join(".gemini/antigravity/antigravity-oauth-token"),
+        agy_home.join(".gemini/antigravity-ide/antigravity-oauth-token"),
+    ] {
+        let metadata = std::fs::symlink_metadata(&login).expect("a projected token file");
+        assert!(
+            metadata.is_file(),
+            "{} is the projection's own file",
+            login.display()
+        );
+        assert_eq!(hl5_mode(&login), 0o600, "{} is 0600", login.display());
+        let token: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&login).expect("read")).expect("json");
+        assert_eq!(
+            token["token"]["access_token"],
+            "ya29.hl6-account-agy-marker",
+            "{} holds the account's login",
+            login.display()
+        );
+    }
+    for marker in ah_agents::antigravity::projected_keyring_unavailable_marker_paths(&agy_home) {
+        let age = std::fs::metadata(&marker)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .unwrap_or_else(|| panic!("{} exists", marker.display()));
+        assert!(
+            age < ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL,
+            "{} is fresh: agy stays off the OS keyring",
+            marker.display()
+        );
+    }
+    assert_eq!(hl5_mode(projection), 0o700, "agy: projection is 0700");
+    assert_eq!(hl5_mode(&agy_home), 0o700, "agy: its HOME is 0700");
+    assert!(
+        hl5_changed_paths(before, &fixture.host_agent_state()).is_empty(),
+        "agy: the caller's native agent paths changed while the projection is in use"
+    );
+
+    // agy rotates its token and writes conversation state, through its HOME.
+    let rotated = serde_json::json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": "ya29.hl12-rotated-agy-marker",
+            "refresh_token": "1//hl6-account-agy-refresh",
+            "token_type": "Bearer",
+            "expiry": "2101-01-01T00:00:00Z"
+        }
+    });
+    std::fs::write(
+        agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        rotated.to_string(),
+    )
+    .expect("rotate the projected token");
+    std::fs::create_dir_all(agy_home.join(".gemini/antigravity-cli/conversations"))
+        .expect("agy state dir");
+    std::fs::write(
+        agy_home.join(".gemini/antigravity-cli/conversations/hl12.pb"),
+        "hl12-conversation",
+    )
+    .expect("agy state");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+
+    assert!(fixture.projection_homes().is_empty(), "agy: released");
+    assert_eq!(
+        std::fs::read(&host_login).expect("the caller's agy login"),
+        host_login_before,
+        "agy: the caller's own login is byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(host.join(".gemini/antigravity-cli/conversations/hl12.pb")).ok(),
+        Some("hl12-conversation".to_string()),
+        "agy: the state agy wrote is moved into the caller's HOME"
+    );
+    assert!(
+        std::fs::read_to_string(host.join(".gemini/antigravity-cli/installation_id"))
+            .is_ok_and(|id| id == "hl12-host-install"),
+        "agy: the caller's linked state is untouched"
+    );
+    for cache in [".gemini/cache", ".gemini/antigravity-cli/cache"] {
+        assert!(
+            !host
+                .join(cache)
+                .join(ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_NAME)
+                .exists(),
+            "agy: no keyring marker reaches the caller's {cache}"
+        );
+    }
+    let config = ah_credentials::CredentialsConfig::default();
+    let account = ah_credentials::Account::new("hl6-agy".to_string(), AgentSoftware::AntiGravity);
+    let stored = ah_credentials::storage::read_account_credentials(&config, &account, None)
+        .await
+        .expect("read the agy account");
+    assert_eq!(
+        stored, rotated,
+        "agy: the token agy rotated is re-imported into the account"
+    );
+}
+
+/// HL5: an ambient credential in the caller's environment, in every spelling
+/// each agent accepts, does not displace the selected account.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_projected_credential_wins_over_ambient_env() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("hl5-projected-credential-wins");
+    let fixture = Hl5Fixture::new().await;
+    const AMBIENT: [&str; 8] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY_FILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "XAI_API_KEY",
+        "GROK_CODE_XAI_API_KEY",
+    ];
+    let _ambient: Vec<EnvVarGuard> =
+        AMBIENT.iter().map(|name| EnvVarGuard::set(name, HL5_AMBIENT)).collect();
+
+    for case in HL5_CASES {
+        let (_config, cmd) = fixture.launch(case.agent, Some(case.account)).await;
+        let context = format!("{:?} account {}", case.agent, case.account);
+        if let Some((name, value)) = case.env_carrier {
+            assert_eq!(
+                hl5_effective_env(&cmd, name).as_deref(),
+                Some(value),
+                "{context}: {name} carries the selected account, not the ambient value"
+            );
+        }
+        let competing: &[&str] = match case.agent {
+            AgentSoftware::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_API_KEY_FILE",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
+            _ => &[],
+        };
+        for name in competing {
+            let effective = hl5_effective_env(&cmd, name);
+            match case.env_carrier {
+                Some((carrier, value)) if carrier == *name => {
+                    assert_eq!(effective.as_deref(), Some(value), "{context}: {name}")
+                }
+                _ => assert!(
+                    effective.as_deref() != Some(HL5_AMBIENT)
+                        && effective.as_deref().is_none_or(|value| {
+                            value == HL5_CODEX_API_KEY && case.account == "hl5-codex-key"
+                        }),
+                    "{context}: the ambient {name} must not reach the agent beside the \
+                     selected account (got {effective:?})"
+                ),
+            }
+        }
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+}
+
+/// HL5: a refresh the agent writes into its projection is re-imported into
+/// the registry when the session ends, as for an AH-managed home; a second
+/// live launch of the same account keeps the shared projection home; and a
+/// home whose launcher died is re-imported and removed by the next
+/// host-home launch.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_projection_reimports_refreshes_and_reclaims_abandoned_homes() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("hl5-projection-reimport");
+    let fixture = Hl5Fixture::new().await;
+    let config = ah_credentials::CredentialsConfig::default();
+    let account =
+        ah_credentials::Account::new("hl5-codex-chatgpt".to_string(), AgentSoftware::Codex);
+    let refreshed = |marker: &str| {
+        serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "access_token": marker,
+                "id_token": "hl5-account-codex-id",
+                "refresh_token": format!("{marker}-refresh"),
+                "account_id": "hl5-account"
+            },
+            "last_refresh": "2026-10-20T00:00:00Z"
+        })
+    };
+    let stored = || async {
+        ah_credentials::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("read registry")
+    };
+
+    // 1. The session ends after the agent refreshed: re-imported, removed.
+    let (_config, cmd) = fixture.launch(AgentSoftware::Codex, Some(account.name.as_str())).await;
+    let codex_home = PathBuf::from(hl5_effective_env(&cmd, "CODEX_HOME").expect("CODEX_HOME"));
+    std::fs::write(
+        codex_home.join("auth.json"),
+        refreshed("hl5-refreshed-at-session-end").to_string(),
+    )
+    .expect("agent refresh");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert_eq!(stored().await, refreshed("hl5-refreshed-at-session-end"));
+    assert!(fixture.projection_homes().is_empty());
+
+    // 2. Another live launch shares the home: releasing this one re-imports
+    // but keeps it; once that launcher is gone, the next host-home launch
+    // reclaims it.
+    let (_config, cmd) = fixture.launch(AgentSoftware::Codex, Some(account.name.as_str())).await;
+    let codex_home = PathBuf::from(hl5_effective_env(&cmd, "CODEX_HOME").expect("CODEX_HOME"));
+    let home = codex_home.parent().expect("projection home").to_path_buf();
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().expect("other launcher");
+    std::fs::write(
+        home.join(".agent-harbor/sessions").join(other.id().to_string()),
+        "",
+    )
+    .expect("register the other launcher");
+    let refreshed_while_shared = refreshed("hl5-refreshed-while-shared");
+    let mut later = refreshed_while_shared.clone();
+    later["last_refresh"] = serde_json::json!("2026-10-20T01:00:00Z");
+    std::fs::write(codex_home.join("auth.json"), later.to_string()).expect("agent refresh");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert_eq!(stored().await, later, "re-imported although the home stays");
+    assert!(home.is_dir(), "a live launch still uses the shared home");
+    other.kill().expect("stop the other launcher");
+    other.wait().expect("reap the other launcher");
+    let mut abandoned = refreshed("hl5-refreshed-before-the-launcher-died");
+    abandoned["last_refresh"] = serde_json::json!("2026-10-20T02:00:00Z");
+    std::fs::write(codex_home.join("auth.json"), abandoned.to_string()).expect("agent refresh");
+    AgentStartArgs::reclaim_abandoned_host_home_projections().await;
+    assert_eq!(
+        stored().await,
+        abandoned,
+        "an abandoned home's refresh is re-imported"
+    );
+    assert!(!home.exists(), "an abandoned home is removed");
+}
+
+/// HL5 (operator decision): a host-home launch without `--account` that has
+/// active stored accounts for the agent picks one by the Multi-Account
+/// Selection Policy without prompting (even when interactive), projects it
+/// like an explicit `--account`, and a continuation's re-bound account (its
+/// session affinity) wins over the policy's choice.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_launch_without_account_auto_selects_and_honours_the_rebound_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("hl5-host-home-auto-selection");
+    let fixture = Hl5Fixture::new().await;
+    let parse = || {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--home-isolation",
+            "host",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+        ])
+    };
+
+    // Interactive (no --non-interactive) and two active Claude accounts: the
+    // picker would have run here; the policy chooses instead.
+    let wrapper = parse();
+    let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves without a prompt");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("a stored account is selected when the registry has active ones");
+    };
+    assert!(
+        ["hl5-claude-oauth", "hl5-claude-setup"].contains(&chosen.name.as_str()),
+        "chose {}",
+        chosen.name
+    );
+    let config = wrapper
+        .args
+        .build_agent_config(AgentSoftware::Claude, &resolved)
+        .await
+        .expect("the chosen account is projected");
+    assert_eq!(
+        fixture.projection_homes().len(),
+        1,
+        "projected like --account"
+    );
+    assert_eq!(
+        config.home_dir,
+        fixture.home.path(),
+        "the caller's HOME stays"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+
+    // A continuation re-bound to the account the policy did NOT choose keeps
+    // it, every time.
+    let policy_choice = chosen.name.clone();
+    let (rebound, carrier, value) = if policy_choice == "hl5-claude-setup" {
+        ("hl5-claude-oauth", "AH_CLAUDE_CREDENTIALS_JSON_FILE", None)
+    } else {
+        (
+            "hl5-claude-setup",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            Some(HL5_CLAUDE_SETUP_TOKEN),
+        )
+    };
+    for _ in 0..3 {
+        let mut wrapper = parse();
+        wrapper.args.launch_affinity.rebound_account = Some(rebound.to_string());
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves");
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("the re-bound account is used");
+        };
+        assert_eq!(
+            chosen.name, rebound,
+            "session affinity wins over the policy's choice {policy_choice}"
+        );
+        let config = wrapper
+            .args
+            .build_agent_config(AgentSoftware::Claude, &resolved)
+            .await
+            .expect("the re-bound account is projected");
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(key, found)| key == carrier && value.is_none_or(|value| found == value)),
+            "the re-bound account's credential reaches the agent through {carrier}"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+}
+
+/// HL5 safety check: auto-selection for a host-home launch without
+/// `--account` never picks an account the launch cannot read. An encrypted
+/// account (its credential needs a passphrase the launch does not have) is
+/// skipped for the next usable one; with only encrypted accounts the agent
+/// keeps its host login; an explicit `--account` still names it.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_auto_selection_skips_accounts_that_need_a_passphrase() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("hl5-host-home-skips-encrypted");
+    let home = tempfile::tempdir().expect("temp HOME");
+    let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+    let _guards = [
+        EnvVarGuard::set_path("_AH_TEST_HOME", home.path()),
+        EnvVarGuard::set_path("HOME", home.path()),
+        EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+        EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+    ];
+    let config = ah_credentials::CredentialsConfig::default();
+    let credentials = serde_json::json!({
+        "CLAUDE_CODE_OAUTH_TOKEN": HL5_CLAUDE_SETUP_TOKEN,
+        "token_kind": "setup-token"
+    });
+    let store = |name: &str, encrypted: bool| {
+        let config = config.clone();
+        let credentials = credentials.clone();
+        let name = name.to_string();
+        async move {
+            let mut account = ah_credentials::Account::new(name, AgentSoftware::Claude);
+            account.encrypted = encrypted;
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &credentials,
+                encrypted.then_some("hl5-test-passphrase"),
+                None,
+            )
+            .await
+            .expect("write credentials");
+            account
+        }
+    };
+    let parse = |account: Option<&str>| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            "claude",
+            "--home-isolation",
+            "host",
+            "--prompt",
+            "hello",
+        ];
+        if let Some(account) = account {
+            argv.extend(["--account", account]);
+        }
+        Wrapper::parse_from(argv)
+    };
+
+    // Only an encrypted account: the host login, not a failing launch.
+    let locked = store("hl5-locked", true).await;
+    let registry = ah_credentials::AccountRegistry::new(config.clone());
+    registry.add_account(locked).await.expect("register");
+    registry.save().await.expect("save");
+    let resolved = parse(None).args.resolve_credentials(None).await.expect("resolves");
+    assert!(
+        matches!(resolved, ResolvedCredentials::EnvironmentFallback),
+        "an encrypted account is never auto-selected"
+    );
+
+    // An encrypted and a usable account: the usable one, every time.
+    let usable = store("hl5-usable", false).await;
+    registry.add_account(usable).await.expect("register");
+    registry.save().await.expect("save");
+    for _ in 0..3 {
+        let resolved = parse(None).args.resolve_credentials(None).await.expect("resolves");
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("the usable account is selected");
+        };
+        assert_eq!(chosen.name, "hl5-usable");
+    }
+
+    // An explicit --account still names the encrypted account.
+    let resolved = parse(Some("hl5-locked"))
+        .args
+        .resolve_credentials(None)
+        .await
+        .expect("resolves");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("an explicit account is resolved as given");
+    };
+    assert_eq!(chosen.name, "hl5-locked");
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`: the exec-time veto's own
+/// switches reach a sandboxed agent, and the session's state directory does
+/// not.
+///
+/// The two halves are one test because they are one decision. The veto is
+/// useless inside the sandbox unless `AH_SAFETY_EXEC_VETO` crosses — the shim
+/// arms itself from that variable alone — and the gate is meaningless if
+/// `AH_SESSION_STATE_DIR` crosses, because the agent would then be able to
+/// write the evidence the gate reads (`specs/Agent-Safety-Prompts.md`
+/// § "Who may write the evidence"). A change that admitted the second while
+/// admitting the first would look like a fix and be a fail-open.
+///
+/// Linux-only, as `build_sandbox_process_environment` is: the local sandbox
+/// launch it builds the environment for exists only there.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn the_exec_veto_switches_cross_into_the_sandbox_and_the_state_directory_does_not() {
+    let parent = vec![
+        (
+            ah_command_trace_proto::exec_veto::EXEC_VETO_ENV.to_string(),
+            "1".to_string(),
+        ),
+        (
+            ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV.to_string(),
+            "15000".to_string(),
+        ),
+        (
+            "AH_CMDTRACE_SOCKET".to_string(),
+            "/run/user/1000/ah/trace-abc/cmdtrace.sock".to_string(),
+        ),
+        (
+            ah_tui::session_safety::SESSION_STATE_DIR_ENV.to_string(),
+            "/home/u/.ah/sessions/ses_1.safety".to_string(),
+        ),
+        // The daemon's safety-action controller shares the `AH_SAFETY_`
+        // prefix and this one is a FLEET SECRET (the descriptor sealing
+        // root, `crate::daemon::runtime`). It must not cross, which is why
+        // the allowlist names the safety path's four variables instead of
+        // matching the prefix.
+        (
+            "AH_SAFETY_DESCRIPTOR_KEY".to_string(),
+            "a-fleet-secret".to_string(),
+        ),
+        (
+            "AH_SAFETY_ACTION_STORE_DIR".to_string(),
+            "/var/lib/ah/safety-action-store".to_string(),
+        ),
+        ("PATH".to_string(), "/usr/bin".to_string()),
+    ];
+    let environment: BTreeMap<_, _> = build_sandbox_process_environment(parent, std::iter::empty())
+        .into_iter()
+        .collect();
+
+    for carried in [
+        ah_command_trace_proto::exec_veto::EXEC_VETO_ENV,
+        ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV,
+        "AH_CMDTRACE_SOCKET",
+    ] {
+        assert!(
+            environment.contains_key(carried),
+            "{carried} must reach a sandboxed agent, or the shim inside the sandbox never asks \
+             the veto anything and an accepted safety prompt runs unprotected",
+        );
+    }
+    assert!(
+        !environment.contains_key(ah_tui::session_safety::SESSION_STATE_DIR_ENV),
+        "{} must NOT reach a sandboxed agent: the gate's third condition rests on the agent \
+         never learning the path it would have to forge",
+        ah_tui::session_safety::SESSION_STATE_DIR_ENV,
+    );
+    for leaked in ["AH_SAFETY_DESCRIPTOR_KEY", "AH_SAFETY_ACTION_STORE_DIR"] {
+        assert!(
+            !environment.contains_key(leaked),
+            "{leaked} belongs to the daemon's safety-action controller, not to this path, and \
+             the first is a fleet secret: an agent can read its own environment, so the \
+             sandbox's allowlist must name the safety path's variables rather than match the \
+             `AH_SAFETY_` prefix"
+        );
+    }
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`, deliverables (a) and (b):
+/// **a positive sandbox record is never written for a session whose veto is
+/// inert inside the sandbox.**
+///
+/// Both directions over one report and one probe, so the only thing that
+/// changes between them is the in-sandbox veto measurement. Without this rule,
+/// the launcher-side probe landing on its own would be a fail-open: the gate
+/// would see "sandboxed" and accept, and the command it accepted would run
+/// with the sandbox as its only check, because the recorder's own self-test
+/// measures the veto on the agent's ENVIRONMENT and not in its mount
+/// namespace.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn a_positive_sandbox_record_needs_the_veto_live_inside_the_sandbox() {
+    use ah_recorder::enforcement_self_test::{EnforcementSelfTest, REFUSAL_PREFIX};
+    use ah_recorder::filesystem_sandbox::FilesystemSandboxProbe;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let host_home = dir.path().join("home");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&host_home).expect("home");
+    let probe = FilesystemSandboxProbe::prepare(&scratch, &host_home, "/bin/sh")
+        .expect("prepare the probe");
+    // A report a genuinely sealed sandbox produces: the probe's directory was
+    // visible, its one write was refused as read-only, and both `/` and the
+    // mount covering the host's home carry `ro`.
+    let report = format!(
+        "home_probe_visible\tyes\nhome_write\tdenied\nhome_write_error\tRead-only file \
+         system\nmount\t/\tro\nmount\t{}\tro,noatime\ndone\tyes\n",
+        host_home.display()
+    );
+
+    let canary = EnforcementSelfTest::prepare(&scratch, "/bin/sh").expect("prepare the canary");
+    // Veto live: a refusal line came back and the canary survived.
+    let live = canary.judge(
+        &format!("{REFUSAL_PREFIX}rm -f -- x — refused by the session's removal policy"),
+        Some(1),
+        false,
+    );
+    assert!(live.veto_live, "{}", live.summary());
+    let accepted = sandbox_verdict_to_record(&probe, &report, false, None, &live);
+    assert!(
+        accepted.sandboxed,
+        "a sealed sandbox with the veto live inside it must be recorded as sandboxed: {}",
+        accepted.summary()
+    );
+
+    // Veto NOT live: nothing refused the canary, and it survived anyway —
+    // which says something other than the veto stopped it, or nothing did.
+    let inert = canary.judge("", Some(0), false);
+    assert!(!inert.veto_live, "{}", inert.summary());
+    let refused = sandbox_verdict_to_record(&probe, &report, false, None, &inert);
+    assert!(
+        !refused.sandboxed,
+        "the SAME sealed-sandbox report must NOT be recorded as sandboxed when the veto is \
+         inert inside it: {}",
+        refused.summary()
+    );
+    assert!(
+        refused.reason.contains("NOT live inside this sandbox"),
+        "the refusal must say why, so a reader of the record can tell it from a probe that \
+         failed outright: {}",
+        refused.reason
+    );
+    probe.clean_up();
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`: `--sandbox-mode` defaults
+/// to `dynamic`, so adding the flag changed no existing launch.
+///
+/// The default is the whole reason the flag could land at all. The static
+/// posture seals `$HOME`, which an interactive agent keeping state under it
+/// cannot work with, so the posture had to become a choice rather than a new
+/// default — and auto-acceptance being reachable on a static-posture launch
+/// and nowhere else stays visible as a property of the posture (see the
+/// spec's § on the posture). A change of this default would silently reseal
+/// every `ah agent start --sandbox`, which is why it is pinned here rather
+/// than left to the `default_value` attribute.
+#[test]
+#[serial_test::parallel(env)]
+fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let default = Wrapper::parse_from(["cmd", "--agent", "claude"]);
+    assert_eq!(
+        default.args.sandbox_mode,
+        crate::sandbox::SandboxModeArg::Dynamic,
+        "`ah agent start` must still build the dynamic posture when nothing asks for another, \
+         or every existing sandboxed launch changes behaviour"
+    );
+    assert_ne!(
+        ah_config_types::sandbox::SandboxMode::from(default.args.sandbox_mode),
+        ah_config_types::sandbox::SandboxMode::Static,
+        "the posture the default converts to must not be the sealed one: \
+         `create_sandbox_from_args_with_cgroup_root` takes `static_mode` from this conversion"
+    );
+
+    let chosen = Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]);
+    assert_eq!(
+        chosen.args.sandbox_mode,
+        crate::sandbox::SandboxModeArg::Static,
+        "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
+         reachable by name"
+    );
+}
+
+/// `--allowed-tools` takes one JSON array; anything else is a usage error and
+/// never "no list" (which would launch the agent with every tool).
+#[test]
+fn allowed_tools_parse_as_one_json_array_or_are_refused() {
+    assert_eq!(
+        parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
+        vec!["Read".to_string(), "Edit(./report/**)".to_string()]
+    );
+    assert_eq!(
+        parse_allowed_tools("[]").expect("the empty list").0,
+        Vec::<String>::new()
+    );
+    for bad in ["Read", r#"{"a":1}"#, r#"["Read", ""]"#, r#"[1]"#, ""] {
+        assert!(parse_allowed_tools(bad).is_err(), "{bad:?} was accepted");
+    }
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--allowed-tools",
+            r#"["Read","Grep"]"#,
+            "--read-only-workspace",
+        ],
+    );
+    assert_eq!(
+        args.allowed_tools.map(|list| list.0),
+        Some(vec!["Read".to_string(), "Grep".to_string()])
+    );
+    assert!(args.read_only_workspace);
+}
+
+/// A sandboxed agent reaches a provider on the host's loopback at the slirp
+/// host address; any other endpoint is unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
+    let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
+    assert_eq!(
+        sandbox_reachable_llm_api("http://127.0.0.1:4100/"),
+        format!("http://{host}:4100/")
+    );
+    assert_eq!(
+        sandbox_reachable_llm_api("http://localhost:4100/v1"),
+        format!("http://{host}:4100/v1")
+    );
+    for unchanged in [
+        "https://api.anthropic.com/",
+        "http://127.0.0.1/",
+        "not a url",
+    ] {
+        assert_eq!(sandbox_reachable_llm_api(unchanged), unchanged);
+    }
 }

@@ -1490,6 +1490,7 @@ mod tests {
     use super::dm_observed;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn dm_observed_does_not_demote_on_bot_join_without_summary() {
         let room = serde_json::json!({
             "timeline": {
@@ -1509,6 +1510,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn dm_observed_demotes_on_non_bot_join_without_summary() {
         let room = serde_json::json!({
             "timeline": {
@@ -1524,6 +1526,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn dm_observed_counts_state_members_when_summary_is_absent() {
         let two_member_room = serde_json::json!({
             "state": {

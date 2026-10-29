@@ -2019,16 +2019,20 @@ fn prepare_browser_script(service: Option<&str>, user_script: &str) -> Result<St
         return Ok(user_script.to_string());
     };
     let lowered = service.to_ascii_lowercase();
-    if !matches!(lowered.as_str(), "claude" | "gemini") {
-        return Ok(user_script.to_string());
-    }
-    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL").ok().unwrap_or_else(|| match lowered
-        .as_str()
-    {
-        "claude" => "https://claude.ai".to_string(),
-        "gemini" => "https://gemini.google.com".to_string(),
-        _ => unreachable!("service matched above"),
-    });
+    // The services the usage runtime knows: Claude (`getUsageInfo` and the
+    // browser collector's `capture`), ChatGPT, Cursor and Grok (`capture`,
+    // milestone AL13), and Gemini, which it refuses (AL12b).
+    let default_base_url = match lowered.as_str() {
+        "claude" => "https://claude.ai",
+        "gemini" => "https://gemini.google.com",
+        "chatgpt" => "https://chatgpt.com",
+        "cursor" => "https://cursor.com",
+        "grok" => "https://grok.com",
+        _ => return Ok(user_script.to_string()),
+    };
+    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL")
+        .ok()
+        .unwrap_or_else(|| default_base_url.to_string());
     let runtime = USAGE_SCRIPT_RUNTIME
         .replace("__AH_BROWSER_USAGE_SERVICE__", &js_string(&lowered)?)
         .replace("__AH_BROWSER_USAGE_BASE_URL__", &js_string(&base_url)?);
@@ -3485,6 +3489,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_browser_os_flag_parses() {
         use clap::Parser;
 
@@ -3544,6 +3549,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_registration_timeout_has_load_tolerant_default() {
         let mut log = TestLog::new("browser_registration_timeout_has_load_tolerant_default");
         let default = browser_registration_timeout_from(None).expect("default timeout");
@@ -3568,6 +3574,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn doctor_canary_start_url_uses_supported_navigation_scheme() {
         let mut log = TestLog::new("doctor_canary_start_url_uses_supported_navigation_scheme");
         log.record(format!("start_url={DOCTOR_CANARY_START_URL}"));
@@ -3581,6 +3588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_empty_file() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_empty_file");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3599,6 +3607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_non_png_file() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_non_png_file");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3617,6 +3626,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_zero_dimensions() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_zero_dimensions");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3636,6 +3646,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_waited_single_color_png() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_waited_single_color_png");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3656,6 +3667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_accepts_waited_varied_png() {
         let mut log = TestLog::new("validate_screenshot_output_accepts_waited_varied_png");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3675,6 +3687,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_viewport_parses_mobile_dimensions() {
         let mut log = TestLog::new("browser_viewport_parses_mobile_dimensions");
 
@@ -3693,6 +3706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_viewport_rejects_invalid_dimensions() {
         let mut log = TestLog::new("browser_viewport_rejects_invalid_dimensions");
 
@@ -3709,6 +3723,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_browser_session_options_uses_requested_viewport() {
         let mut log = TestLog::new("electron_browser_session_options_uses_requested_viewport");
 
@@ -3742,6 +3757,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn packaged_wait_for_uses_browser_selector_wait_for_css() {
         let mut log = TestLog::new("packaged_wait_for_uses_browser_selector_wait_for_css");
 
@@ -3777,6 +3793,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn packaged_wait_for_text_selector_uses_text_polling() {
         let mut log = TestLog::new("packaged_wait_for_text_selector_uses_text_polling");
 
@@ -3812,6 +3829,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_scrolls_css_wait_target_before_viewport_capture() {
         let mut log = TestLog::new(
             "screenshot_command_script_scrolls_css_wait_target_before_viewport_capture",
@@ -3855,6 +3873,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_does_not_scroll_text_wait_target() {
         let mut log = TestLog::new("screenshot_command_script_does_not_scroll_text_wait_target");
 
@@ -3891,6 +3910,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_keeps_default_paint_path_without_wait_condition() {
         let mut log = TestLog::new(
             "screenshot_command_script_keeps_default_paint_path_without_wait_condition",
@@ -3919,6 +3939,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_ready_timeout_maps_to_timeout_execution() {
         let mut log = TestLog::new("electron_ready_timeout_maps_to_timeout_execution");
         let error = anyhow::anyhow!(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
@@ -3944,6 +3965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_browser_worker_timeout_returns_timeout_execution() {
         let mut log = TestLog::new("electron_browser_worker_timeout_returns_timeout_execution");
         let (_result_tx, result_rx) = mpsc::channel();
@@ -3978,6 +4000,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_electron_launcher_accepts_electron_app_local_node_modules() {
         let mut log =
             TestLog::new("validate_electron_launcher_accepts_electron_app_local_node_modules");
@@ -4055,6 +4078,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_stdout_line_treats_broken_pipe_as_clean_consumer_close() {
         let mut log = TestLog::new("browser_stdout_line_broken_pipe");
         struct BrokenPipeWriter;
@@ -4083,6 +4107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_stdout_line_preserves_non_pipe_write_errors() {
         let mut log = TestLog::new("browser_stdout_line_non_pipe_error");
         struct PermissionDeniedWriter;

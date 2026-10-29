@@ -55,7 +55,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, byte_offset_reached_end, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, byte_offset_reached_end, reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -73,8 +73,10 @@ use crate::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 /// ([`ClaudeCodeSessionWatcher::ignored_reason`] names why each is not
 /// converted). The list is what the import audit
 /// (`specs/Fleet-Session-Archive.md` §6) found in Claude Code 2.1.170–2.1.300
-/// transcripts on the fleet, plus `summary`, which older versions write; see
-/// `docs/research/Claude-Session-File-Format.md`, "Non-message records".
+/// transcripts on the fleet (`agent-setting` and `continued-in` first in
+/// eli-pc's 2.1.280 store, FSA2w), plus `summary`, which older versions
+/// write; see `docs/research/Claude-Session-File-Format.md`, "Non-message
+/// records".
 ///
 /// It lets a one-shot read tell a Claude Code transcript with nothing to
 /// convert from a file that is not a Claude Code transcript at all
@@ -89,16 +91,21 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "summary",
     "attachment",
     "agent-name",
+    "agent-setting",
     "ai-title",
     "api-request",
     "api-request-blob",
     "api-request-shape",
+    "artifact-autoreact-ledger",
+    "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
+    "continued-in",
     "cost-state",
     "file-history-delta",
     "file-history-snapshot",
     "fork-context-ref",
+    "frame-link",
     "history-suppression",
     "last-prompt",
     "mode",
@@ -125,14 +132,38 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("summary", IgnoredRecordReason::SessionMetadata),
     ("ai-title", IgnoredRecordReason::SessionMetadata),
     ("agent-name", IgnoredRecordReason::SessionMetadata),
+    // The session's agent setting (`agentSetting`), "last wins" state beside
+    // `agent-name` in Claude Code 2.1.280's loader table.
+    ("agent-setting", IgnoredRecordReason::SessionMetadata),
     ("mode", IgnoredRecordReason::SessionMetadata),
     ("permission-mode", IgnoredRecordReason::SessionMetadata),
     ("cost-state", IgnoredRecordReason::SessionMetadata),
     ("atis-latch", IgnoredRecordReason::SessionMetadata),
     ("bridge-session", IgnoredRecordReason::SessionMetadata),
     ("history-suppression", IgnoredRecordReason::SessionMetadata),
+    // `fork-context-ref` names the session a fork came from
+    // (`parentSessionId`), `continued-in` the session this one was continued
+    // in (`continuedInSessionId`; 2.1.280's `/resume` then hides this one).
+    // Both are links between sessions, which the import carries with the
+    // session's parent links (Fleet-Session-Archive FSA3), not conversation.
     ("fork-context-ref", IgnoredRecordReason::SessionMetadata),
+    ("continued-in", IgnoredRecordReason::SessionMetadata),
     ("last-prompt", IgnoredRecordReason::SessionMetadata),
+    // The artifact panel's bookkeeping (Claude Code 2.1.220): `frame-link`
+    // links the session to an artifact it made ("accumulate" in the bundle's
+    // table; `artifactCount`, and `frameUrl`, `path`, `title` once the
+    // artifact is published), `artifact-autoreact-ledger` ("last wins") and
+    // `artifact-comment-monitor` ("accumulate") track each artifact's comment
+    // threads. The conversation that made the artifact is the thread's own.
+    ("frame-link", IgnoredRecordReason::SessionMetadata),
+    (
+        "artifact-autoreact-ledger",
+        IgnoredRecordReason::SessionMetadata,
+    ),
+    (
+        "artifact-comment-monitor",
+        IgnoredRecordReason::SessionMetadata,
+    ),
     ("file-history-snapshot", IgnoredRecordReason::FileHistory),
     ("file-history-delta", IgnoredRecordReason::FileHistory),
     ("api-request", IgnoredRecordReason::ApiRequestLog),
@@ -153,6 +184,19 @@ const CLAUDE_UI_NOTICE_SUBTYPES: &[&str] = &[
     "agents_killed",
     "bridge_status",
     "compact_boundary",
+    // The warning Claude Code shows when the API refused a response and it
+    // retried on a fallback model (`originalModel`, `fallbackModel`). The
+    // retracted response it names (`retractedMessageUuids`) is still in the
+    // file and converts as written.
+    "model_refusal_fallback",
+    // The same warning when Claude Code did not retry (2.1.263, 2.1.280:
+    // `apiRefusalCategory`, `apiRefusalExplanation`, `originalModel`,
+    // `refusedUserMessageUuid`). Its `content` is a canned line (one text in
+    // all 12 on eli-pc); the refused response is an `assistant` record with
+    // `stop_reason` `refusal` earlier in the file, which converts as written.
+    // The AHR has no notice event to carry it (`SessionEntryType`), so it is
+    // a UI status line like its sibling.
+    "model_refusal_no_fallback",
 ];
 
 /// The `attachment` kinds (`attachment.type`) the reader knows and does not
@@ -194,6 +238,18 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
         "read_truncation_notice",
         IgnoredRecordReason::InjectedContext,
     ),
+    // The plan file Claude Code re-injects after a compaction ("A plan file
+    // exists from plan mode at … Plan contents: …"); the UI shows only "Plan
+    // file referenced". The plan is the input of the session's
+    // `ExitPlanMode` call, which converts: on m4 every one of the nine
+    // references' contents is also in such a call of its transcript.
+    ("plan_file_reference", IgnoredRecordReason::InjectedContext),
+    // The IDE's or language server's diagnostics for the files the turn
+    // touched (`files[].uri`, `files[].diagnostics[]`), rendered for the model
+    // as a meta `<new-diagnostics>` message; the UI shows only a "Found N new
+    // diagnostic issues" line. Written by the IDE, not a turn; the raw line
+    // keeps it.
+    ("diagnostics", IgnoredRecordReason::InjectedContext),
     ("date", IgnoredRecordReason::RuntimeState),
     ("date_change", IgnoredRecordReason::RuntimeState),
     ("environment", IgnoredRecordReason::RuntimeState),
@@ -205,10 +261,69 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     ("silent_turn_reminder", IgnoredRecordReason::RuntimeState),
     ("total_tokens_reminder", IgnoredRecordReason::RuntimeState),
     ("thinking_drop", IgnoredRecordReason::RuntimeState),
+    // Like `thinking_drop`: earlier thinking was left out of the context
+    // sent to the model (`scope`, 2.1.263); the thinking records stay.
+    ("thinking_stripped", IgnoredRecordReason::RuntimeState),
     ("prompt_snapshot", IgnoredRecordReason::RuntimeState),
     ("batching_reminder_sent", IgnoredRecordReason::RuntimeState),
     ("ultrathink_effort", IgnoredRecordReason::RuntimeState),
+    // The plan-mode reminders: the session is in plan mode (`reminderType`,
+    // `planFilePath`, `planExists`, `isSubAgent`) or has left it.
+    ("plan_mode", IgnoredRecordReason::RuntimeState),
+    ("plan_mode_exit", IgnoredRecordReason::RuntimeState),
 ];
+
+/// The description of the `Unknown` event a record Claude Code wrote again
+/// converts to ([`ClaudeCodeSessionWatcher::parse_record_once`]).
+const RECORD_WRITTEN_AGAIN: &str =
+    "Claude Code record written again (an identical copy already converted)";
+
+/// The records of one Claude Code transcript read so far, which tell a
+/// record Claude Code wrote again from its first copy
+/// ([`ClaudeCodeSessionWatcher::parse_record_once`]). The watch loop keeps
+/// one per watch, and the import audit one per file
+/// ([`ClaudeCodeSessionWatcher::ignored_reason_in_order`]), so both decide
+/// alike.
+///
+/// A copy is a record that carries a `uuid` and whose line is identical to
+/// an earlier line of the file. Only an identical line is a copy: a record
+/// that reuses an earlier record's `uuid` with different content is not
+/// shown to be the same message, and dropping it would lose that content, so
+/// it converts as written (`specs/Native-Session-Migration.md` R2, "A record
+/// written again"). Every line with a `uuid` costs one SHA-256 digest
+/// (32 bytes), not its text.
+#[derive(Debug, Default)]
+pub struct ClaudeRecordsSeen {
+    digests: HashSet<[u8; 32]>,
+}
+
+impl ClaudeRecordsSeen {
+    /// Note the record read now: `line`, its JSONL text, which carries the
+    /// record `uuid` `uuid`. `true` when an earlier record of the file had
+    /// the same text: this record is a copy. A record without a `uuid` is
+    /// not threaded and never a copy.
+    pub fn is_copy(&mut self, uuid: &str, line: &str) -> bool {
+        use sha2::Digest as _;
+        if uuid.is_empty() {
+            return false;
+        }
+        // The converters' record text: no line terminator, no leading BOM.
+        let text = line.trim().trim_start_matches('\u{feff}');
+        !self.digests.insert(sha2::Sha256::digest(text.as_bytes()).into())
+    }
+}
+
+/// What [`ClaudeCodeSessionWatcher::collect_record_uuids`] could not read
+/// a record `uuid` from.
+#[derive(Debug, Default)]
+struct RecordUuidScan {
+    /// Complete lines that are not JSON.
+    unparsed_lines: usize,
+    /// Whether the scan ended inside a line (no newline after the last
+    /// bytes read): a record still being written, or a file written without
+    /// its final newline.
+    trailing_partial_line: bool,
+}
 
 /// An attachment payload's `type`.
 fn attachment_type(attachment: Option<&serde_json::Value>) -> Option<&str> {
@@ -432,6 +547,48 @@ impl ClaudeCodeSessionWatcher {
         Ok((events, uuid, parent))
     }
 
+    /// [`Self::parse_record`] for the watch loop, which converts a record
+    /// Claude Code wrote again only once.
+    ///
+    /// Claude Code 2.1 sometimes appends a record it already wrote, whole (the
+    /// same `uuid` and `parentUuid`), far after the first copy. It keys a
+    /// transcript's messages by `uuid` when it loads one, so the copy is the
+    /// same message, already converted at its first place. `converted` holds
+    /// every record this watch has read or skipped (the prefix a watch from
+    /// an offset or from the end does not read converted earlier). A record
+    /// identical to one already there ([`ClaudeRecordsSeen::is_copy`]: the
+    /// same line, so the same `uuid` and content) converts to one `Unknown`
+    /// event that keeps its raw line, as the records this reader
+    /// does not convert by design do ([`Self::ignored_reason`],
+    /// [`IgnoredRecordReason::DuplicateRecord`]). The copy is no link of the
+    /// `parentUuid` chain (its first copy is), so it is returned without a
+    /// thread position and the causal gate passes it in file order
+    /// (`specs/Native-Session-Migration.md` R2, "A record written again").
+    fn parse_record_once(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+        converted: &mut ClaudeRecordsSeen,
+    ) -> SessionWatcherResult<(Vec<SessionFileEvent>, Option<String>, Option<String>)> {
+        let (events, uuid, parent) = self.parse_record(line_offset, json_line)?;
+        let Some(id) = &uuid else {
+            return Ok((events, uuid, parent));
+        };
+        if !converted.is_copy(id, json_line) {
+            return Ok((events, uuid, parent));
+        }
+        let mut copy = SessionFileEvent::new(
+            format!("claude-{}", Uuid::new_v4()),
+            SessionEntryType::Unknown {
+                description: RECORD_WRITTEN_AGAIN.to_string(),
+            },
+            line_offset,
+            AgentType::ClaudeCode,
+        );
+        copy.raw_json = Some(json_line.to_string());
+        Ok((vec![copy], None, None))
+    }
+
     /// Convert a record into the events of its content, in block order.
     ///
     /// A `pr-link` record becomes a metadata-only `SessionHeader`
@@ -475,14 +632,33 @@ impl ClaudeCodeSessionWatcher {
     }
 
     /// Why this reader deliberately does not convert `record`, one parsed
-    /// transcript line, or `None` when it converts the record or does not
-    /// know its type.
+    /// transcript line read in order after the lines `read` has seen, or
+    /// `None` when it converts the record or does not know its type. `line`
+    /// is the record's text. A record identical to an earlier record of the
+    /// file ([`ClaudeRecordsSeen::is_copy`]) is a copy Claude Code wrote
+    /// again ([`IgnoredRecordReason::DuplicateRecord`]); the import
+    /// audit keeps one [`ClaudeRecordsSeen`] per file for this.
     ///
     /// The decisions, and the evidence for each, are in
     /// `docs/research/Claude-Session-File-Format.md` § "Records not converted
     /// by design". A record of a type or an attachment kind not listed there
     /// gets no reason, so that the import audit counts it as `unknown`
     /// until it is decided. A record the reader converts never gets one.
+    pub fn ignored_reason_in_order(
+        read: &mut ClaudeRecordsSeen,
+        line: &str,
+        record: &serde_json::Value,
+    ) -> Option<IgnoredRecordReason> {
+        let uuid = record.get("uuid").and_then(serde_json::Value::as_str).unwrap_or_default();
+        if read.is_copy(uuid, line) {
+            return Some(IgnoredRecordReason::DuplicateRecord);
+        }
+        Self::ignored_reason(record)
+    }
+
+    /// Why this reader deliberately does not convert `record`, judged on the
+    /// record alone; see [`Self::ignored_reason_in_order`], which also knows
+    /// the records before it.
     pub fn ignored_reason(record: &serde_json::Value) -> Option<IgnoredRecordReason> {
         use IgnoredRecordReason as Reason;
         let record_type = record.get("type").and_then(serde_json::Value::as_str)?;
@@ -524,6 +700,54 @@ impl ClaudeCodeSessionWatcher {
                 .find(|(name, _)| *name == record_type)
                 .map(|(_, reason)| *reason),
         }
+    }
+
+    /// The `uuid` of the assistant record that held the call a `user`
+    /// record's tool results answer: its `sourceToolAssistantUUID`, which
+    /// Claude Code 2.1.170 and later write on every tool-result record.
+    /// `None` for any other record, or one without it.
+    ///
+    /// A conversion uses it to say where the call of a result it cannot pair
+    /// is (`specs/Native-Session-Migration.md` R2, "Results without their
+    /// call"; `docs/research/Claude-Session-File-Format.md`, "Tool results
+    /// and their calls"): when the named record is not in the file, the call
+    /// is outside it.
+    pub fn call_record_uuid(record: &serde_json::Value) -> Option<&str> {
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+            return None;
+        }
+        record
+            .get("sourceToolAssistantUUID")
+            .and_then(serde_json::Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+    }
+
+    /// Every non-empty record `uuid` of the complete transcript at
+    /// `session_path`, whether or not its record converts to an event.
+    ///
+    /// The set is returned only when it is provably every record's: a read
+    /// error, a line that is not JSON, or a last line without its newline
+    /// (a record that may be a call's, unreadable here) is an error, not a
+    /// partial set, so that a caller never concludes from it that a record
+    /// is absent from the file.
+    pub async fn transcript_record_uuids(session_path: &Path) -> std::io::Result<HashSet<String>> {
+        let mut uuids = HashSet::new();
+        let scan = Self::collect_record_uuids(session_path, None, &mut uuids, None).await?;
+        if scan.unparsed_lines > 0 || scan.trailing_partial_line {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} line(s) are not JSON{}, so the file's record IDs are not all known",
+                    scan.unparsed_lines,
+                    if scan.trailing_partial_line {
+                        " and the last line has no newline"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        Ok(uuids)
     }
 
     /// The events of a record's content blocks, in block order (FSA2 round
@@ -653,11 +877,30 @@ impl ClaudeCodeSessionWatcher {
     /// A `start_from_end` watcher never forwards the prefix, but the first
     /// records it DOES forward thread onto it. Without this the gate would
     /// hold the entire tail until the hold limit expired on every record.
-    async fn seed_gate_from_prefix(session_path: &Path, end: u64, gate: &mut ParentChainGate) {
+    ///
+    /// The same `uuid`s go into `converted`: those records converted before
+    /// this watch, so a copy of one appended later converts to nothing new
+    /// ([`Self::parse_record_once`]).
+    async fn seed_gate_from_prefix(
+        session_path: &Path,
+        end: u64,
+        gate: &mut ParentChainGate,
+        converted: &mut ClaudeRecordsSeen,
+    ) {
         if end == 0 {
             return;
         }
-        for uuid in Self::record_uuids(session_path, Some(end)).await {
+        let mut uuids = HashSet::new();
+        if let Err(error) =
+            Self::collect_record_uuids(session_path, Some(end), &mut uuids, Some(converted)).await
+        {
+            warn!(
+                "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
+                session_path.display(),
+                error
+            );
+        }
+        for uuid in uuids {
             gate.mark_seen(uuid);
         }
     }
@@ -671,40 +914,56 @@ impl ClaudeCodeSessionWatcher {
     /// a record pass the gate in file order instead of causal order.
     async fn record_uuids(session_path: &Path, end: Option<u64>) -> HashSet<String> {
         let mut uuids = HashSet::new();
-        let Ok(mut file) = File::open(session_path).await else {
-            return uuids;
-        };
+        if let Err(error) = Self::collect_record_uuids(session_path, end, &mut uuids, None).await {
+            warn!(
+                "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
+                session_path.display(),
+                error
+            );
+        }
+        uuids
+    }
+
+    /// Add to `uuids` every non-empty `uuid` among the complete records of
+    /// `session_path` up to byte `end`, stopping at the first I/O error,
+    /// which it returns (the set then holds what was read before it). Also
+    /// says which lines it could not read a `uuid` from at all. With `seen`,
+    /// also notes each such record there, as read.
+    async fn collect_record_uuids(
+        session_path: &Path,
+        end: Option<u64>,
+        uuids: &mut HashSet<String>,
+        mut seen: Option<&mut ClaudeRecordsSeen>,
+    ) -> std::io::Result<RecordUuidScan> {
+        let mut scan = RecordUuidScan::default();
+        let mut file = File::open(session_path).await?;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 64 * 1024];
         let mut remaining = end.unwrap_or(u64::MAX);
         while remaining > 0 {
             let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            match file.read(&mut buffer[..want]).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    remaining -= read as u64;
-                    for (_, line) in parser.parse_new_content(&buffer[..read]) {
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                            continue;
-                        };
-                        if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
-                            if !uuid.is_empty() {
-                                uuids.insert(uuid.to_string());
-                            }
+            let read = file.read(&mut buffer[..want]).await?;
+            if read == 0 {
+                break;
+            }
+            remaining -= read as u64;
+            for (_, line) in parser.parse_new_content(&buffer[..read]) {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    scan.unparsed_lines += 1;
+                    continue;
+                };
+                if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
+                    if !uuid.is_empty() {
+                        if let Some(seen) = seen.as_deref_mut() {
+                            seen.is_copy(uuid, &line);
                         }
+                        uuids.insert(uuid.to_string());
                     }
-                }
-                Err(error) => {
-                    warn!(
-                        "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
-                        session_path.display(),
-                        error
-                    );
-                    break;
                 }
             }
         }
-        uuids
+        scan.trailing_partial_line = parser.has_partial_line();
+        Ok(scan)
     }
 
     /// Hand a batch of released events to the channel.
@@ -748,7 +1007,7 @@ impl ClaudeCodeSessionWatcher {
         watcher: ClaudeCodeSessionWatcher,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        start: WatchStart,
     ) {
         let session_path = watcher.session_path.clone();
         let running = Arc::clone(&watcher.running);
@@ -763,6 +1022,10 @@ impl ClaudeCodeSessionWatcher {
         // publish the answer before the prompt; the gate restores the order
         // the `parentUuid` chain still records.
         let mut gate = ParentChainGate::new();
+        // Every record `uuid` this watch has converted (or that converted
+        // before it, for a watch that skips a prefix): a record Claude Code
+        // writes again converts once ([`Self::parse_record_once`]).
+        let mut converted = ClaudeRecordsSeen::default();
 
         // Wait for file to exist or be created
         let mut file = loop {
@@ -800,13 +1063,38 @@ impl ClaudeCodeSessionWatcher {
             }
         };
 
-        // If starting from end, seek to end of file
-        if start_from_end {
+        // A watch from a given offset leaves every byte before it unread, and
+        // the gate learns the `uuid`s of that prefix, as for a watch from the
+        // end: the first appended records thread onto it.
+        if let WatchStart::Offset(start_offset) = start {
+            match file.seek(SeekFrom::Start(start_offset)).await {
+                Ok(pos) => {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate, &mut converted)
+                        .await;
+                    debug!("ClaudeCodeSessionWatcher: Starting at offset {}", pos);
+                }
+                Err(e) => {
+                    // Never fall back to another position: the prefix is not
+                    // this watch's to read.
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error seeking to offset {} in {}: {}",
+                        start_offset,
+                        session_path.display(),
+                        e
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else if start == WatchStart::End {
             match file.seek(SeekFrom::End(0)).await {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
                     parser.reset(pos);
-                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate, &mut converted)
+                        .await;
                     debug!(
                         "ClaudeCodeSessionWatcher: Starting from end at offset {}",
                         pos
@@ -920,7 +1208,7 @@ impl ClaudeCodeSessionWatcher {
 
                     let now = Instant::now();
                     for (line_offset, json_line) in lines {
-                        match watcher.parse_record(line_offset, &json_line) {
+                        match watcher.parse_record_once(line_offset, &json_line, &mut converted) {
                             Ok((events, uuid, parent)) => {
                                 // A record's events pass the gate together.
                                 let released =
@@ -996,6 +1284,18 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1008,11 +1308,16 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let watcher = self.shared_handle();
 
         tokio::spawn(async move {
-            Self::watch_loop(watcher, event_tx, shutdown_rx, start_from_end).await;
+            Self::watch_loop(watcher, event_tx, shutdown_rx, start).await;
         });
 
         debug!(
@@ -1137,6 +1442,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/test-session.jsonl");
         let watcher = ClaudeCodeSessionWatcher::new(path.clone());
@@ -1148,6 +1454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_user_message("Hello, Claude!", None);
@@ -1166,6 +1473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_assistant_message("I'll help you with that.", "parent-uuid");
@@ -1192,6 +1500,7 @@ mod tests {
     /// its old shape: an empty agent message, or an unknown user entry. The
     /// events share the record's offset and are numbered in order.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_record_block_edge_cases() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let record = |kind: &str, content: serde_json::Value| {
@@ -1280,6 +1589,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_use() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_use("Read", "toolu_abc123", "parent-uuid");
@@ -1301,6 +1611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_result() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_result("toolu_abc123", "File contents here", "parent-uuid");
@@ -1322,6 +1633,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_invalid_json() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = "{ invalid json }";
@@ -1343,6 +1655,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1396,6 +1709,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1445,6 +1759,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1481,6 +1796,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watcher_reopens_atomically_replaced_placeholder() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1551,6 +1867,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_waits_for_file() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("nonexistent.jsonl");
@@ -1584,6 +1901,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_stop_and_restart() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1690,6 +2008,7 @@ mod tests {
     /// both batches in a single poll and the only thing that can order them is
     /// the `parentUuid` chain.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_watcher_restores_causal_order_when_child_batch_precedes_parent_batch() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1731,6 +2050,7 @@ mod tests {
     /// child batch is on disk and fully consumed while the parent batch has
     /// not been written at all. The child must be HELD, not forwarded.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_watcher_holds_child_until_late_parent_batch_arrives() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1802,7 +2122,10 @@ mod tests {
     /// `attachment` kind the reader knows and does not convert (and a
     /// `pr-link` that converts, next to one without a URL), then the
     /// `queued_command` attachments it converts, a queued command and a user
-    /// record without text, and a last reply.
+    /// record without text, and a last reply; then the records decided after
+    /// that (`model_refusal_fallback` in FSA2 round F, and FSA2w's
+    /// `agent-setting`, `continued-in`, `model_refusal_no_fallback` and
+    /// `thinking_stripped`).
     const RECORDS_NOT_CONVERTED: &str =
         include_str!("../../tests/fixtures/claude-code/records-not-converted.jsonl");
 
@@ -1831,6 +2154,7 @@ mod tests {
     /// from the text blocks of a block prompt, in thread order; before this
     /// round it was an `Unknown` event and the prompt was lost.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_queued_command_attachments_convert_to_user_messages() {
         let converted: Vec<String> = parse_lines(RECORDS_NOT_CONVERTED)
             .into_iter()
@@ -1866,6 +2190,7 @@ mod tests {
     /// type, `system` subtype or attachment kind the reader does not know
     /// names none either, so the audit keeps counting it as `unknown`.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_every_record_not_converted_names_its_reason() {
         let mut by_reason: std::collections::BTreeMap<&str, usize> = Default::default();
         for (record, events) in parse_lines(RECORDS_NOT_CONVERTED) {
@@ -1891,9 +2216,12 @@ mod tests {
             ("injected-context", 12),
             ("instructions", 10),
             ("queue-log", 1),
-            ("runtime-state", 14),
-            ("session-metadata", 12),
-            ("ui-notice", 10),
+            // FSA2w added `thinking_stripped` (runtime-state), `agent-setting`
+            // and `continued-in` (session-metadata) and
+            // `model_refusal_no_fallback` (ui-notice).
+            ("runtime-state", 15),
+            ("session-metadata", 14),
+            ("ui-notice", 12),
         ]
         .into_iter()
         .collect();
@@ -1923,6 +2251,7 @@ mod tests {
     /// metadata. Before the review it was `Unknown`, and the PR URL reached
     /// neither the AHR nor the index.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_a_pr_link_converts_to_session_metadata() {
         let lines = parse_lines(RECORDS_NOT_CONVERTED);
         let pr_links: Vec<_> =
@@ -1971,6 +2300,102 @@ mod tests {
             Some(IgnoredRecordReason::SessionMetadata)
         );
     }
+
+    // ========================================================================
+    // FSA2m residuals: artifact, plan-mode and diagnostics records
+    // ========================================================================
+
+    /// A synthetic Claude Code 2.1.220/2.1.280-shaped transcript: a prompt,
+    /// the plan-mode reminders around an `ExitPlanMode` call, the plan file
+    /// reference Claude Code re-injects after a compaction, IDE diagnostics,
+    /// the artifact-panel records (`frame-link` with and without a frame URL,
+    /// `artifact-autoreact-ledger`, `artifact-comment-monitor`) and a reply.
+    const ARTIFACT_PLAN_AND_DIAGNOSTICS: &str = include_str!(
+        "../../tests/fixtures/claude-code/fsa2m-artifact-plan-and-diagnostics-records.jsonl"
+    );
+
+    /// The m4 audit of 2026-10-23 counted these records as `unknown` without
+    /// a reason: no list of the reader named them. Each is now decided
+    /// (`docs/research/Claude-Session-File-Format.md`, "Records not
+    /// converted by design"): it is still handed on as one `Unknown` event
+    /// that keeps its raw line, and names its reason. The prompt, the
+    /// `ExitPlanMode` call (which holds the plan) and the reply convert as
+    /// before. Before the fix every one of these records named no reason.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fsa2m_artifact_plan_and_diagnostics_records_name_their_reason() {
+        let mut decided: Vec<(String, &str)> = Vec::new();
+        let mut converted = Vec::new();
+        for (record, events) in parse_lines(ARTIFACT_PLAN_AND_DIAGNOSTICS) {
+            let label = match record.pointer("/attachment/type").and_then(|kind| kind.as_str()) {
+                Some(kind) => format!("attachment/{kind}"),
+                None => record["type"].as_str().unwrap_or_default().to_string(),
+            };
+            let unknown_only = !events.is_empty()
+                && events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+            if !unknown_only {
+                assert_eq!(
+                    ClaudeCodeSessionWatcher::ignored_reason(&record),
+                    None,
+                    "a converted record names no reason: {label}"
+                );
+                converted.push(label);
+                continue;
+            }
+            assert!(
+                events.iter().all(|event| event.raw_json.is_some()),
+                "an ignored record keeps its raw line: {label}"
+            );
+            let reason = ClaudeCodeSessionWatcher::ignored_reason(&record)
+                .map_or("<none>", IgnoredRecordReason::as_str);
+            decided.push((label, reason));
+        }
+        assert_eq!(converted, vec!["user", "assistant", "assistant"]);
+        let decided: Vec<(&str, &str)> =
+            decided.iter().map(|(label, reason)| (label.as_str(), *reason)).collect();
+        assert_eq!(
+            decided,
+            vec![
+                ("attachment/plan_mode", "runtime-state"),
+                ("attachment/plan_mode_exit", "runtime-state"),
+                ("attachment/plan_file_reference", "injected-context"),
+                ("attachment/diagnostics", "injected-context"),
+                ("frame-link", "session-metadata"),
+                ("frame-link", "session-metadata"),
+                ("artifact-autoreact-ledger", "session-metadata"),
+                ("artifact-comment-monitor", "session-metadata"),
+            ]
+        );
+        // A transcript of only these records is a Claude Code transcript
+        // with nothing to convert, not a file of another format.
+        for record_type in [
+            "frame-link",
+            "artifact-autoreact-ledger",
+            "artifact-comment-monitor",
+        ] {
+            assert!(is_claude_record_type(record_type), "{record_type}");
+        }
+        // An attachment kind that appears in a later release is still
+        // handed on with its raw line, and stays undecided (`unknown`).
+        let future = r#"{"type":"attachment","attachment":{"type":"a_later_kind"},"uuid":"u-later","parentUuid":null}"#;
+        let (events, _, _) = ClaudeCodeSessionWatcher::new(PathBuf::from("later.jsonl"))
+            .parse_record(0, future)
+            .expect("a later attachment kind parses");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [event] if matches!(event.entry_type, SessionEntryType::Unknown { .. })
+                    && event.raw_json.as_deref() == Some(future)
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(&serde_json::from_str(future).expect("JSON")),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2010,6 +2435,7 @@ mod parent_chain_gate_tests {
     /// A grandchild held behind a child held behind a parent is released in
     /// one cascade, in causal order.
     #[test]
+    #[serial_test::parallel(env)]
     fn releases_a_multi_level_chain_when_the_root_arrives() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2042,6 +2468,7 @@ mod parent_chain_gate_tests {
     /// A record whose parent lives in another file (a resumed or forked
     /// session) must not be held forever: the bound releases it in file order.
     #[test]
+    #[serial_test::parallel(env)]
     fn releases_an_orphan_at_the_hold_limit() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2078,6 +2505,7 @@ mod parent_chain_gate_tests {
     /// `file-history-snapshot` rows) pass straight through: nothing can be
     /// waiting on them, so holding them would only add latency.
     #[test]
+    #[serial_test::parallel(env)]
     fn passes_through_records_without_a_uuid() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2089,6 +2517,7 @@ mod parent_chain_gate_tests {
     /// A reordered release must not move a downstream timestamp backwards:
     /// the AHR payload and the REST projection both read `detected_at`.
     #[test]
+    #[serial_test::parallel(env)]
     fn re_stamps_released_events_so_time_never_runs_backwards() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2118,6 +2547,7 @@ mod parent_chain_gate_tests {
     /// `mark_seen` is what lets a `start_from_end` watcher forward the tail
     /// immediately instead of holding every record for the full limit.
     #[test]
+    #[serial_test::parallel(env)]
     fn seeded_parents_release_immediately() {
         let mut gate = ParentChainGate::new();
         gate.mark_seen("skipped-prefix-uuid");
@@ -2136,6 +2566,7 @@ mod parent_chain_gate_tests {
     /// arrives, the hold expires or the gate drains. A record with no events
     /// still threads the chain.
     #[test]
+    #[serial_test::parallel(env)]
     fn holds_and_releases_every_event_of_a_record_together() {
         let now = Instant::now();
         let held = |gate: &mut ParentChainGate| {
@@ -2186,6 +2617,7 @@ mod parent_chain_gate_tests {
 
     /// Shutdown must not swallow a held record.
     #[test]
+    #[serial_test::parallel(env)]
     fn drain_releases_everything_still_held() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();

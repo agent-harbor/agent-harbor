@@ -1,0 +1,53 @@
+#+TITLE: A session cache refresh can overwrite a newer status or revive a deleted session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 49561d7cb20 (code reading during review 2 of Inbox Prioritization M2; not reproduced by a test)
+  :area: crates/ah-rest-server/src/models.rs (=DatabaseSessionStore::refresh_cached_session_from_db=, =merge_cached_session_with_persisted=, =DatabaseSessionStore::update_session=)
+  :END:
+
+* Observed
+
+  =refresh_cached_session_from_db= loads the durable row without holding the
+  =sessions= lock, then takes the write lock and stores
+  =merge_cached_session_with_persisted(current, persisted)=. That merge takes the
+  durable row's =status=, =output= and =ended_at= unconditionally. Since commit
+  f0c1f2b5233 the merge starts from the entry the cache holds when it writes, so a
+  concurrent update's cache-only fields (the workspace mount path, for example) are
+  kept. Two windows remain:
+
+  1. *Stale status.* =update_session= writes the cache first and the durable row
+     afterwards. A refresh that loads the row in that gap writes the older status,
+     output and end time over the newer cached values. The next refresh corrects it,
+     but a reader in between can see a session move backwards, say from =completed=
+     back to =running=.
+  2. *Revived session.* The refresh does not consult =deleted_sessions=. If a
+     delete runs between the row load and the cache write, the entry is gone, and
+     =sessions.get(..).unwrap_or(cached_session)= falls back to the reader's copy.
+     The deleted session is then inserted again.
+
+  Both windows existed before f0c1f2b5233, and that commit does not widen them. They
+  matter more since M2: its cache-warmth tracker
+  (=crates/ah-rest-server/src/cache_warmth.rs=) reads each session through
+  =get_session= on the session's first live event, so refreshes now overlap with
+  executor writes routinely.
+
+* Expected
+
+  The store's own invariants, in the doc comment on =deleted_sessions=: a late copy
+  taken before a delete "must not bring the session back", and a delete and a late
+  update "cannot interleave". A refresh is such a late copy. A session's status
+  should also never go back to a value older than the latest =update_session=
+  ([[file:../specs/REST-Service/API.md][REST-Service/API.md]], session status in
+  the list and detail responses).
+
+* Suggested direction
+
+  Under the write lock, skip the refresh when the id is in =deleted_sessions= or the
+  entry is gone. Skip it as well when the entry's =updated_at= (stamped by
+  =update_session=) is newer than the durable row's: the cache is then ahead of the
+  row and has nothing to learn from it. Add a test for each window that replays the
+  interleaving step by step, as =database_store_refresh_keeps_a_concurrent_update=
+  does.

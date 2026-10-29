@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::llm_proxy_client::{
-    CA_CACHE_FILE, CaptureSessionParams, RemoteProxyClient, RemoteProxyClientError,
-    TOKEN_CACHE_FILE, TokenRefusal,
+    CA_CACHE_FILE, CaptureSessionParams, DeviceTokenStore, RemoteProxyClient,
+    RemoteProxyClientError, ReplacedToken, TOKEN_CACHE_FILE, TokenRefusal,
 };
 use ah_cli::rest_cli::RestTargetArgs;
 use ah_cli::server_access::ServerAccessContext;
@@ -132,9 +132,19 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_on("127.0.0.1:0".parse().expect("bind addr"), false).await
+    }
+
+    /// The server listening on `bind_addr`, with `[llm-proxy]
+    /// allow-plain-http` set to `allow_plain_http`. The `home` catalog entry
+    /// names it by the bound address, so a non-loopback bind gives the client
+    /// a non-loopback `http://` server URL. The proxy service token is minted
+    /// only where the server issues it (loopback, or plain HTTP allowed).
+    async fn start_on(bind_addr: std::net::SocketAddr, allow_plain_http: bool) -> Self {
         let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
         let config = ServerConfig {
-            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            bind_addr,
+            llm_proxy_allow_plain_http: allow_plain_http,
             api_key: Some(owner_key.clone()),
             api_keys: Some(HashMap::new()),
             jwt_secret: Some(format!("session-secret-{}", uuid::Uuid::new_v4().simple())),
@@ -173,15 +183,17 @@ impl Server {
             },
             _dir: dir,
         };
-        let (status, body) = server
-            .call(
-                reqwest::Method::POST,
-                "/service-tokens",
-                Some(json!({"name": "test-proxy"})),
-            )
-            .await;
-        assert_eq!(status, 201, "mint service token: {body}");
-        server.service_token = body["token"].as_str().expect("token").to_string();
+        if bind_addr.ip().is_loopback() || allow_plain_http {
+            let (status, body) = server
+                .call(
+                    reqwest::Method::POST,
+                    "/service-tokens",
+                    Some(json!({"name": "test-proxy"})),
+                )
+                .await;
+            assert_eq!(status, 201, "mint service token: {body}");
+            server.service_token = body["token"].as_str().expect("token").to_string();
+        }
         server
     }
 
@@ -299,6 +311,12 @@ impl Proxy {
     /// Start `serve-remote` verifying tokens with `server` and wait until the
     /// server reports its CA.
     async fn start(server: &Server, log: &mut TestLog) -> Self {
+        Self::start_with_names(server, log, &[PUBLIC_NAME]).await
+    }
+
+    /// [`Self::start`] with these `--public-name` values (the first one is
+    /// the advertised host).
+    async fn start_with_names(server: &Server, log: &mut TestLog, public_names: &[&str]) -> Self {
         let dir = tempfile::tempdir().expect("proxy dir");
         let work = dir.path();
         let state_dir = work.join("state");
@@ -343,7 +361,14 @@ impl Proxy {
         let stderr_path = work.join("proxy.stderr");
         let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .arg("serve-remote")
-            .args(["--listen", "127.0.0.1:0", "--public-name", PUBLIC_NAME])
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
+            .args(["--listen", "127.0.0.1:0"])
+            .args(public_names.iter().flat_map(|name| ["--public-name", name]))
             .arg("--state-dir")
             .arg(&state_dir)
             .arg("--token-verifier")
@@ -421,6 +446,10 @@ impl Proxy {
 
     fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
@@ -482,6 +511,8 @@ fn params() -> CaptureSessionParams {
         ah_session_id: "remote-proxy-client-test".to_string(),
         agent: "claude".to_string(),
         account: None,
+        associated_account: None,
+        llm_policy: None,
     }
 }
 
@@ -1093,21 +1124,52 @@ async fn remote_proxy_ca_fetch_never_sends_device_token() {
     );
 }
 
+/// The device token store a launch of `device` against `server` reads (the
+/// same server URL key and state directory as [`client`]), as
+/// `ah servers proxy register` opens it.
+fn token_store(server: &Server, device: &str, state_dir: &Path) -> DeviceTokenStore {
+    let target = RestTargetArgs::default()
+        .client_for_server_in("home", &server.access)
+        .expect("resolve the server through the catalog");
+    DeviceTokenStore::new(server.url(), target, device.to_string(), state_dir)
+}
+
+/// The `Proxy-Authorization` values of the capture-session requests the
+/// recording relay forwarded to the proxy.
+fn capture_session_credentials(relay: &RecordingRelay) -> Vec<String> {
+    relay
+        .records()
+        .iter()
+        .filter(|record| record.target().starts_with("/.well-known/agent-harbor/capture-sessions"))
+        .flat_map(|record| record.header_values("proxy-authorization"))
+        .collect()
+}
+
+/// A non-loopback address of this host (the source address of a route to a
+/// documentation address; nothing is sent), or `None` when there is none.
+fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_proxy_token_store_is_owner_only_and_reissues_once() {
-    let mut log = TestLog::new("remote_proxy_token_store_is_owner_only_and_reissues_once");
+async fn remote_proxy_token_store_is_owner_only_and_revocation_holds() {
+    let mut log = TestLog::new("remote_proxy_token_store_is_owner_only_and_revocation_holds");
     let server = Server::start().await;
     let proxy = Proxy::start(&server, &mut log).await;
     let device = device_id();
     let state = tempfile::tempdir().expect("state");
     let launch = || client(&server, &proxy.url(), None, &device, state.path());
 
-    // Launch 1 issues a token and caches it owner-only.
+    // Launch 1 finds an empty store, registers the device and stores the
+    // token owner-only.
     let first = launch().prepare(&params()).await.expect("launch 1");
     assert_eq!(server.issued_for(&device).await, 1, "launch 1 issues once");
     let token_file = launch().token_cache_path();
     assert!(token_file.ends_with(TOKEN_CACHE_FILE));
-    assert_eq!(mode(&token_file), 0o600, "the token cache is owner-only");
+    assert_eq!(mode(&token_file), 0o600, "the token store is owner-only");
     assert_eq!(mode(token_file.parent().expect("dir")), 0o700);
     assert!(token_file.with_file_name(CA_CACHE_FILE).exists());
     assert!(!first.capture_session.capture_session_id.is_empty());
@@ -1126,8 +1188,9 @@ async fn remote_proxy_token_store_is_owner_only_and_reissues_once() {
         );
     }
 
-    // Server-side revocation of the token: the next launch issues exactly one
-    // new token and succeeds.
+    // Server-side revocation of the token: the next launches fail with a
+    // diagnostic naming the token and `register`, and nothing is issued
+    // (decision Q28).
     let token_id = server.tokens_for(&device).await[0]["token_id"]
         .as_str()
         .expect("token id")
@@ -1140,16 +1203,53 @@ async fn remote_proxy_token_store_is_owner_only_and_reissues_once() {
         )
         .await;
     assert_eq!(status, 200, "revoke: {body}");
-    let reissued = launch().prepare(&params()).await.expect("launch after revocation");
-    assert_ne!(reissued.token, first.token, "a new token");
-    assert_eq!(server.issued_for(&device).await, 2, "exactly one re-issue");
-    assert_eq!(mode(&token_file), 0o600);
-    let again = launch().prepare(&params()).await.expect("reuse the new token");
-    assert_eq!(again.token, reissued.token);
-    assert_eq!(server.issued_for(&device).await, 2);
+    for round in 1..=2 {
+        let error = launch().prepare(&params()).await.expect_err("a revoked token fails");
+        log.line(format!("revoked token, launch {round}: {error}"));
+        assert!(
+            matches!(
+                &error,
+                RemoteProxyClientError::TokenRefused(TokenRefusal::StoredTokenRefused { token_id: id })
+                    if *id == token_id
+            ),
+            "expected StoredTokenRefused({token_id}), got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&token_id) && message.contains("ah servers proxy register"),
+            "the diagnostic names the token and the remedy: {message}"
+        );
+        assert_eq!(
+            server.issued_for(&device).await,
+            1,
+            "no replacement token is minted (round {round})"
+        );
+    }
+    assert_eq!(
+        launch().token_store().stored().expect("store").map(|stored| stored.token_id),
+        Some(token_id.clone()),
+        "the refused token stays in the store"
+    );
 
-    // Negative control: a revoked device (not just a token) cannot re-issue
-    // and the launch fails closed.
+    // Registering again (what `ah servers proxy register` does) heals it.
+    let registration = token_store(&server, &device, state.path())
+        .register(Some("re-registered"), None)
+        .await
+        .expect("register again");
+    assert_eq!(
+        registration.replaced,
+        Some(ReplacedToken::Revoked {
+            token_id: token_id.clone()
+        })
+    );
+    let healed = launch().prepare(&params()).await.expect("launch after register");
+    assert_eq!(healed.token, registration.token.token);
+    assert_eq!(server.issued_for(&device).await, 2);
+    assert_eq!(mode(&token_file), 0o600);
+
+    // Negative control: a revoked device (not just a token) fails closed;
+    // its launch fails on the refused stored token, and registering is
+    // refused as DeviceRevoked.
     let (status, body) = server
         .call(
             reqwest::Method::POST,
@@ -1159,7 +1259,19 @@ async fn remote_proxy_token_store_is_owner_only_and_reissues_once() {
         .await;
     assert_eq!(status, 200, "revoke device: {body}");
     let error = launch().prepare(&params()).await.expect_err("a revoked device fails closed");
-    log.line(format!("revoked device: {error}"));
+    log.line(format!("revoked device, launch: {error}"));
+    assert!(
+        matches!(
+            error,
+            RemoteProxyClientError::TokenRefused(TokenRefusal::StoredTokenRefused { .. })
+        ),
+        "expected StoredTokenRefused, got {error:?}"
+    );
+    let error = token_store(&server, &device, state.path())
+        .register(None, None)
+        .await
+        .expect_err("a revoked device cannot register");
+    log.line(format!("revoked device, register: {error}"));
     assert!(
         matches!(
             error,
@@ -1173,12 +1285,433 @@ async fn remote_proxy_token_store_is_owner_only_and_reissues_once() {
         "nothing issued to a revoked device"
     );
 
-    // Secret hygiene: no token value in the proxy's output.
+    // Secret hygiene: no token value in the proxy's output or the log.
     let output = proxy.output();
-    for token in [&first.token, &reissued.token] {
+    for token in [&first.token, &healed.token] {
         assert!(
             !output.contains(token.expose()),
             "a token appeared in the proxy output"
         );
     }
+}
+
+/// Decision Q28: a launch after `register` presents exactly the registered
+/// token to the proxy and mints none; registering again replaces the stored
+/// token and revokes the old one, so the device holds one active token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_launch_uses_registered_device_token() {
+    let mut log = TestLog::new("remote_proxy_launch_uses_registered_device_token");
+    let server = Server::start().await;
+    let proxy = Proxy::start(&server, &mut log).await;
+    let relay = RecordingRelay::start(&proxy).await;
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+    let launch = || client(&server, &relay.url(), None, &device, state.path());
+
+    let registered = token_store(&server, &device, state.path())
+        .register(Some("registered"), None)
+        .await
+        .expect("register");
+    assert_eq!(registered.replaced, None, "nothing to replace yet");
+    assert_eq!(
+        registered.path,
+        launch().token_cache_path(),
+        "the store launches read"
+    );
+    assert_eq!(mode(&registered.path), 0o600);
+    assert_eq!(server.issued_for(&device).await, 1);
+    let registered_header = format!("Bearer {}", registered.token.token.expose());
+
+    // Two launches: each presents the registered token, none issues one.
+    for round in 1..=2 {
+        let prepared = launch().prepare(&params()).await.expect("launch");
+        assert!(
+            prepared.token == registered.token.token,
+            "launch {round} uses the registered token"
+        );
+        let presented = capture_session_credentials(&relay);
+        assert_eq!(
+            presented.len(),
+            round,
+            "one capture-session request per launch"
+        );
+        assert!(
+            presented.iter().all(|value| *value == registered_header),
+            "the proxy saw only the registered token (round {round})"
+        );
+        assert_eq!(
+            server.issued_for(&device).await,
+            1,
+            "launch {round} mints no token"
+        );
+    }
+
+    // Registering again replaces and revokes the stored token.
+    let second = token_store(&server, &device, state.path())
+        .register(None, None)
+        .await
+        .expect("register again");
+    assert_eq!(
+        second.replaced,
+        Some(ReplacedToken::Revoked {
+            token_id: registered.token.token_id.clone()
+        })
+    );
+    let tokens = server.tokens_for(&device).await;
+    log.line(format!(
+        "tokens after re-registering: {} rows",
+        tokens.len()
+    ));
+    let active: Vec<&str> = tokens
+        .iter()
+        .filter(|token| token["active"] == true)
+        .filter_map(|token| token["token_id"].as_str())
+        .collect();
+    assert_eq!(
+        active,
+        vec![second.token.token_id.as_str()],
+        "one active token per device"
+    );
+    let prepared = launch().prepare(&params()).await.expect("launch with the new token");
+    assert!(
+        prepared.token == second.token.token,
+        "the new token is used"
+    );
+    assert_eq!(server.issued_for(&device).await, 2);
+}
+
+/// Decision Q29 on the device and the server, end to end: a token is never
+/// requested over plain HTTP from a non-loopback server unless the device
+/// allows it, and the server refuses to issue one over plain HTTP to a
+/// non-loopback peer unless it allows it. Loopback HTTP works as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_token_refused_over_plain_http_to_non_loopback_server() {
+    let mut log = TestLog::new("remote_proxy_token_refused_over_plain_http_to_non_loopback_server");
+
+    // Positive control: plain HTTP to a loopback server issues the token.
+    let loopback = Server::start().await;
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+    token_store(&loopback, &device, state.path())
+        .register(None, None)
+        .await
+        .expect("loopback http is allowed");
+    assert_eq!(loopback.issued_for(&device).await, 1);
+
+    let Some(ip) = non_loopback_local_ip() else {
+        log.line("no non-loopback interface: the non-loopback phases cannot run");
+        ci_skip_tracker::skip_void!("this host has no non-loopback interface address");
+    };
+
+    // A server that does not allow plain HTTP, reached at a non-loopback
+    // address: the device refuses before sending anything...
+    let strict = Server::start_on(std::net::SocketAddr::new(ip, 0), false).await;
+    assert!(
+        !strict.url().contains("127.0.0.1"),
+        "a non-loopback server URL"
+    );
+    let store = token_store(&strict, &device, state.path());
+    let error = store.register(None, None).await.expect_err("refused on the device");
+    log.line(format!("device refusal: {error}"));
+    assert!(
+        matches!(&error, RemoteProxyClientError::PlainHttpRefused { .. }),
+        "expected PlainHttpRefused, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("llm-proxy.allow-plain-http"),
+        "the diagnostic names the setting: {error}"
+    );
+    assert!(!store.path().exists(), "nothing is stored");
+
+    // ...and when the device allows it, the server refuses to issue.
+    let error = token_store(&strict, &device, state.path())
+        .with_plain_http_allowed(true)
+        .register(None, None)
+        .await
+        .expect_err("refused by the server");
+    log.line(format!("server refusal: {error}"));
+    assert!(
+        matches!(
+            &error,
+            RemoteProxyClientError::ServerRefused { status: 403, detail, .. }
+                if detail.contains("llm_proxy_plain_http_refused")
+        ),
+        "expected the server's llm_proxy_plain_http_refused, got {error:?}"
+    );
+
+    // A server that allows plain HTTP issues the token to a device that
+    // allows it too.
+    let lenient = Server::start_on(std::net::SocketAddr::new(ip, 0), true).await;
+    let lenient_state = tempfile::tempdir().expect("state");
+    let registration = token_store(&lenient, &device, lenient_state.path())
+        .with_plain_http_allowed(true)
+        .register(None, None)
+        .await
+        .expect("allowed on both sides");
+    assert_eq!(mode(&registration.path), 0o600);
+    assert_eq!(lenient.issued_for(&device).await, 1);
+}
+
+/// The device side of decision Q29 as a decision function.
+#[test]
+fn remote_proxy_token_channel_decision() {
+    use ah_cli::llm_proxy_client::require_token_channel;
+    let url = |text: &str| reqwest::Url::parse(text).expect("url");
+    for allowed in [
+        "https://proxy.example",
+        "https://198.51.100.7:8443",
+        "http://127.0.0.1:3001",
+        "http://127.9.8.7",
+        "http://localhost:3001",
+        "http://[::1]:3001",
+    ] {
+        assert!(
+            require_token_channel(&url(allowed), false).is_ok(),
+            "{allowed} is allowed"
+        );
+    }
+    for refused in [
+        "http://proxy.example",
+        "http://198.51.100.7:3001",
+        "http://[2001:db8::7]:3001",
+        "http://localhost.proxy.example",
+        "ftp://proxy.example",
+    ] {
+        assert!(
+            matches!(
+                require_token_channel(&url(refused), false),
+                Err(RemoteProxyClientError::PlainHttpRefused { .. })
+            ),
+            "{refused} is refused"
+        );
+    }
+    assert!(require_token_channel(&url("http://198.51.100.7:3001"), true).is_ok());
+    assert!(require_token_channel(&url("ftp://proxy.example"), true).is_err());
+}
+
+/// Decision Q30 against the real proxy: a proxy with several public names (a
+/// DNS name and an address besides the one the device uses) is accepted
+/// when the device's URL host is one of them, and a launch completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_ca_with_several_public_names_is_accepted() {
+    let mut log = TestLog::new("remote_proxy_ca_with_several_public_names_is_accepted");
+    let server = Server::start().await;
+    let proxy = Proxy::start_with_names(
+        &server,
+        &mut log,
+        &[PUBLIC_NAME, "proxy.internal.example", "198.51.100.7"],
+    )
+    .await;
+    let permitted = proxy.ca_json()["name_constraints"]["permitted_dns"].clone();
+    assert!(
+        permitted
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == "proxy.internal.example")),
+        "vacuity guard: the CA permits the extra DNS name: {permitted}"
+    );
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+    let prepared = client(&server, &proxy.url(), None, &device, state.path())
+        .prepare(&params())
+        .await
+        .expect("a CA with several public names is accepted");
+    assert_eq!(prepared.ca.sha256, proxy.sha256());
+    assert!(prepared.ca.fetched);
+    // The cached certificate passes the same check on the next launch.
+    let again = client(&server, &proxy.url(), None, &device, state.path())
+        .verified_ca()
+        .await
+        .expect("from the cache");
+    assert!(!again.fetched);
+}
+
+/// Decision Q30's refusals, with the hostile stand-in serving CAs whose
+/// fingerprint the server reports: the URL host is not permitted; a CA
+/// permits a name the report does not declare; an IP subnet; and (still) an
+/// unconstrained CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_ca_with_several_public_names_refusals() {
+    let mut log = TestLog::new("remote_proxy_ca_with_several_public_names_refusals");
+    let server = Server::start().await;
+    let device = device_id();
+    let names = |values: &[&str]| -> Vec<PublicName> {
+        values.iter().map(|value| value.parse().expect("public name")).collect()
+    };
+    let metadata = |constraints: &ca::NameConstraintSet| {
+        json!({
+            "not_after": "2036-01-01T00:00:00Z",
+            "rotated_at": "2026-10-18T00:00:00Z",
+            "name_constraints": serde_json::to_value(constraints).expect("constraints"),
+        })
+    };
+    // The URL host (`localhost`) is not among the CA's public names.
+    let elsewhere = ca::generate(
+        "agent-harbor-test-elsewhere-ca",
+        &names(&["proxy.example", "proxy.internal.example"]),
+    )
+    .expect("CA");
+    let hostile = HostileProxy::start(&elsewhere.cert_pem).await;
+    let inspected = ca::inspect(&elsewhere.cert_pem).expect("inspect");
+    let constraints = inspected.name_constraints.clone().expect("constraints").constraints;
+    server
+        .push_registration(&hostile.url(), &metadata(&constraints), &inspected.sha256)
+        .await;
+    let state = tempfile::tempdir().expect("state");
+    let error = client(&server, &hostile.url(), None, &device, state.path())
+        .verified_ca()
+        .await
+        .expect_err("the URL host is not permitted");
+    log.line(format!("host not permitted: {error}"));
+    assert!(
+        matches!(
+            &error,
+            RemoteProxyClientError::UnconstrainedCa(CaError::ProxyHostNotPermitted(host))
+                if host == PUBLIC_NAME
+        ),
+        "expected ProxyHostNotPermitted, got {error:?}"
+    );
+
+    // The CA permits an extra name the server's report does not declare.
+    let undeclared = ca::generate(
+        "agent-harbor-test-undeclared-ca",
+        &names(&[PUBLIC_NAME, "proxy.internal.example"]),
+    )
+    .expect("CA");
+    hostile.serve(&undeclared.cert_pem);
+    let inspected = ca::inspect(&undeclared.cert_pem).expect("inspect");
+    let reported = ca::name_constraints_for(&names(&[PUBLIC_NAME]));
+    server
+        .push_registration(&hostile.url(), &metadata(&reported), &inspected.sha256)
+        .await;
+    let error = client(&server, &hostile.url(), None, &device, state.path())
+        .verified_ca()
+        .await
+        .expect_err("an undeclared name is refused");
+    log.line(format!("undeclared name: {error}"));
+    assert!(
+        matches!(
+            &error,
+            RemoteProxyClientError::UnconstrainedCa(CaError::DnsOutOfScope(name))
+                if name == "proxy.internal.example"
+        ),
+        "expected DnsOutOfScope, got {error:?}"
+    );
+    // Negative control: the same CA with the report declaring the name is
+    // accepted.
+    let declared = inspected.name_constraints.clone().expect("constraints").constraints;
+    server
+        .push_registration(&hostile.url(), &metadata(&declared), &inspected.sha256)
+        .await;
+    client(&server, &hostile.url(), None, &device, state.path())
+        .verified_ca()
+        .await
+        .expect("declared by the report: accepted");
+
+    // An IP subnet (not a single declared address) is refused even when the
+    // report lists it.
+    let subnet: ca::IpSubnet = "198.51.100.0/24".parse().expect("subnet");
+    let mut wide = ca::name_constraints_for(&names(&[PUBLIC_NAME]));
+    wide.permitted_ip.push(subnet);
+    wide.excluded_ip.retain(|excluded| !excluded.network.is_ipv4());
+    let wide_ca =
+        ca::generate_with_constraints("agent-harbor-test-subnet-ca", &wide, 30).expect("subnet CA");
+    hostile.serve(&wide_ca.cert_pem);
+    let inspected = ca::inspect(&wide_ca.cert_pem).expect("inspect");
+    server
+        .push_registration(&hostile.url(), &metadata(&wide), &inspected.sha256)
+        .await;
+    let fresh = tempfile::tempdir().expect("state");
+    let error = client(&server, &hostile.url(), None, &device, fresh.path())
+        .verified_ca()
+        .await
+        .expect_err("a subnet is refused");
+    log.line(format!("subnet: {error}"));
+    assert!(
+        matches!(
+            &error,
+            RemoteProxyClientError::UnconstrainedCa(CaError::IpOutOfScope(range))
+                if range == "198.51.100.0/24"
+        ),
+        "expected IpOutOfScope, got {error:?}"
+    );
+
+    // An unconstrained CA is still refused, whatever the report declares.
+    let unconstrained = generate_ca("agent-harbor-test-unconstrained-multi").expect("CA");
+    hostile.serve(&unconstrained.cert_pem);
+    let sha = ca::fingerprint(&unconstrained.cert_der);
+    server.push_registration(&hostile.url(), &metadata(&declared), &sha).await;
+    let error = client(&server, &hostile.url(), None, &device, fresh.path())
+        .verified_ca()
+        .await
+        .expect_err("unconstrained is refused");
+    assert!(
+        matches!(
+            error,
+            RemoteProxyClientError::UnconstrainedCa(CaError::Unconstrained)
+        ),
+        "expected Unconstrained, got {error:?}"
+    );
+}
+
+/// Decision Q28's other two store rules: launches that start together on a
+/// device with an empty store register it once between them (the store is
+/// re-read under its lock), and a token the store records as expired is
+/// renewed by the next launch, which revokes it, so the device still holds
+/// one active token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_token_store_registers_once_and_renews_expired() {
+    let mut log = TestLog::new("remote_proxy_token_store_registers_once_and_renews_expired");
+    let server = Server::start().await;
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+
+    // Concurrent first launches.
+    let stores: Vec<DeviceTokenStore> =
+        (0..6).map(|_| token_store(&server, &device, state.path())).collect();
+    let results =
+        futures::future::join_all(stores.iter().map(DeviceTokenStore::usable_or_register)).await;
+    let mut ids = Vec::new();
+    let mut fresh = 0;
+    for result in results {
+        let (stored, issued) = result.expect("a concurrent first launch");
+        ids.push(stored.token_id);
+        fresh += usize::from(issued);
+    }
+    log.line(format!("concurrent launches: {fresh} issued, ids {ids:?}"));
+    assert_eq!(
+        fresh, 1,
+        "exactly one of the concurrent launches registered"
+    );
+    assert!(ids.iter().all(|id| *id == ids[0]), "all use the same token");
+    assert_eq!(server.issued_for(&device).await, 1, "one token per device");
+
+    // An expired token in the store is renewed, and the old one revoked.
+    let store = token_store(&server, &device, state.path());
+    let path = store.path();
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read store"))
+            .expect("store JSON");
+    record["expires_at"] = json!("2020-01-01T00:00:00Z");
+    std::fs::write(&path, serde_json::to_string(&record).expect("JSON")).expect("rewrite store");
+    assert_eq!(mode(&path), 0o600, "still owner-only");
+    let (renewed, issued) = store.usable_or_register().await.expect("renewal");
+    assert!(issued, "the expired token is renewed");
+    assert_ne!(renewed.token_id, ids[0], "a new token");
+    assert_eq!(server.issued_for(&device).await, 2);
+    let active: Vec<String> = server
+        .tokens_for(&device)
+        .await
+        .iter()
+        .filter(|token| token["active"] == true)
+        .filter_map(|token| token["token_id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        active,
+        vec![renewed.token_id.clone()],
+        "the expired token is revoked"
+    );
+    assert_eq!(mode(&path), 0o600);
+    let (again, issued) = store.usable_or_register().await.expect("reuse");
+    assert!(!issued);
+    assert_eq!(again.token_id, renewed.token_id);
 }

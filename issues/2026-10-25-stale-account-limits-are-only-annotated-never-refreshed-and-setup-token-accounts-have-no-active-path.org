@@ -1,0 +1,107 @@
+#+TITLE: Stale account limits are only annotated, never refreshed, and setup-token accounts have no active path
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (milestone AL25 "AL-AUTO-REFRESH" of milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ d7e15af908 (account-limits, = origin/agents), by reading the code; the operator's report of real =ah credentials status= output
+  :area: crates/ah-rest-server/src/account_limits/scheduler.rs (AccountLimitsScheduler::tick_once, refresh_collectors), crates/ah-cli/src/credentials/status.rs (age_cell, no_refresh_source)
+  :END:
+
+* Observed
+
+  The operator reported that =ah credentials status= and the WebUI dashboard
+  show stale limit data whenever no traffic flows, because passive proxy
+  capture updates a window only when the account is used. In the code:
+
+  - =AccountLimitsScheduler::tick_once= returns before listing any account
+    while =credentials.account-limits.refresh-enabled= is off, which is the
+    default (spec Open Question 3). A window older than its freshness budget
+    is classified =stale= when it is read (=classify_freshness=) and printed
+    as =3h proxy (stale)= (=age_cell=), but nothing acts on that
+    classification: the "(stale)" tag annotates, it never triggers a
+    refresh, even for accounts whose usage API costs no quota (Claude
+    OAuth =/api/oauth/usage=, Codex =/backend-api/wham/usage=, Gemini
+    =retrieveUserQuota=).
+  - A Claude account that holds only a setup token (=user:inference=) has no
+    active collector at all: =AnthropicOauthUsageCollector::supports= is
+    false for =LongLivedIssuedToken=, the agent-screen collector refuses it,
+    and =refresh_collectors= answers =no_collector=. =ah credentials status
+    --refresh= and =ah credentials refresh-usage= therefore print, for every
+    such account:
+
+    #+begin_example
+    refresh claude:<name>: no refresh source: a Claude setup token cannot read the usage API (Claude Code itself never calls it with one), ...
+    #+end_example
+
+    The operator's only way to read those accounts was a manual fan-out of
+    one prompt per account through the proxy, which records the
+    =anthropic-ratelimit-unified-*= headers of the response.
+  - No surface says that a refresh is in flight: REST =GET
+    /api/v1/account-limits= carries no such field, and the CLI table shows
+    only the age.
+
+* Expected
+
+  - specs/Account-Limits-Dashboard.md AL-AREQ3 ("Kept current by Agent Harbor
+    without operator action ... stale limit data is worse than none") and
+    § Staleness and presumed resets. AL-AREQ3 is satisfied only with the
+    opt-in =refresh-enabled=; the spec says nothing about acting on a stale
+    reading. Not specified. Proposed (the operator's request of 2026-10-25):
+    a window that is stale beyond a freshness threshold is refreshed by the
+    device daemon's scheduler through the best active path for the account,
+    with no flag; quota-free usage APIs refresh freely when stale; the status
+    call returns at once with the best data and marks refreshes in flight.
+  - Open Question 7 ("a route for Claude setup-token-only accounts") lists
+    Option B, an opt-in per-account probe of one minimal inference request
+    whose unified headers are read, as "an explicit exception to AL-AREQ11".
+    The operator chose it: a bounded probe, throttled per account, gated by
+    staleness, backgrounded, configurable per device class (higher on
+    development machines, minimal in production), with a per-account opt-out
+    and a daily bound; =--refresh= and =refresh-usage= must cover setup-token
+    accounts through the same probe.
+  - Freshness UX: the age and "refreshing…" while a refresh runs.
+  - The dashboard and the spec say that an account with an OAuth login (not a
+    setup token) gets free, immediate refresh through its usage API.
+
+* Evidence
+
+  - =AccountLimitsScheduler::tick_once=: =if !settings.refresh_enabled {
+    return report; }= before =self.deps.accounts.accounts()=.
+  - =AnthropicOauthUsageCollector::supports= requires
+    =CredentialKindFact::RotatingToken=; the coverage table
+    (=ah_account_limits::coverage=, =the_coverage_table_states_the_known_gaps=)
+    pins the setup-token row to =proxy_header= and =browser_page= only.
+  - =no_refresh_source= in =crates/ah-cli/src/credentials/status.rs= prints
+    the setup-token sentence above for =no_collector=.
+  - A search of =crates/ah-rest-api-contract/src/account_limits.rs= finds no
+    in-flight field on =AccountLimits=.
+
+* Design linkage (cross-reference for the credential-acquisition campaign)
+
+  The cadence of this auto-refresh and the CRED-SEL decisions are one design:
+
+  - specs/Credentials-Management.md decision OD-1 ("quota-free reads beyond
+    the usage endpoints join the collectors ... one allow-list entry at a
+    time"): the auto-refresh's quota-free path is exactly the collectors'
+    allow-list; a read OD-1 admits joins it with no further decision, and the
+    staleness trigger is its cadence.
+  - OD-16 (the default =off= / =advise= / =enforce= mode) and OD-3
+    (metadata-only per-request recording, capture-all off): the setup-token
+    probe is the only path here that spends quota, and its default is off on
+    a production device for the same reason OD-16 starts at =off=. The probe
+    records only the limit headers through the proxy's own header parser,
+    never a body, so it adds nothing to what OD-3's capture would record.
+
+  The amended spec records this cross-reference (§ Staleness-triggered
+  refresh); an append-only note in Credentials-Management.md points back.
+  The decision rows themselves are the credential-acquisition campaign's and
+  are not edited.
+
+* Related
+
+  - specs/Account-Limits-Dashboard.md AL-AREQ3, AL-AREQ11, Open Questions 3
+    and 7, § Refresh scheduler, § Collector health.
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL10,
+    AL11, AL12 (the setup-token decision), AL23 (the device class reused
+    here).

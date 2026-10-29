@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Portal Account limits page (`specs/Account-Limits-Dashboard.md` § WebUI
- * dashboard; milestone AL5). Read-only: the Refresh button arrives with AL11.
+ * dashboard; milestones AL5 and AL11b).
  *
  * Data flow:
  * - On mount it reads `GET /api/v1/account-limits`, then subscribes to
@@ -23,6 +23,26 @@
  *   (`electron-app/src/main/daemon-ui-token.ts`).
  * - A fragment `#<account_id>` (the Credentials page links each account so,
  *   AL7) marks that account's card and scrolls to it once the list is drawn.
+ * - Manual refresh (AL11b): a card's Refresh button posts
+ *   `POST /api/v1/account-limits/{account_id}/refresh`, "Refresh all"
+ *   `POST /api/v1/account-limits/refresh`, through `refreshAccountLimits`,
+ *   which sends `X-AH-Requested-With: webui` (the browser adds
+ *   `Sec-Fetch-Site: same-origin` itself; the daemon accepts the session
+ *   cookie on these two POSTs only with both, spec § Open Questions 1). The
+ *   Electron window's GUI token is attached to the same requests by the main
+ *   process. The `202`/`409` and the stream's `refresh_started` /
+ *   `refresh_finished` drive each card's button and outcome line
+ *   (`RefreshStates` in the view model); the refreshed windows arrive as
+ *   `window_updated` and update the meters in place.
+ * - Live refresh (AL26): the daemon's staleness trigger (AL25) is the page's
+ *   auto-refresh. Every `refresh_started` (the daemon's own too) marks its
+ *   card "Refreshing…", `refresh_finished` clears the mark, and
+ *   `refresh_recorded` updates the card's last refresh and last fallback. The
+ *   page never POSTs a refresh on its own: a POST is an operator's refresh,
+ *   outside the trigger's bounds.
+ * - Order (AL28): the page opens in the saved sort, or the 5h
+ *   underutilization order when none is saved, and saves a new choice in
+ *   `localStorage` (`SORT_STORAGE_KEY`), as the theme is kept.
  */
 
 import { Title } from '@solidjs/meta';
@@ -37,10 +57,26 @@ import {
   COUNTDOWN_TICK_MS,
   DEFAULT_FILTERS,
   POLL_FALLBACK_INTERVAL_MS,
+  SORT_STORAGE_KEY,
   accountIdFromHash,
   applyCredentialsUpdated,
+  applyRefreshActivityFinished,
+  applyRefreshActivityStarted,
+  applyRefreshFinished,
+  applyRefreshRecorded,
+  applyRefreshStarted,
+  applySyncStatus,
+  parseSortPreference,
   applyWindowUpdated,
+  refreshAccepted,
+  refreshFailed,
+  refreshFailureMessage,
+  refreshRefused,
+  refreshRequested,
   serverNowMs,
+  toRefreshAllModel,
+  type RefreshAllState,
+  type RefreshStates,
   stateFromList,
   toDashboardModel,
   type AccountLimitsFilters,
@@ -50,14 +86,39 @@ import {
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
 
+/** The saved sort, or the default when none is saved or storage cannot be read. */
+function readSortPreference(): AccountLimitsSortMode {
+  try {
+    return parseSortPreference(
+      typeof window === 'undefined' ? null : window.localStorage.getItem(SORT_STORAGE_KEY),
+    );
+  } catch {
+    return parseSortPreference(null);
+  }
+}
+
 export default function PortalAccountLimitsPage() {
   const [data, setData] = createSignal<AccountLimitsState | null>(null);
   const [status, setStatus] = createSignal<LoadStatus>('loading');
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [live, setLive] = createSignal<LiveMode>('connecting');
-  const [sort, setSort] = createSignal<AccountLimitsSortMode>('provider');
+  // The chosen order is a per-browser preference (AL28), kept in
+  // `localStorage` as the theme is; the default is the 5-hour
+  // underutilization order. Storage may be unavailable (a private window, a
+  // policy), which leaves the default and is never an error.
+  const [sort, setSortSignal] = createSignal<AccountLimitsSortMode>(readSortPreference());
+  const setSort = (next: AccountLimitsSortMode) => {
+    setSortSignal(next);
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // Not saved; the choice still applies to this page.
+    }
+  };
   const [filters, setFilters] = createSignal<AccountLimitsFilters>(DEFAULT_FILTERS);
   const [localNow, setLocalNow] = createSignal(Date.now());
+  const [refreshStates, setRefreshStates] = createSignal<RefreshStates>({});
+  const [refreshAllState, setRefreshAllState] = createSignal<RefreshAllState>({ phase: 'idle' });
   // The account a link opened the page on (`#<account_id>`, from the
   // Credentials page, AL7). Its card is marked, and scrolled to once it is
   // drawn: the list arrives after the browser looked for the fragment. Read
@@ -134,6 +195,41 @@ export default function PortalAccountLimitsPage() {
       setData(stateFromList(event.data, receivedAt));
       return;
     }
+    // Manual-refresh progress (AL11b), of this page's refreshes and anyone
+    // else's: the button and outcome line. The refreshed windows arrive as
+    // `window_updated`.
+    // AL26: every refresh, the daemon's own included, also marks its card
+    // "Refreshing…" live and clears the mark when it ends; the page never
+    // asks for a refresh on its own (spec § "The WebUI refreshes live").
+    if (event.type === 'refresh_started') {
+      setRefreshStates(states => applyRefreshStarted(states, event.data));
+      if (current !== null) {
+        const result = applyRefreshActivityStarted(current, event.data);
+        if (result.applied) setData(result.state);
+      }
+      return;
+    }
+    if (event.type === 'refresh_finished') {
+      setRefreshStates(states => applyRefreshFinished(states, event.data));
+      if (current !== null) {
+        const result = applyRefreshActivityFinished(current, event.data);
+        if (result.applied) setData(result.state);
+      }
+      return;
+    }
+    // AL26: the account's last refresh and last fallback.
+    if (event.type === 'refresh_recorded') {
+      if (current !== null) {
+        const result = applyRefreshRecorded(current, event.data, receivedAt);
+        if (result.applied) setData(result.state);
+      }
+      return;
+    }
+    // The daemon's server synchronization (AL16): the header line.
+    if (event.type === 'sync_status') {
+      if (current !== null) setData(applySyncStatus(current, event.data));
+      return;
+    }
     if (current === null) {
       void reload();
       return;
@@ -176,10 +272,74 @@ export default function PortalAccountLimitsPage() {
     stopPolling();
   });
 
+  /** The server's time now: refresh states and `until_ms` are on its clock. */
+  const serverNow = (): number => {
+    const state = data();
+    return state === null ? Date.now() : serverNowMs(state, Date.now());
+  };
+
+  /** The HTTP status of an error the REST client threw, `null` for none (a network failure). */
+  const statusOf = (caught: unknown): number | null => {
+    const status = (caught as { status?: unknown } | null)?.status;
+    return typeof status === 'number' ? status : null;
+  };
+
+  /** A card's Refresh button. */
+  const refreshAccount = async (accountId: string): Promise<void> => {
+    setRefreshStates(states => refreshRequested(states, accountId, serverNow()));
+    try {
+      const result = await apiClient.refreshAccountLimits(accountId);
+      if (disposed) return;
+      setRefreshStates(states =>
+        result.status === 'accepted'
+          ? refreshAccepted(states, result.accepted, serverNow())
+          : refreshRefused(states, accountId, result.refused, serverNow()),
+      );
+    } catch (caught) {
+      if (disposed) return;
+      setRefreshStates(states =>
+        refreshFailed(states, accountId, refreshFailureMessage(statusOf(caught)), serverNow()),
+      );
+    }
+  };
+
+  /** "Refresh all": every card it started or skipped says how it went. */
+  const refreshAll = async (): Promise<void> => {
+    setRefreshAllState({ phase: 'requesting' });
+    try {
+      const result = await apiClient.refreshAccountLimits();
+      if (disposed) return;
+      if (result.status === 'accepted') {
+        setRefreshStates(states => refreshAccepted(states, result.accepted, serverNow()));
+        setRefreshAllState({
+          phase: 'accepted',
+          started: result.accepted.accounts.length,
+          skipped: result.accepted.skipped?.length ?? 0,
+        });
+      } else {
+        // The all-accounts route answers 202 even when it starts nothing; a
+        // refusal here is a server this page does not know.
+        setRefreshAllState({ phase: 'failed', message: refreshFailureMessage(409) });
+      }
+    } catch (caught) {
+      if (disposed) return;
+      setRefreshAllState({ phase: 'failed', message: refreshFailureMessage(statusOf(caught)) });
+    }
+  };
+
   const model = createMemo(() => {
     const state = data();
     if (state === null) return null;
-    return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()));
+    return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
+      refreshStates: refreshStates(),
+      ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
+    });
+  });
+
+  const refreshAllModel = createMemo(() => {
+    const state = data();
+    const now = state === null ? localNow() : serverNowMs(state, localNow());
+    return toRefreshAllModel(refreshAllState(), refreshStates(), now);
   });
 
   createEffect(() => {
@@ -248,6 +408,9 @@ export default function PortalAccountLimitsPage() {
               onFiltersChange={setFilters}
               live={live()}
               focusAccountId={focusAccountId()}
+              onRefresh={accountId => void refreshAccount(accountId)}
+              onRefreshAll={() => void refreshAll()}
+              refreshAll={refreshAllModel()}
             />
           )}
         </Show>

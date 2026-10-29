@@ -389,6 +389,7 @@ mod tests {
     const _TUI_FIXTURE: &str = include_str!("../../tests/fixtures/grok/tui_lines.txt");
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_is_agent_message() {
         let matcher = GrokOutputMatcher::new();
 
@@ -424,6 +425,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_extract_message_content() {
         let matcher = GrokOutputMatcher::new();
 
@@ -444,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_tool_start() {
         let matcher = GrokOutputMatcher::new();
 
@@ -490,6 +493,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_tool_end() {
         let matcher = GrokOutputMatcher::new();
 
@@ -501,6 +505,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_is_tool_output() {
         let matcher = GrokOutputMatcher::new();
 
@@ -515,12 +520,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_agent_type() {
         let matcher = GrokOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::Grok);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_find_indicator_line() {
         let matcher = GrokOutputMatcher::new();
         let mut terminal = TerminalState::new(24, 80);

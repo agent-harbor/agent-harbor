@@ -1678,6 +1678,7 @@ mod tests {
     /// auto-detection registry so `ah vm build --backend docker` reaches the
     /// recipe driver instead of failing in CLI backend selection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_local_orchestrator_registry_includes_docker() {
         let ids: Vec<&str> = local_orchestrator_specs().iter().map(|spec| spec.id).collect();
         assert!(
@@ -1689,6 +1690,7 @@ mod tests {
     /// Regression coverage for the recipe backend selector: Docker-backed
     /// devcontainer recipes must be selectable without a real Docker daemon.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recipe_backend_selector_accepts_docker() {
         let orchestrators: Vec<Box<dyn VmOrchestrator>> = vec![Box::new(
             ah_vm::backends::docker::DockerOrchestrator::with_runtime("docker"),
@@ -1702,6 +1704,7 @@ mod tests {
 
     /// Verify that [`state_style`] returns distinct styles for each known state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_style_coverage() {
         // Each known state should produce a style with a foreground color.
         for state in ["running", "stopped", "starting", "paused", "error"] {
@@ -1724,6 +1727,7 @@ mod tests {
     /// Verify that [`format_vm_list_table`] produces the empty message when
     /// no VMs are present.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_vm_list_table_empty() {
         let output = format_vm_list_table(&[]);
         assert_eq!(output, "No VMs found.\n");
@@ -1731,6 +1735,7 @@ mod tests {
 
     /// Verify that [`format_vm_list_table`] includes all expected data.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_vm_list_table_with_data() {
         let vms = vec![
             VmInfoWithOrchestrator {
@@ -1758,6 +1763,7 @@ mod tests {
     /// Verify that [`format_vm_list_json`] produces valid JSON with the
     /// expected structure.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_vm_list_json_structure() {
         let vms = vec![VmInfoWithOrchestrator {
             id: "vm-1".to_string(),
@@ -1781,6 +1787,7 @@ mod tests {
 
     /// Verify that [`format_vm_list_json`] handles empty input correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_vm_list_json_empty() {
         let json_str = format_vm_list_json(&[]).expect("should serialize");
         let parsed: serde_json::Value =
@@ -1792,6 +1799,7 @@ mod tests {
     /// M30: verify the snapshot create/list/restore CLI dispatch round-trips
     /// against [`MockVmOrchestrator`].
     #[test]
+    #[serial_test::parallel(env)]
     fn test_run_vm_snapshot_roundtrip_via_mock() {
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
@@ -1848,6 +1856,7 @@ mod tests {
 
     /// M30: JSON output mode produces parseable JSON for each subcommand.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_run_vm_snapshot_json_output() {
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
@@ -1891,6 +1900,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_watchdog_deletes_temporary_vm_after_parent_exits() {
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
@@ -1943,6 +1953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_watchdog_treats_already_deleted_vm_as_success() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -1970,8 +1981,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn cleanup_watchdog_exits_after_authenticated_normal_cleanup_with_live_parent() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = unique_vm_test_log("cleanup-watchdog-normal-completion");
         let temp = tempfile::tempdir().expect("temp cache");
         let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
@@ -2024,8 +2036,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn cleanup_watchdog_preserves_authenticated_completed_output_vm() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_vm::VmCreateOptions;
 
         let log_path = unique_vm_test_log("cleanup-watchdog-preserved-output");
@@ -2090,6 +2103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_watchdog_cancel_file_skips_delete_after_vm_absent() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -2127,6 +2141,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_watchdog_ignores_cancel_file_while_vm_still_exists() {
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
@@ -2191,8 +2206,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn cleanup_watchdog_deletes_non_qemu_vm_and_bound_recipe_context_after_crash() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -2252,8 +2268,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn cleanup_watchdog_retains_failed_vm_context_until_later_deletion() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -2329,8 +2346,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn cleanup_watchdog_rejects_forged_marker_and_context_path_escape() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_vm::VmCreateOptions;
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -2426,14 +2444,18 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_starting_point_help_describes_delta_dirty_mode() {
         use clap::CommandFactory;
 
-        let mut command = crate::Cli::command();
-        let vm = command.find_subcommand_mut("vm").expect("vm subcommand");
-        let starting_point =
-            vm.find_subcommand_mut("starting-point").expect("starting-point subcommand");
-        let help = starting_point.render_long_help().to_string();
+        // Built on the stack `ah` runs Clap on (`crate::on_ah_main_stack`).
+        let help = crate::on_ah_main_stack(|| {
+            let mut command = crate::Cli::command();
+            let vm = command.find_subcommand_mut("vm").expect("vm subcommand");
+            let starting_point =
+                vm.find_subcommand_mut("starting-point").expect("starting-point subcommand");
+            starting_point.render_long_help().to_string()
+        });
 
         assert!(
             help.contains("Materialize a per-commit starting point"),
@@ -2468,6 +2490,7 @@ mod tests {
     /// binary on PATH does not silently start routing `ah vm` through a binding
     /// that cannot express the sandbox launcher's cloud-init/ssh_user inputs.
     #[test]
+    #[serial_test::parallel(env)]
     fn gosti_is_not_in_the_auto_sweep() {
         let ids: Vec<&str> = local_orchestrator_specs().iter().map(|spec| spec.id).collect();
         assert!(
@@ -2480,7 +2503,9 @@ mod tests {
     /// and it resolves to exactly the gosti binding when the `vm-harness` binary
     /// (here the running test executable, a guaranteed real file) is present.
     #[test]
+    #[serial_test::serial(env)]
     fn env_default_selects_gosti_when_binary_present() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let real_binary = std::env::current_exe().expect("test executable path");
         let _orch = EnvGuard::set_str("AH_VM_ORCHESTRATOR", "gosti");
         let _bin = EnvGuard::set_path("AH_VM_HARNESS_BIN", &real_binary);
@@ -2503,7 +2528,9 @@ mod tests {
     /// binary-availability concern (B) relies on so a default never strands ops
     /// on a host without the binary.
     #[test]
+    #[serial_test::serial(env)]
     fn explicit_gosti_without_binary_is_not_available() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _orch = EnvGuard::remove("AH_VM_ORCHESTRATOR");
         let _bin = EnvGuard::set_path(
             "AH_VM_HARNESS_BIN",

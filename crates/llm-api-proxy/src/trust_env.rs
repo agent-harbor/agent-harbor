@@ -20,7 +20,7 @@
 //! - `CODEX_CA_CERTIFICATE` (Codex CLI): the CA certificate alone.
 //!
 //! The builder here is shared by the local `raw-tls-mitm-launch` path and the
-//! remote-proxy launch (`specs/Remote-LLM-Proxy.md` § Client side, step 2),
+//! remote-proxy launch (`specs/Remote-LLM-Proxy-Launch.md` § Client side, step 2),
 //! which must produce exactly the same environment for a given CA.
 
 use std::path::{Path, PathBuf};

@@ -1,0 +1,88 @@
+#+TITLE: The notification spec assigns no severity to each `session.finished` outcome, so a cancelled session streamed as a `warning` like a crash
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 631577865d
+  :area: specs/Agent-Notification-Channel.md, crates/ah-notification-routing/src/agent_session_producers.rs
+  :END:
+
+* Observed
+
+  `TerminalOutcome::severity` in `crates/ah-notification-routing/src/agent_session_producers.rs`
+  mapped the three terminal outcomes of `session.finished` as:
+
+  ```rust
+  Self::Succeeded => EventSeverity::Info,
+  Self::Failed | Self::Cancelled => EventSeverity::Warning,
+  ```
+
+  So a session a user deliberately stopped (`ah session stop`, which `from_status`
+  classifies from `cancelled` / `stopped` as `Cancelled`) was published with the same
+  `severity: warning` as a session that crashed (`Failed`). A reader of
+  `ah agent monitor` keying on severity could not tell an intended stop from a failure;
+  only the outcome word inside `summary` distinguished them.
+
+  The doc comment on `severity` justified only one half of the mapping (why `Failed`
+  is a `Warning` rather than an `Error`) and said nothing about `Cancelled`, so the
+  code carried no record of whether the shared severity was a decision or an
+  accident. The spec carries none either (below).
+
+* Expected
+
+  Not specified. `specs/Agent-Notification-Channel.md` § "2. Progress from sessions
+  this agent spawned" admits `session.finished` for "the session reaching a terminal
+  state (succeeded/failed/cancelled)" and § "Event shape" shows `severity` on the
+  wire, but no clause assigns a severity to any of the three outcomes, and the spec
+  never defines the `info` / `warning` / `error` ladder itself — the only definition
+  is the doc comment on `EventSeverity` in `crates/ah-notification-routing/src/agent_event.rs`
+  (`Info`: "Something happened; the agent decides whether to look"; `Warning`: "The
+  agent should look before it continues to depend on the thing").
+
+  Read against that ladder, a cancellation is not a `Warning`: nothing the parent
+  depends on broke, the stop was requested. **Proposed** clause for § "2. Progress
+  from sessions this agent spawned", next to the `session.finished` row:
+
+  > `session.finished` carries `severity: info` for `succeeded` and `cancelled`, and
+  > `severity: warning` for `failed`. A cancelled session was stopped on purpose, so
+  > nothing the parent depends on is broken; a reader must be able to tell an intended
+  > stop from a crash by severity alone. The outcome word in `summary` says *which*
+  > terminal state was reached; `severity` says only whether something went wrong.
+  > A fan-out run takes the severity of its rolled-up outcome (`RunTally::outcome`),
+  > so one failed worker makes the run a `warning` even when the rest were cancelled.
+
+* Evidence
+
+  Claim about the code, cited from the checkout named in `:observed_in:`, not from
+  a running binary: `TerminalOutcome::severity` and `TerminalOutcome::from_status`
+  in `crates/ah-notification-routing/src/agent_session_producers.rs`. The spec's
+  silence was checked by searching `specs/Agent-Notification-Channel.md` for
+  `severity`, `Succeeded`, `Failed`, `Cancelled` and `session.finished`: `severity`
+  appears only in JSON examples (`issue.confirmed`, `process.timeout`, the
+  `session.failed` event-shape example) and in logging-level prose, never in a rule
+  about `session.finished`.
+
+  Archive search (`git log -i -S'severity' -- issues/`, `git log --all -- 'issues/*cancel*' 'issues/*severity*'`)
+  found no earlier record of this. Mainline could not be re-synced before filing:
+  `git fetch origin` failed with `CONNECT tunnel failed, response 502` from this host,
+  so the search ran against the local `agents` tip named above.
+
+* Suggested direction
+
+  The implementation half is done on branch `fix/ah-cancelled-session-severity`:
+  `Cancelled` now maps to `EventSeverity::Info`, `Succeeded` and `Failed` are unchanged,
+  and a unit test (`only_a_failure_is_a_warning`) pins all three. This issue records
+  the remaining half: the spec should state the per-outcome severity so the mapping
+  is a rule rather than an implementation detail.
+
+  The alternative reading — that a cancelled child *is* worth a `warning` because the
+  parent may not have been the one who stopped it — was considered. It is weaker
+  because the parent's next action is the same in both cases (read the report named
+  in `follow_up`), and because the `summary` already says `cancelled`; raising the
+  severity would only re-blur the one distinction a severity-keyed reader has.
+
+* Related
+
+  - `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent spawned", § "Event shape"
+  - issue `2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed`, the other place the spec is silent about how a `session.finished` outcome is derived

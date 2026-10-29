@@ -860,21 +860,51 @@ async fn e2e_cost_subscription_api_equivalent_and_quota() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mock = start_scenario_mock(temp.path(), CACHED_TURN, &log).await;
 
-    // The credentials registry: one Max-plan account whose plan-usage
-    // telemetry recorded 60% of the window used, one with no telemetry.
+    // The credentials registry: one Max-plan account whose plan usage
+    // recorded 60% of its 5-hour window used, one with no usage. The usage
+    // lives in the daemon database's account limits store (Account Limits
+    // Dashboard AL9).
     let mut max_plan = ah_credentials::types::Account::new(
         "max-plan".to_string(),
         ah_credentials::types::AgentSoftware::Claude,
     );
     max_plan.telemetry.plan_tier = Some("max".to_string());
-    max_plan.telemetry.rate_limits = Some(ah_credentials::types::RateLimitInfo {
+    let max_plan_usage = ah_credentials::types::RateLimitInfo {
         requests_used: Some(120),
         requests_limit: Some(200),
         requests_remaining: Some(80),
         usage_percent: Some(60),
         window_seconds: Some(5 * 3600),
+        observed_at: chrono::Utc::now(),
         ..Default::default()
-    });
+    };
+    let limits_db = temp.path().join("daemon.sqlite");
+    {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &limits_db,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("daemon database");
+        let observation = ah_credentials::account_limits::rate_limit_observation(
+            &max_plan,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+            "",
+            &max_plan_usage,
+            ah_credentials::account_limits::LimitSource::BrowserPage,
+            "dev-ep14-fixture",
+        );
+        ah_local_db::AccountLimitStore::new(database.pool())
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &observation,
+                None,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .expect("record the plan usage");
+        database.close().await;
+    }
     let pro_plan = ah_credentials::types::Account::new(
         "pro-plan".to_string(),
         ah_credentials::types::AgentSoftware::Claude,
@@ -929,7 +959,12 @@ async fn e2e_cost_subscription_api_equivalent_and_quota() {
         }
         reports.push(cost_report(
             &ahr,
-            &["--accounts-file", accounts_file.to_str().expect("utf8")],
+            &[
+                "--accounts-file",
+                accounts_file.to_str().expect("utf8"),
+                "--limits-db",
+                limits_db.to_str().expect("utf8"),
+            ],
             &log,
         ));
     }

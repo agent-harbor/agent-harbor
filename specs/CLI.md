@@ -31,7 +31,7 @@
 | `ah voice`                                                                      | [voice.md](CLI/voice.md)                         | Voice interface and transcription channels                                                                     |
 | `ah workspace`                                                                  | [workspace.md](CLI/workspace.md)                 | Workspace allocation, isolation modes, and path management                                                     |
 | `ah execution-profile`                                                          | [execution-profile.md](CLI/execution-profile.md) | Shared execution profiles: pure preview, publication and revisions                                             |
-| `ah <agent>` (direct launchers)                                                 | [direct-launchers.md](CLI/direct-launchers.md)   | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose, Grok, Amp, OpenCode, Qwen, and AntiGravity |
+| `ah <agent>` (direct launchers)                                                 | [direct-launchers.md](CLI/direct-launchers.md)   | Direct launchers — Claude, Codex, Gemini, Copilot, Cursor, Goose, Grok, Muse, Amp, OpenCode, Qwen, AntiGravity |
 | `ah code`                                                                       | [code.md](CLI/code.md)                           | Direct coding agent launcher                                                                                   |
 | `ah review`                                                                     | [review.md](CLI/review.md)                       | Automated code review workflows                                                                                |
 | `ah login` / `ah logout`                                                        | [login.md](CLI/login.md)                         | Authentication to platform, device flows, and session invalidation                                             |
@@ -89,6 +89,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-session-branches"></a>**ah session branches**: see [session.md](CLI/session.md#the-session-dag-and-the-branch-dag-are-two-different-graphs)
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
 - <a id="ah-health"></a>**ah health**: see [repo.md](CLI/repo.md#ah-health)
+- <a id="ah-health-fix-proxy-trust"></a>**ah health fix-proxy-trust**: see [repo.md](CLI/repo.md#ah-health-fix-proxy-trust)
 - <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [browser.md](CLI/browser.md#ah-browser-profiles)
 - <a id="ah-bundle"></a>**ah bundle**: see [ai-workflow.md](CLI/ai-workflow.md#ah-bundle)
 - <a id="ah-spec"></a>**ah spec**: see [ai-workflow.md](CLI/ai-workflow.md#ah-spec)

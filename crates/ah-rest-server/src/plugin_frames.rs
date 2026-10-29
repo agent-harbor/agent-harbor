@@ -678,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_web_frame_relays_demuxable_event_to_subscribers() {
         let hub = PluginFrameHub::new();
         let mut rx = hub.subscribe("t1");
@@ -690,6 +691,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn records_and_drains_contribution_events() {
         let hub = PluginFrameHub::new();
         hub.record_event(ContributionEventRecord {
@@ -709,6 +711,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_inbox_relays_host_ordered_snapshot() {
         use ah_plugin_protocol::messages::{InboxAction, InboxItem};
         use ah_plugin_protocol::relay::{INBOX_STATE_EVENT, InboxSnapshot};
@@ -766,6 +769,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_activity_relays_sanitized_ordered_snapshot() {
         use ah_plugin_protocol::activity::{ActivityLimits, build_activity_feed};
         use ah_plugin_protocol::extensions::DeploymentTier;
@@ -806,6 +810,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_tui_frame_relays_ansi_event_to_tui_subscribers() {
         use ah_plugin_protocol::messages::PanelTuiFrameParams;
         use ah_plugin_protocol::relay::{TUI_FRAME_EVENT, TuiFramePayload};
@@ -829,6 +834,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_slot_frame_relays_slot_event_to_tui_subscribers() {
         use ah_plugin_protocol::messages::{BoxSize, SlotFrameParams};
         use ah_plugin_protocol::relay::{SLOT_FRAME_EVENT, SlotFramePayload};
@@ -855,6 +861,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn late_tui_subscriber_receives_latest_panel_and_slot_without_duplicates() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -926,6 +933,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn records_and_drains_contribution_resizes() {
         let hub = PluginFrameHub::new();
         hub.record_resize(ContributionResizeRecord {
@@ -942,6 +950,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn event_record_uses_the_runtime_wire_shape() {
         // The browser runtime posts `{contributionId, surface, type, name}`.
         let json = r#"{"contributionId":"repo-stats:repo-overview","surface":"web","type":"action","name":"refresh"}"#;

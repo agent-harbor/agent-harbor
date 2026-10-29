@@ -661,6 +661,17 @@ fn remote_rest_create_task_request_for_session(
             session.id
         );
     }
+    // A tool allow-list is not forwarded: a target server that predates the
+    // field drops it without an error (`CreateTaskRequest` denies no unknown
+    // field) and would run the agent with every tool, and this hop cannot tell
+    // which kind of server it reaches. Refused like a launch envelope.
+    if session.allowed_tools.is_some() {
+        anyhow::bail!(
+            "session {} runs under a tool allow-list (allowedTools), which this delegation \
+             cannot be sure the remote executor enforces; refusing to delegate it",
+            session.id
+        );
+    }
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -728,6 +739,9 @@ fn remote_rest_create_task_request_for_session(
         requires: Vec::new(),
         origin,
         sub_session_launch: None,
+        // The delegated copy is the same work: it keeps the session's level.
+        priority: Some(session.priority),
+        allowed_tools: None,
     })
 }
 
@@ -788,7 +802,7 @@ pub(crate) fn final_task_status_from_session_records(
         session.role.is_some()
             && !(matches!(
                 session.role.as_deref(),
-                Some("detached-launch" | "review-run")
+                Some("detached-launch" | "foreground-launch" | "review-run")
             ) && session.task_id.as_deref() == Some(session.id.as_str()))
     }) {
         return None;
@@ -983,6 +997,9 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -1004,7 +1021,67 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
     args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
         sandbox_config,
     ));
+    args.extend(sandbox_posture_cli_args(session, sandbox_config));
     args
+}
+
+/// The sandbox posture a session's task asked for, as launcher flags: the
+/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`) and a
+/// read-only workspace (`--read-only-workspace`).
+///
+/// `ah agent start` and the direct launchers (`ah claude`, …) accept them;
+/// `ah acp client` does not, so an ACP session gets none, as before (the
+/// server refuses `read-only-workspace` for one at task creation,
+/// `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
+/// task's `mode` and `rw-paths` were stored on the session and never reached
+/// the sandbox, so every launcher session ran in the dynamic posture whatever
+/// the task said (`specs/REST-Service/API.md` documents both keys).
+fn sandbox_posture_cli_args(
+    session: &Session,
+    config: &ah_rest_api_contract::SandboxConfig,
+) -> Vec<String> {
+    if session_launches_through_acp(session) {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    if config.mode == Some(ah_rest_api_contract::SandboxMode::Static) {
+        args.push("--sandbox-mode".to_string());
+        args.push("static".to_string());
+    }
+    for path in &config.rw_paths {
+        args.push("--mount-rw".to_string());
+        args.push(path.clone());
+    }
+    if config.read_only_workspace == Some(true) {
+        args.push("--read-only-workspace".to_string());
+    }
+    args
+}
+
+/// Whether a session's agent is launched as `ah acp client`, whose flag
+/// surface has no sandbox posture.
+fn session_launches_through_acp(session: &Session) -> bool {
+    session.agent.acp_stdio_launch_command.is_some()
+        || session.agent.agent.software == AgentSoftware::Acp
+}
+
+/// The launcher flag that carries a session's tool allow-list
+/// (`CreateTaskRequest::allowed_tools`), or nothing when the task set none.
+///
+/// The list travels as one JSON array so that an entry holding a comma, a
+/// space or parentheses (a path-scoped rule such as `Edit(./report/**)`)
+/// reaches the launcher exactly as the caller wrote it, and an EMPTY list
+/// (no tool at all) is still a flag rather than an absent one. Shared by a
+/// session's first launch and its relaunch after a dormant continuation, so a
+/// relaunch cannot come back with every tool of the CLI.
+fn allowed_tools_cli_args(session: &Session) -> Vec<String> {
+    match &session.allowed_tools {
+        None => Vec::new(),
+        Some(tools) => vec![
+            "--allowed-tools".to_string(),
+            serde_json::to_string(tools).expect("a list of strings serializes"),
+        ],
+    }
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -1277,6 +1354,23 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Copilot => {
             anyhow::bail!("Copilot session writing/resume is not supported")
         }
+        AgentType::Cursor => {
+            anyhow::bail!("Cursor session writing/resume is not supported")
+        }
+        // `ah muse` exists (Muse campaign M4), but Muse has no session writer
+        // to seed a resumed session with until M5/M7.
+        AgentType::Muse => {
+            anyhow::bail!("Muse session writing/resume is not supported yet")
+        }
+        AgentType::CopilotChat => {
+            anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
+        }
+        AgentType::Windsurf => {
+            anyhow::bail!("Windsurf Cascade session writing/resume is not supported")
+        }
+        AgentType::Zed => {
+            anyhow::bail!("Zed agent thread writing/resume is not supported")
+        }
         AgentType::AntiGravity => Ok("agy"),
         AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
         AgentType::Unknown(name) => {
@@ -1373,6 +1467,7 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Opencode => &[llm_credentials::OPENCODE_API_KEY_ROLE],
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
+        AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
         // Keep the historical generic OpenAI fallback for agent families
         // without a dedicated REST-provider contract. The endpoint mapping is
         // likewise generic in `configure_llm_provider_env_vars` below.
@@ -1425,7 +1520,11 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Opencode
         | AgentSoftware::Goose
         | AgentSoftware::Qwen
-        | AgentSoftware::Grok => RestProviderCredentialTransport::EnvironmentComplete,
+        | AgentSoftware::Grok
+        // Muse reads `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`,
+        // released by `configure_llm_provider_env_vars`) and `ah muse` applies
+        // the same precedence to it before spawning `muse` (Muse campaign M4).
+        | AgentSoftware::Muse => RestProviderCredentialTransport::EnvironmentComplete,
         AgentSoftware::CursorCli
         | AgentSoftware::Cursor
         | AgentSoftware::AntiGravity
@@ -1475,6 +1574,7 @@ fn append_rest_provider_cli_args(
 /// | Copilot     | `COPILOT_PROVIDER_BASE_URL` (with `/v1` suffix), `COPILOT_PROVIDER_TYPE`, `COPILOT_PROVIDER_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_MODEL` |
 /// | Gemini      | `GOOGLE_GEMINI_BASE_URL` (without `/v1` suffix), `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
 /// | Amp         | `AMP_URL`, `AMP_API_KEY`                                       |
+/// | Muse        | `META_API_KEY` (the endpoint is the launcher's `--llm-api`)    |
 ///
 /// An agent with no arm here falls through to the generic OpenAI names, which
 /// is right only for the agents that actually read them. Copilot, Gemini and
@@ -1623,6 +1723,14 @@ fn configure_llm_provider_env_vars(
         AgentSoftware::Amp => {
             env_vars.push(("AMP_URL".to_string(), strip_v1_suffix(base_url)));
             debug!("Configured Amp with AMP_URL and AMP_API_KEY");
+        }
+        AgentSoftware::Muse => {
+            // Muse has no endpoint variable: the base URL reaches it as
+            // `--base-url` (from the launcher's `--llm-api`, which
+            // `append_rest_provider_cli_args` always passes). The generic
+            // OpenAI names would be stripped by the adapter anyway, so none
+            // are published; only `META_API_KEY` (added below) is.
+            debug!("Configured Muse with META_API_KEY; the endpoint travels as --llm-api");
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
@@ -2111,15 +2219,22 @@ impl TaskExecutor {
         &self,
         env_vars: &mut Vec<(String, String)>,
         session_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
     ) -> anyhow::Result<()> {
         let Some(capabilities) = self.session_capabilities.as_ref() else {
             return Ok(());
         };
-        let entries = capabilities
-            .environment(session_id)
-            .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        let entries =
+            capabilities
+                .environment(session_id, &contract_data_source_grant(contract))
+                .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        // SDS10: nor an endpoint URL, which would point the session at a
+        // broker the daemon did not start for it.
         env_vars.retain(|(key, _)| {
-            key != crate::data_auth::SESSION_TOKEN_ENV && key != crate::data_auth::SESSION_URL_ENV
+            key != crate::data_auth::SESSION_TOKEN_ENV
+                && key != crate::data_auth::SESSION_URL_ENV
+                && key != crate::data_auth::DATA_SOURCE_GRANT_ENV
+                && !ah_config_types::data_sources::endpoints::is_endpoint_url_env(key)
         });
         env_vars.extend(entries);
         Ok(())
@@ -3556,9 +3671,20 @@ impl TaskExecutor {
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
-        let mut extra_cli_args = envelope.args;
-        // SDS5: a relaunched session gets a fresh capability token.
-        self.push_session_capability_env(&mut env_vars, session_id)?;
+        // The relaunch runs under the same sandbox and tool allow-list as the
+        // first launch (`start_task_inner`); before the sandbox flags were
+        // rendered here too, a relaunched direct-launcher session kept the
+        // `--no-sandbox` baseline and ran on the host.
+        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session);
+        extra_cli_args.extend(envelope.args);
+        extra_cli_args.extend(allowed_tools_cli_args(&session.session));
+        // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
+        // its contract's `data-sources` grant).
+        self.push_session_capability_env(
+            &mut env_vars,
+            session_id,
+            launch_context.contract.as_ref(),
+        )?;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -3580,6 +3706,33 @@ impl TaskExecutor {
             extra_cli_args.push("--prompt-file".to_string());
             extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
             prompt = None;
+        }
+        // A resumed session reuses the prompt it was created with
+        // (`specs/Enabled-Practices.md` § "Prompt assembly"): its recorded
+        // snapshot, never a fresh assembly from today's configuration. Its
+        // system text is re-applied on the agent's channel; the turns that
+        // already carried the task fragments are in the restored session.
+        let org_id = session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        if let Some(recorded) = ah_local_db::PromptSnapshotStore::new(self.db.pool())
+            .get(&org_id, session_id)
+            .await?
+        {
+            let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot)
+                .with_context(|| {
+                    format!("refusing to relaunch session {session_id}: its prompt snapshot")
+                })?;
+            if agent_type != "acp" {
+                let path = crate::session_prompt::write_snapshot_file(
+                    &rest_child_socket_dir(session_id),
+                    &snapshot,
+                )?;
+                extra_cli_args.push("--prompt-snapshot".to_string());
+                extra_cli_args.push(path.to_string_lossy().into_owned());
+            }
         }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
@@ -4435,7 +4588,7 @@ impl TaskExecutor {
         let command = build_command(
             &execution_plan,
             &files,
-            &target,
+            &target.identity(),
             Some(&cwd),
             sandbox.as_ref(),
         );
@@ -4848,13 +5001,14 @@ impl TaskExecutor {
         // skill/MCP artifacts), except a set the final enablement step refuses,
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
-        if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
+        let task_extras_request = crate::extras_consume::take_task_extras(session_id);
+        if let Some(extras_request) = task_extras_request.as_ref() {
             if let Err(error) = self
                 .consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    &extras_request,
+                    extras_request,
                 )
                 .await
             {
@@ -4883,6 +5037,50 @@ impl TaskExecutor {
                 return Err(error);
             }
         }
+
+        // Enabled-Practices EP2: the session's prompt, assembled once at
+        // creation through the one assembly function the CLI shares
+        // (`crate::session_prompt`), or reused from its recorded snapshot. An
+        // assembly failure — a missing asset, a failing prompt program, an
+        // unresolved option — refuses the launch like a refused Extension set:
+        // a session whose instructions were silently dropped would look
+        // configured and not be.
+        let prompt_snapshot = match crate::session_prompt::session_prompt_snapshot(
+            &self.db,
+            session_id,
+            &internal_session.session,
+            task_extras_request.as_ref(),
+            &self.entitlement_source,
+        )
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = error.context(format!(
+                    "refusing to launch session {session_id}: its prompt could not be assembled"
+                ));
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
 
         // Emit workspace ready event after successful provisioning.
         let mount_path = &internal_session.session.workspace.mount_path;
@@ -5007,6 +5205,7 @@ impl TaskExecutor {
         // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
         // have sandbox enabled by default and use --no-sandbox to disable.
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
+        extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         let mut env_vars = self.agent_env_overrides.clone();
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
@@ -5018,8 +5217,13 @@ impl TaskExecutor {
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
         // SDS5: the session's capability token, after the envelope so no
-        // plan or override can replace it.
-        self.push_session_capability_env(&mut env_vars, session_id)?;
+        // plan or override can replace it. SDS7: it lists the contract's
+        // `data-sources` grant.
+        self.push_session_capability_env(
+            &mut env_vars,
+            session_id,
+            launch_context.contract.as_ref(),
+        )?;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -5251,6 +5455,15 @@ impl TaskExecutor {
             internal_session.session.llm_provider.as_ref(),
             internal_session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+
+        // The assembled prompt travels to the launcher as a file, delivered
+        // verbatim (`--prompt-snapshot`). `ah acp client` launches an external
+        // ACP agent and takes no launcher flags of this kind.
+        if let Some(snapshot) = prompt_snapshot.as_ref().filter(|_| agent_type != "acp") {
+            let path = crate::session_prompt::write_snapshot_file(&child_socket_dir, snapshot)?;
+            extra_cli_args.push("--prompt-snapshot".to_string());
+            extra_cli_args.push(path.to_string_lossy().into_owned());
+        }
 
         // Determine the working copy mode for the agent process.
         //
@@ -7664,6 +7877,8 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::LlmApiCall(_))
                             | Ok(ExpectedEventRequest::ToolResult(_))
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
+                            | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -10273,6 +10488,18 @@ struct TaskLaunchContext {
     contract: Option<crate::admission::AdmittedContract>,
 }
 
+/// SDS7: the data sources a session's execution contract grants
+/// (`data-sources`). A session without a contract, or a contract without the
+/// grant, is granted none (`specs/Sensitive-Data-Sources.md` § "Session
+/// availability": "An unset grant grants nothing").
+fn contract_data_source_grant(
+    contract: Option<&crate::admission::AdmittedContract>,
+) -> Vec<String> {
+    contract
+        .and_then(|contract| contract.contract.grants.data_sources.clone())
+        .unwrap_or_default()
+}
+
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.org_id.as_deref() {
         Some(org_id) => Ok(TenantContext::new(
@@ -10972,6 +11199,8 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         }
     }
 
@@ -11025,7 +11254,7 @@ mod tests {
     fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
         use std::io::Write as _;
         let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
-        for role in ["detached-launch", "review-run"] {
+        for role in ["detached-launch", "foreground-launch", "review-run"] {
             for (status, expected) in [
                 ("completed", "completed"),
                 ("failed", "failed"),
@@ -11291,6 +11520,7 @@ mod tests {
     /// overrides so an override naming the same variables cannot substitute
     /// another token; an executor built without capabilities adds nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_launch_environment_carries_the_sessions_own_capability_token() -> anyhow::Result<()>
     {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -11310,7 +11540,7 @@ mod tests {
             ),
             ("OTHER".to_string(), "kept".to_string()),
         ];
-        executor.push_session_capability_env(&mut env, "ses-launch-1")?;
+        executor.push_session_capability_env(&mut env, "ses-launch-1", None)?;
         let tokens: Vec<&str> = env
             .iter()
             .filter(|(key, _)| key == crate::data_auth::SESSION_TOKEN_ENV)
@@ -11327,7 +11557,7 @@ mod tests {
 
         let bare = TaskExecutor::new(db, store, None);
         let mut env = Vec::new();
-        bare.push_session_capability_env(&mut env, "ses-launch-1")?;
+        bare.push_session_capability_env(&mut env, "ses-launch-1", None)?;
         assert!(env.is_empty());
         Ok(())
     }
@@ -12813,129 +13043,8 @@ mod tests {
         assert_eq!(inline["model"], "agent-harbor/opencode-production");
     }
 
-    #[test]
-    #[serial_test::parallel(env)]
-    fn every_agent_software_has_an_explicit_credential_transport_category() {
-        let complete: HashSet<_> = AgentSoftware::all()
-            .iter()
-            .copied()
-            .filter(|agent| {
-                rest_provider_credential_transport(agent)
-                    == RestProviderCredentialTransport::EnvironmentComplete
-            })
-            .collect();
-        assert_eq!(
-            complete,
-            HashSet::from([
-                AgentSoftware::Claude,
-                AgentSoftware::Codex,
-                AgentSoftware::Copilot,
-                AgentSoftware::Gemini,
-                AgentSoftware::Amp,
-                AgentSoftware::Opencode,
-                AgentSoftware::Goose,
-                AgentSoftware::Qwen,
-                AgentSoftware::Grok,
-            ])
-        );
-        let compatibility: HashSet<_> = AgentSoftware::all()
-            .iter()
-            .copied()
-            .filter(|agent| {
-                rest_provider_credential_transport(agent)
-                    == RestProviderCredentialTransport::CompatibilityArgv
-            })
-            .collect();
-        assert_eq!(
-            compatibility,
-            HashSet::from([
-                AgentSoftware::CursorCli,
-                AgentSoftware::Cursor,
-                AgentSoftware::AntiGravity,
-                AgentSoftware::Antigravity,
-                AgentSoftware::Acp,
-                AgentSoftware::CloudCodex,
-                AgentSoftware::CloudCopilot,
-                AgentSoftware::CloudCursor,
-                AgentSoftware::CloudJules,
-            ])
-        );
-        assert_eq!(
-            complete.len() + compatibility.len(),
-            AgentSoftware::all().len()
-        );
-
-        let provider = test_llm_provider(Some("transport-model"));
-        for agent in AgentSoftware::all() {
-            let mut args = vec!["--existing".to_string(), "value".to_string()];
-            append_rest_provider_cli_args(agent, &provider, &mut args);
-
-            assert_eq!(
-                &args[..4],
-                [
-                    "--existing",
-                    "value",
-                    "--llm-api",
-                    provider.base_url.as_str()
-                ]
-            );
-            let key_positions: Vec<_> = args
-                .iter()
-                .enumerate()
-                .filter_map(|(index, arg)| (arg == "--llm-api-key").then_some(index))
-                .collect();
-            match rest_provider_credential_transport(agent) {
-                RestProviderCredentialTransport::EnvironmentComplete => {
-                    assert!(
-                        key_positions.is_empty(),
-                        "complete {agent:?} transport must keep its credential out of argv: {args:?}"
-                    );
-                    assert_eq!(args.len(), 4);
-                }
-                RestProviderCredentialTransport::CompatibilityArgv => {
-                    assert_eq!(
-                        key_positions,
-                        vec![4],
-                        "compatibility {agent:?} transport must append one scoped credential flag: {args:?}"
-                    );
-                    assert_eq!(args.get(5), Some(&provider.api_key));
-                    assert_eq!(args.len(), 6);
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[serial_test::parallel(env)]
-    fn grok_llm_provider_env_uses_grok_proxy_vars() {
-        let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
-        let mut env_vars = Vec::new();
-
-        configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars)
-            .expect("configure Grok provider environment");
-
-        let env: HashMap<_, _> = env_vars.into_iter().collect();
-        assert_eq!(
-            env.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must use the CLI-chat proxy env route"
-        );
-        assert_eq!(
-            env.get("GROK_API_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must route Responses API calls through the local proxy"
-        );
-        assert_eq!(
-            env.get("GROK_MODELS_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must use the documented model endpoint override"
-        );
-        assert_eq!(env.get("XAI_API_KEY").map(String::as_str), Some("test-key"));
-        assert!(
-            !env.contains_key("OPENAI_BASE_URL"),
-            "plain Grok launches should not rely on the generic OpenAI base URL fallback"
-        );
-    }
+    // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
+    mod credential_transport;
 
     #[test]
     #[serial_test::parallel(env)]
@@ -13040,6 +13149,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13169,6 +13280,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13361,6 +13474,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13561,6 +13676,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13673,6 +13790,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -14314,10 +14433,13 @@ mod tests {
         assert!(no_slot.args.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert_eq!(
             no_slot.env,
-            vec![(
-                "AH_SUPERVISOR_SESSION_ID".to_string(),
-                "ses_parent".to_string()
-            )]
+            vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                (
+                    "AH_SUPERVISOR_SESSION_ID".to_string(),
+                    "ses_parent".to_string()
+                ),
+            ]
         );
         let slotted = plan(1);
         assert!(slotted.args.windows(2).any(|pair| pair == ["--account", "work"]));
@@ -14585,10 +14707,13 @@ mod tests {
             }
             assert_eq!(
                 plan.env,
-                vec![(
-                    "AH_SUPERVISOR_SESSION_ID".to_string(),
-                    "ses_parent".to_string()
-                )],
+                vec![
+                    ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                    (
+                        "AH_SUPERVISOR_SESSION_ID".to_string(),
+                        "ses_parent".to_string()
+                    ),
+                ],
                 "the supervisor channel comes from the task row"
             );
         }
@@ -15279,6 +15404,11 @@ mod tests {
         );
         assert!(launcher.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert!(launcher.windows(2).any(|pair| pair == ["--account", "work"]));
+        assert!(
+            inputs
+                .env_vars
+                .contains(&("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()))
+        );
         assert!(inputs.env_vars.contains(&(
             "AH_SUPERVISOR_SESSION_ID".to_string(),
             "ses_parent".to_string()
@@ -15366,6 +15496,52 @@ mod tests {
             resume_session_file: args.common.resume_session_file,
             native: args.extra_args,
         })
+    }
+
+    /// A relaunch keeps the session's sandbox and tool allow-list: the flags
+    /// are rendered from the stored session exactly as on its first launch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        let tools = vec!["Read".to_string(), "Edit(//srv/report/**)".to_string()];
+        request.allowed_tools = Some(tools.clone());
+        request.sandbox = Some(SandboxConfig {
+            mode: Some(ah_rest_api_contract::SandboxMode::Static),
+            read_only_workspace: Some(true),
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+        let id = store.create_session(&request).await?.pop().expect("session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::ClaudeCode,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/session.jsonl".into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let inputs = executor.resumed_launch_inputs(&id, &config).await?;
+        let args = &inputs.extra_cli_args;
+        let value_of =
+            |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+        assert_eq!(
+            value_of("--allowed-tools"),
+            Some(serde_json::to_string(&tools)?),
+            "the relaunch carries the list: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "__enable_sandbox"),
+            "the sandbox is on: {args:?}"
+        );
+        assert_eq!(value_of("--sandbox-mode").as_deref(), Some("static"));
+        assert!(
+            args.iter().any(|arg| arg == "--read-only-workspace"),
+            "{args:?}"
+        );
+        assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+        Ok(())
     }
 
     /// A relaunch delivers the pending queued turn as its prompt, in the
@@ -15636,6 +15812,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -15908,6 +16086,69 @@ mod tests {
         assert_eq!(client_args.common.allow_vms, Some(false));
         assert_eq!(client_args.common.allow_kvm, Some(false));
 
+        Ok(())
+    }
+
+    /// A task's tool allow-list and its sandbox posture (`mode`, `rw-paths`,
+    /// `read-only-workspace`) survive the session store and reach the `ah
+    /// claude` launcher as flags it parses into exactly what the task asked
+    /// for. Before this, `mode` and `rw-paths` were stored and never emitted,
+    /// so every launcher session ran in the dynamic posture.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        let tools = vec![
+            "Read".to_string(),
+            "Edit(//srv/report/**)".to_string(),
+            "mcp__codetracer__trace_info".to_string(),
+        ];
+        request.allowed_tools = Some(tools.clone());
+        request.sandbox = Some(SandboxConfig {
+            mode: Some(ah_rest_api_contract::SandboxMode::Static),
+            rw_paths: vec!["/srv/report".to_string()],
+            read_only_workspace: Some(true),
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+        assert_eq!(session.session.allowed_tools.as_ref(), Some(&tools));
+
+        let mut args = sandbox_extra_cli_args_for_session(&session.session);
+        args.extend(allowed_tools_cli_args(&session.session));
+        assert_eq!(args.first().map(String::as_str), Some("__enable_sandbox"));
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.extend(args.iter().filter(|arg| *arg != "__enable_sandbox").cloned());
+        cli_args.push("the prompt".to_string());
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
+        assert_eq!(
+            claude.common.sandbox_mode,
+            Some(ah_cli::sandbox::SandboxModeArg::Static)
+        );
+        assert_eq!(
+            claude.common.mount_rw,
+            vec![std::path::PathBuf::from("/srv/report")]
+        );
+        assert!(claude.common.read_only_workspace);
+
+        // No list and the default posture: no flags, as before.
+        let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let plain = session_store.get_session(&plain).await?.expect("session should exist");
+        assert!(allowed_tools_cli_args(&plain.session).is_empty());
         Ok(())
     }
 
@@ -18424,22 +18665,19 @@ mod tests {
         ah_core::observed_events::ObservedEventTimeline,
         InternalSession,
     )> {
-        use std::os::unix::fs::PermissionsExt;
-
         let stand_in = bin_dir.join(format!("stand-in-{}", software.cli_arg()));
         // The stand-in leaves a marker once it has answered, so the session
         // below finishes only after the probe could have heard it: a
         // finished session waits for its probe only a few seconds, and under
         // a loaded test run starting `/bin/sh` alone can take longer.
         let answered = bin_dir.join(format!("stand-in-{}.answered", software.cli_arg()));
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &stand_in,
             format!(
                 "#!/bin/sh\necho '{version_output}'\n: > '{}'\n",
                 answered.display()
             ),
         )?;
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))?;
         let _binary = EnvVarGuard::set(binary_env, &stand_in);
 
         let db = Arc::new(Database::open_in_memory().await?);
@@ -18766,21 +19004,18 @@ mod tests {
     async fn tearing_down_a_session_does_not_wait_for_its_version_probe(
         cancel: bool,
     ) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         let socket_dir = tempfile::tempdir()?;
         let bin_dir = tempfile::tempdir()?;
         let pid_file = bin_dir.path().join("version-probe.pid");
         let hanging = bin_dir.path().join("hanging-codex");
         // `exec`, so the pid it records is the process the probe waits on.
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &hanging,
             format!(
                 "#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n",
                 pid_file.display()
             ),
         )?;
-        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))?;
         let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &hanging);
 
         let db = Arc::new(Database::open_in_memory().await?);
@@ -19701,6 +19936,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
 
         // Create a session (mimicking what the REST handler does).
@@ -19913,6 +20150,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -21288,6 +21527,18 @@ mod tests {
             .is_err(),
             "a session under a launch envelope must not be delegated"
         );
+        // Nor is a session under a tool allow-list: the target may drop the
+        // field and run the agent with every tool.
+        let mut allow_listed = internal.session.clone();
+        allow_listed.allowed_tools = Some(vec!["Read".to_string()]);
+        let refused = remote_rest_create_task_request_for_session(
+            &allow_listed,
+            &target_workspace_identity,
+            None,
+            false,
+        )
+        .expect_err("a session under a tool allow-list must not be delegated");
+        assert!(refused.to_string().contains("tool allow-list"), "{refused}");
         assert!(
             server_default_delegation.llm_provider.is_none(),
             "server-owned placeholder provenance must not cross a public REST hop; the target server injects its own operator default"

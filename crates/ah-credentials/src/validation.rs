@@ -48,6 +48,24 @@ pub fn validate_alias(alias: &str) -> Result<()> {
     validate_account_name(alias)
 }
 
+/// Agents whose credential may be sealed as a kind-scoped vault object by
+/// `ah credentials login` without a registry account: GitHub Copilot CLI,
+/// whose credential is a fine-grained personal access token minted once
+/// through the browser (`COPILOT_GITHUB_TOKEN`, M2). Since G9 (decision Q55)
+/// the registry holds Copilot accounts as well (`ah credentials add copilot`),
+/// so the entry is kept for the minted objects only.
+const VAULT_OBJECT_ONLY_AGENTS: &[AgentSoftware] = &[AgentSoftware::Copilot];
+
+/// Validate that `agent` may have a kind-scoped vault object
+/// ([`crate::storage::scoped_credential_file_path`]): every agent the registry
+/// can hold, plus [`VAULT_OBJECT_ONLY_AGENTS`].
+pub fn validate_vault_object_agent_type(agent: &AgentSoftware) -> Result<()> {
+    if VAULT_OBJECT_ONLY_AGENTS.contains(agent) {
+        return Ok(());
+    }
+    validate_agent_type(agent)
+}
+
 /// Validate that an agent software type supports credential storage.
 ///
 /// Not all agent software types support credential acquisition. This function
@@ -231,5 +249,34 @@ mod tests {
                 agent.cli_arg()
             );
         }
+    }
+
+    /// The vault-object allowlist is exactly the registry list plus Copilot: it
+    /// must not become a way to seal a credential for any other agent that the
+    /// registry refuses.
+    #[test]
+    fn vault_object_allowlist_adds_only_copilot_and_leaves_the_registry_strict() {
+        for agent in AgentSoftware::credential_capable_variants() {
+            assert!(validate_vault_object_agent_type(agent).is_ok(), "{agent:?}");
+        }
+        assert!(validate_vault_object_agent_type(&AgentSoftware::Copilot).is_ok());
+        // Look-alikes and other agents the registry refuses stay refused.
+        for agent in [
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCodex,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
+            AgentSoftware::Acp,
+        ] {
+            assert!(
+                validate_vault_object_agent_type(&agent).is_err(),
+                "{agent:?} must not be sealable as a vault object"
+            );
+        }
+        // Since G9 (decision Q55) the registry holds Copilot accounts too; the
+        // allowlist keeps naming Copilot for the vault objects `login
+        // copilot` seals.
+        assert!(validate_agent_type(&AgentSoftware::Copilot).is_ok());
+        assert_eq!(VAULT_OBJECT_ONLY_AGENTS, [AgentSoftware::Copilot]);
     }
 }

@@ -784,6 +784,13 @@ pub struct WindowsOpenTarget {
     /// names (a passthrough or carve-out host object): whether the daemon's
     /// own open of `path` created it is then the answer.
     pub created: Option<bool>,
+    /// `path` names a FILE the open creates that does not exist yet: the
+    /// caller's own open of `path` must make it (`CREATE_NEW`, with the
+    /// attributes the open names), so the program's handle is the one that
+    /// created it
+    /// ([`FsCore::fd_open_windows_resolve_target_for_open`](crate::FsCore::fd_open_windows_resolve_target_for_open)).
+    /// Always `false` from the resolvers that make it themselves.
+    pub create_pending: bool,
 }
 
 /// Directory entry information
@@ -1093,6 +1100,18 @@ pub trait LowerFs: Send + Sync {
         } else {
             LowerObject::Other
         })
+    }
+
+    /// The host path of the object `abs_path` names, for a caller that hands
+    /// that object to the host itself rather than reading it through this
+    /// trait — the reflink copy-up, which clones the host file into the
+    /// backstore (`FsCore::copy_up_from_lower`). It must name the very file
+    /// [`Self::open_ro`] would read, so it is the provider's own mapping:
+    /// `abs_path` may be overlay-relative (FUSE, WinFSP) or the host path
+    /// itself (interpose). `None` when the lower layer is no host tree.
+    fn host_path(&self, abs_path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let _ = abs_path;
+        None
     }
 
     /// The host identities of the entries of the directory at `abs_dir`, by

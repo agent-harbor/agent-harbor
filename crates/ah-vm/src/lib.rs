@@ -49,5 +49,7 @@ pub mod orchestrator;
 // backends, not part of the orchestrator surface.
 pub(crate) mod path_lookup;
 pub mod provision;
+#[cfg(test)]
+mod test_env;
 
 pub use orchestrator::*;

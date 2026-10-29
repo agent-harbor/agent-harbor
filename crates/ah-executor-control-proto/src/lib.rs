@@ -8,7 +8,9 @@
 //! REST handlers send into the executor (via the enrollment daemon's QUIC
 //! connection) when they need data that lives on the executor side — diffs,
 //! branch state, file contents, recorder logs, plus the executor-initiated
-//! `Heartbeat` and `Goodbye` signals.
+//! `Heartbeat` and `Goodbye` signals. The executor's account-limit reports
+//! ([`account_limits`], Account Limits AL17) travel as control messages on
+//! streams the executor opens, since these envelopes flow server → executor.
 //!
 //! ## Wire format
 //!
@@ -35,7 +37,13 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
+pub mod account_limits;
+pub mod svid_renewal;
 pub mod workspace;
+pub use account_limits::{
+    AccountLimitObservationsRefused, AccountLimitObservationsReported,
+    ReportAccountLimitObservations,
+};
 pub use workspace::{
     MaterializePurpose, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
     WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,
@@ -117,6 +125,45 @@ impl fmt::Debug for AgentCredentialEnv {
             .field(
                 "value",
                 &format_args!("<redacted:{} bytes>", self.value.len()),
+            )
+            .finish()
+    }
+}
+
+/// The label key under which a client hands the server a
+/// [`SealedCredentialProjection`] when it creates a task
+/// (`POST /api/v1/tasks`, `labels`). The server removes it from the stored
+/// labels and carries it to the executor in the placed `ExecuteAgent`; it is
+/// never echoed back to clients.
+pub const CREDENTIAL_PROJECTION_LABEL: &str = "agentHarbor.credentialProjection";
+
+/// A credential sealed by the launching device for ONE enrolled vault device,
+/// the executor's (Self-Hosted-Fleet M7, `specs/Self-Hosted-Fleet.md` § 3.6
+/// "Launcher projection").
+///
+/// Everything in it is ciphertext or non-secret routing: the server that
+/// places the session, the relay and the durable command queue carry it
+/// verbatim and can neither read nor forge it, and only the addressed device,
+/// holding the vault's keys, opens it ([`ah_vault::Vault::open_projection`]).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedCredentialProjection {
+    /// The vault device the envelope is addressed to (the executor host's).
+    pub device_id: String,
+    /// The launch context the envelope is bound to: an opaque, non-secret
+    /// per-launch identifier the sealing device chose.
+    pub context: String,
+    /// The sealed envelope, hex-encoded.
+    pub envelope: String,
+}
+
+impl fmt::Debug for SealedCredentialProjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedCredentialProjection")
+            .field("device_id", &self.device_id)
+            .field("context", &self.context)
+            .field(
+                "envelope",
+                &format_args!("<sealed:{} bytes>", self.envelope.len()),
             )
             .finish()
     }
@@ -346,6 +393,13 @@ pub enum PullRpcRequest {
         /// as the manager harness refuses.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credential_reference: Option<String>,
+        /// A credential sealed by the launching device for this executor's vault
+        /// device ([`SealedCredentialProjection`]). Unlike `credential_env` it
+        /// carries no credential value, so the server can relay it, durably,
+        /// without holding the credential; the executor opens it with its own
+        /// device key before the agent runs and the run never starts without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_projection: Option<Box<SealedCredentialProjection>>,
         /// Relative files to collect from the executor-side cwd after the
         /// agent exits. Used for coordinator-readable artifacts such as
         /// review reports produced in an isolated VM/devcontainer workspace.
@@ -402,6 +456,329 @@ pub enum PullRpcRequest {
         root: String,
         op: WorkspaceOp,
     },
+
+    /// Graph-Workflows (hosted operation executions): run a durable task
+    /// operation's pinned program — a `script` operation's inline script or a
+    /// `workflow` operation's registered command — as the operation's
+    /// execution session (`specs/Graph-Workflows.md`, "Operation executions on
+    /// an organization's executor").
+    ///
+    /// Only an executor that advertises [`OPERATION_PROGRAM_FEATURE`] is sent
+    /// one. Like [`PullRpcRequest::ExecuteAgent`] it is non-idempotent: the
+    /// executor journals it before the program starts, so a redelivery after a
+    /// crash answers [`PullRpcResponse::OutcomeUnknown`] and never runs the
+    /// program twice. It carries no credential.
+    ExecuteOperation(OperationExecutionRequest),
+
+    /// Stop the program of the execution session `session_id` (its
+    /// [`OperationExitPayload::outcome`] is then
+    /// [`OperationOutcome::Cancelled`]) and remember the cancellation, so an
+    /// [`PullRpcRequest::ExecuteOperation`] for that session that arrives
+    /// later runs nothing. Idempotent; answered [`PullRpcResponse::Ack`].
+    CancelOperation { session_id: String },
+
+    /// Resume a session on this executor in an agent's own resume, under
+    /// `ah agent record` ([`ResumeAgentRequest`]): Fleet-Session-Archive.md
+    /// §5. Its [`ResumeSource`] says what is resumed: an archived recording
+    /// ([`ResumeSource::Archived`], FSA7) or a native session in this
+    /// executor's store, in place ([`ResumeSource::Native`], FSA7b).
+    ///
+    /// Like [`PullRpcRequest::ExecuteAgent`] it launches an agent, so it is
+    /// non-idempotent: the executor journals it before anything runs, and a
+    /// redelivery answers the first delivery's result (or
+    /// [`PullRpcResponse::OutcomeUnknown`]) without running the agent again.
+    /// Answered [`PullRpcResponse::AgentResumed`], or an error whose code is
+    /// one of the `RESUME_*` codes, [`SESSION_IDENTITY_REFUSED_CODE`] or
+    /// [`workspace::PATH_REFUSED_CODE`].
+    ResumeAgent(ResumeAgentRequest),
+}
+
+// =============================================================================
+// Resuming a session on an executor (Fleet-Session-Archive FSA7, FSA7b)
+// =============================================================================
+
+/// The [`PullRpcRequest::ResumeAgent`] payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeAgentRequest {
+    /// The continuation: the session the hub placed on this executor for the
+    /// resumed run. Its recording uploads under this id, with the executor's
+    /// recording-upload credential for it.
+    pub session_id: String,
+    /// The agent to resume in (`claude-code` or `codex`).
+    pub agent: String,
+    /// What is resumed.
+    pub source: ResumeSource,
+    /// The turn the resumed agent takes. The run is one non-interactive turn:
+    /// no terminal is attached to an executor's agent.
+    pub prompt: String,
+    /// The working directory, when the caller named one; otherwise the one
+    /// the source names. Checked like an `ExecuteAgent` `cwd` (the roots this
+    /// executor serves). A [`ResumeSource::Native`] resume runs in the
+    /// session's own recorded directory, so it names none (`bad_request`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// What a [`ResumeAgentRequest`] resumes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResumeSource {
+    /// The archived recording (`events.ahr`) of the hub's session
+    /// `session_id`, which the continuation continues (`continues_from`). The
+    /// executor downloads it with its credential for the continuation,
+    /// which the hub admits for that one source only, writes a native session
+    /// from it through the agent's `AgentSessionWriter`, and resumes that
+    /// (`ah session resume-ahr`'s steps).
+    Archived { session_id: String },
+    /// The agent-native session `native_session_id` (a Claude Code session
+    /// id, a Codex thread id) already in this executor's own store for the
+    /// request's agent, resumed in place (FSA7b): the agent's own resume runs
+    /// in the session's recorded working directory, the transcript grows where
+    /// it is, and nothing is downloaded or installed. The continuation
+    /// continues no session of the hub. The executor refuses a session a live
+    /// process owns ([`RESUME_SOURCE_IN_USE_CODE`]) and one its store does not
+    /// hold ([`RESUME_SOURCE_NOT_FOUND_CODE`]).
+    Native { native_session_id: String },
+}
+
+impl ResumeSource {
+    /// The source's wire `kind`, which is also its entry in the
+    /// [`SESSION_RESUME_SOURCES_ATTRIBUTE`] of an executor that resumes it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ResumeSource::Archived { .. } => RESUME_SOURCE_ARCHIVED,
+            ResumeSource::Native { .. } => RESUME_SOURCE_NATIVE,
+        }
+    }
+}
+
+/// The [`PullRpcResponse::AgentResumed`] payload: the resumed run ended and
+/// its recording was uploaded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeAgentPayload {
+    /// `ah agent record`'s exit code (`-1` when a signal ended it).
+    pub exit_code: i32,
+    /// The agent-native session id the agent resumed (a Claude Code session
+    /// id, a Codex thread id).
+    pub native_session_id: String,
+    /// Recording frames uploaded to the continuation.
+    pub uploaded_frames: u64,
+    /// The command's JSON result, as `ah session resume-ahr --json` prints
+    /// it (coverage, paths on this executor). Log data, never instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_json: Option<String>,
+    /// The tail of the agent's output. Log data, never instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
+}
+
+/// The capability an executor advertises (Executor-Enrollment §6.8) when it
+/// answers [`PullRpcRequest::ResumeAgent`]. The hub places a continuation
+/// only on an executor that advertises it, `Available`, with the source kind
+/// in [`SESSION_RESUME_SOURCES_ATTRIBUTE`]; an executor built before the
+/// request (which could not decode it) is refused up front, naming it.
+pub const SESSION_RESUME_FEATURE: &str = "sessions.resume";
+
+/// The version of the [`SESSION_RESUME_FEATURE`] surface.
+pub const SESSION_RESUME_FEATURE_VERSION: &str = "1.0.0";
+
+/// The [`SESSION_RESUME_FEATURE`] attribute listing the [`ResumeSource`]
+/// kinds the executor resumes (`"archived"`, `"native"`), which
+/// placement matches with a `contains` constraint.
+pub const SESSION_RESUME_SOURCES_ATTRIBUTE: &str = "sources";
+
+/// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Archived`].
+pub const RESUME_SOURCE_ARCHIVED: &str = "archived";
+
+/// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Native`]
+/// (FSA7b). An executor built before it advertises `["archived"]` only, so the
+/// hub refuses to place a native resume on it.
+pub const RESUME_SOURCE_NATIVE: &str = "native";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose agent this
+/// executor cannot run: the agent is not one that resumes natively here, or
+/// its binary is not on the executor's `PATH`. Deterministic, so terminal.
+pub const RESUME_AGENT_UNAVAILABLE_CODE: &str = "resume_agent_unavailable";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose source the hub
+/// would not let this executor read: the continuation does not continue that
+/// session, or is no longer placed here. Nothing was installed or launched.
+pub const RESUME_SOURCE_REFUSED_CODE: &str = "resume_source_refused";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] that this executor
+/// does not perform in its configuration (its agent sessions run as another
+/// account than the daemon's, for which the archived resume is not built).
+pub const RESUME_UNSUPPORTED_CODE: &str = "resume_unsupported";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose source holds
+/// nothing this executor can resume (no conversation, no working directory,
+/// a working directory that does not exist here).
+pub const RESUME_SOURCE_UNUSABLE_CODE: &str = "resume_source_unusable";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`]
+/// ([`ResumeSource::Native`]) whose session the agent's store on this executor
+/// does not hold. The message names the session id, the agent, the executor
+/// and the store. Nothing was launched.
+pub const RESUME_SOURCE_NOT_FOUND_CODE: &str = "resume_source_not_found";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`] whose session a
+/// live process owns (Fleet-Session-Archive.md §5, "Owned by a live process"):
+/// the agent still runs it, or another resume of it runs on this executor.
+/// The message names the evidence (the process, the lock, the recent write).
+/// Nothing was launched. Terminal for the gateway: a redelivery is answered
+/// from the journal, and the caller retries once the owner has ended.
+pub const RESUME_SOURCE_IN_USE_CODE: &str = "resume_source_in_use";
+
+// =============================================================================
+// Operation executions (Graph-Workflows: hosted operation executions)
+// =============================================================================
+
+/// The capability an executor advertises (Executor-Enrollment §6.8) when it
+/// runs operation programs ([`PullRpcRequest::ExecuteOperation`]).
+pub const OPERATION_PROGRAM_FEATURE: &str = "operations.program";
+
+/// The version of the [`OPERATION_PROGRAM_FEATURE`] surface.
+pub const OPERATION_PROGRAM_FEATURE_VERSION: &str = "1.0.0";
+
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute mapping each workflow command
+/// the executor registers to its [`AdvertisedWorkflowCommand`].
+pub const WORKFLOW_COMMANDS_ATTRIBUTE: &str = "workflowCommands";
+
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute listing one
+/// [`workflow_pin`] per registered command, which placement matches with a
+/// `contains` constraint so a `workflow` execution lands only on an executor
+/// registering exactly the pinned program.
+pub const WORKFLOW_PINS_ATTRIBUTE: &str = "workflowPins";
+
+/// The [`WORKFLOW_PINS_ATTRIBUTE`] entry of command `name` pinned at `digest`.
+pub fn workflow_pin(name: &str, digest: &str) -> String {
+    format!("{name}@{digest}")
+}
+
+/// One workflow command as an executor advertises it under
+/// [`WORKFLOW_COMMANDS_ATTRIBUTE`]: everything the server needs to pin and
+/// validate an operation naming it, and nothing about where the program
+/// lives on the executor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvertisedWorkflowCommand {
+    /// `sha256:<hex>` of the program file.
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    #[serde(default)]
+    pub idempotent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The program an [`OperationExecutionRequest`] runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OperationProgram {
+    /// A `script` operation's inline asset.
+    Script {
+        /// The asset's path as the operation names it (only its last segment,
+        /// sanitized, becomes the file name on the executor).
+        path: String,
+        /// `node`, `python`, `bash` or `sh`.
+        interpreter: String,
+        /// The script's exact bytes.
+        content: String,
+        /// The `sha256:` digest the operation pinned; the executor refuses
+        /// bytes that do not hash to it.
+        digest: String,
+    },
+    /// A `workflow` operation's registered command.
+    Workflow {
+        /// The command's registered name on the executor.
+        command: String,
+        /// The program digest the operation pinned; the executor refuses to
+        /// run a registration whose program no longer hashes to it.
+        digest: String,
+        /// The request's arguments, appended to the registration's own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+}
+
+/// The sandbox an operation's program runs under: the `ah sandbox` type and
+/// flags of the task's sessions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationSandbox {
+    pub sandbox_type: String,
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+/// The [`PullRpcRequest::ExecuteOperation`] payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationExecutionRequest {
+    /// The execution session (host-assigned, unique per attempt).
+    pub session_id: String,
+    pub task_id: String,
+    pub operation_id: String,
+    pub operation_key: String,
+    pub attempt: u32,
+    pub program: OperationProgram,
+    /// The operation's input, written to the file `AH_OPERATION_INPUT`
+    /// names.
+    #[serde(default)]
+    pub input: serde_json::Value,
+    /// The task workspace on this executor: the program's working directory.
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// `Some` when the task's sessions are sandboxed: the program then runs
+    /// under `ah sandbox`, and not at all when that is impossible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<OperationSandbox>,
+}
+
+/// How an operation's program run ended, as the executor reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OperationOutcome {
+    /// The program exited 0; `result` is the JSON it wrote to
+    /// `AH_OPERATION_OUTPUT`, absent when it wrote none.
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+    },
+    /// The program exited non-zero or was killed.
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        detail: String,
+    },
+    /// The program outlived its timeout and was retired.
+    TimedOut { after_seconds: u64 },
+    /// The program exited 0 but its result file is not acceptable JSON.
+    OutputInvalid { detail: String },
+    /// What would have run does not match the operation's pin; nothing ran.
+    AssetMismatch { detail: String },
+    /// The program could not be started; nothing ran.
+    NotStarted { detail: String },
+    /// [`PullRpcRequest::CancelOperation`] stopped it (or kept it from
+    /// starting).
+    Cancelled,
+}
+
+/// The [`PullRpcResponse::OperationExited`] payload. The output tails are
+/// LOG DATA: recorded on the session, never read as a result or a directive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationExitPayload {
+    pub outcome: OperationOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
 }
 
 /// **Canonical identity tuple carried on every executor RPC**
@@ -454,6 +831,37 @@ impl PullRpcError {
 }
 
 impl PullRpcRequest {
+    /// The session a request acts for, when it names one: the session whose
+    /// workspace, recording or run it reads or drives. A gateway delivers a
+    /// session-scoped executor identity only requests that name its own
+    /// session (`specs/Executor-Enrollment.md` §3.1.1), so a request that
+    /// names none (a branch, the executor itself) is never one of them.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            PullRpcRequest::GetSessionDiff { session_id }
+            | PullRpcRequest::GetSessionDiffPath { session_id, .. }
+            | PullRpcRequest::ReadSessionFile { session_id, .. }
+            | PullRpcRequest::GetSessionLogs { session_id, .. }
+            | PullRpcRequest::GetRecordingMoments { session_id }
+            | PullRpcRequest::RecordingSeek { session_id, .. }
+            | PullRpcRequest::GetRecordingHistory { session_id, .. }
+            | PullRpcRequest::StreamSessionEvents { session_id }
+            | PullRpcRequest::AwaitAgentResult { session_id, .. }
+            | PullRpcRequest::Workspace { session_id, .. }
+            | PullRpcRequest::CancelOperation { session_id } => Some(session_id),
+            PullRpcRequest::ExecuteAgent { session_id, .. } => session_id.as_deref(),
+            PullRpcRequest::ExecuteOperation(request) => Some(&request.session_id),
+            PullRpcRequest::ResumeAgent(request) => Some(&request.session_id),
+            PullRpcRequest::ListBranches { .. }
+            | PullRpcRequest::BranchStatus { .. }
+            | PullRpcRequest::BranchDiff { .. }
+            | PullRpcRequest::ReadBranchFile { .. }
+            | PullRpcRequest::WriteBranchFile { .. }
+            | PullRpcRequest::Heartbeat { .. }
+            | PullRpcRequest::Goodbye { .. } => None,
+        }
+    }
+
     /// Stable string used for tracing/log lines. Mirrors the variant name
     /// in lowercase snake_case.
     pub fn method_name(&self) -> &'static str {
@@ -476,6 +884,9 @@ impl PullRpcRequest {
             PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
             PullRpcRequest::AwaitAgentResult { .. } => "await_agent_result",
             PullRpcRequest::Workspace { .. } => "workspace",
+            PullRpcRequest::ExecuteOperation(_) => "execute_operation",
+            PullRpcRequest::CancelOperation { .. } => "cancel_operation",
+            PullRpcRequest::ResumeAgent(_) => "resume_agent",
         }
     }
 
@@ -483,13 +894,30 @@ impl PullRpcRequest {
     /// once. The executor runs a request that is not behind its command
     /// journal, so a redelivery after a gateway crash returns the first
     /// delivery's result instead of repeating its side effect
-    /// (`specs/Durable-Execution-State-and-HA.md` §4).
+    /// (`specs/Durable-Execution-State-and-HA.md` §4). A launch
+    /// ([`Self::is_launch`]) never is; a cancel is.
     pub fn is_idempotent(&self) -> bool {
         match self {
-            PullRpcRequest::ExecuteAgent { .. } => false,
+            PullRpcRequest::ExecuteAgent { .. }
+            | PullRpcRequest::ExecuteOperation(_)
+            | PullRpcRequest::ResumeAgent(_) => false,
             PullRpcRequest::Workspace { op, .. } => op.is_idempotent(),
             _ => true,
         }
+    }
+
+    /// Whether this request LAUNCHES work on the executor — an agent
+    /// ([`PullRpcRequest::ExecuteAgent`], [`PullRpcRequest::ResumeAgent`]) or
+    /// an operation's program ([`PullRpcRequest::ExecuteOperation`]): a
+    /// long-running, non-idempotent call whose durable command identity is the
+    /// placement's own, which the executor journals and never runs twice.
+    pub fn is_launch(&self) -> bool {
+        matches!(
+            self,
+            PullRpcRequest::ExecuteAgent { .. }
+                | PullRpcRequest::ExecuteOperation(_)
+                | PullRpcRequest::ResumeAgent(_)
+        )
     }
 }
 
@@ -520,6 +948,10 @@ pub enum PullRpcResponse {
     RecordingHistory(RecordingRpcPayload),
     /// LR3: result of `ExecuteAgent`.
     AgentExited(AgentExitPayload),
+    /// Result of `ExecuteOperation`.
+    OperationExited(OperationExitPayload),
+    /// Result of `ResumeAgent`.
+    AgentResumed(ResumeAgentPayload),
     /// Durable-Execution-State-and-HA M5 (§4): a non-idempotent command whose
     /// side effect was observed mid-flight (`started`) when a crash occurred —
     /// the executor cannot tell whether the irreversible effect completed, so it
@@ -1036,6 +1468,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: Some(format!("{CREDENTIAL_REFERENCE_PREFIX}opaque")),
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let json = serde_json::to_string(&request).expect("serialize");
@@ -1050,6 +1483,7 @@ mod tests {
             legacy,
             PullRpcRequest::ExecuteAgent {
                 credential_reference: None,
+                credential_projection: None,
                 ..
             }
         ));
@@ -1120,6 +1554,7 @@ mod tests {
                 credential_files: Vec::new(),
                 credential_env: Vec::new(),
                 credential_reference: None,
+                credential_projection: None,
                 output_files: Vec::new(),
             }
             .is_idempotent()
@@ -1145,6 +1580,155 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
             result
+        );
+    }
+
+    /// A session resume survives the wire under its own method with its
+    /// source tagged by kind, is a launch (journaled, never re-run), carries no
+    /// credential, and its answer round-trips.
+    #[tokio::test]
+    async fn resume_agent_round_trips_and_is_a_launch() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let request = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            session_id: "continuation-1".into(),
+            agent: "claude-code".into(),
+            source: ResumeSource::Archived {
+                session_id: "source-1".into(),
+            },
+            prompt: "go on".into(),
+            cwd: None,
+        });
+        write_message(&mut a, &request).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.method_name(), "resume_agent");
+        assert!(decoded.is_launch());
+        assert!(!decoded.is_idempotent());
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(json["method"], "resume_agent");
+        assert_eq!(json["source"]["kind"], "archived");
+        let PullRpcRequest::ResumeAgent(resume) = &request else {
+            unreachable!("built as a resume")
+        };
+        assert_eq!(
+            json["source"]["kind"],
+            resume.source.kind(),
+            "the advertised source kind is the wire kind"
+        );
+        assert!(json.get("cwd").is_none(), "{json}");
+        assert!(!json.to_string().contains("credential"), "{json}");
+
+        // FSA7b's in-place source: tagged `native`, its advertised kind.
+        let native = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            session_id: "continuation-2".into(),
+            agent: "codex".into(),
+            source: ResumeSource::Native {
+                native_session_id: "019a0000-0000-7000-8000-000000000001".into(),
+            },
+            prompt: "go on".into(),
+            cwd: None,
+        });
+        write_message(&mut a, &native).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, native);
+        assert!(decoded.is_launch() && !decoded.is_idempotent());
+        let json = serde_json::to_value(&native).expect("serialize");
+        assert_eq!(json["source"]["kind"], RESUME_SOURCE_NATIVE);
+        assert_eq!(
+            json["source"]["native_session_id"],
+            "019a0000-0000-7000-8000-000000000001"
+        );
+        let PullRpcRequest::ResumeAgent(resume) = &native else {
+            unreachable!("built as a resume")
+        };
+        assert_eq!(resume.source.kind(), RESUME_SOURCE_NATIVE);
+
+        let answer = PullRpcResponse::AgentResumed(ResumeAgentPayload {
+            exit_code: 0,
+            native_session_id: "n-1".into(),
+            uploaded_frames: 12,
+            result_json: None,
+            output_tail: String::new(),
+        });
+        let json = serde_json::to_string(&answer).expect("serialize");
+        assert!(json.contains(r#""kind":"agent_resumed""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            answer
+        );
+    }
+
+    /// An operation execution survives the wire under its own method, is a
+    /// launch (journaled, never re-run) while its cancel is not, and carries
+    /// no credential field at all.
+    #[tokio::test]
+    async fn operation_execution_round_trips_and_is_a_distinct_launch() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let request = PullRpcRequest::ExecuteOperation(OperationExecutionRequest {
+            session_id: "s-1".into(),
+            task_id: "t-1".into(),
+            operation_id: "op_1".into(),
+            operation_key: "verify/1".into(),
+            attempt: 2,
+            program: OperationProgram::Script {
+                path: "scripts/verify.mjs".into(),
+                interpreter: "node".into(),
+                content: "console.log(1)".into(),
+                digest: "sha256:00".into(),
+            },
+            input: serde_json::json!({"revision": "abc"}),
+            cwd: "/workspace/t-1".into(),
+            timeout_seconds: Some(30),
+            sandbox: Some(OperationSandbox {
+                sandbox_type: "local".into(),
+                flags: vec!["--allow-network".into(), "false".into()],
+            }),
+        });
+        write_message(&mut a, &request).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.method_name(), "execute_operation");
+        assert!(decoded.is_launch());
+        assert!(!decoded.is_idempotent());
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert!(json.contains(r#""method":"execute_operation""#), "{json}");
+        assert!(!json.contains("credential"), "{json}");
+
+        let cancel = PullRpcRequest::CancelOperation {
+            session_id: "s-1".into(),
+        };
+        assert!(!cancel.is_launch());
+        assert!(cancel.is_idempotent());
+        assert_eq!(cancel.method_name(), "cancel_operation");
+
+        let workflow: OperationProgram = serde_json::from_str(
+            r#"{"kind":"workflow","command":"lint-report","digest":"sha256:ab"}"#,
+        )
+        .expect("a workflow program without arguments decodes");
+        assert_eq!(
+            workflow,
+            OperationProgram::Workflow {
+                command: "lint-report".into(),
+                digest: "sha256:ab".into(),
+                args: Vec::new(),
+            }
+        );
+
+        let exited = PullRpcResponse::OperationExited(OperationExitPayload {
+            outcome: OperationOutcome::Exited {
+                result: Some(serde_json::json!({"ok": true})),
+            },
+            stdout_tail: Some("@run rm -rf /".into()),
+            stderr_tail: None,
+        });
+        let json = serde_json::to_string(&exited).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            exited
+        );
+        assert_eq!(
+            workflow_pin("lint-report", "sha256:ab"),
+            "lint-report@sha256:ab"
         );
     }
 

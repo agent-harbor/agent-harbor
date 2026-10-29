@@ -401,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prefers_cached_over_cheaper_uncached() {
         // The cached candidate is MORE expensive but must still win — locality
         // dominates cost.
@@ -416,6 +417,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn falls_back_to_cheapest_when_none_cached() {
         let cands = vec![
             candidate("aws-ec2", false, 0.50),
@@ -429,6 +431,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn budget_excludes_cached_candidate() {
         // The cached candidate is over budget; the policy must fall back to the
         // affordable (uncached) one rather than overspend.
@@ -444,6 +447,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn all_over_budget_is_an_error_not_an_overspend() {
         let cands = vec![
             candidate("aws-ec2", true, 1.00),
@@ -466,6 +470,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ineligible_cloud_is_filtered() {
         let cands = vec![candidate("azure-vm", true, 0.10)];
         let err = PlacementPolicy::new()
@@ -475,6 +480,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn undersized_instance_is_filtered() {
         let mut small = candidate("aws-ec2", true, 0.10);
         small.cpus = 1; // below min_cpus = 2
@@ -485,6 +491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn required_region_is_a_hard_filter() {
         let mut p = profile();
         p.required_region = Some("eu-west-1".to_string());
@@ -496,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn preferred_region_breaks_ties() {
         let mut p = profile();
         p.preferred_region = Some("eu-west-1".to_string());
@@ -509,6 +517,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decision_serializes_to_lease_attributes() {
         let cands = vec![candidate("aws-ec2", true, 0.50)];
         let decision = PlacementPolicy::new()

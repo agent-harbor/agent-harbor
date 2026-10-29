@@ -208,6 +208,8 @@ fn task_request(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -369,6 +371,7 @@ fn resume_target(agent_type: &AgentType, args: &[String]) -> Option<String> {
 /// take twice). The executor rebuilds the agent's resume arguments from the
 /// record.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_branch_of_a_resumable_agent_resumes_the_seeded_session() -> anyhow::Result<()> {
     let mut log = TestLog::new("resumable");
     let temp = tempfile::tempdir()?;
@@ -472,6 +475,7 @@ async fn a_branch_of_a_resumable_agent_resumes_the_seeded_session() -> anyhow::R
 /// An agent that cannot resume (`agy`) is restored by prompt replay, as
 /// before: it records no resume and keeps its parent's working-copy mode.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_branch_of_a_stateless_agent_records_no_resume() -> anyhow::Result<()> {
     let mut log = TestLog::new("stateless");
     let temp = tempfile::tempdir()?;
@@ -507,6 +511,7 @@ async fn a_branch_of_a_stateless_agent_records_no_resume() -> anyhow::Result<()>
 /// its parent's record (it names the parent's workspace), and a caller cannot
 /// create a session carrying one.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn the_resume_record_is_neither_inherited_nor_caller_writable() -> anyhow::Result<()> {
     let mut log = TestLog::new("server-owned");
     let temp = tempfile::tempdir()?;
@@ -551,6 +556,46 @@ async fn the_resume_record_is_neither_inherited_nor_caller_writable() -> anyhow:
     Ok(())
 }
 
+/// `AH_CODEX_BINARY` pointed at a path for the life of the guard, then
+/// restored to what it was.
+///
+/// The variable is process-wide and every test in this file shares one
+/// process under a plain `cargo test`, so a test that holds this guard takes
+/// `#[serial_test::serial(env)]` and every other test, all of which start a
+/// server that may resolve the Codex binary, takes
+/// `#[serial_test::parallel(env)]`: no test reads the variable while another
+/// test is setting it, or sees the path another test pointed it at.
+struct CodexBinaryOverride {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl CodexBinaryOverride {
+    const VAR: &'static str = "AH_CODEX_BINARY";
+
+    fn set(path: &Path) -> Self {
+        let previous = std::env::var_os(Self::VAR);
+        // SAFETY: only `#[serial_test::serial(env)]` tests construct this
+        // guard, and every other test in this binary is
+        // `#[serial_test::parallel(env)]`, so no other test thread reads or
+        // writes the environment while it is set.
+        unsafe { std::env::set_var(Self::VAR, path) };
+        Self { previous }
+    }
+}
+
+impl Drop for CodexBinaryOverride {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`; the guard is dropped before the test's
+        // `serial(env)` lock is released.
+        unsafe {
+            match &self.previous {
+                Some(previous) => std::env::set_var(Self::VAR, previous),
+                None => std::env::remove_var(Self::VAR),
+            }
+        }
+    }
+}
+
 /// A Codex branch of an unversioned parent refused over REST
 /// ([`refuse_unversioned_branch`]), with what the tests inspect afterwards.
 struct RefusedBranch {
@@ -563,6 +608,8 @@ struct RefusedBranch {
     parent_id: String,
     snapshot_id: String,
     missing_codex: PathBuf,
+    /// Points `AH_CODEX_BINARY` at `missing_codex` until the test ends.
+    _codex_binary: CodexBinaryOverride,
     sessions_before: usize,
     branches_before: usize,
     refused: Result<ah_rest_api_contract::SessionBranchResponse, ah_rest_client::RestClientError>,
@@ -581,9 +628,7 @@ async fn refuse_unversioned_branch(log: &mut TestLog) -> anyhow::Result<RefusedB
     // binary that does not exist, so its version cannot be probed whatever
     // the host has installed.
     let missing_codex = root.path().join("no-such-codex");
-    // SAFETY: set before the server or any other thread reads the
-    // environment; nextest runs each test in its own process.
-    unsafe { std::env::set_var("AH_CODEX_BINARY", &missing_codex) };
+    let codex_binary = CodexBinaryOverride::set(&missing_codex);
     let (server, store) = start_server(root.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
 
@@ -633,6 +678,7 @@ async fn refuse_unversioned_branch(log: &mut TestLog) -> anyhow::Result<RefusedB
         parent_id,
         snapshot_id: snapshot.id,
         missing_codex,
+        _codex_binary: codex_binary,
         sessions_before,
         branches_before,
         refused,
@@ -643,6 +689,7 @@ async fn refuse_unversioned_branch(log: &mut TestLog) -> anyhow::Result<RefusedB
 /// installing the agent, so it is refused with a 503 that names the cause
 /// instead of an opaque internal error, and no child session is created.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> anyhow::Result<()> {
     let mut log = TestLog::new("version-unknown");
     let branch = refuse_unversioned_branch(&mut log).await?;
@@ -674,6 +721,7 @@ async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> 
 /// record. What the parent owns — the snapshot the branch would have forked
 /// from, and the parent's own workspace — is kept.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_refused_branch_leaves_no_workspace_copy_or_branch_record() -> anyhow::Result<()> {
     let mut log = TestLog::new("refused-cleanup");
     let branch = refuse_unversioned_branch(&mut log).await?;
@@ -741,6 +789,7 @@ impl SessionInsertProbe for FailingSessionInsert {
 /// its caches before the insert failed), not the workspace copy it named, and
 /// not the AgentHarborFS branch record.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_branch_whose_session_insert_fails_leaves_no_session_workspace_or_branch()
 -> anyhow::Result<()> {
     let mut log = TestLog::new("insert-failure");

@@ -504,6 +504,12 @@ pub struct AgentHarborFsInterposeStatusData {
     /// invisible on the host.  See AgentHarborFS.md §"Interpose Mode
     /// Critical Requirements" for the isolation contract.
     pub backstore_root: Vec<u8>,
+    /// Host path of the branch view the daemon mounts for a store-backed
+    /// session: the session's branch is served at
+    /// `branch_view_root/branches/<id>/`, which the sandbox binds over the
+    /// workspace (`AgentHarborFS-Persistence.md` § The interpose transport,
+    /// item 2). Empty when the daemon serves no branch view.
+    pub branch_view_root: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

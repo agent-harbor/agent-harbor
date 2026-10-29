@@ -2,8 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Unit tests for the Gemini history-RPC timestamp parsers and the backfill
- * sidebar-rank fallback.
+ * Unit tests for the Gemini history-RPC timestamp parsers.
  *
  * No mocks: every function under test is pure. The fixtures reproduce the
  * wire shape of real `batchexecute` responses (`)]}'` prefix, length lines,
@@ -20,7 +19,6 @@ import {
   parseGeminiConversationExchangeTimes,
   parseGeminiConversationList,
 } from '../gemini/history-rpc.js';
-import { applySidebarRankTimes } from '../../backfill-times.js';
 
 /** Wrap a decoded payload the way the server frames it with `rt=c`. */
 function batchExecuteBody(rpcId: string, payload: unknown): string {
@@ -157,26 +155,5 @@ test.describe('assignExchangeTimesToTurns', () => {
     expect(assignExchangeTimesToTurns(['user', 'assistant', 'user'], [t1, t2])).toBeUndefined();
     expect(assignExchangeTimesToTurns(['assistant', 'user'], [t1])).toBeUndefined();
     expect(assignExchangeTimesToTurns([], [])).toBeUndefined();
-  });
-});
-
-test.describe('applySidebarRankTimes', () => {
-  const now = new Date('2026-10-16T12:00:00.000Z');
-
-  test('synthesizes descending times in sidebar order when none are known', () => {
-    const threads: { updatedAt?: string }[] = [{}, {}, {}];
-    expect(applySidebarRankTimes(threads, now)).toBe(true);
-    expect(threads.map(t => t.updatedAt)).toEqual([
-      '2026-10-16T12:00:00.000Z',
-      '2026-10-16T11:59:59.000Z',
-      '2026-10-16T11:59:58.000Z',
-    ]);
-  });
-
-  test('leaves real times alone and never mixes them with synthesized ones', () => {
-    const threads: { updatedAt?: string }[] = [{}, { updatedAt: '2025-01-01T00:00:00.000Z' }];
-    expect(applySidebarRankTimes(threads, now)).toBe(false);
-    expect(threads[0].updatedAt).toBeUndefined();
-    expect(applySidebarRankTimes([], now)).toBe(false);
   });
 });

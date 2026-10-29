@@ -6,10 +6,10 @@
 
 OpenCode is an open-source AI coding assistant CLI tool with TUI and headless server capabilities, supporting multiple AI providers and custom agents.
 
-- **Website**: <https://opencode.dev/>
-- **Documentation**: <https://docs.opencode.dev/>
-- **GitHub**: <https://github.com/opencode-ai/opencode>
-- **Version**: 0.6.3 (as of this writing)
+- **Website**: <https://opencode.ai/>
+- **Documentation**: <https://opencode.ai/docs>
+- **GitHub**: <https://github.com/anomalyco/opencode> (formerly `sst/opencode`; the archived Go project `opencode-ai/opencode` became Crush)
+- **Version**: 0.6.3 when this page was first written; the [§ Credentials](#credentials) research is against 1.19.0
 
 ### Task start-up command
 
@@ -121,35 +121,195 @@ Note: While custom agents and server mode provide extensibility, there is no doc
 
 ### Credentials
 
-OpenCode uses a provider-based authentication system with the following precise storage locations:
+> **Researched 2026-10-23** against OpenCode **1.19.0** (the `opencode` binary in the
+> Nix store, and the source at tag `v1.19.0` of
+> [anomalyco/opencode](https://github.com/anomalyco/opencode), formerly `sst/opencode`).
+> This replaces an earlier, unverified summary (it claimed keyring storage, which OpenCode does
+> not use). The archived Go project `opencode-ai/opencode` is a different agent ([Crush.md](Crush.md)). Paths below are
+> relative to `packages/opencode/src/` unless stated. Every claim was checked in the source
+> and, where marked, in the binary; no real login was performed.
 
-**Authentication methods:**
+**Commands.** `opencode auth login [url]` (`auth` is an alias of `providers`; `cli/cmd/providers.ts`) picks a provider
+and one of its auth methods; `opencode auth list` prints the store path
+(`~/.local/share/opencode/auth.json`) and its entries; `opencode auth logout`. The hidden
+`opencode console login|logout|switch|orgs|open` manages the OpenCode Console account
+(`cli/cmd/account.ts`). Inside the TUI, `/connect` runs the same methods.
 
-- **Provider login**: `opencode auth login [url]` to authenticate with providers
-- **Logout**: `opencode auth logout` to remove credentials
-- **List providers**: `opencode auth list` to see configured providers
+**Store.** Every provider login lives in one JSON file, `$XDG_DATA_HOME/opencode/auth.json`
+(default `~/.local/share/opencode/auth.json`, written mode `0600`), keyed by provider id
+(`auth/index.ts`, `Auth.set`). There is no keyring. Each entry has one of three shapes:
 
-**Configuration files:**
+```json
+{
+  "openai": {
+    "type": "oauth",
+    "refresh": "…",
+    "access": "…",
+    "expires": 1790000000000,
+    "accountId": "…"
+  },
+  "opencode": { "type": "api", "key": "…" },
+  "github-copilot": {
+    "type": "oauth",
+    "refresh": "gho_…",
+    "access": "gho_…",
+    "expires": 0
+  },
+  "example.com": { "type": "wellknown", "key": "…", "token": "…" }
+}
+```
 
-- **Main config directory**: Stored in OS-specific application data directories
-- **Provider-specific configs**: Individual provider authentication stored within main config
-- **Local configuration**: Project-specific or user-specific configuration files
+`expires` is milliseconds since the epoch. `OPENCODE_AUTH_CONTENT`, when set to JSON, **replaces
+the file as the read source** (`Auth.all`); a refresh still writes the file. Provider API keys are
+also read from each provider's environment variables (`OPENCODE_API_KEY`, `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, …) and from `provider.<id>.options.apiKey` in `opencode.json`.
 
-**Environment variables:**
+The OpenCode Console account is **not** in `auth.json`: it is a row of the `account` table in
+the SQLite database `$XDG_DATA_HOME/opencode/opencode.db` (`opencode-<channel>.db` on non-release
+channels; `OPENCODE_DB` overrides; `packages/core/src/database/database.ts`, `account/repo.ts`).
 
-- Provider-specific environment variables for API keys (varies by provider)
-- Standard API key environment variables for supported providers
+**Logins OpenCode 1.19.0 supports**
 
-**Precise storage paths** (platform-dependent):
+| Login (auth method label)                                    | Grant and client                                                                                                                                                                                                                                     | Stored as                                                                                                             | Refresh token rotates?                                                                                                                                                                | Hosts                                                                                                                                                                                                     |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenCode Zen (pay-as-you-go) and OpenCode Go (subscription)  | API key created at `https://opencode.ai/auth`, pasted into `/connect`                                                                                                                                                                                | `auth.json` `opencode` / `opencode-go`: `{type:"api",key}`; or `OPENCODE_API_KEY`                                     | No refresh token: a static key                                                                                                                                                        | Inference `opencode.ai/zen/v1/…` (Zen) and `opencode.ai/zen/go/v1/…` (Go): `chat/completions`, `responses`, `messages`, `models/gemini…`                                                                  |
+| OpenCode Console account (`opencode console login`)          | RFC 8628 device grant, client id `opencode-cli`: `POST {server}/auth/device/code`, poll `POST {server}/auth/device/token`; `server` defaults to `https://opencode.ai/console` (`account/account.ts`)                                                 | `opencode.db` table `account` (`access_token`, `refresh_token`, `token_expiry`)                                       | **Yes, client side**: the refresh answer's `refresh_token` replaces the stored one (`refreshToken` → `repo.persistToken`). The Console server is closed source; treat it as rotating. | `opencode.ai/console` (`/auth/device/*`, `/api/user`, `/api/orgs`, `/api/config`); the token is exported to the org's config as `OPENCODE_CONSOLE_TOKEN`                                                  |
+| ChatGPT Pro/Plus (browser) and ChatGPT Pro/Plus (headless)   | Codex's own OAuth client (see [§ ChatGPT sign-in](#chatgpt-sign-in-codex-client)); `plugin/openai/codex.ts`                                                                                                                                          | `auth.json` `openai`: `{type:"oauth",refresh,access,expires,accountId}`                                               | **Yes**: same token endpoint and client as Codex, whose refresh tokens rotate with reuse detection (`refresh_token_reused`, `codex-rs/login/src/auth/util.rs`)                        | `auth.openai.com`; inference `chatgpt.com/backend-api/codex/responses`                                                                                                                                    |
+| GitHub Copilot (`Login with GitHub Copilot`)                 | GitHub OAuth device flow with OpenCode's own GitHub OAuth app, client id `Ov23li8tweQw6odWQebz` (`plugin/github-copilot/copilot.ts`); GitHub.com or a GitHub Enterprise domain                                                                       | `auth.json` `github-copilot`: the `gho_` token as both `refresh` and `access`, `expires: 0`, optional `enterpriseUrl` | No: a non-expiring GitHub OAuth token, never refreshed                                                                                                                                | `github.com/login/device/code`, `github.com/login/oauth/access_token`; inference `api.githubcopilot.com` (or `copilot-api.<enterprise>`) with the `gho_` token as Bearer (no `copilot_internal` exchange) |
+| SuperGrok Subscription (`plugin/xai.ts`)                     | RFC 8628 device grant at `https://auth.x.ai/oauth2/device/code`, token `https://auth.x.ai/oauth2/token`, **the grok CLI's client id** `b1a00492-073a-47ea-816f-4c329264a828`, scope `openid profile email offline_access grok-cli:access api:access` | `auth.json` `xai`: `{type:"oauth",refresh,access,expires}`                                                            | **Yes**: the plugin keeps the answer's `refresh_token` and says xAI consumes the old one ("a rotating refresh_token", single-flight refresh)                                          | `auth.x.ai`; inference `api.x.ai/v1` (not grok CLI's `cli-chat-proxy.grok.com`)                                                                                                                           |
+| Provider API keys (OpenAI, Anthropic, Google, OpenRouter, …) | `Manually enter API Key`, or the provider's environment variable                                                                                                                                                                                     | `auth.json` `<provider>`: `{type:"api",key}`                                                                          | No                                                                                                                                                                                    | The provider's own API host                                                                                                                                                                               |
+| Other built-in auth plugins                                  | GitLab Duo (`opencode-gitlab-auth`), Poe (`opencode-poe-auth`), Cloudflare Workers AI / AI Gateway, Azure, DigitalOcean, Snowflake Cortex, Modal, Cerebras (`plugin/index.ts`, `internalPlugins`)                                                    | `auth.json`                                                                                                           | Not researched                                                                                                                                                                        | Per provider                                                                                                                                                                                              |
+| Well-known enterprise auth (`opencode auth login <url>`)     | Reads `<url>/.well-known/opencode` and runs its `auth.command` for a token (`cli/cmd/providers.ts`)                                                                                                                                                  | `auth.json` `<url>`: `{type:"wellknown",key,token}`                                                                   | Not applicable                                                                                                                                                                        | The organisation's own server                                                                                                                                                                             |
 
-- **Linux/macOS**: `~/.config/opencode/` or `~/.local/share/opencode/`
-- **Windows**: `%APPDATA%\opencode\` or `%LOCALAPPDATA%\opencode\`
-- **Secure storage**: Authentication tokens stored in OS keychain/keyring systems when available
+**No Claude subscription login.** OpenCode no longer ships a Claude Pro/Max login: the docs state
+the bundled plugins were removed "as of 1.3.0" because Anthropic prohibits that use
+(`packages/web/src/content/docs/providers.mdx`). Confirmed in the binaries: 1.2.27 carries the
+`opencode-anthropic-auth` plugin, 1.19.0 carries neither it nor Claude Code's OAuth client id
+(`9d1c250a-…`). The `Claude Pro/Max` strings left in 1.19.0 are untranslated UI labels. An
+Anthropic **API key** still works.
 
-**Provider-specific storage:**
+<a id="chatgpt-sign-in-codex-client"></a>
 
-- Different AI providers may use different credential storage mechanisms
-- Some providers may use API keys, OAuth tokens, or other authentication methods
+**ChatGPT sign-in (`plugin/openai/codex.ts`, `CodexAuthPlugin`).** Both methods are verified in
+the 1.19.0 binary (the client id and `deviceauth/usercode` are present):
+
+- **Client id** `app_EMoamEEZ73f0CkXaXp7hrann` — **the Codex CLI's** (`codex-rs/login`
+  `CLIENT_ID`, and AH's `ah_credentials::held::CODEX_CLIENT_ID`). Issuer `https://auth.openai.com`.
+- **Browser method** (`ChatGPT Pro/Plus (browser)`): authorization code with PKCE (S256) and a
+  loopback redirect `http://localhost:1455/auth/callback` (Codex's port).
+  `GET https://auth.openai.com/oauth/authorize` with `response_type=code`, `scope=openid profile
+email offline_access`, `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`,
+  `originator=opencode`, `state`; token `POST https://auth.openai.com/oauth/token`
+  (`grant_type=authorization_code`, form-encoded). Codex asks the same, plus the scopes
+  `api.connectors.read api.connectors.invoke`, with `originator=codex_cli_rs`
+  (`codex-rs/login/src/server.rs`, `build_authorize_url`).
+- **Headless method** (`ChatGPT Pro/Plus (headless)`): Codex's device-code variant, not RFC 8628.
+  `POST https://auth.openai.com/api/accounts/deviceauth/usercode` `{client_id}` →
+  `{device_auth_id, user_code, interval}`; the user opens `https://auth.openai.com/codex/device`
+  and enters the code; `POST …/api/accounts/deviceauth/token` `{device_auth_id, user_code}` is
+  polled (403/404 = pending) until it answers `{authorization_code, code_verifier}`, which is
+  exchanged at `/oauth/token` with `redirect_uri=https://auth.openai.com/deviceauth/callback`.
+  This is exactly `codex login --device-auth` (`codex-rs/login/src/device_code_auth.rs`).
+- **Account id**: the `chatgpt_account_id` claim (top level, else under
+  `https://api.openai.com/auth`), else `organizations[0].id`, read from the `id_token`, else from
+  the access token (`extractAccountId`). The `id_token` itself is **not stored**.
+- **Refresh**: when `expires` (the stored field, not the JWT `exp`) has passed,
+  `POST /oauth/token` `grant_type=refresh_token&client_id=…` (form-encoded); the answer's
+  `refresh_token` **replaces** the stored one and `expires = now + expires_in` (default 3600 s).
+  Single-flight per process only; two processes sharing one `auth.json` can race, and a reused
+  refresh token revokes the family.
+- **Model calls**: the AI SDK targets `api.openai.com/v1/responses`; the plugin's `fetch` rewrites
+  every `/v1/responses` and `/chat/completions` request to
+  `https://chatgpt.com/backend-api/codex/responses`, replaces `Authorization` with
+  `Bearer <access>`, adds `ChatGPT-Account-Id`, `originator: opencode`, `session-id`, and
+  `x-openai-internal-codex-residency` when the token carries a residency. With an OAuth login the
+  model list is cut to the ChatGPT-plan models. `OPENCODE_EXPERIMENTAL_WEBSOCKETS` (pre-release
+  default) uses a WebSocket to the same endpoint.
+
+**Interchangeability with Codex.** The tokens are issued to the same client, so an OpenCode
+ChatGPT login and a Codex ChatGPT login are the same kind of credential; each login is its own
+rotation family. A Codex `auth.json` converts to an OpenCode entry without a network call
+(`refresh`, `access`, `accountId`, `expires` from the access token's `exp`). The reverse needs an
+`id_token`, which OpenCode drops; the first refresh answer carries one.
+
+**TLS and proxy.** OpenCode is a Bun single-file executable; Bun honours `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS`.
+
+```yaml
+# ah:credentials
+kind: rotating-oauth # the ChatGPT and SuperGrok logins; Zen/Go and provider keys are static-key
+native_paths: ['~/.local/share/opencode/auth.json', '~/.local/share/opencode/opencode.db']
+auth_modes: ['api_key', 'oauth_subscription', 'device_code']
+rotation: true # ChatGPT (OpenAI), SuperGrok (xAI), Console; not Zen/Go keys or Copilot
+reuse_detection: true # OpenAI and xAI revoke the family on reuse
+headless_token: OPENCODE_AUTH_CONTENT # replaces auth.json as the read source
+token_lifetime: null
+subscription_backed: true # ChatGPT, SuperGrok, Copilot, OpenCode Go
+multi_executor: per-executor # rotating logins; Zen/Go keys are shareable
+```
+
+### Agent Harbor: stored accounts and the remote LLM proxy
+
+Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md)
+(decision Q39 of [Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)):
+
+- `ah credentials import opencode [NAME]` reads `OPENCODE_AUTH_CONTENT` (when it holds JSON) or
+  `auth.json` and stores one account per servable login: Zen, Go and Copilot logins and
+  OpenAI/Anthropic/Google keys as `opencode` accounts (OpenCode's own entry); the ChatGPT login as
+  a held `codex` login and the SuperGrok login as a held `grok` login, on the remote LLM proxy host
+  only, where custody retires the `openai` and `xai` entries of OpenCode's `auth.json` after a
+  per-file confirmation (the original kept as `auth.json.retired-by-agent-harbor-<timestamp>`,
+  the file rewritten atomically with OpenCode's other logins)
+  ([CLI/credentials.md § add / import](../CLI/credentials.md#ah-credentials-add--import)).
+  `ah credentials add opencode` is refused.
+- In remote mode the proxy selects an OpenCode session's account among its `opencode` accounts and
+  the held Codex and grok logins. The device's OpenCode receives a placeholder in its own
+  `auth.json` layout in `OPENCODE_AUTH_CONTENT` (refresh token and key `ah-proxy-managed`,
+  `expires` a year ahead in milliseconds, the held login's `accountId`), so nothing is read from
+  or written to its `auth.json` at launch. The proxy presents the Zen or Go key on `opencode.ai`
+  in whichever of `Authorization: Bearer`, `x-api-key` and `x-goog-api-key` the request carries,
+  the Copilot token on `api.githubcopilot.com` (routed for such a session only), and the held
+  ChatGPT and SuperGrok tokens on `chatgpt.com` and `api.x.ai`. OpenCode's own refresh of a
+  placeholder (`POST auth.openai.com/oauth/token` or `auth.x.ai/oauth2/token`, form-encoded) is
+  answered by the proxy and never reaches the provider.
+- Verified with the real OpenCode 1.19.0 on Linux (`held_login_remote_launch_e2e.rs`): a turn on a
+  held ChatGPT login with a forced placeholder refresh, and a turn on a Zen key. Hermetic runs set
+  `OPENCODE_DISABLE_MODELS_FETCH`, `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_LSP_DOWNLOAD`
+  and `OPENCODE_DISABLE_SHARE`; `OPENCODE_DISABLE_DEFAULT_PLUGINS` must not be set, because it also
+  disables the ChatGPT (`CodexAuthPlugin`) and SuperGrok plugins.
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.local/share/opencode/auth.json` (`openai`, `type: oauth`, the ChatGPT login). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`. **Sessions:** `opencode run` and the TUI. OpenCode sends a title request beside the turn; the probe answers it and holds the turn's own request.
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/opencode.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions         | native-file, 503   | native-file, 401       | native-file, next turn |
+| ---------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.14.31 – 1.19.0 | B on the 1st retry | no retry (turn failed) | B                      |
+
+| Versions | second-session-login, 503 | second-session-login, 401 | second-session-login, next turn | ui-login, 503          | ui-login, 401          |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ---------------------- | ---------------------- |
+| 1.14.31  | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+| 1.18.31  | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+| 1.19.0   | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- OpenCode reads `auth.json` for every request, so the retry of a `503` already carries the new account, as does the next turn; only the `ChatGPT-Account-Id` header changes with it.
+- A `401` is not retried: the turn fails.
+- **Second-session login** (`opencode auth login`, OpenAI → "ChatGPT Pro/Plus (headless)", Codex's device-code endpoints): completes and writes `auth.json`; the running session's retry carries the new account.
+- **Programmatic:** the server's `PUT /auth/:id` writes the same `auth.json` the native-file switch rewrites.
+- **UI login** (`/connect` while the turn is pending): the dialog opens over the pending turn and the headless login completes, but the pending turn is not retried.
+- **Login in `OPENCODE_AUTH_CONTENT`** (how a remote-mode Agent Harbor launch hands OpenCode its placeholder, [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G5): OpenCode 1.19.0 reads it in place of `auth.json` for the whole session, so a rewritten file is not read; every retry kept the old account (2026-10-27, [Credential-Switching-Measurement.md § Login delivered in the environment](Credential-Switching-Measurement.md#login-delivered-in-the-environment)).
+
+**Selected strategy:** Every measured version: **M1** (rewrite the file, answer `503`) where OpenCode reads its login from `auth.json`. A remote-mode launch, which hands the login in `OPENCODE_AUTH_CONTENT`, is substituted (M6) until [Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4 is decided.
+
+**Needs a real test account:** The ChatGPT device approval of the login methods.
 
 ### Agent Harbor Output Options Mapping
 

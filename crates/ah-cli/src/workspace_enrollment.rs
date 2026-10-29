@@ -489,6 +489,7 @@ mod tests {
     /// server's answer is that very enrollment: a server answering with another
     /// revision, identity or state must not make this machine trust anything.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_server_answer_must_be_the_requested_enrollment() {
         let requested = requested();
         let same = answer(UID, WorkspaceEnrollmentState::Enrolled, &"1".repeat(40));

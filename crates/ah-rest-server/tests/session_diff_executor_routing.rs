@@ -346,6 +346,8 @@ async fn insert_vm_session(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        priority: Default::default(),
+        allowed_tools: None,
     };
     state
         .session_store

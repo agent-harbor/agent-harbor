@@ -193,6 +193,8 @@ async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

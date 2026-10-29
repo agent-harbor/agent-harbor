@@ -508,6 +508,7 @@ impl UnifiedSessionEntryBuilder {
             session_socket_grace_period: self.session_socket_grace_period,
             pty_cols: self.pty_cols,
             pty_rows: self.pty_rows,
+            ah_binary: None,
         };
         let terminal_executor = TerminalCommandExecutor::new(terminal_config);
 
@@ -544,6 +545,7 @@ mod tests {
 
     /// Verifies session entry creation with ID and initial state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_basic_creation() {
         let entry = UnifiedSessionEntry::new("test-session", PathBuf::from("/tmp"));
         assert_eq!(entry.session_id(), "test-session");
@@ -552,6 +554,7 @@ mod tests {
 
     /// Verifies builder pattern configures all session options.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_builder() {
         let entry = UnifiedSessionEntry::builder("test-session")
             .workspace_dir(Some(PathBuf::from("/workspace")))
@@ -569,6 +572,7 @@ mod tests {
 
     /// Verifies session state transitions work correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_state_management() {
         let entry = UnifiedSessionEntry::new("test", PathBuf::from("/tmp"));
         assert_eq!(entry.state().await, SessionState::Created);
@@ -579,6 +583,7 @@ mod tests {
 
     /// Verifies backlog respects maximum size limit.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_backlog_bounded() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(3).build();
 
@@ -595,6 +600,7 @@ mod tests {
 
     /// Verifies broadcast channel sends messages to subscribers.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_broadcast_mode() {
         let entry = UnifiedSessionEntry::builder("test").with_broadcast(10, 10).build();
 
@@ -610,6 +616,7 @@ mod tests {
 
     /// Verifies activity timestamp updates on update_activity call.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_activity_tracking() {
         let entry = UnifiedSessionEntry::new("test", PathBuf::from("/tmp"));
 
@@ -624,6 +631,7 @@ mod tests {
 
     /// Verifies agent session ID get/set operations.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_session_id() {
         let entry = UnifiedSessionEntry::builder("test")
             .agent_session_id(Some("agent-123".to_string()))
@@ -639,6 +647,7 @@ mod tests {
 
     /// Verifies ACP message translation and backlog addition.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_add_message_with_translation() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
 
@@ -680,6 +689,7 @@ mod tests {
 
     /// Verifies invalid JSON returns empty events but added to backlog.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_add_message_with_translation_invalid_json() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
 
@@ -708,6 +718,7 @@ mod tests {
 
     /// Verifies non-ACP JSON translated to RawAcpMessage event.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_add_message_with_translation_valid_json_but_not_acp() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
 

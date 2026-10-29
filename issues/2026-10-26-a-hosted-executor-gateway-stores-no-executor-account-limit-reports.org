@@ -1,0 +1,60 @@
+#+TITLE: A hosted executor gateway stores no executor account-limit reports: its login holds no grant on the account-limit tables
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, branch account-limits, AL17 review (code review and a PostgreSQL test with a login that has no table grant)
+  :area: crates/ah-rest-server/src/enrollment/account_limits.rs (report_executor_observations), crates/ah-migrate/src/lib.rs (UNSERVED_TENANT_TABLES, converge_executor_gateway_control_plane), specs/Hosted-Tenant-Isolation.md (Registry)
+  :END:
+
+* Observed
+
+  Account Limits AL17 has an enrolled executor report its limit observations
+  over its QUIC connection, and the gateway that terminates the connection
+  stores them in its own database (=report_executor_observations= over the
+  gateway's =Database=). A hosted executor gateway (=ah server
+  executor-gateway --db-url=) connects as =ah_executor_gateway=, which holds
+  only the gateway control plane (specs/Hosted-Tenant-Isolation.md, the
+  =ah_executor_gateway= row and the Registry table). The account-limit tables
+  (=account_limit_windows=, =account_limit_observations=,
+  =account_limit_sync_devices=, ...) are listed in ah-migrate's
+  =UNSERVED_TENANT_TABLES= ("stores run in the local daemon and on the open
+  server only"), and no login of a hosted deployment is granted them.
+
+  So on a hosted deployment every executor report fails with PostgreSQL
+  =insufficient_privilege=. Before the AL17 review that was answered
+  =internal=, which the executor retried every round of its backoff, with an
+  audit warning on the gateway each time. The review made the gateway answer
+  =unavailable= and the executor stop asking on that connection
+  (=a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres=,
+  =an_executor_asks_a_gateway_that_stores_nothing_once_per_connection= in
+  crates/ah-rest-server/tests/account_limits_executor_report.rs). Nothing is
+  stored, so the observations of a hosted fleet's executors never reach the
+  merged view.
+
+* Expected
+
+  Partly specified. specs/Account-Limits-Dashboard.md § Multi-device
+  synchronization says fleet executors report to the server and that their
+  usage reaches the merged view; it does not say whether that holds on a
+  hosted deployment. ah-migrate's =UNSERVED_TENANT_TABLES= documents that the
+  account-limits stores have no hosted accessor, which is consistent with
+  storing nothing.
+
+  Not specified. Proposed: the owning campaign decides whether the hosted
+  product serves account limits. If it does, the tables leave
+  =UNSERVED_TENANT_TABLES= and get a classified hosted posture
+  (Hosted-Tenant-Isolation.md Registry), and the gateway either receives a
+  narrow grant on the ingest tables or forwards reports to a serving login
+  in a signed organization transaction. If it does not, the spec says so
+  under "Executor -> server", and the executor's one log line on such a
+  gateway is the whole behaviour.
+
+* Evidence
+
+  - =a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres=:
+    a PostgreSQL login with no table grant gets =unavailable= (it got
+    =internal= before the review's fix).
+  - crates/ah-migrate/src/lib.rs =UNSERVED_TENANT_TABLES= lists the six
+    account-limit tables.

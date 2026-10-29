@@ -145,6 +145,8 @@ fn task_request_with_context(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 

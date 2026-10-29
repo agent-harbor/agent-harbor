@@ -67,16 +67,23 @@ use crate::login_driver::{ChallengeHook, LoginChallenge};
 /// How unattended an account's logins may be — the "autonomy dial" the user (or
 /// org) sets per account or fleet-wide, trading convenience for granted trust
 /// (`specs/Credential-Automation.md` § "the autonomy dial").
+///
+/// Serialized kebab-case; the snake_case spelling of the REST contract's
+/// `LoginAutonomy` (`stored_factors`) is accepted on input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutonomyLevel {
     /// Satisfy nothing unattended — raise a `LoginRequest` for every factor.
+    #[serde(alias = "human_always")]
     HumanAlways,
     /// AH may use stored factors: a TOTP seed or a WebAuthn soft-passkey.
+    #[serde(alias = "stored_factors")]
     StoredFactors,
     /// Additionally, AH may consume a scoped email OTP / magic link (M4).
+    #[serde(alias = "plus_email")]
     PlusEmail,
     /// Additionally, AH may consume an SMS OTP on an AH-controlled number.
+    #[serde(alias = "plus_sms")]
     PlusSms,
 }
 
@@ -251,6 +258,49 @@ pub struct FactorMetadata {
     /// IMAP-read fallback's positive probe); `None` until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<DateTime<Utc>>,
+}
+
+/// One enrolled factor in the form that crosses a sync: its non-secret
+/// metadata plus the decrypted secret payload (a TOTP seed or a passkey private
+/// key). Only ever held in memory between decryption and sealing; the `Debug`
+/// output omits the secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SyncableFactor {
+    /// The sidecar metadata (kind, label, public parts).
+    pub metadata: FactorMetadata,
+    /// The decrypted factor payload (`{"factor": "totp", "seed_base32": ..}` or
+    /// the passkey document).
+    pub secret: Value,
+}
+
+impl std::fmt::Debug for SyncableFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncableFactor")
+            .field("metadata", &self.metadata)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// An [`AuditSink`] that writes each event to the `ah_audit` tracing target, the
+/// same stream the server's authentication audit uses. The CLI has no database
+/// to append to, so this is its production sink: a 2FA decryption is never
+/// silent.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TracingAuditSink;
+
+impl AuditSink for TracingAuditSink {
+    fn record(&self, event: AuditEvent) {
+        tracing::info!(
+            target: "ah_audit",
+            event = %event.action,
+            provider = %event.provider,
+            kind = ?event.kind,
+            account = %event.account,
+            response_id = %event.response_id,
+            "two-factor secret decrypted"
+        );
+    }
 }
 
 /// A vault-backed store of 2FA factors sealed under `SecretTier::TwoFactor`.
@@ -525,6 +575,94 @@ impl VaultTwoFactorStore {
             Err(e) => return Err(Error::Io(e)),
         };
         decrypt_credential_data(&bytes, &self.passphrase)
+    }
+
+    /// The accounts that have at least one enrolled factor directory, sorted.
+    ///
+    /// Lets a sync pass discover factors without a registry entry (a factor can
+    /// be enrolled for an account whose credential lives elsewhere). Directory
+    /// names that are not valid account names are ignored, never followed.
+    pub async fn accounts_with_factors(&self) -> Result<Vec<String>> {
+        let keys = self.config.keys_dir()?;
+        let mut rd = match tokio::fs::read_dir(&keys).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut accounts = Vec::new();
+        while let Some(entry) = rd.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if crate::validation::validate_account_name(&name).is_ok()
+                && entry.path().join("two-factor").is_dir()
+            {
+                accounts.push(name);
+            }
+        }
+        accounts.sort();
+        Ok(accounts)
+    }
+
+    /// Decrypt every **syncable** factor of `account` for sealing into the
+    /// vault (`ah credentials push`).
+    ///
+    /// A `local_only` factor (the IMAP app password) is never returned, and a
+    /// factor that cannot be read is reported in the second element of the
+    /// result (label plus reason, no secret) instead of being sent. Each
+    /// decryption is audited through [`TracingAuditSink`], the mandatory
+    /// 2FA-secret-decryption audit
+    /// (`specs/Hard-Credential-Enrollment-and-Transfer.md` section 2.6).
+    pub async fn export_for_sync(
+        &self,
+        account: &str,
+    ) -> Result<(Vec<SyncableFactor>, Vec<(String, String)>)> {
+        let mut factors = Vec::new();
+        let mut unreadable = Vec::new();
+        for meta in self.list(account).await? {
+            if meta.local_only {
+                continue;
+            }
+            if meta.kind == "unknown" {
+                unreadable.push((meta.label, "its metadata sidecar is unreadable".to_string()));
+                continue;
+            }
+            let secret = match self.decrypt_payload(account, &meta.label).await {
+                Ok(secret) => secret,
+                Err(e) => {
+                    unreadable.push((meta.label, format!("cannot decrypt it ({e})")));
+                    continue;
+                }
+            };
+            let kind = match meta.kind.as_str() {
+                "passkey" => FactorKind::WebAuthn,
+                _ => FactorKind::Totp,
+            };
+            TracingAuditSink.record(AuditEvent::secret_decrypted(
+                "vault-two-factor-sync",
+                kind,
+                account,
+                Uuid::now_v7(),
+            ));
+            factors.push(SyncableFactor {
+                metadata: meta,
+                secret,
+            });
+        }
+        Ok((factors, unreadable))
+    }
+
+    /// Store a factor that arrived through vault sync as `account`'s factor
+    /// `factor.metadata.label`, re-encrypted under this device's passphrase.
+    ///
+    /// The factor is never `local_only` (such factors are not exported), and an
+    /// existing factor with the same label is replaced.
+    pub async fn import_synced(&self, account: &str, factor: &SyncableFactor) -> Result<()> {
+        let label = &factor.metadata.label;
+        let sealed = encrypt_credential_data(&factor.secret, &self.passphrase, None)?;
+        let path = self.sealed_path(account, label)?;
+        Self::write_private(&path, &sealed).await?;
+        let mut meta = factor.metadata.clone();
+        meta.local_only = false;
+        self.write_metadata(account, label, &meta).await
     }
 
     /// Build a policy-checked, audited authenticator that solves the enrolled

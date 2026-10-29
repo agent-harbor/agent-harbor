@@ -40,6 +40,11 @@ pub struct RestHarness {
     /// The server's UI credential store (SDS5), so a test can sign in as the
     /// Electron GUI or the WebUI would ([`Self::gui_authorization`]).
     pub ui_auth: Arc<crate::data_auth::UiAuth>,
+    /// The server's cache-warmth tracker, wired as production wires it (the
+    /// session store's events, the database's learned-lifetime samples and
+    /// plan states), so a test can install its clock
+    /// ([`crate::cache_warmth::CacheWarmthTracker::use_clock`]).
+    pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
     server_handle: JoinHandle<()>,
 }
 
@@ -219,6 +224,19 @@ impl RestHarness {
         let chat_room_bindings =
             crate::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
+        let cache_warmth = crate::cache_warmth::CacheWarmthTracker::builder()
+            .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
+                Arc::clone(&db),
+            )))
+            .plan_states(
+                Arc::new(crate::cache_warmth::DatabasePlanStates::new(Arc::clone(
+                    &db,
+                ))),
+                Some(Arc::clone(db.account_limit_changes())),
+            )
+            .build();
+        let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
+        cache_warmth.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
@@ -227,6 +245,7 @@ impl RestHarness {
             background_db: Arc::clone(&db),
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
             agentharborfs_snapshots: Arc::new(
@@ -249,6 +268,7 @@ impl RestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
@@ -257,6 +277,7 @@ impl RestHarness {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
+            cache_warmth: cache_warmth.clone(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -397,6 +418,7 @@ impl RestHarness {
             share_meter: None,
             grantee_sso_gate: None,
             switch_os,
+            daemon_channels: Default::default(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
@@ -414,6 +436,7 @@ impl RestHarness {
             executor_router,
             executor_presence,
             ui_auth,
+            cache_warmth,
             server_handle,
         }
     }
@@ -500,6 +523,8 @@ impl RestHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         }
     }
 

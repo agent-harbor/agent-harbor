@@ -21,8 +21,8 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    ChatHistorySessionsResponse, item_from_decrypted, map_chat_history_err, open_store_for_state,
-    sync_live_coding_sessions,
+    ChatHistorySessionsResponse, index_recorded_sessions, item_from_decrypted,
+    map_chat_history_err, open_store_for_state,
 };
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
@@ -318,7 +318,7 @@ fn model_facet_cache() -> &'static ChatModelFacetCache {
 /// titles, snippets or turn content.
 pub async fn get_facets(State(state): State<AppState>) -> ServerResult<Json<ChatHistoryFacets>> {
     let store = open_store_for_state(&state).await?;
-    let _ = sync_live_coding_sessions(&state, &store).await;
+    let _ = index_recorded_sessions(&state).await;
     let facets = store.facets(model_facet_cache()).await.map_err(map_chat_history_err)?;
     Ok(Json(facets))
 }
@@ -331,9 +331,9 @@ mod tests {
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryResult, ChatOrigin,
-        ChatOriginFilter, ChatRole, ChatSurface, ChatTurn, CodingSessionIndexInput, Database,
-        DecryptedChatSession, EncryptedSessionRow, SessionKindFilter, SymmetricKey,
-        UpsertChatSessionRequest,
+        ChatOriginFilter, ChatRole, ChatSessionAccount, ChatSurface, ChatTurn,
+        CodingSessionIndexInput, Database, DecryptedChatSession, EncryptedSessionRow,
+        SessionKindFilter, SymmetricKey, UpsertChatSessionRequest,
     };
     use axum::extract::Query;
     use axum::http::{StatusCode, Uri};
@@ -507,6 +507,45 @@ mod tests {
         (db, store)
     }
 
+    /// The account of a fixture (HBR8, `specs/Chat-History-Sync-State.md`
+    /// §4.1): a chat session of a backfill provider is stored under its
+    /// account key. The invented id has the provider's shape (§4.1.2) and is
+    /// derived from the fixture's email (its id when it has none), so the
+    /// fixtures of one email share one account.
+    fn fixture_account(fixture: &Fixture) -> Option<ChatSessionAccount> {
+        if !ah_local_db::chat_history::is_sync_provider(fixture.provider) {
+            return None;
+        }
+        let seed = fixture.account.unwrap_or(fixture.id);
+        // FNV-1a, twice with different offsets: 32 hex digits from the seed.
+        let fnv = |offset: u64| {
+            seed.bytes().fold(offset, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        let hex = format!(
+            "{:016x}{:016x}",
+            fnv(0xcbf2_9ce4_8422_2325),
+            fnv(0x84222325cbf29ce4)
+        );
+        let id = match fixture.provider {
+            "chatgpt" => format!("user-{}", &hex[..24]),
+            "gemini" => hex.bytes().take(21).map(|b| char::from(b'0' + b % 10)).collect(),
+            _ => format!(
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            ),
+        };
+        Some(ChatSessionAccount {
+            account_key: ah_local_db::chat_history::account_key_for_id(&id),
+            label: fixture.account.map(str::to_string),
+        })
+    }
+
     async fn upsert_fixture(store: &EncryptedChatHistoryStore, fixture: &Fixture) {
         let mut extra_metadata = BTreeMap::new();
         if let Some(account) = fixture.account {
@@ -533,6 +572,7 @@ mod tests {
                 origin,
                 cipher: ChatAeadCipher::Aes256Gcm,
                 source: None,
+                account: fixture_account(fixture),
                 created_at: fixture.updated_at.to_string(),
                 updated_at: fixture.updated_at.to_string(),
                 payload: ChatConversationPayload {
@@ -602,6 +642,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_sessions_structured_filters() {
         let (_db, store) = seeded_store().await;
 
@@ -778,6 +819,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_post_decryption_filters_only_touch_survivors() {
         let (_db, store) = seeded_store().await;
         let counting = CountingDecryptor::new(&store);
@@ -820,6 +862,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_facets_have_no_content() {
         let (_db, store) = seeded_store().await;
         let facets = store.facets(&ChatModelFacetCache::new()).await.expect("facets");
@@ -909,6 +952,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_facets_cache_invalidated_on_write() {
         let (db, store) = seeded_store().await;
         let cache = ChatModelFacetCache::new();
@@ -1003,6 +1047,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_sessions_rejects_invalid_values_naming_parameter() {
         let cases: &[(&str, &str)] = &[
             ("kind=bogus", "kind"),

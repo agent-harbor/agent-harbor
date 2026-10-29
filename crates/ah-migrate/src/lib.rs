@@ -389,12 +389,35 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   INSERT, UPDATE and DELETE. Its text key has no sequence. The two
 ///   tenant-less login tables it keys (`inbound_login_addresses`,
 ///   `inbound_login_requests`) carry no `org_id` and are not tenant relations.
+/// * `imported_sessions`: the imported sessions' provenance and native-file
+///   check values (Fleet-Session-Archive.md §3; migration
+///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
+///   session (INSERT), reads it by key or session id (SELECT), stores its
+///   new native-file values and raises its recording generation (UPDATE),
+///   and the recording routes read it to admit an executor's
+///   `session_import` token and check its generation, each in the owning
+///   org's signed tenant transaction. Nothing deletes a row but the cascade
+///   of its session's deletion, so the request role gets no DELETE. Its text
+///   key has no sequence.
+/// * `chat_sessions`, `chat_blind_index`: the session index, the encrypted
+///   entry of every recorded session and its keyed blind-index tokens
+///   (Fleet-Session-Archive.md §4; migration
+///   `20261028000100_chat_history_session_index`). The session index writes
+///   an entry when a recording is appended or finalized and when a search
+///   finds it stale (INSERT, UPDATE; a rebuilt entry first deletes its
+///   tokens), reads entries and tokens to search and excerpt (SELECT), and a
+///   re-import deletes the session's entry with its truncated recording
+///   (DELETE), each in the owning org's signed tenant transaction. The tokens
+///   are inserted and deleted, never updated. Neither text key has a
+///   sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 18] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -405,6 +428,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
+    ("imported_sessions", "SELECT, INSERT, UPDATE"),
     (
         "inbound_login_mailbox_owners",
         "SELECT, INSERT, UPDATE, DELETE",
@@ -553,6 +577,26 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
 ///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
 ///
+/// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
+/// order of precedence"; migration `20261024000600_cache_gap_samples`), which
+/// the cache-warmth tracker persists in the local daemon and on the open
+/// server only:
+///
+/// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
+///
+/// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
+/// migration `20261027000100_session_prompt_snapshots`), written and read by
+/// the local task executor, which a hosted deployment does not run (hosted
+/// sessions are placed on organization executors):
+///
+/// * `session_prompt_snapshots`: the assembled prompt of each session.
+///
+/// Direct sessions' origins (Auto-Daemonization.md § AHR streaming upstream;
+/// migration `20261029000100_direct_sessions`), whose registration route is
+/// served by single-user servers only:
+///
+/// * `direct_sessions`: the device each direct session was registered from.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -560,7 +604,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 17] = [
+const UNSERVED_TENANT_TABLES: [&str; 20] = [
     "agents",
     "runtimes",
     "operations",
@@ -578,6 +622,9 @@ const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
+    "session_prompt_snapshots",
+    "direct_sessions",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
@@ -1306,7 +1353,11 @@ struct RequestDefiner<'a> {
 /// VOLATILE PL/pgSQL resource-ledger clearing function) with a pinned
 /// `search_path`, owned by the NOLOGIN schema owner,
 /// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
-/// request role. This mirrors the platform's `invitation_by_token` resolver.
+/// `request` role passed in: the request role for every product resolver but
+/// the gateway's session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which only the
+/// executor-gateway login executes. This mirrors the platform's
+/// `invitation_by_token` resolver.
 ///
 /// Convergence owns every routine of that name in `schema`: it drops them all
 /// (a stale overload, a non-definer variant, a changed body or search path)
@@ -1586,6 +1637,14 @@ async fn converge_org_resource_ledger_clear(
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
+/// * the session-placement predicate
+///   [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`], executable
+///   by the gateway alone, through which it learns whether a session is live
+///   on the executor asking for its recording-upload token. Its owner reads
+///   the platform-registered `hosted_executor_assignments` through the
+///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
+///   which this convergence owns beside the platform's policies there; the
+///   gateway holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -1728,6 +1787,39 @@ async fn converge_executor_gateway_control_plane(
             result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
             search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
             body: &body,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // its owner reads `hosted_executor_assignments`, a platform-registered
+    // relation, through an owner-only SELECT policy of its own, which this
+    // convergence owns; the gateway gets EXECUTE on the predicate and nothing
+    // on the relation.
+    let assignments = format!("{schema}.\"hosted_executor_assignments\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {placement_policy} ON {assignments}; \
+         CREATE POLICY {placement_policy} ON {assignments} \
+           FOR SELECT TO {owner} USING (true); \
+         GRANT SELECT ON TABLE {assignments} TO {owner}",
+        placement_policy = ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
             language: "sql",
             volatility: "STABLE",
         },

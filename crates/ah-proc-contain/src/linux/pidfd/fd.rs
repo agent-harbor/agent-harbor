@@ -409,6 +409,7 @@ mod tests {
 
     /// Test opening a pidfd for the current process.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_open() {
         let our_pid = std::process::id();
 
@@ -428,6 +429,7 @@ mod tests {
 
     /// Test opening a pidfd for a non-existent process.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_open_nonexistent() {
         // Use a very high PID that's unlikely to exist
         let nonexistent_pid = 999_999_999;
@@ -450,6 +452,7 @@ mod tests {
 
     /// Test send_signal with signal 0 (existence check).
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_send_signal_zero() {
         let our_pid = std::process::id();
 
@@ -468,6 +471,7 @@ mod tests {
 
     /// Test that has_exited returns false for a running process.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_has_exited_running() {
         let our_pid = std::process::id();
 
@@ -495,6 +499,7 @@ mod tests {
 
     /// Test that AsRawFd is implemented correctly.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_as_raw_fd_trait() {
         let our_pid = std::process::id();
 
@@ -515,6 +520,7 @@ mod tests {
 
     /// Test Debug formatting.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_debug() {
         let our_pid = std::process::id();
 
@@ -537,6 +543,7 @@ mod tests {
     /// returns ProcessNotFound rather than potentially signaling a different
     /// process that reused the PID.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_no_race() {
         use std::process::Command;
 

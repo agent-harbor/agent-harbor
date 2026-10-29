@@ -34,6 +34,11 @@
 //!   (a tab named after the session, its pane marked) and GNU screen (a window
 //!   titled after the session) runs the attach and is focused, not
 //!   duplicated, when placed again.
+//! * `test_attach_on_zellij_when_answers_precede_the_pane` — the zellij
+//!   split modes and `--split none` again, with `zellij run` and `zellij action
+//!   new-tab` answering before the pane exists and printing no id (what
+//!   zellij does when spawning the pane takes over a second, i.e. on a loaded
+//!   machine): each new pane is still found, marked and focused again.
 //! * `test_agent_start_split_without_attach_is_refused` — `ah agent start
 //!   --split` without `--attach` is refused before the server sees anything.
 //!
@@ -323,10 +328,47 @@ fn user_with_catalog(root: &Path, hub: &Hub, api_key: &str, log: &mut TestLog) -
 /// server under: its panes are the user's terminals and must see the same
 /// HOME, catalog and runtime directories. No credential is in it.
 fn user_env(user: &UserHost) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
-    user.command()
+    let mut env: Vec<_> = user
+        .command()
         .get_envs()
         .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-        .collect()
+        .collect();
+    // Everything a multiplexer server runs — the placed attaches — logs to one
+    // file, which says why an attach ended when its pane is gone (a GNU screen
+    // window closes as its command exits). The `ah` the test runs itself
+    // keeps logging to the test log.
+    env.push((
+        ah_logging::AH_LOG_FILE_ENV.into(),
+        Some(pane_log_path(user).into_os_string()),
+    ));
+    env
+}
+
+/// The log the processes placed in this user's multiplexer panes write.
+fn pane_log_path(user: &UserHost) -> PathBuf {
+    user.home.join("multiplexer-panes.log")
+}
+
+/// Copy what the placed attaches logged at WARN or above into the test log.
+fn record_pane_log(user: &UserHost, log: &mut TestLog) {
+    let path = pane_log_path(user);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            log.record(format!("pane log {}: {err}", path.display()));
+            return;
+        }
+    };
+    let notable: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("ERROR") || line.contains("WARN"))
+        .collect();
+    log.record(format!(
+        "pane log {} ({} lines), WARN and above:\n{}",
+        path.display(),
+        text.lines().count(),
+        notable.join("\n")
+    ));
 }
 
 fn apply_env(command: &mut Command, env: &[(std::ffi::OsString, Option<std::ffi::OsString>)]) {
@@ -649,24 +691,117 @@ fn attach_processes(session_id: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Wait until `count` attach processes for `session_id` exist and are still
-/// alive a few seconds later — an attach whose connection was refused exits
-/// at once (the first connection is not retried), so surviving is the
-/// evidence that it connected.
+/// Wait until `count` attach processes for `session_id` have connected.
+///
+/// An attach that logs to a file (`AH_LOG_FILE` in its environment: the
+/// multiplexer servers this suite starts pass the pane log on, see
+/// [`user_env`]) logs `terminal attach connected` with its pid once its
+/// terminal WebSocket is open, and that line is the evidence. Being alive is
+/// not: an attach retries a first connection that fails transiently
+/// (`specs/CLI/session.md` § FIRST CONNECTION), so one that cannot connect
+/// stays alive for its whole --connect-timeout. Only for an attach without
+/// `AH_LOG_FILE` (a multiplexer that does not pass its environment on to
+/// the panes it spawns; seen with headless WezTerm) is surviving a few
+/// seconds taken as the evidence, as before the retry existed. Returns the
+/// connected attaches.
 async fn wait_for_connected_attaches(session_id: &str, count: usize) -> Vec<u32> {
     let deadline = Instant::now() + PAINT_TIMEOUT;
-    while Instant::now() < deadline {
-        let found = attach_processes(session_id);
-        if found.len() >= count {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let still = attach_processes(session_id);
-            if found.iter().filter(|pid| still.contains(pid)).count() >= count {
-                return still;
-            }
+    let mut alive_since: std::collections::HashMap<u32, Instant> = Default::default();
+    loop {
+        let now = Instant::now();
+        let running = attach_processes(session_id);
+        alive_since.retain(|pid, _| running.contains(pid));
+        let connected: Vec<u32> = running
+            .into_iter()
+            .filter(|pid| match attach_log_file(*pid) {
+                Some(log) => logged_connected(&log, *pid, session_id),
+                None => {
+                    now.duration_since(*alive_since.entry(*pid).or_insert(now))
+                        >= Duration::from_secs(3)
+                }
+            })
+            .collect();
+        if connected.len() >= count || now >= deadline {
+            return connected;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    attach_processes(session_id)
+}
+
+/// The `AH_LOG_FILE` in process `pid`'s environment, if any.
+fn attach_log_file(pid: u32) -> Option<PathBuf> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    environ.split(|byte| *byte == 0).find_map(|entry| {
+        let value = entry.strip_prefix(format!("{}=", ah_logging::AH_LOG_FILE_ENV).as_bytes())?;
+        Some(PathBuf::from(String::from_utf8_lossy(value).into_owned()))
+    })
+}
+
+/// Whether `log` has the line attach `pid` writes once connected to
+/// `session_id`.
+fn logged_connected(log: &Path, pid: u32, session_id: &str) -> bool {
+    // The attaches run on a terminal, so their log lines carry SGR colour.
+    let text = strip_sgr(&std::fs::read_to_string(log).unwrap_or_default());
+    let pid_field = format!("pid={pid}");
+    text.lines().any(|line| {
+        line.contains(ATTACH_CONNECTED_LOG)
+            && line.contains(session_id)
+            && line.split_whitespace().any(|word| word == pid_field)
+    })
+}
+
+/// `text` without its SGR escape sequences (`ESC [ … m`).
+fn strip_sgr(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+#[test]
+fn strip_sgr_removes_colour_only() {
+    assert_eq!(
+        strip_sgr("\u{1b}[3mpid\u{1b}[0m\u{1b}[2m=\u{1b}[0m42 done"),
+        "pid=42 done"
+    );
+}
+
+/// What an attach logs once its terminal WebSocket is open
+/// (`session_attach::connect_within`).
+const ATTACH_CONNECTED_LOG: &str = "terminal attach connected";
+
+/// Record each remaining attach process of `session_id` (state, parent,
+/// what it waits in) in the test log, to say why one did not end.
+fn record_attach_processes(session_id: &str, log: &mut TestLog) {
+    for pid in attach_processes(session_id) {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap_or("?")
+                .trim()
+                .to_string()
+        };
+        let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+        log.record(format!(
+            "attach process {pid}: state={} ppid={} wchan={wchan} sigcgt={} sigign={}",
+            field("State:"),
+            field("PPid:"),
+            field("SigCgt:"),
+            field("SigIgn:")
+        ));
+    }
 }
 
 /// Kill attach processes left for `session_id` (they are this test's own:
@@ -1013,9 +1148,12 @@ async fn expect_one_connected_attach(
     backend: &str,
     mode: &str,
     session_id: &str,
-    log: &TestLog,
+    log: &mut TestLog,
 ) -> Result<()> {
     let live = wait_for_connected_attaches(session_id, 1).await;
+    if live.len() != 1 {
+        record_pane_log(&fixture.user, log);
+    }
     ensure!(
         live.len() == 1,
         "{backend} --split {mode}: expected one connected attach process, found {live:?}; {}",
@@ -1030,14 +1168,18 @@ fn marker_name(session_id: &str) -> String {
     format!("{}={session_id}", ah_tui_multiplexer::ATTACH_SESSION_MARKER)
 }
 
-fn binary_on_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::metadata(dir.join(name))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+/// The first executable `name` on this process's PATH.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
+}
+
+fn binary_on_path(name: &str) -> bool {
+    find_on_path(name).is_some()
 }
 
 // =============================================================================
@@ -1176,11 +1318,31 @@ impl ZellijHost {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// A JSON listing action (`list-tabs --json`, `list-panes --json`).
+    /// zellij 0.44.1 exits 0 printing nothing when its server answers a CLI
+    /// action before the action produced its output (the server waits at
+    /// most a second, which a loaded machine exceeds); a listing always
+    /// prints at least `[]`, so an empty answer is asked again (bounded).
+    fn listing(&self, args: &[&str]) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let json = self.action(args)?;
+            if !json.trim().is_empty() {
+                return serde_json::from_str(&json)
+                    .with_context(|| format!("zellij action {args:?} printed {json:?}"));
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "zellij action {args:?} printed nothing for 30 s"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Whether a client is looking at a tab of the session.
     fn has_client(&self) -> bool {
-        self.action(&["list-tabs", "--json", "--state"])
+        self.listing(&["list-tabs", "--json", "--state"])
             .ok()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
             .and_then(|tabs| {
                 tabs.as_array().map(|tabs| tabs.iter().any(|tab| tab["active"] == true))
             })
@@ -1200,10 +1362,42 @@ impl ZellijHost {
         ]
     }
 
+    /// [`Self::inside`], with the `zellij` that `ah` runs answering as
+    /// `answers` says. Only the `ah` processes see a wrapper; the test's own
+    /// `zellij` calls (listing the panes) use the installed one.
+    fn inside_with(&self, answers: ZellijAnswers) -> Result<Vec<(String, String)>> {
+        let mut inside = self.inside();
+        if answers == ZellijAnswers::Late {
+            let wrapper_dir = zellij_answering_late(&self.socket_dir.join("bin"))?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(wrapper_dir).chain(std::env::split_paths(&path)),
+            )
+            .context("build PATH with the zellij wrapper first")?;
+            inside.push(("PATH".to_string(), path.to_string_lossy().into_owned()));
+        }
+        Ok(inside)
+    }
+
+    /// Record what the session shows (its panes, with their exit status, and
+    /// the client's screen) in the test log, to say why a placement failed.
+    fn record_state(&self, log: &mut TestLog) {
+        let panes = self
+            .action(&["list-panes", "--json", "--all"])
+            .unwrap_or_else(|err| format!("(list-panes failed: {err})"));
+        log.record(format!("zellij panes:\n{panes}"));
+        let screen = self
+            .client
+            .as_ref()
+            .and_then(|tmux| tmux.capture("main:0").ok())
+            .unwrap_or_else(|| "(the client's tmux server is gone)".into());
+        log.record(format!("zellij client terminal:\n{screen}"));
+    }
+
     /// The live terminal panes named `name` (`list-panes --json`).
     fn live_panes_named(&self, name: &str) -> Result<Vec<serde_json::Value>> {
         let panes: Vec<serde_json::Value> =
-            serde_json::from_str(&self.action(&["list-panes", "--json", "--all"])?)?;
+            serde_json::from_value(self.listing(&["list-panes", "--json", "--all"])?)?;
         Ok(panes
             .into_iter()
             .filter(|pane| {
@@ -1228,12 +1422,13 @@ impl Drop for ZellijHost {
 async fn split_none_zellij(
     fixture: &Fixture,
     session_id: &str,
+    answers: ZellijAnswers,
     log: &mut TestLog,
 ) -> Result<BackendRun> {
     let Some(host) = ZellijHost::start(fixture, log).await? else {
         return Ok(BackendRun::Skipped("zellij is not installed".into()));
     };
-    let inside = host.inside();
+    let inside = host.inside_with(answers)?;
     let result = async {
         let stdout = run_place(fixture, &inside, "zellij", "none", session_id, log)?;
         ensure!(
@@ -1265,9 +1460,61 @@ async fn split_none_zellij(
         Ok(BackendRun::Tested)
     }
     .await;
+    if result.is_err() {
+        host.record_state(log);
+        record_pane_log(&fixture.user, log);
+        record_attach_processes(session_id, log);
+    }
     reap_attaches(session_id);
     drop(host);
     result
+}
+
+/// When the `zellij` that `ah` runs answers the actions that open a pane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZellijAnswers {
+    /// As installed.
+    AsInstalled,
+    /// Before the pane exists, with no id. zellij 0.44.1's server answers a
+    /// CLI action after at most one second (`ACTION_COMPLETION_TIMEOUT`,
+    /// zellij-server/src/route.rs); on a loaded machine spawning the pane
+    /// takes longer, so `zellij run` and `zellij action new-tab` exit 0
+    /// printing no id, and the pane (or tab) appears some time later. A
+    /// wrapper makes that deterministic: it answers at once, printing
+    /// nothing, and performs the real action two seconds later. It also
+    /// answers every other `list-panes` / `list-tabs` with nothing, as the
+    /// server does when producing the listing takes over its second.
+    Late,
+}
+
+/// A directory holding a `zellij` that answers `run` and `action new-tab`
+/// early and every other listing with nothing (see [`ZellijAnswers::Late`]),
+/// and runs every other command as the installed one does.
+fn zellij_answering_late(dir: &Path) -> Result<PathBuf> {
+    let real = find_on_path("zellij").context("zellij is not on PATH")?;
+    let real = shell_words::quote(&real.to_string_lossy()).into_owned();
+    std::fs::create_dir_all(dir).context("create the zellij wrapper directory")?;
+    // Flips on each listing: present means the next listing is answered empty.
+    let empty_next = shell_words::quote(&dir.join("empty-next").to_string_lossy()).into_owned();
+    let wrapper = dir.join("zellij");
+    ah_test_process_tree::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --session ]; then a=$3; b=$4; else a=$1; b=$2; fi\n\
+             if [ \"$a\" = run ] || {{ [ \"$a\" = action ] && [ \"$b\" = new-tab ]; }}; then\n\
+             \x20 ( sleep 2; exec {real} \"$@\" ) </dev/null >/dev/null 2>&1 &\n\
+             \x20 exit 0\n\
+             fi\n\
+             if [ \"$a\" = action ] && {{ [ \"$b\" = list-panes ] || [ \"$b\" = list-tabs ]; }}; then\n\
+             \x20 if [ -e {empty_next} ]; then rm -f {empty_next}; exit 0; fi\n\
+             \x20 : > {empty_next}\n\
+             fi\n\
+             exec {real} \"$@\"\n"
+        ),
+    )
+    .context("write the zellij wrapper")?;
+    Ok(dir.to_path_buf())
 }
 
 /// zellij split modes: each opens one marked pane running the attach;
@@ -1276,12 +1523,13 @@ async fn split_none_zellij(
 async fn split_modes_zellij(
     fixture: &Fixture,
     session_id: &str,
+    answers: ZellijAnswers,
     log: &mut TestLog,
 ) -> Result<BackendRun> {
     let Some(host) = ZellijHost::start(fixture, log).await? else {
         return Ok(BackendRun::Skipped("zellij is not installed".into()));
     };
-    let inside = host.inside();
+    let inside = host.inside_with(answers)?;
     let result = async {
         for mode in SPLIT_MODES {
             place_split(fixture, &inside, "zellij", mode, session_id, log)?;
@@ -1311,6 +1559,11 @@ async fn split_modes_zellij(
         Ok(BackendRun::Tested)
     }
     .await;
+    if result.is_err() {
+        host.record_state(log);
+        record_pane_log(&fixture.user, log);
+        record_attach_processes(session_id, log);
+    }
     reap_attaches(session_id);
     drop(host);
     result
@@ -1394,10 +1647,43 @@ impl ScreenHost {
         ]
     }
 
+    /// Record the session's window listing in the test log, to say why a
+    /// placement failed.
+    fn record_state(&self, log: &mut TestLog) {
+        let listing = match self.command(&["-S", &self.sty, "-Q", "windows", "%n\\t%t\\n"]) {
+            Ok(output) => format!(
+                "{:?} stdout={:?} stderr={:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(err) => format!("(screen -Q windows failed: {err})"),
+        };
+        log.record(format!("screen windows: {listing}"));
+    }
+
     /// Numbers of the windows titled exactly `title`.
+    ///
+    /// A live session always lists at least one window, so an answer listing
+    /// none is a query screen did not get to answer (seen under heavy load):
+    /// it is asked again, bounded.
     fn windows_titled(&self, title: &str) -> Result<Vec<String>> {
-        let output = self.command(&["-S", &self.sty, "-Q", "windows", "%n\\t%t\\n"])?;
-        Ok(String::from_utf8_lossy(&output.stdout)
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let listing = loop {
+            let output = self.command(&["-S", &self.sty, "-Q", "windows", "%n\\t%t\\n"])?;
+            let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+            if listing.contains('\t') {
+                break listing;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "screen -Q windows listed no window for 30 s: {:?} {listing:?} {:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        Ok(listing
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .filter(|(_, window_title)| *window_title == title)
@@ -1468,6 +1754,11 @@ async fn split_none_screen(
         Ok(BackendRun::Tested)
     }
     .await;
+    if result.is_err() {
+        host.record_state(log);
+        record_pane_log(&fixture.user, log);
+        record_attach_processes(session_id, log);
+    }
     reap_attaches(session_id);
     drop(host);
     result
@@ -1506,6 +1797,11 @@ async fn split_modes_screen(
         Ok(BackendRun::Tested)
     }
     .await;
+    if result.is_err() {
+        host.record_state(log);
+        record_pane_log(&fixture.user, log);
+        record_attach_processes(session_id, log);
+    }
     reap_attaches(session_id);
     drop(host);
     result
@@ -1696,7 +1992,7 @@ async fn test_attach_split_modes_each_backend() -> Result<()> {
     reap_attaches(&session_id);
     report.push((
         "zellij",
-        split_modes_zellij(&fixture, &session_id, &mut log).await?,
+        split_modes_zellij(&fixture, &session_id, ZellijAnswers::AsInstalled, &mut log).await?,
     ));
     report.push((
         "screen",
@@ -1746,6 +2042,44 @@ async fn test_attach_split_modes_each_backend() -> Result<()> {
     Ok(())
 }
 
+/// Regression: on a loaded machine zellij answers `run` and `action new-tab`
+/// before the new pane exists, printing no id (see [`ZellijAnswers::Late`]).
+/// A split used to be reported with a placeholder pane id, left unmarked and
+/// placed again as a duplicate ("the new pane must carry the marker"), and a
+/// `none` placement marked the pane of the tab the user was in instead of the
+/// new tab's. Every split mode, and `none`, must still mark the new pane and
+/// focus it when placed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_attach_on_zellij_when_answers_precede_the_pane() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "test_attach_on_zellij_when_answers_precede_the_pane")?;
+    let mut fixture = Fixture::new(&mut log).await?;
+    let session_id = fixture.running_session("M6-ZELLIJ-LATE-PANE", "m6-executor").await?;
+    let report = [
+        (
+            "split modes",
+            split_modes_zellij(&fixture, &session_id, ZellijAnswers::Late, &mut log).await?,
+        ),
+        (
+            "--split none",
+            split_none_zellij(&fixture, &session_id, ZellijAnswers::Late, &mut log).await?,
+        ),
+    ];
+    for (what, run) in &report {
+        let line = match run {
+            BackendRun::Tested => format!("M6 backend zellij (late answers), {what}: tested"),
+            BackendRun::Skipped(why) => {
+                format!("M6 backend zellij (late answers), {what}: SKIPPED — {why}")
+            }
+        };
+        eprintln!("{line}");
+        log.record(line);
+    }
+    fixture.tear_down(&[session_id]).await;
+    log.record("passed");
+    Ok(())
+}
+
 /// `--split none` on the backends whose window placement is not tmux's:
 /// zellij opens a tab named after the session whose pane runs the attach
 /// (and carries the marker), GNU screen a window titled after the session
@@ -1762,7 +2096,7 @@ async fn test_attach_split_none_on_zellij_and_screen() -> Result<()> {
     let mut report: Vec<(&str, BackendRun)> = Vec::new();
     report.push((
         "zellij",
-        split_none_zellij(&fixture, &session_id, &mut log).await?,
+        split_none_zellij(&fixture, &session_id, ZellijAnswers::AsInstalled, &mut log).await?,
     ));
     report.push((
         "screen",
@@ -1778,6 +2112,34 @@ async fn test_attach_split_none_on_zellij_and_screen() -> Result<()> {
     }
 
     fixture.tear_down(&[session_id]).await;
+    log.record("passed");
+    Ok(())
+}
+
+/// Regression: the hub ↔ executor QUIC connection of the fixture closed
+/// after 30 s without an attach stream (quinn's default idle timeout, no
+/// keep-alive), and every later attach was answered `503 executor_unreachable`
+/// — on a loaded host the next placement routinely came more than 30 s later
+/// ("expected one connected attach process, found []"). The connection must
+/// outlive the idle timeout with nothing on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_executor_fixture_connection_outlives_the_quic_idle_timeout() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_executor_fixture_connection_outlives_the_quic_idle_timeout",
+    )?;
+    let root = socket_root("ah-m6-idle-")?;
+    let executor = ExecutorFixture::connect(root.join("unused.sock")).await?;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let closed = executor.connection.close_reason();
+    log.record(format!("close reason after 35 s idle: {closed:?}"));
+    executor.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    ensure!(
+        closed.is_none(),
+        "the idle executor connection closed: {closed:?}; {}",
+        log.context()
+    );
     log.record("passed");
     Ok(())
 }

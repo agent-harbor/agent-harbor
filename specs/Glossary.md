@@ -490,6 +490,58 @@ agentic` sits inside.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentHarborFS.
 
+**Build Channel**
+
+- **Definition**: A compile-time constant of every AH binary: `release` (a packaged build of a clean commit on a release ref: `agents`, `dev` or `stable` during the interim, `dev` or `stable` afterwards) or `dev` (everything else, including CI and test builds and the default Nix outputs). It selects the state roots, the credential store and the runtime endpoints the build uses, so builds of different channels never share local state by default.
+- **Not**: a release _stage_ (alpha, beta), a run-time setting, or the "release build" of [Versioning-Strategy.md](Versioning-Strategy.md#build-identification) (a clean tree at an exact tag). `AH_DEV_MODE` does not select it.
+- **Notes**: See [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels).
+
+**Checkout Id**
+
+- **Definition**: A compile-time constant of every `dev`-channel AH binary: the first 12 hex digits of the SHA-256 of the canonical path of the Cargo workspace root it was built from, or, for a Nix build, of the flake revision. It keeps the dev state of different worktrees apart. A `release` build has none.
+- **Not**: the git commit (`GIT_SHA`) or the `AH_DEV_MODE` worktree suffix, which is chosen at run time from the working directory.
+- **Notes**: Code: `ah_domain_types::CHECKOUT_ID`. See [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels).
+
+**Fixture Set**
+
+- **Definition**: The populated daemon and state databases one release wrote through a scripted, synthetic workload, with what its own read paths returned for them. The promotion gate into `dev` upgrades every fixture set with the candidate (in place within a lineage, by reset and import across a flatten) and rolls the newest back with their own releases.
+- **Not**: a unit-test fixture in this repository; fixture sets live in a separate repository pinned by commit and hashes.
+- **Notes**: See [Database-Promotion-Gates.md § Fixture tests](Database-Promotion-Gates.md#fixture-tests).
+
+**Flatten**
+
+- **Definition**: A change that replaces every migration of a migration set with one new genesis migration creating the same schema, proven equivalent, and lists the old genesis as retired. Databases created under the retired genesis are reset on their next open. It needs an operator decision, and it is the only sanctioned rewrite of a migration in the freeze set.
+- **Not**: a renumber or edit of individual migrations, which is refused in the freeze set.
+- **Notes**: See [Database-Promotion-Gates.md § The flatten](Database-Promotion-Gates.md#the-flatten).
+
+**Freeze Set**
+
+- **Definition**: The migration files at the tip of `origin/dev`, which no change may rewrite except a flatten. While releases are also cut from `agents`, `agents` has none: a rewrite there that affects a released `agents` build ships with a flatten instead, and that build's databases are reset.
+- **Not**: a branch. Outside the freeze set migrations may be rewritten; a rewrite that strands a released build's databases without a flatten leaves them unrecognized, refused loudly and repaired with `ah db repair`.
+- **Notes**: See [Database-Promotion-Gates.md § The freeze set](Database-Promotion-Gates.md#the-freeze-set).
+
+**Genesis Migration**
+
+- **Definition**: The first migration of a lineage (today `20260921000001_genesis`): the complete schema in one file. A database's genesis row, the lowest-version row of its `ah_schema_migrations` tracking table, identifies the lineage it was created under.
+- **Notes**: See [Local-State-Isolation.md § Lineages and flattens](Local-State-Isolation.md#lineages-and-flattens).
+
+**Release Ref**
+
+- **Definition**: A branch whose commits may be released, listed in `release-refs.toml`: `agents`, `dev` and `stable` during the interim in which releases are cut from `agents`, `dev` and `stable` afterwards. See also Freeze Set.
+- **Notes**: See [Local-State-Channels.md § Release refs](Local-State-Channels.md#release-refs).
+
+**Retired Lineage**
+
+- **Definition**: The migration set of a genesis that a flatten replaced, or the chain-era history before the first genesis. A local database whose genesis row is at a retired genesis version, or that carries a retired runner's markers, is class `retired`: the build resets it automatically and loudly at the same path, keeps the original and its siblings in `quarantine/`, and imports its rows.
+- **Not**: an `unrecognized` store, which is never changed without `ah db repair`. Do not call the reset a "nuke": nothing is deleted.
+- **Notes**: See [Local-State-Recovery.md § The lineage reset](Local-State-Recovery.md#the-lineage-reset).
+
+**Unrecognized Store**
+
+- **Definition**: A local database at a build's own location, created under the build's current genesis (or a genesis it does not know), whose migration history the build does not recognize: a missing, modified or back-dated migration, a missing stamp, or an identity stamp of another channel, checkout or store. The build writes nothing to it and uses no other database in its place; it reports the store as unavailable on every command until the operator runs `ah db repair`.
+- **Not**: a store that is merely `behind` (migrated on open), `ahead` (written by a newer release of the same lineage, used read-write) or `retired` (reset automatically). Do not call it a "foreign store".
+- **Notes**: See [Local-State-Classes.md](Local-State-Classes.md).
+
 ## Credential Vault & Crypto
 
 Canonical source: `Platform-Login-and-Credential-Sync.md` §"Key hierarchy" / "AEAD

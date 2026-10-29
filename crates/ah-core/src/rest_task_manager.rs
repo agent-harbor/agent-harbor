@@ -737,13 +737,46 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A user-set priority change (`specs/Inbox-Prioritization.md`) has its
+        // own domain event, so the TUI can re-sort without parsing a log line.
+        ah_rest_api_contract::SessionEvent::PriorityChanged(event) => {
+            SessionEvent::PriorityChanged {
+                from: event.from,
+                to: event.to,
+                by: String::from_utf8_lossy(&event.by).to_string(),
+                ts: datetime_ts,
+            }
+        }
+        // Captured LLM traffic (HD-AREQ5) is evidence read from the AHR file,
+        // not an Activity card: a trace-level line keeps hydration lossless.
+        ah_rest_api_contract::SessionEvent::LlmTraffic(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!(
+                "llm-traffic({} {} chunk {}/{})",
+                String::from_utf8_lossy(&event.exchange_id),
+                String::from_utf8_lossy(&event.part),
+                event.chunk_index + 1,
+                event.chunk_count
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::LlmTrafficCapReached(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "LLM traffic capture stopped at its cap ({} of {} bytes)",
+                event.captured_bytes, event.max_bytes
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
 /// Decode timestamps from both the current millisecond contract and legacy
 /// second-based events. Treating milliseconds as seconds overflows chrono's
 /// range and silently replaces real event ordering with ingestion time.
-fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::DateTime<chrono::Utc> {
     let parsed = i64::try_from(timestamp).ok().and_then(|timestamp| {
         if timestamp < 10_000_000_000 {
             chrono::DateTime::from_timestamp(timestamp, 0)
@@ -884,6 +917,8 @@ where
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
 
         // Make the API call
@@ -1278,6 +1313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_task_manager_preserves_starting_point_selectors_for_rest() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
@@ -1346,6 +1382,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_maps_local_auto_selector_to_workspace_path() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
@@ -1415,6 +1452,7 @@ mod tests {
 
     /// Verifies TaskLaunchParams validation rejects invalid inputs.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_validates_parameters() {
         // Test that TaskLaunchParams validation works correctly
 
@@ -1527,6 +1565,7 @@ mod tests {
 
     /// Verifies the RestApiClient trait compiles correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_has_correct_description() {
         // Test that the trait compiles correctly
         // Since we can't instantiate clients in this crate, we just verify compilation
@@ -1545,6 +1584,7 @@ mod tests {
     /// `handle_session_event` consumes so a hydrated timeline reproduces what
     /// the live SSE stream produces.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_contract_session_event_to_core_conversion_roundtrip() {
         use ah_rest_api_contract::{SessionEvent as Contract, SessionToolStatus};
 
@@ -1639,6 +1679,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn contract_session_event_timestamp_preserves_seconds_and_milliseconds() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create REST timestamp test log directory");
@@ -1799,6 +1840,7 @@ mod tests {
     /// the user's teams/orgs; switching re-scopes the underlying client so the
     /// next fetch carries the new team.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_dashboard_fetches_by_selected_team() {
         const TEAM_A: &str = "a1111111-0000-0000-0000-000000000001";
         const TEAM_B: &str = "b2222222-0000-0000-0000-000000000002";

@@ -202,6 +202,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
+        priority: Default::default(),
+        allowed_tools: None,
     };
 
     let (tx, _) = broadcast::channel(128);
@@ -509,6 +511,8 @@ fn make_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 

@@ -1,0 +1,65 @@
+#+TITLE: No Rust login transport can type into a provider page
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ credential-acquisition 90b45fffec plus the Credential-Automation M2 provider logins (source reading)
+  :area: crates/ah-credentials/src/login_driver.rs (LoginTransport); crates/ah-credentials/src/cdp_mint.rs; crates/ah-cli/src/credentials/
+  :END:
+
+* Observed
+
+  The M2 login adapters (=ClaudeSetupTokenAdapter= and the Codex, Grok, Gemini,
+  Copilot and Cursor adapters of =provider_login=) run over a =LoginTransport=.
+  The only Rust implementation is =HttpLoginTransport=, which speaks plain HTTP
+  to a loopback fixture. A real vendor needs a real browser: the only Rust CDP
+  client, =cdp_mint=, is deliberately read-and-click only ("never types into a
+  page") and drives a consent page, not a sign-in. No =ah credentials= command
+  constructs a login adapter either: =LoginDriverMinter= is reached only from
+  tests, and =ah credentials mint= wraps each provider's own CLI.
+
+* Expected
+
+  M2 asks for the login adapters to be reachable from the existing =ah
+  credentials= surface and run against the vendor's real browser login, with the
+  operator present. That needs a CDP-backed =LoginTransport= (navigate, fill the
+  form the page names, follow redirects, expose the context's cookies) that
+  launches with =LoginBrowserPosture=, plus a command that picks an adapter by
+  provider and stores through =login_and_store_provider=.
+
+* Evidence
+
+  - =rg LoginDriverMinter crates= finds only =enrollment.rs= and tests.
+  - =cdp_mint.rs= module docs: "It never signs in, never types into a page".
+  - The browser-level proof today is the Playwright cred-harness
+    (=e2e_every_provider_login_flow_completes_against_mock=), which drives
+    Chromium from Node, not from the =ah= binary.
+  - =rg 'login_and_store_provider|ProviderLoginAdapter|CodexLoginAdapter' crates bins=
+    finds no use outside =crates/ah-credentials=: none of the new provider
+    adapters is constructed by any product binary. The one other
+    =HttpLoginTransport= user, =ah-rest-server='s =MintRecovery=
+    (=credentials_provider.rs=), re-runs the Claude =setup-token= capture against
+    a mock provider's base URL for the M5 recovery tests; it is not a path to a
+    real vendor either.
+
+* Resolution
+
+  =CdpLoginTransport= (=crates/ah-credentials/src/cdp_login.rs=) is the Rust
+  =LoginTransport= over a real Chromium: navigate, fill and submit the page's
+  form with trusted key events and clicks, follow redirects, read the
+  vendor-scoped cookies, launched with =LoginBrowserPosture=. The launch, the
+  DevTools client and the click primitive are =cdp_mint='s (reused, not
+  duplicated). =ah credentials login --provider <codex|grok|gemini|copilot|cursor>=
+  (=crates/ah-cli/src/credentials/login.rs=; specs/Credential-Automation.md
+  "Product Path: =ah credentials login=", specs/CLI/credentials.md) picks the
+  adapter, stores through =login_and_store_provider= and escalates to the operator
+  for Google. Regression tests that fail without it:
+  =crates/ah-credentials/tests/cdp_login_m2.rs= and
+  =crates/ah-cli/tests/credentials_login_m2.rs= (real headless Chromium against
+  the vendor fixtures).
+
+  What this does NOT resolve, and is tracked separately: the adapters use the
+  fixtures' endpoint paths, so no real vendor can be logged in to yet
+  (=2026-10-23-login-adapters-hard-code-the-fixture-endpoint-paths.org=), and a
+  login is a vault object, not yet a registry account.

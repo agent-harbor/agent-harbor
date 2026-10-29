@@ -39,6 +39,15 @@
 //!   sub-session finishing while the task's own session still runs leaves the
 //!   task running. Recovery after a restart resumes task-bound and task-less
 //!   sessions alike ([`recover_jobs`]).
+//!
+//! A `script` or `workflow` operation's EXECUTION session is placed the same
+//! way, but only on an executor that advertises `operations.program`
+//! ([`operation_program_requirement`]), and its executor receives an
+//! `ExecuteOperation` command instead of `ExecuteAgent`. Its job holds the
+//! operation's execution lease while the executor is connected and reports
+//! the executor's answer on the operation's row ([`execute_operation_job`];
+//! `specs/Graph-Workflows.md`, "Operation executions on an organization's
+//! executor").
 
 use crate::config::{DeploymentMode, ServerConfig};
 use crate::error::{ServerError, ServerResult};
@@ -46,7 +55,11 @@ use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter};
 use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_domain_types::executor_features::{FeatureName, RequiredFeature};
-use ah_executor_control_proto::{AgentCredentialEnv, PullRpcRequest, PullRpcResponse};
+use ah_executor_control_proto::{
+    AdvertisedWorkflowCommand, AgentCredentialEnv, OPERATION_PROGRAM_FEATURE,
+    OperationExecutionRequest, PullRpcRequest, PullRpcResponse, WORKFLOW_COMMANDS_ATTRIBUTE,
+    WORKFLOW_PINS_ATTRIBUTE,
+};
 use ah_local_db::placement::{PlacementError, PlacementScope, UnmetFeatureReason};
 use ah_local_db::{
     CommandStore, DEFAULT_CELL_ID, ExecutorGatewayStore, ExecutorPlacementMatcher,
@@ -510,6 +523,141 @@ pub async fn choose_executor(
     }))
 }
 
+/// The placement requirement of an operation's execution session: an
+/// executor that runs operation programs (`operations.program`, major
+/// version one) and, for a `workflow` operation, registers exactly the
+/// pinned program (`workflow_pin` is `<name>@<digest>`).
+pub fn operation_program_requirement(workflow_pin: Option<&str>) -> RequiredFeature {
+    let mut requirement = serde_json::json!({
+        "feature": OPERATION_PROGRAM_FEATURE,
+        "versionReq": "^1",
+    });
+    if let Some(pin) = workflow_pin {
+        requirement["attributeConstraints"] = serde_json::json!([
+            {"contains": {"key": WORKFLOW_PINS_ATTRIBUTE, "value": pin}}
+        ]);
+    }
+    serde_json::from_value(requirement)
+        .expect("the operations.program requirement is a well-formed RequiredFeature")
+}
+
+/// The placement requirement of a continuation that resumes a session on an
+/// executor (`ResumeAgent`, Fleet-Session-Archive.md §5): an executor that
+/// advertises `sessions.resume`, major version one, listing `source_kind`
+/// (`ResumeSource::kind`) in its `sources`. An executor built before the
+/// request does not advertise it, so it is refused before anything is
+/// placed instead of being sent a request it cannot decode.
+pub fn session_resume_requirement(source_kind: &str) -> RequiredFeature {
+    serde_json::from_value(serde_json::json!({
+        "feature": ah_executor_control_proto::SESSION_RESUME_FEATURE,
+        "versionReq": "^1",
+        "attributeConstraints": [{"contains": {
+            "key": ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE,
+            "value": source_kind,
+        }}],
+    }))
+    .expect("the sessions.resume requirement is a well-formed RequiredFeature")
+}
+
+/// The organization's connected executors of `query`'s fleet (its team, the
+/// principal's admitted executors) that advertise `operations.program`, with
+/// what each advertises, the preferred executor first.
+///
+/// Read in the organization's signed transaction: the presence resolver and
+/// the inventory are this organization's only, so a workflow command another
+/// organization's executor registers is never seen.
+pub async fn advertised_operation_programs(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<
+    Vec<(
+        String,
+        ah_domain_types::executor_features::FeatureDescriptor,
+    )>,
+> {
+    let org_id = tenant.org_id().as_ref();
+    let mut tx = state
+        .db
+        .begin_tenant_tx(org_id)
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let active = ExecutorGatewayStore::list_active_for_team_on(
+        &mut tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        query.team,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut advertised = Vec::new();
+    for gateway in active {
+        let admitted = ah_local_db::placement::owner_admits_executor_on(
+            &mut tx,
+            org_id,
+            &gateway.executor_id,
+            query.owner_user,
+        )
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        if !admitted {
+            continue;
+        }
+        let inventory =
+            ah_local_db::ExecutorFeaturesStore::list_for_executor_on(&mut tx, &gateway.executor_id)
+                .await
+                .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        if let Some(feature) = inventory.into_iter().find(|feature| {
+            feature.name.as_str() == OPERATION_PROGRAM_FEATURE
+                && feature.health == ah_domain_types::executor_features::FeatureHealth::Available
+        }) {
+            advertised.push((gateway.executor_id, feature));
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    if let Some(preferred) = query.preferred_executor {
+        advertised.sort_by_key(|(executor_id, _)| executor_id != preferred);
+    }
+    Ok(advertised)
+}
+
+/// The workflow commands an `operations.program` capability advertises.
+pub fn advertised_workflow_commands(
+    feature: &ah_domain_types::executor_features::FeatureDescriptor,
+) -> std::collections::BTreeMap<String, AdvertisedWorkflowCommand> {
+    feature
+        .attributes
+        .get(WORKFLOW_COMMANDS_ATTRIBUTE)
+        .cloned()
+        .and_then(|commands| serde_json::from_value(commands).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the executor `executor_id` holds a live gateway lease for
+/// `tenant`'s organization, read in its signed transaction.
+async fn executor_connected(
+    state: &AppState,
+    tenant: &TenantContext,
+    executor_id: &str,
+) -> anyhow::Result<bool> {
+    let org_id = tenant.org_id().as_ref();
+    let mut tx = state.db.begin_tenant_tx(org_id).await?;
+    let live = ExecutorGatewayStore::active_for_team_on(
+        &mut tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        None,
+        chrono::Utc::now().timestamp(),
+        Some(executor_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(live.is_some())
+}
+
 /// The executor a session was placed on, read in its organization's signed
 /// transaction; `None` for a session with no placement.
 pub async fn placed_executor(
@@ -578,6 +726,7 @@ pub fn execute_agent_request(
         // Filled in by the durable dispatch, which moves `credential_env`
         // behind a single-use reference (`executor_routing`).
         credential_reference: None,
+        credential_projection: None,
         output_files: Vec::new(),
     }
 }
@@ -984,12 +1133,18 @@ async fn dispatch_request(
 ///
 /// `Some(succeeded)` once the agent ran (the caller records the placement's
 /// outcome); `None` when it never started, in which case the placement is
-/// already `failed`.
+/// already `failed`, or when it is an operation execution, whose job records
+/// its placement's outcome itself ([`execute_operation_job`]).
 async fn execute_job(
     state: &AppState,
     tenant: &TenantContext,
     job: HostedByoExecutionJob,
 ) -> Option<bool> {
+    if let PullRpcRequest::ExecuteOperation(execution) = &job.request {
+        let execution = execution.clone();
+        execute_operation_job(state, tenant, &job, execution).await;
+        return None;
+    }
     let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
     let request = match dispatch_request(state, tenant, &job).await {
         Ok(request) => request,
@@ -1039,6 +1194,10 @@ async fn execute_job(
             "durable hosted executor assignment is not routable".to_string(),
         )),
     };
+
+    if matches!(job.request, PullRpcRequest::ResumeAgent(_)) {
+        return Some(record_resume_outcome(state, &job.session_id, result).await);
+    }
 
     let succeeded = match result {
         Ok(PullRpcResponse::AgentExited(exit)) => {
@@ -1096,6 +1255,475 @@ async fn execute_job(
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted session outcome");
     }
     Some(succeeded)
+}
+
+/// Record how a launched continuation's resume ended
+/// (`POST /api/v1/sessions/{id}/continuations/launch`, Fleet-Session-Archive.md
+/// §5): its terminal status, and the labels `ah session resume --executor`
+/// reads back (`agentHarbor.continuation.*`): the run's exit code, native
+/// session and uploaded frames, or the refusal's stable code and detail. What
+/// the agent printed is log data, recorded as such. Returns whether the run
+/// succeeded.
+async fn record_resume_outcome(
+    state: &AppState,
+    session_id: &str,
+    result: Result<PullRpcResponse, crate::executor_routing::PullClientError>,
+) -> bool {
+    use ah_rest_api_contract::{
+        CONTINUATION_ERROR_CODE_LABEL, CONTINUATION_ERROR_MESSAGE_LABEL,
+        CONTINUATION_EXIT_CODE_LABEL, CONTINUATION_NATIVE_SESSION_LABEL,
+        CONTINUATION_UPLOADED_FRAMES_LABEL,
+    };
+    let refused = |code: &str, message: String| {
+        (
+            false,
+            vec![
+                (CONTINUATION_ERROR_CODE_LABEL, code.to_string()),
+                (CONTINUATION_ERROR_MESSAGE_LABEL, message),
+            ],
+        )
+    };
+    let (succeeded, labels) = match result {
+        Ok(PullRpcResponse::AgentResumed(resumed)) => {
+            append_log(
+                state,
+                session_id,
+                SessionLogLevel::Info,
+                resumed.output_tail.clone(),
+            )
+            .await;
+            (
+                resumed.exit_code == 0,
+                vec![
+                    (CONTINUATION_EXIT_CODE_LABEL, resumed.exit_code.to_string()),
+                    (
+                        CONTINUATION_NATIVE_SESSION_LABEL,
+                        resumed.native_session_id.clone(),
+                    ),
+                    (
+                        CONTINUATION_UPLOADED_FRAMES_LABEL,
+                        resumed.uploaded_frames.to_string(),
+                    ),
+                ],
+            )
+        }
+        Ok(PullRpcResponse::Error(err)) => refused(&err.code, err.message),
+        Ok(PullRpcResponse::OutcomeUnknown { message, .. }) => refused(
+            "outcome_unknown",
+            format!(
+                "the executor cannot tell whether the resumed agent ran to completion{}",
+                message.map(|message| format!(": {message}")).unwrap_or_default()
+            ),
+        ),
+        Ok(_) => refused(
+            "unexpected_response",
+            "the executor answered resume_agent with an unexpected response".to_string(),
+        ),
+        // A command that ended without a success result: the gateway keeps the
+        // executor's refusal as `{"error": <code>, "message": <detail>}`.
+        Err(crate::executor_routing::PullClientError::Responder { code, message }) => {
+            match serde_json::from_str::<serde_json::Value>(&message).ok().and_then(|envelope| {
+                let code = envelope.get("error")?.as_str()?.to_string();
+                let detail = envelope
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Some((code, detail))
+            }) {
+                Some((code, detail)) => refused(&code, detail),
+                None => refused(&code, message),
+            }
+        }
+        Err(err) => refused("executor_unreachable", err.to_string()),
+    };
+    if let Some((_, code)) = labels.iter().find(|(name, _)| *name == CONTINUATION_ERROR_CODE_LABEL)
+    {
+        let message = labels
+            .iter()
+            .find(|(name, _)| *name == CONTINUATION_ERROR_MESSAGE_LABEL)
+            .map(|(_, message)| message.as_str())
+            .unwrap_or_default();
+        append_log(
+            state,
+            session_id,
+            SessionLogLevel::Error,
+            format!("Executor returned {code}: {message}"),
+        )
+        .await;
+    }
+    let status = if succeeded {
+        SessionStatus::Completed
+    } else {
+        SessionStatus::Failed
+    };
+    if let Err(err) =
+        crate::handlers::tasks::update_background_session_status(state, session_id, status.clone())
+            .await
+    {
+        tracing::error!(session_id, error = %err, "failed to persist a continuation's outcome");
+    }
+    finish_placed_session(state, session_id, status, &labels).await;
+    succeeded
+}
+
+/// Set a placed session's status (unless it already ended), and the result
+/// and failure labels its views read, in one write of its background record.
+async fn finish_placed_session(
+    state: &AppState,
+    session_id: &str,
+    status: SessionStatus,
+    labels: &[(&str, String)],
+) {
+    let update = async {
+        let Some(mut session) = state.background_session_store.get_session(session_id).await?
+        else {
+            anyhow::bail!("the session disappeared");
+        };
+        for (key, value) in labels {
+            session.session.task.labels.insert((*key).to_string(), value.clone());
+        }
+        // A session something else already ended (a cancel, or the progress
+        // driver recording the run as interrupted) keeps that ending. Those
+        // endings are status EVENTS, which the stored status can lag; the
+        // latest one decides, as on every read path.
+        let events = state.background_session_store.get_session_events(session_id).await?;
+        let ended = session.session.status.is_terminal()
+            || crate::handlers::tasks::latest_session_status(&events)
+                .is_some_and(|status| status.is_terminal());
+        if !ended {
+            session.session.status = status.clone();
+            if status.is_terminal() {
+                session.session.ended_at = Some(chrono::Utc::now());
+            }
+        }
+        state.background_session_store.update_session(session_id, &session).await
+    };
+    if let Err(err) = update.await {
+        tracing::error!(session_id, error = %err, "failed to record a hosted execution's outcome on its session");
+    }
+}
+
+/// Stop a placed execution whose operation no longer binds it: withdraw its
+/// command when no gateway has claimed it yet, otherwise ask the executor to
+/// stop the program (`CancelOperation`, which also keeps a not-yet-started
+/// program from running). The session ends `cancelled`.
+async fn stop_fenced_execution(
+    state: &AppState,
+    target: &crate::operation_execution::ExecutionTarget,
+    command_id: &str,
+    client: Option<std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient>>,
+) {
+    let session_id = target.session_id.as_str();
+    let reason = crate::operation_execution::fenced_reason(state.db.as_ref(), target).await;
+    let withdrawn = CommandStore::new(state.background_db.pool())
+        .cancel(command_id)
+        .await
+        .unwrap_or(false);
+    if !withdrawn {
+        if let Some(client) = client {
+            let session = session_id.to_string();
+            tokio::spawn(async move {
+                match client
+                    .call(PullRpcRequest::CancelOperation {
+                        session_id: session.clone(),
+                    })
+                    .await
+                {
+                    Ok(PullRpcResponse::Ack) => {
+                        tracing::info!(session_id = %session, "stopped a fenced-out execution on its executor");
+                    }
+                    other => {
+                        tracing::warn!(session_id = %session, outcome = ?other, "the executor did not confirm stopping a fenced-out execution");
+                    }
+                }
+            });
+        }
+    }
+    append_log(
+        state,
+        session_id,
+        SessionLogLevel::Warn,
+        format!(
+            "execution fenced out: its operation no longer binds this run ({reason}); stopping it"
+        ),
+    )
+    .await;
+    finish_placed_session(state, session_id, SessionStatus::Cancelled, &[]).await;
+    let _ = HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .set_status(session_id, "cancelled")
+        .await;
+}
+
+/// Run a placed operation EXECUTION on the organization's executor
+/// (`specs/Graph-Workflows.md`, "Operation executions on an organization's
+/// executor").
+///
+/// The executor cannot reach the operation's row, so this job is its
+/// stand-in there, with request authority signed for the operation's
+/// organization, exactly as the server's own executor acts for a local run
+/// (`crate::operation_execution`):
+///
+/// - **Lease.** While the command is in flight the job renews the
+///   operation's execution lease every third of `operation_execution_lease`,
+///   but only while the executor holds its live gateway lease. An executor
+///   that disconnects (or this replica stopping) lets the lease lapse, and
+///   the progress driver applies the interruption rules — retry what never
+///   started or is idempotent, block the rest as `effect_ambiguous` — as for
+///   a crashed local executor. The run counts as started once a gateway has
+///   claimed its command for delivery (the conservative reading).
+/// - **Fencing.** A renewal that finds the lease taken (the operation
+///   settled, was cancelled, or binds another attempt) stops the run
+///   ([`stop_fenced_execution`]).
+/// - **Report.** The executor's answer is written to the operation's row by
+///   [`crate::operation_execution::record_report`] and settled there; its
+///   output tails are recorded on the session as log data. An answer that
+///   reports no outcome — `outcome_unknown` after an executor crash, an
+///   undeliverable command — writes nothing and leaves the session running:
+///   the lapsing lease decides, never a guess.
+async fn execute_operation_job(
+    state: &AppState,
+    tenant: &TenantContext,
+    job: &HostedByoExecutionJob,
+    execution: OperationExecutionRequest,
+) {
+    use crate::operation_execution::{
+        ExecutionSettings, ExecutionTarget, LeaseState, failure_reason, lease_state,
+        outcome_from_remote, record_report, renew_lease,
+    };
+    use crate::task_operations::ExecutionOutcome;
+
+    let session_id = job.session_id.as_str();
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
+    let assignment = match assignment_store.get(session_id).await {
+        Ok(Some(assignment)) => assignment,
+        Ok(None) => {
+            tracing::error!(session_id, "a placed execution has no assignment");
+            return;
+        }
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to read a placed execution's assignment");
+            return;
+        }
+    };
+    let target = ExecutionTarget::from_request(&execution, tenant.clone());
+    let mut settings = ExecutionSettings::new(
+        std::sync::Arc::new(state.config.operations.clone()),
+        state.config.operation_execution_lease,
+    );
+    settings.owner = format!(
+        "hosted:{}:{}:{}",
+        assignment.executor_id,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let background_router =
+        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone())
+            .with_credential_key(state.config.platform.executor_credential_key.clone());
+    let client = match background_router.route_session(session_id).await {
+        Some(ExecutorRoute::Executor { client, .. }) => Some(client),
+        _ => None,
+    };
+
+    // A run nobody is waiting for any more starts nothing.
+    match renew_lease(state.db.as_ref(), &target, &settings, None).await {
+        Ok(LeaseState::Lost) => {
+            stop_fenced_execution(state, &target, &assignment.command_id, client).await;
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(session_id, error = %err, "execution lease renewal failed; retrying while the run is in flight");
+        }
+    }
+    let Some(client) = client else {
+        // Nothing can be dispatched: report nothing and let the lease lapse.
+        append_log(
+            state,
+            session_id,
+            SessionLogLevel::Error,
+            "Hosted execution failed: durable hosted executor assignment is not routable"
+                .to_string(),
+        )
+        .await;
+        let _ = assignment_store.set_status(session_id, "failed").await;
+        return;
+    };
+    if let Err(err) = assignment_store.set_status(session_id, "running").await {
+        tracing::error!(session_id, error = %err, "failed to mark hosted assignment running");
+        return;
+    }
+    if let Err(err) = crate::handlers::tasks::update_background_session_status(
+        state,
+        session_id,
+        SessionStatus::Running,
+    )
+    .await
+    {
+        tracing::error!(session_id, error = %err, "failed to mark hosted execution running");
+        let _ = assignment_store.set_status(session_id, "failed").await;
+        return;
+    }
+    let program = match &execution.program {
+        ah_executor_control_proto::OperationProgram::Script { path, .. } => {
+            format!("script {path}")
+        }
+        ah_executor_control_proto::OperationProgram::Workflow { command, .. } => {
+            format!("registered workflow command {command}")
+        }
+    };
+    append_log(
+        state,
+        session_id,
+        SessionLogLevel::Info,
+        format!(
+            "running {program} for operation {} (attempt {}) on the organization's executor; its \
+             output is recorded as log data only",
+            execution.operation_id, execution.attempt
+        ),
+    )
+    .await;
+
+    let commands = CommandStore::new(state.background_db.pool());
+    let period =
+        (state.config.operation_execution_lease / 3).max(std::time::Duration::from_millis(200));
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let call_client = std::sync::Arc::clone(&client);
+    let call = call_client.call(PullRpcRequest::ExecuteOperation(execution.clone()));
+    tokio::pin!(call);
+    let mut started_at: Option<String> = None;
+    let mut recorded_start = false;
+    let answer = loop {
+        tokio::select! {
+            answer = &mut call => break Some(answer),
+            _ = ticker.tick() => {
+                // A claimed command may have reached the executor: from then
+                // on an interruption may have performed effects.
+                if started_at.is_none() {
+                    match commands.attempt_count_of(&assignment.command_id).await {
+                        Ok(Some(attempts)) if attempts > 0 => {
+                            started_at = Some(chrono::Utc::now().to_rfc3339());
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(session_id, error = %err, "failed to read a placed execution's command"),
+                    }
+                }
+                let connected = match executor_connected(state, tenant, &assignment.executor_id).await {
+                    Ok(connected) => connected,
+                    Err(err) => {
+                        tracing::warn!(session_id, error = %err, "failed to read the executor's presence; renewing nothing this period");
+                        false
+                    }
+                };
+                // Record the start once even if the executor is already gone,
+                // so the lapse is read as an interruption after it started.
+                let must_record_start = started_at.is_some() && !recorded_start;
+                if !connected && !must_record_start {
+                    tracing::info!(session_id, executor_id = %assignment.executor_id, "the executor is not connected; the execution lease is not renewed");
+                    // Not renewing, but still fenced: once the lapse is
+                    // recorded (or the operation moved on) this run stops.
+                    match lease_state(state.db.as_ref(), &target).await {
+                        Ok(LeaseState::Lost) => break None,
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(session_id, error = %err, "failed to read the operation of a placed execution"),
+                    }
+                    continue;
+                }
+                match renew_lease(state.db.as_ref(), &target, &settings, started_at.as_deref()).await {
+                    Ok(LeaseState::Lost) => break None,
+                    Ok(_) => recorded_start = started_at.is_some(),
+                    Err(err) => tracing::warn!(session_id, error = %err, "execution lease renewal failed; retrying next period"),
+                }
+            }
+        }
+    };
+    let Some(answer) = answer else {
+        stop_fenced_execution(state, &target, &assignment.command_id, Some(client)).await;
+        return;
+    };
+    let exit = match answer {
+        Ok(PullRpcResponse::OperationExited(exit)) => exit,
+        other => {
+            // No outcome: `outcome_unknown` after an executor crash, an
+            // executor error, or a command that could not be delivered. The
+            // session stays running and nothing is reported; the lease, no
+            // longer renewed, lapses and the interruption rules decide.
+            let detail = match other {
+                Ok(PullRpcResponse::OutcomeUnknown { message, .. }) => format!(
+                    "the executor cannot tell whether the program ran to completion \
+                     (outcome_unknown{})",
+                    message.map(|message| format!(": {message}")).unwrap_or_default()
+                ),
+                Ok(PullRpcResponse::Error(err)) => {
+                    format!("the executor returned {}: {}", err.code, err.message)
+                }
+                Ok(_) => "the executor answered execute_operation with an unexpected response"
+                    .to_string(),
+                Err(err) => format!("the command did not complete: {err}"),
+            };
+            append_log(
+                state,
+                session_id,
+                SessionLogLevel::Error,
+                format!(
+                    "Hosted execution reported no outcome: {detail}; the operation's lease decides"
+                ),
+            )
+            .await;
+            let _ = assignment_store.set_status(session_id, "failed").await;
+            return;
+        }
+    };
+    // What the program printed is DATA: recorded as log events, never read
+    // as its result, never as an engine directive.
+    for (level, label, tail) in [
+        (SessionLogLevel::Info, "stdout", exit.stdout_tail.as_deref()),
+        (SessionLogLevel::Warn, "stderr", exit.stderr_tail.as_deref()),
+    ] {
+        if let Some(tail) = tail.filter(|tail| !tail.is_empty()) {
+            append_log(state, session_id, level, format!("{label}:\n{tail}")).await;
+        }
+    }
+    let Some(outcome) = outcome_from_remote(exit.outcome) else {
+        // Only a `CancelOperation` stops a run, and only a fenced-out job
+        // sends one: the stop is the outcome.
+        finish_placed_session(state, session_id, SessionStatus::Cancelled, &[]).await;
+        let _ = assignment_store.set_status(session_id, "cancelled").await;
+        return;
+    };
+    if let Err(err) = record_report(state.db.as_ref(), &target, outcome.clone()).await {
+        tracing::error!(session_id, error = %err, "could not record the hosted execution's report");
+    }
+    let succeeded = matches!(outcome, ExecutionOutcome::Exited { .. });
+    let mut labels = Vec::new();
+    if let ExecutionOutcome::Exited {
+        result: Some(result),
+    } = &outcome
+    {
+        labels.push((crate::output_schema::RESULT_LABEL, result.to_string()));
+    }
+    if let Some(reason) = failure_reason(&outcome) {
+        labels.push((
+            crate::output_schema::FAILURE_REASON_LABEL,
+            reason.to_string(),
+        ));
+    }
+    finish_placed_session(
+        state,
+        session_id,
+        if succeeded {
+            SessionStatus::Completed
+        } else {
+            SessionStatus::Failed
+        },
+        &labels,
+    )
+    .await;
+    let _ = assignment_store
+        .set_status(session_id, if succeeded { "succeeded" } else { "failed" })
+        .await;
 }
 
 /// Reconcile the task a finished placed session belongs to.
@@ -1285,6 +1913,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_non_hosted_deployments_run_sessions_locally() {
         use DeploymentMode::{MultiTenant, SingleUser};
         use SessionExecution::{Local, OrgExecutor, Unavailable};
@@ -1314,6 +1943,7 @@ mod tests {
     /// places native work that names an executor or declares `requires`;
     /// everything else keeps its previous execution.
     #[test]
+    #[serial_test::parallel(env)]
     fn single_user_placement_needs_byo_native_and_a_placement_request() {
         use DeploymentMode::{MultiTenant, SingleUser};
         let requires: Vec<RequiredFeature> =
@@ -1353,6 +1983,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn executor_api_base_url_is_the_front_door_origin() {
         let mut config = ServerConfig::default();
         assert_eq!(
@@ -1370,6 +2001,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refusals_name_requirements_never_executors() {
         let ServerError::NoMatchingExecutor { unmet } = (PlacementRefusal::NoConnectedExecutor {
             requested: Some("exec-secret".to_string()),
@@ -1387,6 +2019,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_drops_the_default_model() {
         let PullRpcRequest::ExecuteAgent {
             model,

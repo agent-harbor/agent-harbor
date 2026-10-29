@@ -330,6 +330,11 @@ impl LoginSessionArgs {
             None => LoginTarget::Service(self.service),
         };
         let browser = target.resolve_browser(self.browser);
+        let replaced = match &target {
+            LoginTarget::Service(service) => Some(service.display_name()),
+            LoginTarget::Url(_) => None,
+        };
+        let metadata_dir = profile_dir.clone();
         run_login_session_with_context(
             profile_dir,
             target,
@@ -342,7 +347,18 @@ impl LoginSessionArgs {
                 owner: self.owner.clone(),
             },
         )
-        .await
+        .await?;
+        // The login replaced the provider's session: forget the email
+        // recorded for the previous one (`specs/Chat-History-Sync-State.md`
+        // §4.1.1 "Replacing a session clears its email"). Best effort.
+        if let Some(provider) = replaced {
+            if let Err(e) =
+                crate::chat_history_cmd::clear_recorded_provider_emails(&metadata_dir, &[provider])
+            {
+                tracing::warn!(error = %format!("{e:#}"), "cannot clear the recorded account email");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -984,6 +1000,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn login_urls_map_to_expected_services() {
         assert_eq!(LoginService::Chatgpt.login_url(), "https://chatgpt.com");
         assert_eq!(LoginService::Claude.login_url(), "https://claude.ai");
@@ -995,6 +1012,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_service_is_chatgpt() {
         assert_eq!(LoginService::default(), LoginService::Chatgpt);
     }
@@ -1002,6 +1020,7 @@ mod tests {
     // --- Generic-URL login (M0 Phase 4) --------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_arg_parses_a_bank_login_url() {
         let args = LoginSessionArgsCli::parse_from([
             "login-session",
@@ -1016,6 +1035,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn service_arg_still_parses_without_url() {
         let args = LoginSessionArgsCli::parse_from(["login-session", "--service", "chatgpt"]).args;
         assert_eq!(args.service, LoginService::Chatgpt);
@@ -1023,6 +1043,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_is_optional_and_absent_by_default() {
         // `--service` remains optional (it has a default) and `--url` is simply
         // absent when not supplied — the service path is unchanged.
@@ -1032,6 +1053,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_is_accepted_without_service_and_takes_precedence() {
         // `--url` supplied with no `--service`: service falls back to its default
         // but the resolved target is the URL (precedence), so the service value is
@@ -1050,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bad_url_is_rejected_at_parse_time() {
         // A bare host has no scheme (a relative URL) and must be rejected.
         assert!(
@@ -1071,6 +1094,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_login_url_accepts_http_and_https_only() {
         assert!(parse_login_url("https://online.unicreditbulbank.bg").is_ok());
         assert!(parse_login_url("http://example.com/login").is_ok());
@@ -1079,6 +1103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_target_resolves_to_real_chromium_regardless_of_browser_choice() {
         let url = Url::parse("https://online.unicreditbulbank.bg").unwrap();
         let target = LoginTarget::Url(url.clone());
@@ -1102,6 +1127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn service_target_resolution_is_unchanged() {
         // A `Service` target resolves url/provider/engine exactly as the legacy
         // `--service` path did — this pins byte-for-byte parity.
@@ -1157,8 +1183,9 @@ mod tests {
     /// by `verify_no_global_remote_view_state_remains` in
     /// `tests/login_request_m6.rs`.
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn e2e_desktop_login_session_uses_login_request() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::login_surface::{self, LoginSurface, LoginSurfaceEntry};
 
         // A per-test surface registry dir so the request-scoped entry is
@@ -1265,6 +1292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn oauth_gated_services_use_real_chromium_login() {
         assert_eq!(
             LoginService::Gemini.login_browser(),
@@ -1277,6 +1305,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_strings_match_automation_rpc_provider_ids() {
         assert_eq!(LoginService::Chatgpt.provider_str(), "chatgpt");
         assert_eq!(LoginService::Claude.provider_str(), "claude");
@@ -1289,6 +1318,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_defaults_keep_remote_view_on_loopback() {
         let args = LoginSessionArgsCli::parse_from(["login-session"]).args;
         assert_eq!(args.novnc, "127.0.0.1:6080");
@@ -1297,6 +1327,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_rejects_non_loopback_vnc_bindings() {
         let err = assert_loopback_endpoint("0.0.0.0:5900", "VNC").expect_err("must reject");
         assert!(err.to_string().contains("loopback"));
@@ -1304,6 +1335,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_rejects_invalid_ports() {
         let err = assert_loopback_endpoint("127.0.0.1:not-a-port", "VNC")
             .expect_err("must reject invalid ports");
@@ -1312,6 +1344,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_accepts_all_supported_loopback_hosts() {
         for endpoint in ["127.0.0.1:5900", "::1:5900", "[::1]:5900"] {
             assert_loopback_endpoint(endpoint, "VNC")
@@ -1321,6 +1354,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_rejects_hostname_based_loopback_aliases() {
         let err = assert_loopback_endpoint("localhost:5900", "VNC")
             .expect_err("must reject hostname-based loopback aliases");
@@ -1329,6 +1363,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_rejects_missing_or_empty_hosts() {
         for endpoint in ["5900", ":5900"] {
             let err = assert_loopback_endpoint(endpoint, "VNC").expect_err("must reject");
@@ -1341,6 +1376,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn real_chromium_command_uses_profile_display_and_service_url() {
         let display_session =
             crate::display_session::DisplaySession::for_test_wayland("wayland-test-7");
@@ -1393,6 +1429,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn real_chromium_command_opens_custom_url_for_url_target() {
         let display_session =
             crate::display_session::DisplaySession::for_test_wayland("wayland-test-8");
@@ -1419,6 +1456,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn display_session_wayland_display_prefers_session_override() {
         let display_session =
             crate::display_session::DisplaySession::for_test_wayland("wayland-test-9");
@@ -1431,6 +1469,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_symlinked_browsers_dir() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_dir = tempdir.path().join("profile");
@@ -1446,6 +1485,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_symlinked_profile_dir() {
         let tempdir = TempDir::new().expect("tempdir");
         let real_profile_dir = tempdir.path().join("real-profile");
@@ -1460,6 +1500,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_symlinked_chromium_dir() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_dir = tempdir.path().join("profile");
@@ -1476,6 +1517,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_non_directory_profile_path() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_path = tempdir.path().join("profile");
@@ -1488,6 +1530,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_non_directory_browsers_path() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_dir = tempdir.path().join("profile");
@@ -1501,6 +1544,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_rejects_symlinked_default_dir() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_dir = tempdir.path().join("profile");
@@ -1521,6 +1565,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_creates_expected_directory_tree() {
         let tempdir = TempDir::new().expect("tempdir");
         let profile_dir = tempdir.path().join("profile");
@@ -1537,6 +1582,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_restricts_new_directory_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1580,6 +1626,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_chromium_profile_dir_restricts_existing_directory_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1617,6 +1664,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn take_spawned_login_host_pid_consumes_available_pid() {
         let (pid_tx, pid_rx) = mpsc::sync_channel(1);
         pid_tx.send(4242).expect("pid should be sent");

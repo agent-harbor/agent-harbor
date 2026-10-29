@@ -279,6 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn issue_leaf_produces_cert_with_spiffe_san() {
         let issuer = SvidIssuer::new_self_signed_ca("test ca");
         let svid = issuer
@@ -304,6 +305,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn issued_serials_are_unique() {
         let issuer = SvidIssuer::new_self_signed_ca("test ca");
         let a = issuer.issue_leaf("spiffe://ah.local/a", &[], 60).expect("a");
@@ -327,6 +329,7 @@ mod tests {
     /// but could never be listed or placed (found by Self-Hosted-Fleet M4's
     /// `test_single_user_executor_placement`).
     #[test]
+    #[serial_test::parallel(env)]
     fn recorded_serial_matches_the_certificate_for_every_leading_byte() {
         use x509_parser::prelude::*;
         let issuer = SvidIssuer::new_self_signed_ca("test ca");
@@ -366,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn issued_serials_are_unique_across_replicas_sharing_one_ca() {
         let donor = SvidIssuer::new_self_signed_ca("shared hosted ca");
         let cert = donor.ca_cert_pem.clone();
@@ -379,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn issued_cert_not_after_is_within_ttl_window() {
         let issuer = SvidIssuer::new_self_signed_ca("test ca");
         let svid = issuer.issue_leaf("spiffe://ah.local/x", &[], 3600).expect("issue");
@@ -393,6 +398,7 @@ mod tests {
     /// public key, so the REST `/enroll` endpoint and the fleet QUIC
     /// leaf cert (both anchoring to the issuer) share a trust root.
     #[test]
+    #[serial_test::parallel(env)]
     fn from_pem_materials_round_trips_ca_identity() {
         use rustls_pemfile::certs;
         use x509_parser::prelude::*;
@@ -444,6 +450,7 @@ mod tests {
     /// SC22 D2: garbage in → clean error out (no panics on malformed
     /// PEM).
     #[test]
+    #[serial_test::parallel(env)]
     fn from_pem_materials_rejects_malformed_input() {
         let res = SvidIssuer::from_pem_materials("not a pem", "also not a pem");
         let err = match res {
@@ -458,6 +465,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn from_pem_materials_rejects_mismatched_certificate_and_key() {
         let certificate_donor = SvidIssuer::new_self_signed_ca("certificate donor");
         let key_donor = SvidIssuer::new_self_signed_ca("key donor");

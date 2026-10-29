@@ -97,20 +97,11 @@ import {
   type LoginStatus,
 } from './browser-automation/adapters';
 import {
+  AccountIdUnavailableError,
   BackfillListingError,
   BackfillNotAuthenticatedError,
-  backfillChatGpt,
-  backfillClaude,
-  backfillGrok,
-  backfillThroughPage,
   type BackfillContext,
-  type BackfillFailure,
-  type BackfillResult,
-  type BackfillThread,
-  type DiscoveredThread,
   MAX_REQUEST_SPACING_MS,
-  type ListingSource,
-  type ThrottleStop,
   fetchConversationReads,
   listEnvelopePage,
   SyncSession,
@@ -171,6 +162,21 @@ export enum JsonRpcErrorCode {
   ResearchTimeout = -32004,
   /** Reserved for implementation-defined server-errors: Streaming error. */
   StreamingError = -32005,
+  /**
+   * The profile's browser could not be launched, attached to, or could not
+   * load the provider's page within the request's timeout. `data` is
+   * `{ stage: 'launch' | 'attach' | 'page-load', timeoutMs }`
+   * (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons").
+   */
+  BrowserUnavailable = -32006,
+  /**
+   * A chat-history sync session could not establish a valid provider
+   * account id. `data` is `{ check, provider }`, `check` naming the failed
+   * check (`AccountIdCheck` in chat-history/backfill.ts;
+   * specs/Chat-History-Sync-State.md §4.1.1, §4.1.2). Equal to
+   * `ACCOUNT_ID_UNAVAILABLE_CODE`, which the error carries.
+   */
+  AccountIdUnavailable = -32007,
 }
 
 /**
@@ -734,7 +740,6 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
-      ['backfillThreads', this.handleBackfillThreads.bind(this)],
       ['listConversationEnvelopes', this.handleListConversationEnvelopes.bind(this)],
       ['fetchConversations', this.handleFetchConversations.bind(this)],
       ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
@@ -1435,7 +1440,7 @@ export class AutomationRpcServer {
       await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
 
-      await this.requireAuthenticated(adapter, frame, req.provider);
+      await this.requireAuthenticated(adapter, frame, req.provider, req.profilePath);
 
       const threads = await adapter.listThreads(
         frame,
@@ -1490,7 +1495,7 @@ export class AutomationRpcServer {
       await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
 
-      await this.requireAuthenticated(adapter, frame, req.provider);
+      await this.requireAuthenticated(adapter, frame, req.provider, req.profilePath);
 
       // Open the conversation through the adapter (which may route via the app
       // shell rather than a cold direct-URL load) and let the SPA fetch and
@@ -1580,12 +1585,13 @@ export class AutomationRpcServer {
     adapter: ChatServiceAdapter,
     frame: Frame,
     provider: string,
+    profilePath: string,
   ): Promise<{ status: 'authenticated'; username?: string }> {
     const loginStatus = await this.pollLoginStatus(adapter, frame);
     if (loginStatus.status !== 'authenticated') {
       throw new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
-        `Not authenticated with ${provider}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()}, status=${loginStatus.status})`,
+        `Not authenticated with ${provider}. ${signInAdvice(provider, profileNameOf(profilePath))} (url=${frame.url()}, status=${loginStatus.status})`,
         { provider, loginStatus },
       );
     }
@@ -1596,116 +1602,24 @@ export class AutomationRpcServer {
   }
 
   /**
-   * Backfill conversation threads and their full turn history for a `(provider, profile)`
-   * within a SINGLE authenticated browser window.
+   * The JSON-RPC error of a failed sync call. The CLI decides the sweep
+   * outcome from the code (specs/Encrypted-Chat-History-Database.md §6.5):
+   * -32003 for a signed-out page, -32007 for a session without a valid
+   * provider account id (with the failed check), -32603 for a failed listing.
    */
-  private async handleBackfillThreads(params: unknown): Promise<{
-    provider: string;
-    accountEmail?: string;
-    username?: string;
-    discoveredThreads: DiscoveredThread[];
-    threads: BackfillThread[];
-    /** Listed conversations this call could not read (see backfill.ts). */
-    failures: BackfillFailure[];
-    throttledCount: number;
-    /** Listed conversations left unread because the call stopped early (§6.6). */
-    deferred: string[];
-    throttleStop?: ThrottleStop;
-    listingSource: ListingSource;
-  }> {
-    const startedAt = Date.now();
-    const req = this.validateBackfillThreadsRequest(params);
-    const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
-    // No wait may cross this, so the call returns before the CLI's timeout
-    // for it: the reserve covers one request's own timeout and the reply.
-    const deadlineMs = startedAt + timeoutMs - Math.min(45_000, Math.floor(timeoutMs / 3));
-    const maxThreads = req.limit !== undefined && req.limit > 0 ? req.limit : 2000;
-    const skipSet = new Set<string>(req.skipSessionIds ?? []);
-    const adapter = this.createAdapter(req.provider);
-
-    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
-      closeOnTimeout: false,
-      headless: true,
-      startUrl: providerUrlFor(req.provider),
-      timeout: timeoutMs,
-      width: 1600,
-      height: 1000,
-    });
-
-    try {
-      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      this.defeatBackgroundThrottling(instance, page);
-      await preparePageForProviderChecks(page, timeoutMs);
-      const frame = page.mainFrame();
-
-      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
-      let accountEmail = emailInLoginLabel(authInfo.username);
-
-      const ctx: BackfillContext = {
-        frame,
-        page,
-        adapter,
-        maxThreads,
-        skip: skipSet,
-        checkLogin: () => this.pollLoginStatus(adapter, frame),
-        log: line => this.stdio.writeDiagnostic(line),
-        requestSpacingMs: req.requestSpacingMs,
-        throttledEarlier: req.throttledEarlier,
-        deadlineMs,
-      };
-      let result: BackfillResult;
-      try {
-        switch (req.provider) {
-          case 'chatgpt':
-            result = await backfillChatGpt(ctx);
-            break;
-          case 'claude':
-            result = await backfillClaude(ctx);
-            break;
-          case 'grok':
-            result = await backfillGrok(ctx);
-            break;
-          default:
-            result = await backfillThroughPage(ctx, req.provider);
-            break;
-        }
-      } catch (e) {
-        throw this.backfillRpcError(e, req.provider, frame);
-      }
-      accountEmail = result.accountEmail ?? accountEmail;
-
-      // Gemini exposes the signed-in account only in the page chrome.
-      if (!accountEmail && req.provider === 'gemini') {
-        accountEmail = await this.geminiAccountEmailFromPage(frame);
-      }
-
-      return {
-        provider: req.provider,
-        accountEmail,
-        username: authInfo.username,
-        discoveredThreads: result.discovered,
-        threads: result.threads,
-        failures: result.failures,
-        throttledCount: result.throttledCount,
-        deferred: result.deferred,
-        throttleStop: result.throttleStop,
-        listingSource: result.listingSource,
-      };
-    } finally {
-      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+  private backfillRpcError(
+    e: unknown,
+    provider: ProviderType,
+    frame: Frame,
+    profilePath: string,
+  ): unknown {
+    if (e instanceof AccountIdUnavailableError) {
+      return new RpcError(JsonRpcErrorCode.AccountIdUnavailable, e.message, e.data);
     }
-  }
-
-  /**
-   * The JSON-RPC error of a failed backfill or sync call. The CLI decides
-   * the sweep outcome from the code (specs/Encrypted-Chat-History-Database.md
-   * §6.5): -32003 for a signed-out page, -32603 for a failed listing.
-   */
-  private backfillRpcError(e: unknown, provider: ProviderType, frame: Frame): unknown {
     if (e instanceof BackfillNotAuthenticatedError) {
       return new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
-        `${e.message}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()})`,
+        `${e.message}. ${signInAdvice(provider, profileNameOf(profilePath))} (url=${frame.url()})`,
         { provider, loginStatus: { status: e.loginStatus }, listing: e.listing },
       );
     }
@@ -1716,26 +1630,6 @@ export class AutomationRpcServer {
       });
     }
     return e;
-  }
-
-  /** Gemini exposes the signed-in account only in the page chrome. */
-  private async geminiAccountEmailFromPage(frame: Frame): Promise<string | undefined> {
-    return frame
-      .evaluate(() => {
-        const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-        // The account control's tag has changed across UI revisions
-        // (<button>, then <a>), so match the label on any element.
-        const candidates = Array.from(
-          document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
-        );
-        for (const el of candidates) {
-          const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
-          const m = attr.match(emailRegex);
-          if (m) return m[0].toLowerCase();
-        }
-        return undefined;
-      })
-      .catch(() => undefined);
   }
 
   /**
@@ -1766,42 +1660,73 @@ export class AutomationRpcServer {
     }
   }
 
+  /**
+   * Open the profile's browser at the provider's page for a backfill: launch
+   * the window, load the page, attach Playwright. A failure in any of these
+   * stages answers `-32006 BrowserUnavailable` with the stage and the
+   * timeout (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons"), so
+   * the CLI tells a browser that cannot start from a signed-out page by the
+   * code.
+   */
+  private async openBackfillPage(
+    req: { provider: ProviderType; profilePath: string },
+    timeoutMs: number,
+  ): Promise<{ instance: BrowserAutomationInstance; page: Page }> {
+    let stage: BrowserStage = 'launch';
+    let instance: BrowserAutomationInstance;
+    try {
+      instance = await this.openBrowserAutomationInstance(req.profilePath, {
+        closeOnTimeout: false,
+        headless: true,
+        startUrl: providerUrlFor(req.provider),
+        timeout: timeoutMs,
+        width: 1600,
+        height: 1000,
+        onNavigate: () => {
+          stage = 'page-load';
+        },
+      });
+    } catch (e) {
+      throw browserUnavailableError(e, stage, req.provider, timeoutMs);
+    }
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      return { instance, page };
+    } catch (e) {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+      throw browserUnavailableError(e, 'attach', req.provider, timeoutMs);
+    }
+  }
+
   private async openSyncSession(
     req: { provider: ProviderType; profilePath: string } & SyncPacingParams,
     timeoutMs: number,
   ): Promise<ChatHistorySyncHost> {
     const adapter = this.createAdapter(req.provider);
-    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
-      closeOnTimeout: false,
-      headless: true,
-      startUrl: providerUrlFor(req.provider),
-      timeout: timeoutMs,
-      width: 1600,
-      height: 1000,
-    });
+    const { instance, page } = await this.openBackfillPage(req, timeoutMs);
     try {
-      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      this.defeatBackgroundThrottling(instance, page);
-      await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
-      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
+      const authInfo = await this.requireAuthenticated(
+        adapter,
+        frame,
+        req.provider,
+        req.profilePath,
+      );
       const ctx: BackfillContext = {
         frame,
         page,
         adapter,
-        // The sync never cuts a listing or a read batch at a count (§5.6).
-        maxThreads: Number.MAX_SAFE_INTEGER,
-        skip: new Set<string>(),
         checkLogin: () => this.pollLoginStatus(adapter, frame),
         log: line => this.stdio.writeDiagnostic(line),
         requestSpacingMs: req.requestSpacingMs,
         throttledEarlier: req.throttledEarlier,
       };
       const session = new SyncSession(ctx, req.provider);
+      // Grok's email label when its session reports none (§4.1.2); the
+      // other providers' labels come from the session or the page.
       session.loginEmail = emailInLoginLabel(authInfo.username);
-      if (!session.loginEmail && req.provider === 'gemini') {
-        session.loginEmail = await this.geminiAccountEmailFromPage(frame);
-      }
       return { instanceId: instance.id, session };
     } catch (e) {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
@@ -1809,7 +1734,7 @@ export class AutomationRpcServer {
     }
   }
 
-  /** The time budget of one sync request (as `backfillThreads` computes it, §6.6). */
+  /** The time budget of one sync request (§6.6): no wait may cross `deadlineMs`. */
   private static syncRequestBudget(timeoutSecs: number | undefined): {
     timeoutMs: number;
     deadlineMs: number;
@@ -1840,13 +1765,9 @@ export class AutomationRpcServer {
         archived: req.archived,
         pageCursor: req.pageCursor,
       });
-      return {
-        provider: req.provider,
-        ...page,
-        accountEmail: page.accountEmail ?? host.session.loginEmail,
-      };
+      return { provider: req.provider, ...page };
     } catch (e) {
-      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame, req.profilePath);
     }
   }
 
@@ -1865,7 +1786,7 @@ export class AutomationRpcServer {
     try {
       return { provider: req.provider, ...(await fetchConversationReads(host.session, req.items)) };
     } catch (e) {
-      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame, req.profilePath);
     }
   }
 
@@ -1981,34 +1902,6 @@ export class AutomationRpcServer {
     return { ...base, ...this.validatePacingParams(obj), items };
   }
 
-  private validateBackfillThreadsRequest(params: unknown): {
-    provider: ProviderType;
-    profilePath: string;
-    limit?: number;
-    skipSessionIds?: string[];
-    timeout?: number;
-    requestSpacingMs?: number;
-    throttledEarlier?: boolean;
-  } {
-    const base = this.validateThreadsRequest(params, 'backfillThreads', false);
-    const obj = params as Record<string, unknown>;
-    let skipSessionIds: string[] | undefined;
-    if (obj.skipSessionIds !== undefined) {
-      if (
-        !Array.isArray(obj.skipSessionIds) ||
-        !obj.skipSessionIds.every(item => typeof item === 'string')
-      ) {
-        throw new RpcError(
-          JsonRpcErrorCode.InvalidParams,
-          'skipSessionIds must be an array of strings',
-        );
-      }
-      skipSessionIds = obj.skipSessionIds as string[];
-    }
-    // §6.6: the least time between two request starts, in milliseconds.
-    return { ...base, skipSessionIds, ...this.validatePacingParams(obj) };
-  }
-
   /**
    * Validate `listThreads` / `getThread` request params.
    * `requireSession` enforces a non-empty `sessionId` (getThread).
@@ -2069,6 +1962,8 @@ export class AutomationRpcServer {
     profile: string,
     options?: {
       closeOnTimeout?: boolean;
+      /** Called when the window starts loading `startUrl` (the `page-load` stage). */
+      onNavigate?: () => void;
       headless?: boolean;
       startUrl?: string;
       timeout?: number;
@@ -2168,6 +2063,7 @@ export class AutomationRpcServer {
     this.attachBrowserInstanceObservers(instance);
 
     try {
+      options?.onNavigate?.();
       await this.loadBrowserWindowUrl(
         instance,
         startUrl,
@@ -5382,6 +5278,62 @@ function emailInLoginLabel(username: string | undefined): string | undefined {
   return username?.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0]?.toLowerCase();
 }
 
+/** The managed profile name of a request's `profilePath` (its last component). */
+function profileNameOf(profilePath: string): string {
+  return basename(resolve(profilePath));
+}
+
+/** `value` quoted for a POSIX shell when it needs it (as the CLI's `shell_quote`). */
+function shellQuote(value: string): string {
+  if (value !== '' && /^[A-Za-z0-9@._\-/:+=]+$/.test(value)) return value;
+  return `"${value.replace(/[\\"$`]/g, c => `\\${c}`)}"`;
+}
+
+/**
+ * The advice of a signed-out answer: the command that signs the swept profile
+ * in again, naming it (`ah desktop login-session` and `ah browser-profiles
+ * import-cookies` default to the `default` profile). `ah desktop login-session`
+ * runs only on Linux; elsewhere the advice is the interactive import
+ * (specs/CLI/chat-history.md, "The sign-in remedy";
+ * issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org).
+ */
+export function signInAdvice(
+  provider: string,
+  profileName: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const profile = shellQuote(profileName);
+  if (platform === 'linux') {
+    return `Run 'ah desktop login-session --service ${provider} --profile ${profile}' to sign in.`;
+  }
+  return `Run 'ah browser-profiles import-cookies --profile ${profile}' to import a signed-in session from a browser.`;
+}
+
+/** Where opening a backfill browser was when it failed (-32006 `stage`). */
+type BrowserStage = 'launch' | 'attach' | 'page-load';
+
+/**
+ * The `-32006 BrowserUnavailable` answer for a failure while opening the
+ * profile's browser at `stage`. A request error the host raised itself
+ * (`InvalidParams`, such as an invalid profile path) is kept as it is.
+ */
+function browserUnavailableError(
+  e: unknown,
+  stage: BrowserStage,
+  provider: string,
+  timeoutMs: number,
+): unknown {
+  if (e instanceof RpcError && e.code === JsonRpcErrorCode.InvalidParams) return e;
+  const cause = e instanceof Error ? e.message : String(e);
+  return new RpcError(
+    JsonRpcErrorCode.BrowserUnavailable,
+    `The ${provider} browser could not be ${
+      stage === 'launch' ? 'started' : stage === 'attach' ? 'attached to' : 'loaded'
+    } within ${Math.ceil(timeoutMs / 1000)}s (${stage}): ${cause}`,
+    { stage, timeoutMs, provider },
+  );
+}
+
 function providerUrlFor(provider: ProviderType): string {
   const overrides = process.env[PROVIDER_URL_OVERRIDES_ENV];
   if (overrides !== undefined && overrides.trim() !== '') {
@@ -5609,3 +5561,9 @@ export async function startAutomationRpcServer(
   await server.start();
   return server;
 }
+
+/**
+ * The errors a failed sync request raises, mapped to the JSON-RPC answer
+ * by `backfillRpcError`; exported so the host's tests can raise them.
+ */
+export { AccountIdUnavailableError, BackfillNotAuthenticatedError, BackfillListingError };

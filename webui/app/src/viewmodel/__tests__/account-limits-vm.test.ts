@@ -8,9 +8,13 @@
  * sort, countdown formatting, held and presumed-rollover windows, freshness
  * badges, credits balances, credential expiry (reusing `expirySeverity`),
  * applying SSE updates with the clock re-based, filters, collector notes, and
- * the never-render-secret invariant. No browser, DOM or SolidJS; no mocks.
+ * the never-render-secret invariant, and (AL11b) the manual-refresh states, the
+ * Refresh button and its plain-language outcomes. No browser, DOM or SolidJS; no mocks.
  * Every account name and device id is an invented fixture.
  */
+
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 import type {
@@ -19,6 +23,8 @@ import type {
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
+  AccountLastRefresh,
+  AccountLimitsRefreshFinished,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -26,19 +32,42 @@ import {
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
+  applyRefreshActivityFinished,
+  applyRefreshActivityStarted,
+  applyRefreshFinished,
+  applyRefreshRecorded,
+  applyRefreshStarted,
+  applySyncStatus,
   applyWindowUpdated,
   availabilityAt,
   collectorNote,
   compareByAvailability,
   COUNTDOWN_HORIZON_MS,
   DEFAULT_FILTERS,
+  DEFAULT_SORT,
   filterAccounts,
   formatAge,
   formatBalance,
   formatClockTime,
+  formatCompactDuration,
+  nearestResetAtMs,
+  pacingOf,
+  parseSortPreference,
   formatResetCountdown,
   peakUsedPercentAt,
+  providerHasBankableResets,
+  REFRESH_RESULT_TIMEOUT_MS,
+  refreshAccepted,
+  refreshFailed,
+  refreshFailureMessage,
+  refreshRefused,
+  refreshRequested,
+  RESET_CREDITS_SCOPE,
+  type RefreshStates,
   serverNowMs,
+  SORT_OPTIONS,
+  SORT_STORAGE_KEY,
+  sortAccounts,
   sortByAvailability,
   stateFromList,
   toAccountCardModel,
@@ -46,6 +75,9 @@ import {
   toCredentialSummaryModel,
   toDashboardModel,
   toLimitsSummaryModel,
+  toRefreshAllModel,
+  toRefreshButtonModel,
+  toSyncLine,
   toWindowMeterModel,
   windowFreshnessAt,
 } from '../account-limits-vm';
@@ -269,6 +301,32 @@ describe('account-limits view model groups, sorts by availability and presumes r
       expect(toWindowMeterModel(w, NOW + HOUR + 11 * MINUTE + 30 * SECOND, UTC).resetLabel).toBe(
         'resets in 30s',
       );
+    });
+
+    // AL-INVALID-FIX: `-overage-status: rejected` on a 200, with no share and
+    // no reset, says extra usage is not available; it is no limited meter.
+    it('shows a rejected overage as extra usage not available', () => {
+      const rejected = window({
+        window_kind: 'overage',
+        label: 'overage',
+        used_percent: null,
+        status: 'limited',
+        reset_at_ms: null,
+        window_seconds: null,
+      });
+      const meter = toWindowMeterModel(rejected, NOW, UTC);
+      expect(meter.label).toBe('Extra usage');
+      expect(meter.percentLabel).toBe('not available');
+      expect(meter.tone).toBe('unknown');
+      expect(meter.barPercent).toBeNull();
+      expect(meter.resetLabel).toBeNull();
+      const open = toWindowMeterModel(
+        window({ window_kind: 'overage', used_percent: 10, status: 'ok', reset_at_ms: null }),
+        NOW,
+        UTC,
+      );
+      expect(open.percentLabel).toBe('10%');
+      expect(open.tone).toBe('ok');
     });
 
     it('formats ages and clock times', () => {
@@ -779,6 +837,24 @@ describe('account-limits view model groups, sorts by availability and presumes r
         collectorNote({ ...base, last_outcome: 'ok', backoff_until_ms: NOW - MINUTE }, NOW),
       ).toBeNull();
     });
+
+    it('names the primary collector a fallback keeps disagreeing with (AL23)', () => {
+      const fallback = {
+        collector: 'agent_screen',
+        last_outcome: 'ok',
+        last_success_at_ms: NOW - HOUR,
+        next_due_at_ms: null,
+        backoff_until_ms: null,
+        last_exercise_outcome: 'disagree',
+        last_exercise_at_ms: NOW - MINUTE,
+      };
+      // Fewer than three disagreements in a row: the server omits the field.
+      expect(collectorNote(fallback, NOW)).toBeNull();
+      expect(collectorNote({ ...fallback, disagrees_with: 'anthropic.oauth_usage' }, NOW)).toBe(
+        'agent_screen: disagrees with anthropic.oauth_usage',
+      );
+      expect(collectorNote({ ...fallback, disagrees_with: null }, NOW)).toBeNull();
+    });
   });
 });
 
@@ -1031,8 +1107,8 @@ describe('account-limits view model names credentials as the CLI does (AL4b)', (
       NOW,
     );
     const byKind = Object.fromEntries(device.expiries.map(row => [row.kind, row]));
-    expect(byKind.access).toMatchObject({ value: 'Implausible (2100-01-01)', severity: 'warn' });
-    expect(byKind.refresh).toMatchObject({ value: 'in >1y', severity: 'ok' });
+    expect(byKind['access']).toMatchObject({ value: 'Implausible (2100-01-01)', severity: 'warn' });
+    expect(byKind['refresh']).toMatchObject({ value: 'in >1y', severity: 'ok' });
     // Exactly at the horizon it is still a countdown.
     const atHorizon = toCredentialDeviceModel(
       facts({ access_expires_at_ms: NOW + COUNTDOWN_HORIZON_MS }),
@@ -1103,5 +1179,1151 @@ describe('account-limits view model names credentials as the CLI does (AL4b)', (
     const dropped = applyCredentialsUpdated(stateFromList(list, NOW), update, NOW);
     expect(dropped.state.accounts[0]!.credential_summary).toBeUndefined();
     expect(toAccountCardModel(dropped.state.accounts[0]!, NOW, UTC).credentialSummary).toBeNull();
+  });
+});
+
+// =============================================================================
+// Manual refresh (AL11b)
+// =============================================================================
+
+describe('account-limits view model tracks a manual refresh (AL11b)', () => {
+  const WORK_A = 'claude:work-a';
+  const finished = (overrides: Partial<AccountLimitsRefreshFinished> = {}) => ({
+    refresh_id: 'r-1',
+    account_id: WORK_A,
+    outcome: 'ok',
+    windows: 3,
+    now_ms: NOW + 2 * SECOND,
+    ...overrides,
+  });
+  const button = (states: RefreshStates, at = NOW, target = account(WORK_A)) =>
+    toRefreshButtonModel(target, states[target.account_id], at, UTC.clock);
+
+  it('is idle and named after its account before any refresh', () => {
+    expect(button({})).toEqual({
+      label: 'Refresh',
+      ariaLabel: 'Refresh limits of work-a (claude)',
+      disabled: false,
+      busy: false,
+      status: null,
+      tone: null,
+    });
+  });
+
+  it('runs from the request to refresh_finished, then shows the outcome', () => {
+    let states = refreshRequested({}, WORK_A, NOW);
+    expect(button(states)).toMatchObject({
+      label: 'Refreshing…',
+      disabled: true,
+      busy: true,
+      status: 'Refreshing…',
+      tone: 'progress',
+    });
+    states = refreshAccepted(states, { refresh_id: 'r-1', accounts: [WORK_A] }, NOW + 50);
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'r-1', sinceMs: NOW });
+    states = applyRefreshStarted(states, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW + SECOND,
+    });
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'r-1', sinceMs: NOW });
+    expect(button(states, NOW + SECOND).disabled).toBe(true);
+    states = applyRefreshFinished(states, finished());
+    expect(button(states, NOW + 3 * SECOND)).toEqual({
+      label: 'Refresh',
+      ariaLabel: 'Refresh limits of work-a (claude)',
+      disabled: false,
+      busy: false,
+      status: 'Refreshed from the provider API (3 windows)',
+      tone: 'ok',
+    });
+    expect(
+      button(applyRefreshFinished(states, finished({ windows: 1 })), NOW + 3 * SECOND).status,
+    ).toBe('Refreshed from the provider API (1 window)');
+  });
+
+  it('keeps the outcome when refresh_finished beats the 202 of the same refresh', () => {
+    let states = refreshRequested({}, WORK_A, NOW);
+    states = applyRefreshStarted(states, { refresh_id: 'r-1', account_id: WORK_A, now_ms: NOW });
+    states = applyRefreshFinished(states, finished());
+    states = refreshAccepted(states, { refresh_id: 'r-1', accounts: [WORK_A] }, NOW + 5 * SECOND);
+    expect(states[WORK_A]!.phase).toBe('finished');
+    expect(button(states, NOW + 5 * SECOND).disabled).toBe(false);
+    // A newer refresh's acceptance does replace it.
+    states = refreshAccepted(states, { refresh_id: 'r-2', accounts: [WORK_A] }, NOW + 6 * SECOND);
+    expect(states[WORK_A]).toEqual({
+      phase: 'running',
+      refreshId: 'r-2',
+      sinceMs: NOW + 6 * SECOND,
+    });
+  });
+
+  it("follows a refresh another client started (the CLI's, or Refresh all)", () => {
+    const states = applyRefreshStarted({}, { refresh_id: 'cli', account_id: WORK_A, now_ms: NOW });
+    expect(button(states)).toMatchObject({ disabled: true, busy: true });
+    expect(
+      button(applyRefreshFinished(states, finished({ refresh_id: 'cli', outcome: 'no_collector' })))
+        .status,
+    ).toBe('No refresh source yet for this account');
+  });
+
+  it('shows a 409 backoff with the time it ends and waits until then', () => {
+    const until = NOW + 2 * HOUR + 32 * MINUTE; // 14:32 UTC
+    const states = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: until }, NOW);
+    expect(button(states)).toMatchObject({
+      label: 'Refresh',
+      disabled: true,
+      busy: false,
+      status: 'Backing off until 14:32',
+      tone: 'warning',
+    });
+    expect(button(states, until - 1).disabled).toBe(true);
+    // Once the backoff has ended the button is back and the stale time is gone.
+    expect(button(states, until)).toMatchObject({ disabled: false, status: null, tone: null });
+  });
+
+  it('words the host cap and a throttled outcome with their times', () => {
+    const until = NOW + MINUTE; // 12:01 UTC
+    const capped = refreshRefused({}, WORK_A, { reason: 'host_cap', until_ms: until }, NOW);
+    expect(button(capped)).toMatchObject({
+      disabled: true,
+      status: 'This device made its calls to the provider this minute; try again at 12:01',
+    });
+    const throttled = applyRefreshFinished(
+      {},
+      finished({ outcome: 'throttled', windows: 0, until_ms: NOW + 5 * MINUTE }),
+    );
+    expect(button(throttled)).toMatchObject({
+      disabled: true,
+      status: 'The provider asked to wait until 12:05',
+      tone: 'warning',
+    });
+    // A backoff the server gave no end for does not hold the button.
+    const open = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: null }, NOW);
+    expect(button(open)).toMatchObject({ disabled: false, status: 'Backing off' });
+  });
+
+  it('says "no refresh source" in plain words, naming a setup token', () => {
+    const refused = refreshRefused({}, WORK_A, { reason: 'no_collector', until_ms: null }, NOW);
+    expect(button(refused)).toMatchObject({
+      disabled: false,
+      status: 'No refresh source yet for this account',
+      tone: 'info',
+    });
+    const setupToken = account(WORK_A, { credential_summary: summary() });
+    expect(button(refused, NOW, setupToken).status).toBe(
+      "No refresh source: a Claude setup token can't read the usage API, and this daemon " +
+        "runs no setup-token probe. Its limits appear when the proxy carries the account's " +
+        'traffic.',
+    );
+    // A usage endpoint's 403 ends as `unsupported`: no verdict on the credential.
+    const noScope = applyRefreshFinished({}, finished({ outcome: 'unsupported', windows: 0 }));
+    expect(button(noScope)).toMatchObject({
+      status: "No refresh source yet: this credential can't read the provider's usage",
+      tone: 'info',
+      disabled: false,
+    });
+  });
+
+  it.each([
+    [
+      'credential_unavailable',
+      'credential_encrypted',
+      "The stored credential is encrypted and the daemon can't open it",
+    ],
+    ['credential_unavailable', 'credential_missing', 'No credential is stored for this account'],
+    [
+      'credential_unavailable',
+      'credential_unreadable',
+      "The stored credential can't be used for a refresh",
+    ],
+    [
+      'awaiting_agent_refresh',
+      null,
+      'The access token has expired; the agent renews it the next time it runs with this account',
+    ],
+    [
+      'signed_out',
+      null,
+      'The provider says the account is signed out; refresh stops until its credential changes',
+    ],
+    ['invalid', null, 'The provider refused the credential; refresh stops until it changes'],
+    ['drift', null, "The provider's answer changed shape; the collector needs an update"],
+    ['error', null, 'The call failed; try again later'],
+    ['settings_invalid', null, "The daemon's account limits configuration could not be read"],
+    ['in_progress', null, 'A refresh of this account is already running'],
+    ['teleported', null, 'Not refreshed (teleported)'],
+  ])('words %s (%s) plainly', (reason, detail, text) => {
+    const states = refreshRefused(
+      {},
+      WORK_A,
+      { reason, until_ms: null, ...(detail === null ? {} : { detail }) },
+      NOW,
+    );
+    expect(button(states).status).toBe(text);
+    expect(button(states).disabled).toBe(false);
+  });
+
+  it('words a failed request by its status', () => {
+    expect(refreshFailureMessage(404)).toBe('This account is no longer in the credential registry');
+    expect(refreshFailureMessage(503)).toBe(
+      'No refresh is possible here: refresh runs in the Agent Harbor daemon',
+    );
+    expect(refreshFailureMessage(401)).toContain('ah webui --open');
+    expect(refreshFailureMessage(null)).toBe('Could not reach the daemon to refresh');
+    expect(refreshFailureMessage(500)).toBe('The refresh request failed (HTTP 500)');
+    const states = refreshFailed({}, WORK_A, refreshFailureMessage(404), NOW);
+    expect(button(states)).toMatchObject({ disabled: false, tone: 'error' });
+  });
+
+  it('gives up waiting for a result after the timeout, so the button never stays disabled', () => {
+    const states = refreshAccepted(
+      refreshRequested({}, WORK_A, NOW),
+      { refresh_id: 'r-1', accounts: [WORK_A] },
+      NOW,
+    );
+    expect(button(states, NOW + REFRESH_RESULT_TIMEOUT_MS - 1).disabled).toBe(true);
+    expect(button(states, NOW + REFRESH_RESULT_TIMEOUT_MS)).toMatchObject({
+      disabled: false,
+      busy: false,
+      status: 'No result reached this page; the limits show what is stored',
+    });
+  });
+
+  it('applies a refresh of all accounts: started, skipped with reasons, and already running', () => {
+    let states = applyRefreshStarted(
+      {},
+      {
+        refresh_id: 'other',
+        account_id: 'claude:work-c',
+        now_ms: NOW - SECOND,
+      },
+    );
+    states = refreshAccepted(
+      states,
+      {
+        refresh_id: 'all-1',
+        accounts: [WORK_A],
+        skipped: [
+          { account_id: 'claude:work-b', reason: 'backoff', until_ms: NOW + HOUR },
+          { account_id: 'codex:work-a', reason: 'no_collector' },
+          { account_id: 'claude:work-c', reason: 'in_progress' },
+          { account_id: 'claude:work-d', reason: 'in_progress' },
+        ],
+      },
+      NOW,
+    );
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'all-1', sinceMs: NOW });
+    expect(button(states, NOW, account('claude:work-b')).status).toBe('Backing off until 13:00');
+    expect(button(states, NOW, account('codex:work-a')).status).toBe(
+      'No refresh source yet for this account',
+    );
+    // The running refresh keeps its id and start; an unknown one runs from now.
+    expect(states['claude:work-c']).toEqual({
+      phase: 'running',
+      refreshId: 'other',
+      sinceMs: NOW - SECOND,
+    });
+    expect(states['claude:work-d']).toEqual({ phase: 'running', refreshId: null, sinceMs: NOW });
+    // Its refresh_finished, under its own id, ends it.
+    states = applyRefreshFinished(
+      states,
+      finished({ account_id: 'claude:work-d', refresh_id: 'elsewhere' }),
+    );
+    expect(states['claude:work-d']!.phase).toBe('finished');
+  });
+
+  it('summarizes Refresh all and holds it while any refresh runs', () => {
+    expect(toRefreshAllModel({ phase: 'idle' }, {}, NOW)).toEqual({
+      label: 'Refresh all',
+      disabled: false,
+      busy: false,
+      status: null,
+    });
+    expect(toRefreshAllModel({ phase: 'requesting' }, {}, NOW)).toMatchObject({
+      label: 'Refreshing…',
+      disabled: true,
+      status: 'Asking the daemon to refresh every account…',
+    });
+    const running = refreshAccepted({}, { refresh_id: 'a', accounts: [WORK_A] }, NOW);
+    const accepted = { phase: 'accepted', started: 1, skipped: 2 } as const;
+    expect(toRefreshAllModel(accepted, running, NOW)).toEqual({
+      label: 'Refreshing…',
+      disabled: true,
+      busy: true,
+      status: 'Refreshing 1 account; 2 accounts not refreshed (each card says why)',
+    });
+    const done = applyRefreshFinished(running, finished({ refresh_id: 'a' }));
+    expect(toRefreshAllModel(accepted, done, NOW)).toMatchObject({
+      disabled: false,
+      status: 'Refreshed 1 account; 2 accounts not refreshed (each card says why)',
+    });
+    expect(toRefreshAllModel({ phase: 'accepted', started: 0, skipped: 1 }, {}, NOW).status).toBe(
+      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+    );
+    // A refresh that never reported back stops holding it.
+    expect(toRefreshAllModel(accepted, running, NOW + REFRESH_RESULT_TIMEOUT_MS).disabled).toBe(
+      false,
+    );
+  });
+
+  it('puts the button on cards with a limit source only, through the dashboard model', () => {
+    const states = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: NOW + HOUR }, NOW);
+    const model = toDashboardModel(
+      [account(WORK_A), account('opencode:work-a', { no_limit_source: true }, [])],
+      'provider',
+      DEFAULT_FILTERS,
+      NOW,
+      { ...UTC, refreshStates: states },
+    );
+    const cards = Object.fromEntries(
+      model.groups.flatMap(group => group.cards).map(card => [card.accountId, card]),
+    );
+    expect(cards[WORK_A]!.refresh).toMatchObject({
+      disabled: true,
+      status: 'Backing off until 13:00',
+    });
+    expect(cards['opencode:work-a']!.refresh).toBeNull();
+    // Without refresh states every card with a source is idle.
+    expect(toAccountCardModel(account(WORK_A), NOW).refresh).toMatchObject({
+      disabled: false,
+      status: null,
+    });
+  });
+
+  it('never renders a detail it does not know as text', () => {
+    // `detail` is a fixed code from the server; an unknown one is not shown.
+    const states = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'credential_unavailable', until_ms: null, detail: 'sk-ant-oat01-NOTASECRET' },
+      NOW,
+    );
+    expect(JSON.stringify(button(states))).not.toContain('sk-ant');
+  });
+});
+
+describe('account-limits view model marks refreshes in flight and the setup-token probe (AL25)', () => {
+  const WORK_A = 'claude:work-a';
+  const setupToken = (overrides: Partial<AccountLimits> = {}) =>
+    account(WORK_A, { credential_summary: summary(), ...overrides });
+  const button = (states: RefreshStates, target = account(WORK_A), at = NOW) =>
+    toRefreshButtonModel(target, states[target.account_id], at, UTC.clock);
+
+  it('notes a refresh in flight with its age, and nothing without one', () => {
+    const idle = toAccountCardModel(account(WORK_A), NOW, UTC);
+    expect(idle.refreshing).toBeNull();
+    const running = toAccountCardModel(
+      account(WORK_A, {
+        refreshing: {
+          started_at_ms: NOW - 12 * SECOND,
+          collector: 'anthropic.oauth_usage',
+          trigger: 'stale',
+        },
+      }),
+      NOW,
+      UTC,
+    );
+    expect(running.refreshing).toBe('Refreshing… (started 12s ago)');
+  });
+
+  it('says a setup token is kept current by the bounded probe, and an OAuth login for free', () => {
+    expect(toAccountCardModel(setupToken(), NOW, UTC).refreshNote).toBe(
+      'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+        'refreshed for free',
+    );
+    expect(toAccountCardModel(account(WORK_A), NOW, UTC).refreshNote).toBeNull();
+  });
+
+  it('names a probe refresh and its refusals as the CLI does', () => {
+    const ok = applyRefreshFinished(
+      {},
+      { refresh_id: 'r-1', account_id: WORK_A, outcome: 'ok', windows: 2, now_ms: NOW },
+    );
+    expect(button(ok, setupToken()).status).toBe(
+      'Refreshed by a one-token probe of the Messages API (2 windows)',
+    );
+    const excluded = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'no_collector', until_ms: null, detail: 'probe_excluded' },
+      NOW,
+    );
+    expect(button(excluded, setupToken()).status).toBe(
+      'Not refreshed: probes are turned off for this account ' +
+        '(credentials.account-limits.probe.exclude-accounts)',
+    );
+    const throttled = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'backoff', until_ms: NOW + 30 * MINUTE, detail: 'probe_min_interval' },
+      NOW,
+    );
+    expect(button(throttled, setupToken())).toMatchObject({
+      disabled: true,
+      status: 'Probed recently; next probe allowed at 12:30',
+    });
+    const unhealthy = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'credential_unavailable', until_ms: null, detail: 'credential_unhealthy' },
+      NOW,
+    );
+    expect(button(unhealthy, setupToken()).status).toContain('ah credentials verify');
+  });
+
+  it('shows an unattended refresh as running and leaves no outcome behind it', () => {
+    let states = applyRefreshStarted(
+      {},
+      { refresh_id: 'unattended-7', account_id: WORK_A, now_ms: NOW, trigger: 'stale' },
+    );
+    expect(button(states)).toMatchObject({ busy: true, label: 'Refreshing…' });
+    states = applyRefreshFinished(states, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      outcome: 'error',
+      windows: 0,
+      now_ms: NOW + SECOND,
+      trigger: 'stale',
+    });
+    expect(states[WORK_A]).toBeUndefined();
+    expect(button(states)).toMatchObject({ busy: false, status: null });
+    // It never takes over the operator's own refresh.
+    const requested = refreshRequested({}, WORK_A, NOW);
+    expect(
+      applyRefreshStarted(requested, {
+        refresh_id: 'unattended-8',
+        account_id: WORK_A,
+        now_ms: NOW,
+        trigger: 'stale',
+      }),
+    ).toBe(requested);
+  });
+});
+
+describe('account-limits view model says where the merged state comes from (AL16)', () => {
+  const list = (sync_status?: AccountLimitsList['sync_status']): AccountLimitsList => ({
+    now_ms: NOW,
+    accounts: [],
+    ...(sync_status ? { sync_status } : {}),
+  });
+
+  it('reads the sync status of the list and keeps it across window updates', () => {
+    const state = stateFromList(
+      list({ state: 'connected', server: 'hub', last_sync_at_ms: NOW - 12 * SECOND }),
+      NOW,
+    );
+    expect(state.syncStatus?.state).toBe('connected');
+    const down = applySyncStatus(state, {
+      state: 'unreachable',
+      server: 'hub',
+      unreachable_since_ms: NOW - 5 * MINUTE,
+      reason: 'unreachable',
+    });
+    expect(down.syncStatus?.state).toBe('unreachable');
+    expect(state.syncStatus?.state).toBe('connected');
+    expect(stateFromList(list(), NOW).syncStatus).toBeUndefined();
+  });
+
+  it('words every state as the CLI does', () => {
+    expect(
+      toSyncLine({ state: 'connected', server: 'hub', last_sync_at_ms: NOW - 12 * SECOND }, NOW),
+    ).toEqual({ tone: 'ok', text: 'Merged from server hub, last sync 12s ago' });
+    expect(
+      toSyncLine(
+        { state: 'unreachable', server: 'hub', unreachable_since_ms: NOW - HOUR },
+        NOW,
+        UTC.clock,
+      ),
+    ).toEqual({
+      tone: 'warning',
+      text: "Server hub unreachable since 11:00 — showing this device's data",
+    });
+    expect(
+      toSyncLine(
+        {
+          state: 'unreachable',
+          server: 'hub',
+          unreachable_since_ms: NOW - HOUR,
+          reason: 'device_identity_required',
+        },
+        NOW,
+        UTC.clock,
+      )?.text,
+    ).toContain("it refused this device's credential");
+    expect(toSyncLine({ state: 'local' }, NOW)).toEqual({
+      tone: 'muted',
+      text: "This device's data only (no sync server)",
+    });
+    expect(toSyncLine({ state: 'connecting', server: 'hub' }, NOW)?.tone).toBe('muted');
+    expect(toSyncLine(undefined, NOW)).toBeNull();
+  });
+
+  it('puts the line on the dashboard model', () => {
+    const model = toDashboardModel([], 'provider', DEFAULT_FILTERS, NOW, {
+      ...UTC,
+      syncStatus: { state: 'local' },
+    });
+    expect(model.syncLine?.text).toBe("This device's data only (no sync server)");
+    expect(toDashboardModel([], 'provider', DEFAULT_FILTERS, NOW, UTC).syncLine).toBeNull();
+  });
+});
+
+describe('account-limits view model follows refreshes live and shows the last refresh and fallback (AL26)', () => {
+  const WORK_A = 'claude:work-a';
+  const fellBack: AccountLastRefresh = {
+    finished_at_ms: NOW - 2 * MINUTE,
+    trigger: 'stale',
+    served_by: 'browser_page',
+    source: 'browser_page',
+    outcome: 'ok',
+    windows: 2,
+    fell_back: true,
+    attempts: [
+      {
+        collector: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'error',
+        error_code: 'status_5xx',
+        called: true,
+      },
+      { collector: 'browser_page', source: 'browser_page', outcome: 'ok', called: true },
+    ],
+  };
+  const direct: AccountLastRefresh = {
+    finished_at_ms: NOW - 10 * SECOND,
+    trigger: 'manual',
+    served_by: 'anthropic.oauth_usage',
+    source: 'provider_api',
+    outcome: 'ok',
+    windows: 3,
+    fell_back: false,
+    attempts: [
+      { collector: 'anthropic.oauth_usage', source: 'provider_api', outcome: 'ok', called: true },
+    ],
+  };
+  const state = () => stateFromList({ now_ms: NOW, accounts: [account(WORK_A)] }, NOW);
+
+  it("marks the card refreshing on the daemon's own refresh_started and clears it on refresh_finished", () => {
+    const started = applyRefreshActivityStarted(state(), {
+      refresh_id: 'unattended-3',
+      account_id: WORK_A,
+      now_ms: NOW,
+      trigger: 'stale',
+      collector: 'browser_page',
+    });
+    expect(started.applied).toBe(true);
+    const marked = started.state.accounts[0]!;
+    expect(marked.refreshing).toEqual({
+      started_at_ms: NOW,
+      collector: 'browser_page',
+      trigger: 'stale',
+    });
+    expect(toAccountCardModel(marked, NOW + 4 * SECOND, UTC).refreshing).toBe(
+      'Refreshing… (started just now)',
+    );
+    const finished = applyRefreshActivityFinished(started.state, {
+      refresh_id: 'unattended-3',
+      account_id: WORK_A,
+      outcome: 'ok',
+      collector: 'browser_page',
+      windows: 2,
+      now_ms: NOW + 5 * SECOND,
+      trigger: 'stale',
+    });
+    expect(finished.state.accounts[0]!.refreshing).toBeUndefined();
+    expect(toAccountCardModel(finished.state.accounts[0]!, NOW, UTC).refreshing).toBeNull();
+    // An operator's refresh (no trigger) is marked as manual.
+    const manual = applyRefreshActivityStarted(state(), {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW,
+    });
+    expect(manual.state.accounts[0]!.refreshing?.trigger).toBe('manual');
+    // An account the list does not hold is not applied (the page re-reads).
+    expect(
+      applyRefreshActivityStarted(state(), {
+        refresh_id: 'r-2',
+        account_id: 'claude:unknown',
+        now_ms: NOW,
+      }).applied,
+    ).toBe(false);
+  });
+
+  it('keeps the mark until the last of two overlapping refreshes of the account finishes', () => {
+    // An operator's refresh (r-1) and the daemon's stale turn (unattended-7)
+    // of the same account overlap; the stale turn ends first.
+    const manual = applyRefreshActivityStarted(state(), {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW,
+    }).state;
+    const both = applyRefreshActivityStarted(manual, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      now_ms: NOW + 2 * SECOND,
+      trigger: 'stale',
+      collector: 'anthropic.oauth_usage',
+    }).state;
+    const staleDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      outcome: 'error',
+      collector: 'anthropic.oauth_usage',
+      windows: 0,
+      now_ms: NOW + 3 * SECOND,
+      trigger: 'stale',
+    });
+    expect(staleDone.applied).toBe(true);
+    expect(staleDone.state.accounts[0]!.refreshing?.started_at_ms).toBe(NOW);
+    expect(toAccountCardModel(staleDone.state.accounts[0]!, NOW + 4 * SECOND, UTC).refreshing).toBe(
+      'Refreshing… (started just now)',
+    );
+    // The operator's refresh ends: the mark goes, and nothing stays open.
+    const allDone = applyRefreshActivityFinished(staleDone.state, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      collector: 'browser_page',
+      windows: 2,
+      now_ms: NOW + 9 * SECOND,
+    }).state;
+    expect(allDone.accounts[0]!.refreshing).toBeUndefined();
+    expect(allDone.refreshRuns?.[WORK_A]).toBeUndefined();
+    // Finishing the earlier run first moves the mark to the later run's start.
+    const earlyDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      windows: 2,
+      now_ms: NOW + 3 * SECOND,
+    }).state;
+    expect(earlyDone.accounts[0]!.refreshing?.started_at_ms).toBe(NOW + 2 * SECOND);
+    // A finish this page never saw start (the list's mark, from before the
+    // page opened) still clears it when no other run is open.
+    const listed = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [
+          account(WORK_A, {
+            refreshing: { started_at_ms: NOW - SECOND, trigger: 'stale' },
+          }),
+        ],
+      },
+      NOW,
+    );
+    expect(
+      applyRefreshActivityFinished(listed, {
+        refresh_id: 'unattended-1',
+        account_id: WORK_A,
+        outcome: 'ok',
+        windows: 1,
+        now_ms: NOW,
+        trigger: 'stale',
+      }).state.accounts[0]!.refreshing,
+    ).toBeUndefined();
+  });
+
+  it('applies refresh_recorded and shows which path served and why it fell back', () => {
+    const recorded = applyRefreshRecorded(
+      state(),
+      { account_id: WORK_A, last_refresh: fellBack, last_fallback: fellBack, now_ms: NOW },
+      NOW,
+    );
+    expect(recorded.applied).toBe(true);
+    const card = toAccountCardModel(recorded.state.accounts[0]!, NOW, UTC);
+    expect(card.lastRefresh).toMatchObject({
+      text: 'Last refresh 2m ago via browser, after provider API: error (status_5xx)',
+      tone: 'ok',
+      source: 'browser',
+      servedBy: 'browser_page',
+      fellBack: true,
+      trigger: 'stale',
+    });
+    expect(card.lastRefresh?.attempts).toEqual([
+      {
+        collector: 'anthropic.oauth_usage',
+        sourceLabel: 'provider API',
+        outcomeLabel: 'error',
+        errorCode: 'status_5xx',
+        called: true,
+      },
+      {
+        collector: 'browser_page',
+        sourceLabel: 'browser',
+        outcomeLabel: 'ok',
+        errorCode: null,
+        called: true,
+      },
+    ]);
+    // The last refresh is the fallback itself: not repeated.
+    expect(card.lastFallback).toBeNull();
+
+    // A later refresh that did not fall back: the earlier fallback stays.
+    const later = applyRefreshRecorded(
+      recorded.state,
+      { account_id: WORK_A, last_refresh: direct, last_fallback: fellBack, now_ms: NOW },
+      NOW,
+    );
+    const card2 = toAccountCardModel(later.state.accounts[0]!, NOW, UTC);
+    expect(card2.lastRefresh?.text).toBe('Last refresh 10s ago via provider API');
+    expect(card2.lastRefresh?.fellBack).toBe(false);
+    expect(card2.lastFallback?.text).toBe(
+      'Last fallback 2m ago via browser, after provider API: error (status_5xx)',
+    );
+  });
+
+  it('says when no path served, and names a path passed over', () => {
+    const none: AccountLastRefresh = {
+      finished_at_ms: NOW - HOUR,
+      trigger: 'stale',
+      outcome: 'drift',
+      windows: 0,
+      fell_back: true,
+      attempts: [
+        {
+          collector: 'anthropic.oauth_usage',
+          source: 'provider_api',
+          outcome: 'throttled',
+          called: false,
+        },
+        { collector: 'browser_page', source: 'browser_page', outcome: 'drift', called: true },
+      ],
+    };
+    const card = toAccountCardModel(account(WORK_A, { last_refresh: none }), NOW, UTC);
+    expect(card.lastRefresh).toMatchObject({
+      text:
+        'Last refresh 1h ago: no path served (provider API: provider throttled, passed over; ' +
+        'browser: drift)',
+      tone: 'warning',
+      source: null,
+      servedBy: null,
+    });
+  });
+
+  it('copies only whitelisted fields of a record', () => {
+    const leaky = {
+      ...fellBack,
+      token: 'sk-ant-oat01-LEAK',
+      attempts: [{ ...fellBack.attempts[0]!, message: 'Bearer sk-ant-oat01-LEAK' }],
+    } as unknown as AccountLastRefresh;
+    const card = toAccountCardModel(account(WORK_A, { last_refresh: leaky }), NOW, UTC);
+    expect(JSON.stringify(card)).not.toContain('LEAK');
+  });
+
+  it('shows no record without one (a server, or before any refresh)', () => {
+    const card = toAccountCardModel(account(WORK_A), NOW, UTC);
+    expect(card.lastRefresh).toBeNull();
+    expect(card.lastFallback).toBeNull();
+  });
+});
+
+// =============================================================================
+// AL27: bankable resets
+// =============================================================================
+
+describe('account-limits view model shows bankable resets apart from the meters (AL27)', () => {
+  /** An account's banked-reset row (invented values). */
+  function bankedRow(
+    count: number,
+    overrides: Partial<AccountLimitWindow> = {},
+  ): AccountLimitWindow {
+    return window({
+      window_kind: 'credits',
+      scope: RESET_CREDITS_SCOPE,
+      used_percent: null,
+      limit_value: count,
+      unit: 'resets',
+      reset_at_ms: null,
+      window_seconds: null,
+      source: 'proxy_body',
+      source_detail: '/backend-api/wham/usage',
+      observed_at_ms: NOW - 20 * MINUTE,
+      ...overrides,
+    });
+  }
+
+  it('gives a Codex card its banked count as one field, never a meter', () => {
+    const card = toAccountCardModel(
+      account('codex:work-b', {}, [
+        window(),
+        window({ window_kind: 'credits', limit_value: 12.5, unit: 'credits', reset_at_ms: null }),
+        bankedRow(3),
+      ]),
+      NOW,
+      UTC,
+    );
+    expect(card.bankableResets).toEqual({
+      count: 3,
+      nextAvailableAtMs: null,
+      window: null,
+      label: '3 banked',
+      confirmed: true,
+      stale: false,
+      age: '20m ago',
+      source: 'proxy',
+    });
+    expect(card.meters.map(meter => meter.key)).toEqual(['rolling_5h:', 'credits:']);
+    expect(
+      toAccountCardModel(account('codex:work-b', {}, [bankedRow(0)]), NOW).bankableResets?.label,
+    ).toBe('0 banked');
+  });
+
+  it('gives a Claude card "1 available" or "next: <time>", unconfirmed (U)', () => {
+    const usable = toAccountCardModel(
+      account('claude:work-a', {}, [window(), bankedRow(1, { label: 'five_hour' })]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(usable?.label).toBe('1 available');
+    expect(usable?.window).toBe('five_hour');
+    expect(usable?.confirmed).toBe(false);
+    const later = toAccountCardModel(
+      account('claude:work-a', {}, [bankedRow(0, { reset_at_ms: NOW + 3 * HOUR })]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(later?.count).toBe(0);
+    expect(later?.nextAvailableAtMs).toBe(NOW + 3 * HOUR);
+    expect(later?.label).toBe('next: 15:00');
+    const passed = toAccountCardModel(
+      account('claude:work-a', {}, [
+        bankedRow(0, { reset_at_ms: NOW - MINUTE, freshness: 'rolled_over' }),
+      ]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(passed?.label).toBe('next: 11:59 (passed; not observed since)');
+  });
+
+  it('marks a stale reading and falls back to the served field', () => {
+    const stale = toAccountCardModel(
+      account('codex:work-b', {}, [bankedRow(2, { freshness: 'stale' })]),
+      NOW,
+    );
+    expect(stale.bankableResets?.stale).toBe(true);
+    const served = toAccountCardModel(
+      account('codex:work-b', {
+        reset_credits: {
+          available_count: 4,
+          observed_at_ms: NOW - HOUR,
+          freshness: 'fresh',
+          source: 'provider_api',
+          device_id: 'device-a',
+          confirmed: true,
+        },
+      }),
+      NOW,
+    );
+    expect(served.bankableResets?.count).toBe(4);
+    expect(served.bankableResets?.source).toBe('provider API');
+  });
+
+  it('is null for an account with no such feature (negative control)', () => {
+    expect(toAccountCardModel(account('claude:work-a'), NOW).bankableResets).toBeNull();
+    // A credits balance of another scope is no banked count, nor is a fraction.
+    const codex = toAccountCardModel(
+      account('codex:work-b', {}, [
+        window({ window_kind: 'credits', limit_value: 3, unit: 'credits' }),
+        bankedRow(2.5),
+      ]),
+      NOW,
+    );
+    expect(codex.bankableResets).toBeNull();
+  });
+
+  it('tells "not observed yet" from "no such feature" (R13)', () => {
+    // Claude and Codex have the feature: no reading yet is "not observed".
+    const claude = toAccountCardModel(account('claude:work-a'), NOW);
+    expect(claude.bankableResets).toBeNull();
+    expect(claude.bankableSupported).toBe(true);
+    const codex = toAccountCardModel(account('codex:work-b'), NOW);
+    expect(codex.bankableResets).toBeNull();
+    expect(codex.bankableSupported).toBe(true);
+    expect(providerHasBankableResets('anthropic')).toBe(true);
+    expect(providerHasBankableResets('openai-chatgpt')).toBe(true);
+    // A provider without the feature (negative control).
+    const copilot = toAccountCardModel(
+      account('copilot:work-a', { limit_provider: 'github-copilot' }),
+      NOW,
+    );
+    expect(copilot.bankableResets).toBeNull();
+    expect(copilot.bankableSupported).toBe(false);
+    expect(providerHasBankableResets('github-copilot')).toBe(false);
+    expect(providerHasBankableResets('anthropic-api')).toBe(false);
+    // A reading decides over the provider list.
+    const reported = toAccountCardModel(
+      account('copilot:work-b', { limit_provider: 'github-copilot' }, [bankedRow(1)]),
+      NOW,
+    );
+    expect(reported.bankableResets?.count).toBe(1);
+    expect(reported.bankableSupported).toBe(true);
+  });
+
+  it('follows a window_updated event of the row', () => {
+    const list: AccountLimitsList = {
+      now_ms: NOW,
+      accounts: [account('codex:work-b', {}, [window(), bankedRow(3)])],
+    };
+    const result = applyWindowUpdated(
+      stateFromList(list, NOW),
+      {
+        account_id: 'codex:work-b',
+        availability: list.accounts[0]!.availability,
+        window: bankedRow(2, { observed_at_ms: NOW }),
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(toAccountCardModel(result.state.accounts[0]!, NOW).bankableResets?.count).toBe(2);
+  });
+});
+
+// =============================================================================
+// AL28 (AL-WEBUI-SORT, AL-WEBUI-DENSE): pacing, the sort keys and the dense row
+// =============================================================================
+
+describe('account-limits view model sorts by 5h underutilization and draws the ideal burn (AL28)', () => {
+  /**
+   * The vectors `ah_account_limits::pacing` is tested against too
+   * (`crates/ah-account-limits/src/pacing.rs`): the view model's fallback for
+   * a server without `pacing`, and its live evaluation, must agree with them.
+   */
+  interface SharedVector {
+    name: string;
+    windows: Array<Partial<AccountLimitWindow>>;
+    expected: {
+      state: string;
+      score: number | null;
+      used_fraction: number | null;
+      expected_fraction: number | null;
+      depleted_window: string | null;
+      nearest_reset_at_ms: number | null;
+    };
+  }
+  const vectorsFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/pacing/vectors.json',
+  );
+  const shared = JSON.parse(readFileSync(vectorsFile, 'utf8')) as {
+    now_ms: number;
+    vectors: SharedVector[];
+  };
+
+  const near = (actual: number | null, expected: number | null, label: string) => {
+    if (expected === null) {
+      expect(actual, label).toBeNull();
+    } else {
+      expect(actual, label).not.toBeNull();
+      expect(Math.abs((actual ?? NaN) - expected), label).toBeLessThan(1e-9);
+    }
+  };
+
+  /** A 5-hour window `elapsed` into its 5 hours at NOW, `used` % used. */
+  const fiveHour = (used: number | null, elapsedMs: number, overrides = {}) =>
+    window({
+      used_percent: used,
+      reset_at_ms: NOW + 5 * HOUR - elapsedMs,
+      window_seconds: 18_000,
+      ...overrides,
+    });
+  const weekly = (used: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: used,
+      reset_at_ms: NOW + 3 * DAY,
+      window_seconds: 604_800,
+      ...overrides,
+    });
+
+  it('agrees with the server rule on every shared vector', () => {
+    expect(shared.vectors.length).toBeGreaterThanOrEqual(10);
+    for (const vector of shared.vectors) {
+      const windows = vector.windows.map(fields => window({ label: null, ...fields }));
+      const read = pacingOf(windows, shared.now_ms);
+      expect(read.state, vector.name).toBe(vector.expected.state);
+      near(read.score, vector.expected.score, `${vector.name}: score`);
+      near(read.usedFraction, vector.expected.used_fraction, `${vector.name}: used`);
+      near(read.expectedFraction, vector.expected.expected_fraction, `${vector.name}: expected`);
+      expect(read.depletedWindow, vector.name).toBe(vector.expected.depleted_window);
+      expect(read.nearestResetAtMs, vector.name).toBe(vector.expected.nearest_reset_at_ms);
+    }
+  });
+
+  it('scores the midpoint, nothing used, a just-started window and a passed reset', () => {
+    expect(pacingOf([fiveHour(50, 150 * MINUTE)], NOW).score).toBeCloseTo(1, 12);
+    expect(pacingOf([fiveHour(20, 150 * MINUTE)], NOW).score).toBeCloseTo(0.4, 12);
+    expect(pacingOf([fiveHour(0, 0)], NOW)).toMatchObject({ state: 'paced', score: 0 });
+    expect(pacingOf([fiveHour(0, 0, { reset_at_ms: null })], NOW).score).toBe(0);
+    // One percent in the first second is floored at one minute: 3, not +infinity.
+    expect(pacingOf([fiveHour(1, SECOND)], NOW).score).toBeCloseTo(3, 9);
+    // A reset observed as passed (no rollover presumed) counts the whole window.
+    const passed = fiveHour(70, 5 * HOUR + 30 * MINUTE, { observed_at_ms: NOW - 10 * MINUTE });
+    expect(pacingOf([passed], NOW).score).toBeCloseTo(0.7, 12);
+  });
+
+  it('orders finite scores, then unknown, then depleted, ties by account id', () => {
+    const accounts = [
+      account('claude:depleted-5h', {}, [fiveHour(100, HOUR, { status: 'limited' })]),
+      account('claude:no-data', {}, []),
+      account('codex:fast', {}, [fiveHour(90, HOUR)]),
+      account('claude:weekly-out', {}, [fiveHour(5, HOUR), weekly(100, { status: 'limited' })]),
+      account('codex:idle', {}, [fiveHour(0, HOUR)]),
+      account('claude:slow-b', {}, [fiveHour(10, 150 * MINUTE)]),
+      account('claude:slow-a', {}, [fiveHour(10, 150 * MINUTE)]),
+      account('codex:no-reset', {}, [fiveHour(30, 0, { reset_at_ms: null })]),
+    ];
+    const order = sortAccounts(accounts, 'underutilization', NOW).map(a => a.account_id);
+    expect(order).toEqual([
+      'codex:idle',
+      'claude:slow-a',
+      'claude:slow-b',
+      'codex:fast',
+      'claude:no-data',
+      'codex:no-reset',
+      'claude:depleted-5h',
+      'claude:weekly-out',
+    ]);
+    // The default, and the dashboard's single group in that order.
+    expect(DEFAULT_SORT).toBe('underutilization');
+    const model = toDashboardModel(accounts, DEFAULT_SORT, DEFAULT_FILTERS, NOW, UTC);
+    expect(model.groups).toHaveLength(1);
+    expect(model.groups[0]!.cards.map(card => card.accountId)).toEqual(order);
+    expect(model.groups[0]!.cards[0]!.pacing.state).toBe('paced');
+    expect(model.groups[0]!.cards[7]!.pacingLabel).toBe('depleted (weekly)');
+  });
+
+  it('re-sorts as time passes and as a window_updated arrives, from windows alone', () => {
+    // Equal use, different window starts: the older window is further along,
+    // so the same 30 % is the slower pace there.
+    const early = account('claude:early', {}, [fiveHour(30, HOUR)]);
+    const late = account('claude:late', {}, [fiveHour(30, 4 * HOUR)]);
+    const ids = (accounts: AccountLimits[], at: number) =>
+      sortAccounts(accounts, 'underutilization', at).map(a => a.account_id);
+    expect(ids([early, late], NOW)).toEqual(['claude:late', 'claude:early']);
+    // A served `pacing` from the list does not freeze the order: an update of
+    // claude:late's window (it hit its limit) moves it last.
+    const served = {
+      ...late,
+      pacing: {
+        state: 'paced',
+        score: 0.375,
+        used_fraction: 0.3,
+        expected_fraction: 0.8,
+        depleted_window: null,
+        nearest_reset_at_ms: NOW + HOUR,
+      },
+    };
+    const state = stateFromList({ now_ms: NOW, accounts: [early, served] }, NOW);
+    const updated = applyWindowUpdated(
+      state,
+      {
+        account_id: 'claude:late',
+        window: fiveHour(100, 4 * HOUR, { status: 'limited', observed_at_ms: NOW }),
+        availability: { state: 'at', available_at_ms: NOW + HOUR, reason: null, stale: false },
+        now_ms: NOW + SECOND,
+      },
+      NOW,
+    );
+    expect(updated.applied).toBe(true);
+    expect(ids(updated.state.accounts, NOW + SECOND)).toEqual(['claude:early', 'claude:late']);
+  });
+
+  it('sorts by nearest reset, alphabetically and by account age, unknowns last', () => {
+    const accounts = [
+      account('codex:b', { created_at_ms: NOW - 10 * DAY }, [fiveHour(10, 4 * HOUR)]),
+      account('claude:z', { created_at_ms: NOW - 40 * DAY }, [fiveHour(10, HOUR)]),
+      account('claude:a', {}, []),
+      // The banked-reset row's time is no limit reset.
+      account('codex:a', { created_at_ms: NOW - 40 * DAY }, [
+        weekly(20),
+        window({
+          window_kind: 'credits',
+          scope: RESET_CREDITS_SCOPE,
+          limit_value: 1,
+          reset_at_ms: NOW + MINUTE,
+          used_percent: null,
+        }),
+      ]),
+    ];
+    const ids = (sort: Parameters<typeof sortAccounts>[1]) =>
+      sortAccounts(accounts, sort, NOW).map(a => a.account_id);
+    expect(ids('nearest_reset')).toEqual(['codex:b', 'claude:z', 'codex:a', 'claude:a']);
+    expect(ids('alphabetical')).toEqual(['claude:a', 'claude:z', 'codex:a', 'codex:b']);
+    expect(ids('account_age')).toEqual(['claude:z', 'codex:a', 'codex:b', 'claude:a']);
+    expect(nearestResetAtMs(accounts[3]!.windows, NOW)).toBe(NOW + 3 * DAY);
+    // Every key is offered, the default first.
+    expect(SORT_OPTIONS.map(option => option.value)).toEqual([
+      'underutilization',
+      'nearest_reset',
+      'alphabetical',
+      'account_age',
+      'availability',
+      'provider',
+    ]);
+  });
+
+  it('reads a saved sort back, and falls back to the default for anything else', () => {
+    expect(SORT_STORAGE_KEY).toBe('agent-harbor.account-limits.sort');
+    for (const option of SORT_OPTIONS) {
+      expect(parseSortPreference(option.value)).toBe(option.value);
+    }
+    for (const stored of [null, undefined, '', 'by-color', 'UNDERUTILIZATION']) {
+      expect(parseSortPreference(stored)).toBe('underutilization');
+    }
+  });
+
+  it('puts the ideal-burn marker at the elapsed share and colors under, over and depleted', () => {
+    const card = (windows: AccountLimitWindow[]) =>
+      toAccountCardModel(account('claude:work-a', {}, windows), NOW, UTC);
+    // Midpoint of the 5-hour window, two days into the weekly one.
+    const under = card([fiveHour(20, 150 * MINUTE), weekly(40, { reset_at_ms: NOW + 5 * DAY })]);
+    expect(under.fiveHour).toMatchObject({
+      key: 'rolling_5h',
+      percent: 20,
+      percentLabel: '20%',
+      expectedPercent: 50,
+      pace: 'under',
+      resetIn: '2h30m',
+      resetAt: '14:30',
+    });
+    expect(under.weekly!.expectedPercent).toBeCloseTo((2 / 7) * 100, 9);
+    expect(under.weekly!.pace).toBe('over');
+    expect(under.weekly!.resetIn).toBe('5d0h');
+    expect(under.fiveHour!.description).toBe(
+      '5h limit 20% used, ideal burn 50% by now (under ideal burn)',
+    );
+    // At the marker is not over it.
+    expect(card([fiveHour(50, 150 * MINUTE)]).fiveHour!.pace).toBe('under');
+    expect(card([fiveHour(51, 150 * MINUTE)]).fiveHour!.pace).toBe('over');
+    // Depleted: a full bar, whatever the share says.
+    const depleted = card([fiveHour(97, HOUR, { status: 'limited', freshness: 'held' })]);
+    expect(depleted.fiveHour).toMatchObject({ percent: 100, pace: 'depleted' });
+    // No reset time: no marker, pace unknown; no window: no bar.
+    const noReset = card([fiveHour(30, 0, { reset_at_ms: null })]);
+    expect(noReset.fiveHour).toMatchObject({
+      expectedPercent: null,
+      pace: 'unknown',
+      resetIn: null,
+    });
+    expect(noReset.weekly).toBeNull();
+    // A rolled-over window: presumed 0, and no marker (the next window's start is unknown).
+    const rolled = card([fiveHour(80, 5 * HOUR + MINUTE, { observed_at_ms: NOW - HOUR })]);
+    expect(rolled.fiveHour).toMatchObject({
+      percent: 0,
+      percentLabel: '0% (presumed)',
+      expectedPercent: null,
+    });
+    // A scoped window is the detail's, not the row's.
+    expect(card([fiveHour(10, HOUR, { scope: 'opus' })]).fiveHour).toBeNull();
+  });
+
+  it('formats the compact reset times', () => {
+    expect(formatCompactDuration(45 * SECOND)).toBe('45s');
+    expect(formatCompactDuration(12 * MINUTE + 5 * SECOND)).toBe('12m');
+    expect(formatCompactDuration(2 * HOUR + 14 * MINUTE)).toBe('2h14m');
+    expect(formatCompactDuration(2 * HOUR + 5 * MINUTE)).toBe('2h05m');
+    expect(formatCompactDuration(3 * DAY + 6 * HOUR + 59 * MINUTE)).toBe('3d6h');
+    expect(formatCompactDuration(-5)).toBe('0s');
   });
 });

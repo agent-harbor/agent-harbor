@@ -248,6 +248,9 @@ pub async fn delete_snapshot(workspace: &Path, snapshot: &SnapshotRef) -> Result
                 .delete_retained_snapshot_after_intent(&store, snapshot)
                 .await
                 .context("delete retained ZFS snapshot after durable intent")?;
+            if let Some(branch) = snapshot.meta.get("resource_branch_id") {
+                ah_fs_snapshots::leak_gc::forget_branch(branch);
+            }
             return Ok(());
         }
         #[cfg(not(all(feature = "zfs", unix)))]
@@ -288,6 +291,19 @@ async fn take_durable_zfs_snapshot(
         .context("open resource-intent ledger for retained ZFS snapshot")?;
     let store = ah_local_db::ResourceIntentStore::new(db.pool());
     let provider = ah_fs_snapshots::ZfsProvider::new();
+    // Register the snapshot in the per-user owner registry *before* it exists,
+    // so the leak GC can bound its retention even if this process dies right
+    // after allocating it (`specs/Task-Resource-Management.md` § "Owner death
+    // and the leak GC"). Best effort: a snapshot without a record is never
+    // reclaimed automatically, only reported by `ah health`.
+    if let Err(error) =
+        ah_fs_snapshots::leak_gc::register_retained_snapshot(plan.branch_id(), plan.planned_name())
+    {
+        tracing::warn!(error = %error, "could not register the retained snapshot for the leak GC");
+    }
+    // A failed allocation keeps the record on purpose: the snapshot may exist
+    // anyway (an uncertain daemon response), and a record whose snapshot does
+    // not exist is pruned by the next sweep once this process is gone.
     let (snapshot, _intent) = provider
         .allocate_retained_snapshot_after_intent(&store, &plan)
         .await

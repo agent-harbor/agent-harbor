@@ -23,8 +23,8 @@ use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
     CredentialBundle, FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse,
-    RpcFencing, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
-    read_frame_bytes, read_message, write_message,
+    RpcFencing, SealedCredentialProjection, SessionDiffPathPayload, SessionDiffPayload,
+    SessionFilePayload, SessionLogsPayload, read_frame_bytes, read_message, write_message,
 };
 use ah_local_db::{
     AnyPool, CommandJournalStore, DeliveryDecision, EpochCheck, ExecutorEpochStore, JournalState,
@@ -124,9 +124,10 @@ pub async fn dispatch_fenced_with_redeemer(
     if let Err(envelope) = fence.check(&fenced.fencing).await {
         return PullRpcResponse::Error(envelope);
     }
-    // Durable-Execution-State-and-HA M5 (§4): the non-idempotent verb
-    // (`ExecuteAgent`) runs behind the executor-local command journal so a
-    // crash-then-redelivery cannot double-execute an irreversible side effect.
+    // Durable-Execution-State-and-HA M5 (§4): the non-idempotent verbs
+    // (`ExecuteAgent`, `ExecuteOperation`) run behind the executor-local
+    // command journal so a crash-then-redelivery cannot double-execute an
+    // irreversible side effect.
     // The journal key is the RPC's `operation_id` (== the gateway's
     // `command_id`). Idempotent verbs keep their original behaviour (the journal
     // gate is not on their path). The gate runs AFTER the epoch fence passes.
@@ -179,13 +180,46 @@ async fn dispatch_non_idempotent_journaled(
     };
     match decision {
         DeliveryDecision::Execute => {
-            // CRITICAL: `mark_started` must be durably committed BEFORE the side
+            // CRITICAL: `started` must be durably committed BEFORE the side
             // effect runs, so a crash before the terminal write is recoverable
-            // as `outcome_unknown`.
-            if let Err(e) = journal.mark_started(command_id).await {
-                return PullRpcResponse::Error(PullRpcError::internal(format!(
-                    "command journal mark_started failed: {e}"
-                )));
+            // as `outcome_unknown`. The transition is a claim: every delivery
+            // that read the entry while it was `received` was told `Execute`,
+            // and only the one whose claim wins runs the side effect. Another
+            // delivery of the same command (a gateway that reclaimed an
+            // expired claim while the first was still being delivered) answers
+            // what the journal holds now: the stored result, or
+            // `OutcomeUnknown` while the winner is still running.
+            match journal.claim_started(command_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return match journal.begin_or_dedupe(command_id, false).await {
+                        Ok(DeliveryDecision::ReturnStored(state, stored)) => {
+                            decode_stored_response(command_id, state, stored)
+                        }
+                        Ok(_) => {
+                            warn!(
+                                component = "pull-rpc-dispatcher",
+                                command_id = %command_id,
+                                "M5: a concurrent delivery of this non-idempotent command is running it; reporting OutcomeUnknown (no second run)"
+                            );
+                            PullRpcResponse::OutcomeUnknown {
+                                command_id: command_id.to_string(),
+                                message: Some(
+                                    "another delivery of this non-idempotent command is running it; never run twice"
+                                        .to_string(),
+                                ),
+                            }
+                        }
+                        Err(e) => PullRpcResponse::Error(PullRpcError::internal(format!(
+                            "command journal begin_or_dedupe failed: {e}"
+                        ))),
+                    };
+                }
+                Err(e) => {
+                    return PullRpcResponse::Error(PullRpcError::internal(format!(
+                        "command journal claim_started failed: {e}"
+                    )));
+                }
             }
             // The run's credentials, if the command references them: redeemed
             // now, at task start, after `started` is durable, so a redelivery
@@ -275,6 +309,22 @@ pub trait CredentialRedeemer: Send + Sync {
         command_id: &str,
         reference: &str,
     ) -> Result<CredentialBundle, PullRpcError>;
+
+    /// Open a [`SealedCredentialProjection`] the launching device sealed for
+    /// this executor's vault device, returning the environment the agent is
+    /// given (Self-Hosted-Fleet M7, "Launcher projection"). The default opens
+    /// it with this host's own vault ([`VaultProjectionOpener::from_environment`]);
+    /// an implementation may open it elsewhere. Every failure is a
+    /// [`ah_executor_control_proto::CREDENTIALS_REFUSED_CODE`] error whose message
+    /// names the remedy and carries no credential.
+    async fn open_projection(
+        &self,
+        _command_id: &str,
+        agent: &str,
+        projection: &SealedCredentialProjection,
+    ) -> Result<Vec<AgentCredentialEnv>, PullRpcError> {
+        open_projection_with_environment_vault(agent, projection).await
+    }
 }
 
 /// The production [`CredentialRedeemer`]: the executor's own
@@ -388,42 +438,84 @@ impl CredentialRedeemer for ConnectionCredentialRedeemer {
     }
 }
 
+/// Open a sealed credential projection with THIS host's vault, off the async
+/// workers (the vault unlock is a memory-hard key derivation). The environment
+/// it yields is what the agent is given; a failure names the remedy.
+pub async fn open_projection_with_environment_vault(
+    agent: &str,
+    projection: &SealedCredentialProjection,
+) -> Result<Vec<AgentCredentialEnv>, PullRpcError> {
+    let agent = agent.to_string();
+    let projection = projection.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::credentials::projection::VaultProjectionOpener::from_environment()
+            .open_blocking(&agent, &projection)
+    })
+    .await
+    .map_err(|_| PullRpcError::credentials_refused("opening the credential projection failed"))?;
+    opened
+        .map(|env| {
+            env.into_iter()
+                .map(|(name, value)| AgentCredentialEnv { name, value })
+                .collect()
+        })
+        .map_err(|error| PullRpcError::credentials_refused(error.to_string()))
+}
+
 /// Replace an `ExecuteAgent`'s credential reference by the credentials it
-/// redeems for, before the agent runs. A request without a reference is
-/// returned unchanged. The reference is never logged.
+/// redeems for, and open its sealed credential projection, before the agent
+/// runs. A request with neither is returned unchanged. Neither the reference
+/// nor any credential is logged.
 async fn redeem_execute_agent_credentials(
     mut request: PullRpcRequest,
     command_id: &str,
     redeemer: Option<&dyn CredentialRedeemer>,
 ) -> Result<PullRpcRequest, PullRpcError> {
     let PullRpcRequest::ExecuteAgent {
+        agent,
         credential_env,
         credential_files,
         credential_reference,
+        credential_projection,
         ..
     } = &mut request
     else {
         return Ok(request);
     };
-    let Some(reference) = credential_reference.take() else {
-        return Ok(request);
-    };
-    let redeemer = redeemer.ok_or_else(|| {
-        PullRpcError::credentials_refused(format!(
-            "command {command_id} references its credentials, and this executor has no \
-             connection to redeem them over"
-        ))
-    })?;
-    let bundle = redeemer.redeem(command_id, &reference).await?;
-    debug!(
-        component = "pull-rpc-dispatcher",
-        command_id = %command_id,
-        credential_env = bundle.credential_env.len(),
-        credential_files = bundle.credential_files.len(),
-        "redeemed the command's credential reference"
-    );
-    credential_env.extend(bundle.credential_env);
-    credential_files.extend(bundle.credential_files);
+    if let Some(reference) = credential_reference.take() {
+        let redeemer = redeemer.ok_or_else(|| {
+            PullRpcError::credentials_refused(format!(
+                "command {command_id} references its credentials, and this executor has no \
+                 connection to redeem them over"
+            ))
+        })?;
+        let bundle = redeemer.redeem(command_id, &reference).await?;
+        debug!(
+            component = "pull-rpc-dispatcher",
+            command_id = %command_id,
+            credential_env = bundle.credential_env.len(),
+            credential_files = bundle.credential_files.len(),
+            "redeemed the command's credential reference"
+        );
+        credential_env.extend(bundle.credential_env);
+        credential_files.extend(bundle.credential_files);
+    }
+    if let Some(projection) = credential_projection.take() {
+        let opened = match redeemer {
+            Some(redeemer) => redeemer.open_projection(command_id, agent, &projection).await?,
+            None => open_projection_with_environment_vault(agent, &projection).await?,
+        };
+        debug!(
+            component = "pull-rpc-dispatcher",
+            command_id = %command_id,
+            credential_env = opened.len(),
+            "opened the command's sealed credential projection"
+        );
+        // The projection's variables decide the credential the agent presents:
+        // they replace any same-named variable the request carried.
+        credential_env.retain(|existing| !opened.iter().any(|entry| entry.name == existing.name));
+        credential_env.extend(opened);
+    }
     Ok(request)
 }
 
@@ -621,6 +713,45 @@ pub trait LocalServices: Send + Sync {
             "workspace {} not implemented in this LocalServices",
             op.name()
         )))
+    }
+
+    /// Run a durable task operation's pinned program
+    /// ([`PullRpcRequest::ExecuteOperation`]). Production wires
+    /// [`crate::server::operation_runner::OperationRunner`]; the default is
+    /// `not_implemented`, and an executor without it never advertises
+    /// `operations.program`, so it is never sent one.
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "execute_operation not implemented in this LocalServices",
+        ))
+    }
+
+    /// Stop an operation execution's program
+    /// ([`PullRpcRequest::CancelOperation`]).
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        let _ = session_id;
+        Err(PullRpcError::not_implemented(
+            "cancel_operation not implemented in this LocalServices",
+        ))
+    }
+
+    /// Resume a session on this executor under `ah agent record`
+    /// ([`PullRpcRequest::ResumeAgent`], Fleet-Session-Archive.md §5).
+    /// Production wires [`crate::server::archived_resume_executor`]; the
+    /// default is `not_implemented`, so an executor without it answers a
+    /// defined error and runs nothing.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "resume_agent not implemented in this LocalServices",
+        ))
     }
 }
 
@@ -934,6 +1065,16 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             "execute_agent: the command references its credentials, which are redeemed only \
              for a fenced durable command",
         )),
+        // A sealed projection still here was never opened: like a reference, it
+        // is opened only for a fenced durable command, and the run never starts
+        // without the credential it carries.
+        PullRpcRequest::ExecuteAgent {
+            credential_projection: Some(_),
+            ..
+        } => PullRpcResponse::Error(PullRpcError::credentials_refused(
+            "execute_agent: the command carries a sealed credential projection, which is \
+             opened only for a fenced durable command",
+        )),
         PullRpcRequest::ExecuteAgent {
             session_id,
             agent,
@@ -946,6 +1087,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             credential_files,
             credential_env,
             credential_reference: None,
+            credential_projection: None,
             output_files,
         } => {
             let req = ExecuteAgentRequest {
@@ -983,6 +1125,22 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             op,
         } => match services.workspace(&session_id, &root, op).await {
             Ok(result) => PullRpcResponse::Workspace { result },
+            Err(e) => PullRpcResponse::Error(e),
+        },
+        PullRpcRequest::ExecuteOperation(request) => {
+            match services.execute_operation(request).await {
+                Ok(p) => PullRpcResponse::OperationExited(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::CancelOperation { session_id } => {
+            match services.cancel_operation(&session_id).await {
+                Ok(()) => PullRpcResponse::Ack,
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::ResumeAgent(request) => match services.resume_agent(request).await {
+            Ok(p) => PullRpcResponse::AgentResumed(p),
             Err(e) => PullRpcResponse::Error(e),
         },
     }
@@ -1506,6 +1664,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: reference.map(str::to_string),
+            credential_projection: None,
             output_files: Vec::new(),
         }
     }
@@ -1530,6 +1689,7 @@ mod tests {
     /// reference that reaches the unfenced path all fail with
     /// `credentials_refused` and never run the agent without its credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused() {
         let log = create_test_log("credential-reference-redemption");
         let db = ah_local_db::Database::open_in_memory().await.expect("in-memory db");
@@ -1682,6 +1842,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_get_session_diff_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_diff(
@@ -1713,6 +1874,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_read_session_file_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_file(
@@ -1746,6 +1908,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_unknown_session_returns_not_found() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1762,6 +1925,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_stream_session_events_returns_not_implemented() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1780,6 +1944,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_heartbeat_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1794,6 +1959,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_goodbye_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1813,6 +1979,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_write_branch_file_round_trips_bytes() {
         let svc = MockBranchService::new();
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -1838,6 +2005,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_execute_agent_preserves_host_session_id() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1854,6 +2022,7 @@ mod tests {
                 credential_files: Vec::new(),
                 credential_env: Vec::new(),
                 credential_reference: None,
+                credential_projection: None,
                 output_files: Vec::new(),
             },
         )
@@ -1873,6 +2042,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_until_peer_open_cancels_execute_agent_on_peer_close() {
         let log_path = create_test_log("dispatch-cancels-execute-agent-on-peer-close");
         let svc = BlockingExecuteAgentService::default();
@@ -1890,6 +2060,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let peer_closed = async move {
@@ -1913,6 +2084,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pull_rpc_activity_stays_active_until_execute_agent_finishes() {
         let log_path = create_test_log("pull-rpc-activity-execute-agent");
         let activity = Arc::new(Mutex::new(EnrollmentActivity::default()));
@@ -1931,6 +2103,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let activity_for_task = activity.clone();

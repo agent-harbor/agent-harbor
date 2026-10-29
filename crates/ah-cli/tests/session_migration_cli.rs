@@ -116,6 +116,8 @@
 
 #[path = "common/agy_fixture.rs"]
 mod agy_fixture;
+#[path = "common/cursor_fixture.rs"]
+mod cursor_fixture;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -161,16 +163,11 @@ impl MigrationEnv {
             std::fs::create_dir_all(dir).expect("create env dir");
         }
         let claude = fake_bin.join("claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &claude,
             format!("#!/bin/sh\necho '{FAKE_CLAUDE_VERSION} (Claude Code)'\n"),
         )
         .expect("write stand-in claude");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
-                .expect("make stand-in claude executable");
-        }
         Self {
             _tmp: tmp,
             root,
@@ -2796,16 +2793,11 @@ fn test_r5_missing_or_failing_claude_names_target_version() {
     let failing_bin = env.root.join("failing-bin");
     std::fs::create_dir_all(&failing_bin).expect("create failing bin");
     let failing = failing_bin.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &failing,
         "#!/bin/sh\necho 'claude: broken install' >&2\nexit 2\n",
     )
     .expect("write failing claude");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755))
-            .expect("make failing claude executable");
-    }
     let failing_path = format!("{}:/usr/bin:/bin", failing_bin.display());
     let projects = env.claude_config_dir.join("projects");
     let out = env.out_dir("r5-convert");
@@ -2892,16 +2884,11 @@ fn test_r5_codex_target_is_stamped_with_the_installed_codex_version() {
     let codex_bin = env.root.join("codex-bin");
     std::fs::create_dir_all(&codex_bin).expect("create codex bin");
     let codex = codex_bin.join("codex");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &codex,
         format!("#!/bin/sh\necho 'codex-cli {FAKE_CODEX_VERSION}'\n"),
     )
     .expect("write stand-in codex");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-            .expect("make stand-in codex executable");
-    }
     let empty_bin = env.root.join("empty-bin");
     std::fs::create_dir_all(&empty_bin).expect("create empty bin");
     for dir in ["/usr/bin", "/bin"] {
@@ -3412,7 +3399,7 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
     // (`<wrapper dir>:/usr/bin:/bin`), and on NixOS those two directories
     // hold only `env` and `sh`.
     let tool = |name: &str| which::which(name).unwrap_or_else(|err| panic!("{name}: {err}"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\
@@ -3427,11 +3414,6 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
         ),
     )
     .expect("write truncating wrapper");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("make wrapper executable");
-    }
     let output = env.ah_with_path(
         &mut log,
         "truncated",
@@ -3965,7 +3947,7 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
     std::fs::create_dir_all(&stub_dir).unwrap();
     let received = env.root.join("received-prompt.txt");
     let stub = stub_dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &stub,
         format!(
             "#!/bin/sh\nprintf '%s' \"$3\" > '{}'\n",
@@ -3973,10 +3955,6 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
         ),
     )
     .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let run = Command::new("/bin/sh")
         .args(["-c", &command])
         .current_dir(&env.unrelated_cwd)
@@ -4467,4 +4445,533 @@ fn e2e_migrated_agy_session_resumes_in_real_claude() {
         !attempts.is_empty() && attempts.iter().all(|line| line.contains("203.0.113.1")),
         "the request went to the blocking proxy and nowhere else: {attempts:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cursor sources (FSA2m class M6)
+// ---------------------------------------------------------------------------
+
+/// Cursor's three sources are read by `inspect`, `list` and `convert`: the
+/// CLI's `store.db` names its conversation and verified workspace, its tool
+/// call converts paired with its result; an agent transcript names its
+/// conversation by its file and its workspace by its project directory; the
+/// IDE's `state.vscdb` holds conversations by id. `list` of a directory
+/// holding a store and the transcript Cursor wrote from it lists the store
+/// alone. Cursor is a read-only format: converting *to* it is refused.
+#[test]
+fn test_cursor_sources_inspect_list_and_convert() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "cursor-sources");
+    let home = env.root.join("cursor-home");
+    // Real directories, so that the conversion's working directory exists.
+    let store_cwd = env.root.join("work/cursor-store");
+    let transcript_cwd = env.root.join("work/cursor-transcript");
+    for dir in [&store_cwd, &transcript_cwd] {
+        std::fs::create_dir_all(dir).expect("create a workspace");
+    }
+    let store_cwd = path_str(&store_cwd).to_string();
+    let transcript_cwd = path_str(&transcript_cwd).to_string();
+    let sample = cursor_fixture::write_sample(
+        &home,
+        &store_cwd,
+        &ah_agents::cursor_session::paths::workspace_hash(&store_cwd),
+        &transcript_cwd,
+        "synthetic",
+    );
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-store",
+        &["--json", "session-file", "inspect", path_str(&sample.store)],
+    );
+    assert!(inspect.status.success(), "inspect of a CLI store succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["agent"], "cursor");
+    assert_eq!(summary["session_id"], cursor_fixture::STORE_ID);
+    assert_eq!(summary["session_id_source"], "metadata");
+    assert_eq!(summary["cwd"], store_cwd.as_str());
+    assert_eq!(summary["entry_type_counts"]["tool_use"], 1);
+    assert_eq!(summary["entry_type_counts"]["tool_result"], 1);
+    assert_eq!(summary["entry_type_counts"]["user_message"], 2);
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-transcript",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            path_str(&sample.transcript),
+        ],
+    );
+    assert!(inspect.status.success(), "inspect of a transcript succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["session_id"], cursor_fixture::TRANSCRIPT_ID);
+    assert_eq!(summary["session_id_source"], "path");
+    assert_eq!(summary["cwd"], transcript_cwd.as_str());
+    // The last line has no newline (Cursor writes a transcript whole); it is
+    // read all the same.
+    assert_eq!(summary["entry_type_counts"]["tool_use"], 1);
+    assert_eq!(summary["skipped_line_count"], 0);
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-ide",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            path_str(&sample.ide_state),
+        ],
+    );
+    assert!(
+        inspect.status.success(),
+        "inspect of the IDE store succeeds"
+    );
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["session_id"], cursor_fixture::IDE_COMPOSER);
+    assert_eq!(summary["cwd"], "/work/cursor-ide");
+
+    let chats = home.join(".cursor");
+    let list = env.ah(
+        &mut log,
+        "list",
+        &[
+            "--json",
+            "session-file",
+            "list",
+            path_str(&chats),
+            "--agent",
+            "cursor",
+        ],
+    );
+    assert!(list.status.success(), "list succeeds");
+    let listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        listed.contains(&path_str(&sample.store).to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&path_str(&sample.transcript).to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.contains(&path_str(&sample.store_transcript).to_string()),
+        "the store's own transcript is a copy: {listed:?}"
+    );
+
+    let out = env.out_dir("cursor-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-store",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "cursor",
+            path_str(&sample.store),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a CLI store converts to claude-code"
+    );
+    let json = stdout_json(&convert);
+    assert_eq!(json[0]["cwd"], store_cwd.as_str());
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("list the files synthetic"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("https://github.com/example/repo/pull/7"),
+        "the tool result is converted"
+    );
+    assert!(
+        !text.contains("You are a synthetic agent."),
+        "Cursor's system prompt is not a conversation turn"
+    );
+    let tool_use_ids: Vec<&str> = records
+        .iter()
+        .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| block["id"].as_str())
+        .collect();
+    let tool_result_ids: Vec<&str> = records
+        .iter()
+        .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["tool_use_id"].as_str())
+        .collect();
+    assert_eq!(tool_use_ids.len(), 1, "one tool call: {text}");
+    assert_eq!(
+        tool_use_ids, tool_result_ids,
+        "the call and its result stay paired"
+    );
+
+    let refused = env.ah(
+        &mut log,
+        "convert-to-cursor",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "cursor",
+            path_str(&sample.store),
+            "--to",
+            "cursor",
+            "--output",
+            path_str(&env.out_dir("to-cursor")),
+        ],
+    );
+    assert!(!refused.status.success(), "converting to Cursor is refused");
+    assert!(combined(&refused).contains("read-only"), "and says why");
+}
+
+// ---------------------------------------------------------------------------
+// macOS IDE chat stores (FSA2m class M7)
+// ---------------------------------------------------------------------------
+
+/// VS Code Copilot Chat sessions and Windsurf Cascades are read by
+/// `inspect`, `list` and `convert`: a chat session names its id and its
+/// window's folder, its tool calls convert paired with their results, and
+/// its mutation log reads as the flat document does; `list` of a window
+/// holding both files of one session lists the log alone. A Windsurf
+/// Cascade names its conversation and workspace. Both are read-only
+/// formats: converting *to* them is refused, and Zed's threads, which are
+/// not read, are refused saying so.
+#[test]
+fn test_ide_chat_sources_inspect_list_and_convert() {
+    use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
+    use ah_agents::copilot_chat_session::fixture as copilot_chat;
+    use ah_agents::zed_session::fixture as zed;
+
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "ide-chat-sources");
+    let home = env.root.join("ide-home");
+    let user = copilot_chat::user_dir(&home, "Code");
+    let flat = copilot_chat::write_workspace_session(&user, "w1", false);
+    let logged = copilot_chat::write_workspace_session(&user, "w1", true);
+
+    for (label, path) in [("inspect-flat", &flat), ("inspect-log", &logged)] {
+        let inspect = env.ah(
+            &mut log,
+            label,
+            &["--json", "session-file", "inspect", path_str(path)],
+        );
+        assert!(inspect.status.success(), "{label} succeeds");
+        let summary = stdout_json(&inspect);
+        assert_eq!(summary["agent"], "copilot-chat", "{label}");
+        assert_eq!(summary["session_id"], copilot_chat::SESSION_ID, "{label}");
+        #[cfg(unix)]
+        assert_eq!(summary["cwd"], "/synthetic/workspace", "{label}");
+        assert_eq!(summary["entry_type_counts"]["user_message"], 2, "{label}");
+        assert_eq!(summary["entry_type_counts"]["tool_use"], 2, "{label}");
+        assert_eq!(summary["entry_type_counts"]["tool_result"], 2, "{label}");
+    }
+
+    let list = env.ah(
+        &mut log,
+        "list",
+        &[
+            "--json",
+            "session-file",
+            "list",
+            path_str(&user),
+            "--agent",
+            "copilot-chat",
+        ],
+    );
+    assert!(list.status.success(), "list succeeds");
+    let listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![path_str(&logged).to_string()],
+        "the log is the session; the flat file beside it a copy"
+    );
+
+    let out = env.out_dir("copilot-chat-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-copilot-chat",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "copilot-chat",
+            path_str(&logged),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+            "--cwd",
+            path_str(&env.root),
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a Copilot Chat session converts to claude-code"
+    );
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("Rename the helper"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("fn helper() {}"),
+        "the model-side tool result is converted"
+    );
+    assert!(
+        text.contains("synthetic ok"),
+        "the view-side tool result too"
+    );
+    let ids = |kind: &str, key: &str| -> Vec<String> {
+        records
+            .iter()
+            .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == kind)
+            .filter_map(|block| block[key].as_str().map(str::to_string))
+            .collect()
+    };
+    let tool_use_ids = ids("tool_use", "id");
+    assert_eq!(tool_use_ids.len(), 2, "two tool calls: {text}");
+    assert_eq!(
+        tool_use_ids,
+        ids("tool_result", "tool_use_id"),
+        "each call stays paired with its result"
+    );
+
+    let cascade_id = "5f0c3a52-0000-4000-8000-0000000000aa";
+    let cascade = home.join(format!(".codeium/windsurf/cascade/{cascade_id}.pb"));
+    write_protobuf(
+        &cascade,
+        cascade_id,
+        Some("file:///synthetic/windsurf-workspace"),
+        &[
+            FixtureStep {
+                step_type: step_type::USER_INPUT,
+                status: 3,
+                source: 4,
+                created_at: 1_767_225_600,
+                user_query: Some("Synthetic windsurf question".to_string()),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: 3,
+                source: 2,
+                created_at: 1_767_225_601,
+                planner: Some((
+                    "Synthetic windsurf answer".to_string(),
+                    String::new(),
+                    Vec::new(),
+                )),
+                ..FixtureStep::default()
+            },
+        ],
+    );
+    let inspect = env.ah(
+        &mut log,
+        "inspect-cascade",
+        &["--json", "session-file", "inspect", path_str(&cascade)],
+    );
+    assert!(inspect.status.success(), "inspect of a Cascade succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["agent"], "windsurf");
+    assert_eq!(summary["session_id"], cascade_id);
+    #[cfg(unix)]
+    assert_eq!(summary["cwd"], "/synthetic/windsurf-workspace");
+    assert_eq!(summary["entry_type_counts"]["user_message"], 1);
+
+    for (label, from, to, input) in [
+        (
+            "convert-to-copilot-chat",
+            "copilot-chat",
+            "copilot-chat",
+            &logged,
+        ),
+        ("convert-to-windsurf", "windsurf", "windsurf", &cascade),
+    ] {
+        let refused = env.ah(
+            &mut log,
+            label,
+            &[
+                "session-file",
+                "convert",
+                "--from",
+                from,
+                path_str(input),
+                "--to",
+                to,
+                "--output",
+                path_str(&env.out_dir(label)),
+                // The synthetic workspace does not exist; the refusal is
+                // about the target format.
+                "--allow-missing-cwd",
+            ],
+        );
+        assert!(!refused.status.success(), "{label} is refused");
+        assert!(combined(&refused).contains("read-only"), "{label} says why");
+    }
+    // Zed: `threads.db` (many threads; unpinned, the newest with messages),
+    // the legacy LMDB store and a text thread, each inspected by its path.
+    let zed_threads = home.join("Library/Application Support/Zed/threads");
+    let zed_db = zed::write_threads_db(&zed_threads);
+    let zed_lmdb = zed::write_lmdb_store(&zed_threads);
+    let zed_text = zed::write_text_thread(
+        &home.join(".config/zed/conversations"),
+        "Synthetic - 1",
+        &zed::text_thread(),
+    );
+    for (label, path, session_id, users, tools, results) in [
+        ("inspect-zed-db", &zed_db, zed::THREAD_ID, 1, 2, 3),
+        (
+            "inspect-zed-lmdb",
+            &zed_lmdb,
+            zed::LMDB_THREAD_IDS[0],
+            1,
+            1,
+            1,
+        ),
+        ("inspect-zed-text", &zed_text, zed::TEXT_THREAD_ID, 1, 0, 0),
+    ] {
+        let inspect = env.ah(
+            &mut log,
+            label,
+            &["--json", "session-file", "inspect", path_str(path)],
+        );
+        assert!(inspect.status.success(), "{label} succeeds");
+        let summary = stdout_json(&inspect);
+        assert_eq!(summary["agent"], "zed", "{label}");
+        assert_eq!(summary["session_id"], session_id, "{label}");
+        let count = |kind: &str| summary["entry_type_counts"][kind].as_u64().unwrap_or(0);
+        assert_eq!(count("user_message"), users, "{label}");
+        assert_eq!(count("tool_use"), tools, "{label}");
+        assert_eq!(count("tool_result"), results, "{label}");
+        if label != "inspect-zed-text" {
+            #[cfg(unix)]
+            assert_eq!(summary["cwd"], zed::WORKSPACE, "{label}");
+        }
+    }
+    let list = env.ah(
+        &mut log,
+        "list-zed",
+        &[
+            "--json",
+            "session-file",
+            "list",
+            path_str(&home),
+            "--agent",
+            "zed",
+        ],
+    );
+    assert!(list.status.success(), "list --agent zed succeeds");
+    let mut listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    listed.sort();
+    let mut expected: Vec<String> = [&zed_db, &zed_lmdb, &zed_text]
+        .iter()
+        .map(|path| path_str(path).to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        listed, expected,
+        "the stores and the text thread, not lock.mdb"
+    );
+
+    let out = env.out_dir("zed-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-zed-lmdb",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "zed",
+            path_str(&zed_lmdb),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+            "--cwd",
+            path_str(&env.root),
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a Zed LMDB thread converts to claude-code"
+    );
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("Synthetic legacy question"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("synthetic listing"),
+        "the tool result is converted"
+    );
+    let ids = |kind: &str, key: &str| -> Vec<String> {
+        records
+            .iter()
+            .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == kind)
+            .filter_map(|block| block[key].as_str().map(str::to_string))
+            .collect()
+    };
+    let tool_use_ids = ids("tool_use", "id");
+    assert_eq!(tool_use_ids.len(), 1, "one tool call: {text}");
+    assert_eq!(
+        tool_use_ids,
+        ids("tool_result", "tool_use_id"),
+        "the call stays paired with its result"
+    );
+
+    let refused = env.ah(
+        &mut log,
+        "convert-to-zed",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "zed",
+            path_str(&zed_db),
+            "--to",
+            "zed",
+            "--output",
+            path_str(&env.out_dir("convert-to-zed")),
+            "--allow-missing-cwd",
+        ],
+    );
+    assert!(!refused.status.success(), "converting to Zed is refused");
+    assert!(combined(&refused).contains("read-only"), "and says why");
 }

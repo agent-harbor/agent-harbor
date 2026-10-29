@@ -46,9 +46,10 @@
 pub mod agent_home_caches;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use ah_cloud_vm::azure::AzureVmConfig;
 use ah_cloud_vm::gcp::GcpComputeConfig;
@@ -61,6 +62,7 @@ use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
     StartingPointRetentionClass, StorageBackend,
 };
+use ah_domain_types::zfs_clone_mount_component;
 use ah_fs_snapshots::cleanup::{GcDisposition, gc_providers};
 use ah_fs_snapshots::resource_provider::local_resource_providers;
 use ah_fs_snapshots::resource_provider::zfs_identity::{ZFS_BRANCH_MARKER, ZFS_CLONE_MARKER};
@@ -201,6 +203,48 @@ pub struct DefaultInUseChecker;
 impl InUseChecker for DefaultInUseChecker {
     async fn is_in_use(&self, _id: &str) -> bool {
         false
+    }
+}
+
+/// In-use checker that adds the starting points held by the daemon's sandbox
+/// jobs (Direct-Sandbox-Launch.md § Starting a job from a starting point,
+/// "Cleanup": a starting point a live job's branch descends from is in use
+/// and never evicted) to another checker.
+///
+/// The held set is read once from the durable sandbox-job ledger when the
+/// checker is built. When the ledger cannot be read, every starting point is
+/// treated as in use (fail closed).
+pub struct SandboxJobsInUseChecker<C> {
+    inner: C,
+    held: Option<std::collections::BTreeSet<String>>,
+}
+
+impl<C: InUseChecker> SandboxJobsInUseChecker<C> {
+    /// Read the ledger at `ledger_dir` (a missing ledger holds nothing).
+    pub fn new(inner: C, ledger_dir: &std::path::Path) -> Self {
+        let held = match ah_rest_server::sandbox_jobs::starting_points_in_use(ledger_dir) {
+            Ok(held) => Some(held),
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    ledger = %ledger_dir.display(),
+                    "cannot read the sandbox-job ledger; treating every starting point as in use"
+                );
+                None
+            }
+        };
+        Self { inner, held }
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: InUseChecker> InUseChecker for SandboxJobsInUseChecker<C> {
+    async fn is_in_use(&self, id: &str) -> bool {
+        self.held.as_ref().is_none_or(|held| held.contains(id)) || self.inner.is_in_use(id).await
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.inner.is_artifact_in_use(artifact_identity).await
     }
 }
 
@@ -1713,7 +1757,10 @@ impl GcStartingPointsArgs {
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = ProviderSnapshotVerifier;
         let tenant = TenantContext::default();
-        let checker = SessionStoreInUseChecker::new(db, &tenant);
+        let checker = SandboxJobsInUseChecker::new(
+            SessionStoreInUseChecker::new(db, &tenant),
+            &crate::sandbox_jobs::daemon_sandbox_ledger_dir(),
+        );
         let image_backend =
             ProductionImageGcBackend::with_default_backends_async(db, &tenant).await?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
@@ -1763,6 +1810,17 @@ impl GcStartingPointsArgs {
 // ---------------------------------------------------------------------------
 
 const AH_ZFS_TEMP_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+
+/// The daemon's temporary mount root. Tests get a per-process directory so an
+/// apply run against a fake dataset list never sweeps the host's real root.
+fn zfs_temp_mount_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("ah-zfs-clones-gc-tests-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT)
+}
 const DEFAULT_ZFS_GC_MIN_AGE_HOURS: u32 = 24;
 const DEFAULT_AH_DEPLOYMENT_ID: &str = "ah-local";
 
@@ -1959,6 +2017,9 @@ pub struct ZfsGcReport {
     pub candidates: Vec<ZfsGcResource>,
     pub protected: Vec<ZfsGcProtectedResource>,
     pub destroyed: Vec<ZfsGcResource>,
+    /// Empty mount-point directories reclaimed because their clone dataset no
+    /// longer exists (leftovers of destroys that bypassed directory cleanup).
+    pub reclaimed_mountpoints: Vec<PathBuf>,
     pub errors: Vec<ZfsGcError>,
 }
 
@@ -1999,6 +2060,7 @@ fn run_zfs_snapshot_gc(
         candidates,
         protected,
         destroyed: Vec::new(),
+        reclaimed_mountpoints: Vec::new(),
         errors: Vec::new(),
     };
 
@@ -2082,6 +2144,8 @@ fn run_zfs_snapshot_gc(
             }),
         }
     }
+
+    report.reclaimed_mountpoints = sweep_orphaned_temporary_zfs_mountpoints(runner);
 
     Ok(report)
 }
@@ -2584,23 +2648,113 @@ fn matches_dataset_prefix(dataset: &str, prefixes: &[String]) -> bool {
     })
 }
 
-fn sanitize_zfs_mount_dir_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    out.truncate(128);
-    out
+/// The mount-point directory the daemon created for `clone_dataset`. The
+/// component must come from the same shared helper the daemon uses, so the
+/// `-{sha256}` suffix matches and the directory is actually found.
+fn zfs_temp_mountpoint_in(root: &Path, clone_dataset: &str) -> PathBuf {
+    root.join(zfs_clone_mount_component(clone_dataset))
 }
 
 fn remove_zfs_temp_mountpoint(clone_dataset: &str) {
-    let mountpoint =
-        PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT).join(sanitize_zfs_mount_dir_component(clone_dataset));
-    let _ = std::fs::remove_dir_all(mountpoint);
+    remove_zfs_temp_mountpoint_in(&zfs_temp_mount_root(), clone_dataset);
+}
+
+fn remove_zfs_temp_mountpoint_in(root: &Path, clone_dataset: &str) {
+    let mountpoint = zfs_temp_mountpoint_in(root, clone_dataset);
+    match std::fs::remove_dir_all(&mountpoint) {
+        // Already gone (or never created): cleanup stays idempotent.
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => debug!(
+            "failed to remove ZFS clone mountpoint {} for {clone_dataset}: {err}",
+            mountpoint.display()
+        ),
+    }
+}
+
+/// Mount-point directories younger than this are never swept, so the sweep
+/// cannot race a clone that was created after the dataset list was taken.
+const ZFS_ORPHAN_MOUNTPOINT_MIN_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Reclaims empty mount-point directories under the temporary mount root whose
+/// clone dataset no longer exists: leftovers of destroy paths that never
+/// removed the directory the daemon created. Best-effort; failures only log.
+fn sweep_orphaned_temporary_zfs_mountpoints(runner: &dyn ZfsGcCommandRunner) -> Vec<PathBuf> {
+    let datasets =
+        match runner.zfs_list("filesystem").and_then(|output| parse_zfs_list_output(&output)) {
+            Ok(entries) => entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>(),
+            Err(err) => {
+                debug!("skipping orphaned ZFS mountpoint sweep: {err}");
+                return Vec::new();
+            }
+        };
+    sweep_orphaned_temporary_zfs_mountpoints_in(
+        &zfs_temp_mount_root(),
+        &datasets,
+        ZFS_ORPHAN_MOUNTPOINT_MIN_AGE,
+    )
+}
+
+/// The directory name is a one-way hash of the dataset name, so the sweep
+/// computes the expected directory of every dataset that still exists and
+/// reclaims only directories under `root` that are empty, older than
+/// `min_age`, and match none of them. Non-empty directories, symlinks, plain
+/// files, and anything a live dataset maps to are left alone.
+fn sweep_orphaned_temporary_zfs_mountpoints_in(
+    root: &Path,
+    live_datasets: &[String],
+    min_age: Duration,
+) -> Vec<PathBuf> {
+    let expected: HashSet<String> =
+        live_datasets.iter().map(|dataset| zfs_clone_mount_component(dataset)).collect();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            debug!("cannot read ZFS mount root {}: {err}", root.display());
+            return Vec::new();
+        }
+    };
+    let now = SystemTime::now();
+    let mut reclaimed = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if expected.contains(name) {
+            continue;
+        }
+        // `symlink_metadata` keeps a symlink from ever being treated as a dir.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let old_enough = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= min_age);
+        if !old_enough {
+            continue;
+        }
+        let is_empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
+        if !is_empty {
+            continue;
+        }
+        // `remove_dir` refuses non-empty directories and mount points, so the
+        // check above is a courtesy and not the only guard.
+        match std::fs::remove_dir(&path) {
+            Ok(()) => reclaimed.push(path),
+            Err(err) => debug!(
+                "failed to reclaim orphaned ZFS mountpoint {}: {err}",
+                path.display()
+            ),
+        }
+    }
+    reclaimed
 }
 
 pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
@@ -2658,6 +2812,17 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
         out.push_str(&format!("Destroyed: {}\n", report.destroyed.len()));
         for resource in &report.destroyed {
             out.push_str(&format!("  - {}\n", resource.name));
+        }
+        out.push('\n');
+    }
+
+    if !report.reclaimed_mountpoints.is_empty() {
+        out.push_str(&format!(
+            "Reclaimed orphaned mount-point directories: {}\n",
+            report.reclaimed_mountpoints.len()
+        ));
+        for path in &report.reclaimed_mountpoints {
+            out.push_str(&format!("  - {}\n", path.display()));
         }
         out.push('\n');
     }
@@ -4013,8 +4178,6 @@ mod zfs_gc_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4162,6 +4325,7 @@ mod zfs_gc_tests {
     /// `ah gc zfs-snapshots` runs without `--dataset-prefix`, because the
     /// inventory enumerates the whole pool and lets this check reject them.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unset_authority_property_is_reported_as_unset_not_inherited() {
         let unset = "ah:owner\t-\t-\n\
                      ah:branch\t-\t-\n\
@@ -4185,6 +4349,7 @@ mod zfs_gc_tests {
     /// A genuinely inherited property is still refused — a marker on an ancestor
     /// must not authorize destroying a descendant AH never created — and says so.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inherited_authority_property_is_refused_and_named_as_inherited() {
         let inherited = "ah:owner\tah-local\tinherited from rpool\n\
                          ah:branch\tbranch-x\tinherited from rpool\n\
@@ -4256,13 +4421,6 @@ mod zfs_gc_tests {
     }
 
     #[cfg(unix)]
-    fn make_executable(path: &std::path::Path) {
-        let mut permissions = std::fs::metadata(path).expect("script metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod script");
-    }
-
-    #[cfg(unix)]
     fn fake_zfs_sudo_path_guard(fake_bin: &std::path::Path) -> EnvVarGuard {
         let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
         path.push(":");
@@ -4314,10 +4472,8 @@ exit 1
 "#;
         let zfs_path = fake_bin.join("zfs");
         let sudo_path = fake_bin.join("sudo");
-        std::fs::write(&zfs_path, zfs_script).expect("write fake zfs");
-        std::fs::write(&sudo_path, sudo_script).expect("write fake sudo");
-        make_executable(&zfs_path);
-        make_executable(&sudo_path);
+        ah_test_process_tree::write_executable(&zfs_path, zfs_script).expect("write fake zfs");
+        ah_test_process_tree::write_executable(&sudo_path, sudo_script).expect("write fake sudo");
         std::fs::write(argv_log, "").expect("initialize argv log");
     }
 
@@ -4342,6 +4498,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_canonical_default_deployment_id() {
         let _log = test_log("canonical-default-deployment");
         assert_eq!(DEFAULT_AH_DEPLOYMENT_ID, "ah-local");
@@ -4349,8 +4506,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_list() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4385,8 +4544,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_destroy() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4415,8 +4576,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_requests_exact_authority_values_and_sources() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4447,6 +4610,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_lifecycle_not_session_or_branch_names() {
         let _log = test_log("lifecycle-not-session-or-branch-name");
         let old = old_zfs_creation_epoch();
@@ -4482,6 +4646,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_branch_clone_flag_does_not_authorize_name_only_cleanup() {
         let _log = test_log("branch-clone-flag-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4506,6 +4671,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_dataset_prefix_filters_candidates() {
         let _log = test_log("dataset-prefix");
         let old = old_zfs_creation_epoch();
@@ -4544,7 +4710,154 @@ exit 1
         );
     }
 
+    /// The two fixtures sanitize to the same prefix (mirrors
+    /// `zfs_clone_mount_component_separates_a_legacy_hash_collision`), so only
+    /// the `-{sha256}` suffix tells the daemon-created directories apart.
     #[test]
+    fn zfs_gc_mountpoint_matches_daemon_naming_including_hash_suffix() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+        let root = PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT);
+
+        for dataset in [&first, &second] {
+            assert_eq!(
+                zfs_temp_mountpoint_in(&root, dataset),
+                root.join(zfs_clone_mount_component(dataset))
+            );
+        }
+        assert_ne!(
+            zfs_temp_mountpoint_in(&root, &first),
+            zfs_temp_mountpoint_in(&root, &second)
+        );
+    }
+
+    #[test]
+    fn zfs_gc_removes_the_daemon_created_mountpoint_and_tolerates_a_missing_one() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let first_dir = root.join(zfs_clone_mount_component(&first));
+        let second_dir = root.join(zfs_clone_mount_component(&second));
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        remove_zfs_temp_mountpoint_in(root, &first);
+        assert!(
+            !first_dir.exists(),
+            "the destroyed clone's directory must go"
+        );
+        assert!(
+            second_dir.exists(),
+            "a same-prefix sibling must be untouched"
+        );
+
+        remove_zfs_temp_mountpoint_in(root, &first);
+        remove_zfs_temp_mountpoint_in(root, "pool/never-created");
+    }
+
+    #[test]
+    fn zfs_gc_sweep_reclaims_only_empty_orphaned_mountpoints() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let live = "pool/live-ah_clone_ah_1".to_string();
+        let live_dir = root.join(zfs_clone_mount_component(&live));
+        let orphan_dir = root.join(zfs_clone_mount_component("pool/gone-ah_clone_ah_2"));
+        let occupied_dir = root.join(zfs_clone_mount_component("pool/gone-ah_clone_ah_3"));
+        let stray_file = root.join("not-a-directory");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::create_dir_all(occupied_dir.join("work")).unwrap();
+        std::fs::write(&stray_file, b"").unwrap();
+
+        let reclaimed = sweep_orphaned_temporary_zfs_mountpoints_in(
+            root,
+            std::slice::from_ref(&live),
+            Duration::ZERO,
+        );
+
+        assert_eq!(reclaimed, vec![orphan_dir.clone()]);
+        assert!(
+            !orphan_dir.exists(),
+            "an empty dir with no dataset is swept"
+        );
+        assert!(
+            live_dir.exists(),
+            "a dir whose dataset still exists is kept"
+        );
+        assert!(occupied_dir.exists(), "a non-empty dir is kept");
+        assert!(stray_file.exists(), "non-directories are ignored");
+
+        let again = sweep_orphaned_temporary_zfs_mountpoints_in(
+            root,
+            std::slice::from_ref(&live),
+            Duration::ZERO,
+        );
+        assert!(again.is_empty(), "the sweep is idempotent");
+        assert!(
+            sweep_orphaned_temporary_zfs_mountpoints_in(&root.join("missing"), &[], Duration::ZERO)
+                .is_empty(),
+            "a missing mount root is not an error"
+        );
+    }
+
+    #[test]
+    fn zfs_gc_sweep_leaves_recent_orphaned_mountpoints_alone() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let fresh_dir = root.join(zfs_clone_mount_component("pool/fresh-ah_clone_ah_1"));
+        let stale_dir = root.join(zfs_clone_mount_component("pool/stale-ah_clone_ah_2"));
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::File::open(&stale_dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        let reclaimed =
+            sweep_orphaned_temporary_zfs_mountpoints_in(root, &[], ZFS_ORPHAN_MOUNTPOINT_MIN_AGE);
+
+        assert_eq!(reclaimed, vec![stale_dir.clone()]);
+        assert!(!stale_dir.exists(), "an old orphan is swept");
+        assert!(
+            fresh_dir.exists(),
+            "a just-created dir may be mid-mount and is kept"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_gc_apply_sweeps_orphaned_mountpoints_from_the_mount_root() {
+        let _log = test_log("orphan-sweep");
+        // Too new to destroy, so the dataset survives the run and its directory
+        // must survive the sweep.
+        let recent = recent_zfs_creation_epoch();
+        let live = "rpool/ds-ah_clone_ah_1";
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", &format!("{live}\t128K\t{recent}\n"))
+            .with_list("snapshot", "");
+        let root = zfs_temp_mount_root();
+        let live_dir = root.join(zfs_clone_mount_component(live));
+        let orphan_dir = root.join(zfs_clone_mount_component("rpool/ds-ah_clone_ah_gone"));
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(3600);
+        for dir in [&live_dir, &orphan_dir] {
+            std::fs::File::open(dir).unwrap().set_modified(stale).unwrap();
+        }
+
+        let report = run_zfs_snapshot_gc(&default_zfs_gc_args(true), &runner).unwrap();
+
+        assert!(!report.dry_run);
+        assert!(!orphan_dir.exists(), "the apply run reclaims the orphan");
+        assert!(live_dir.exists(), "the live clone's directory is kept");
+        let _ = std::fs::remove_dir(&live_dir);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_destroys_clones_before_snapshots() {
         let _log = test_log("destroy-order");
         let old = old_zfs_creation_epoch();
@@ -4590,6 +4903,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_revalidates_authority_before_mutation() {
         let log = write_test_log(
             "apply-revalidates-authority",
@@ -4639,6 +4953,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protects_active_leases_partial_metadata_and_non_ah_names() {
         let _log = test_log("lease-and-ownership-protection");
         let old = old_zfs_creation_epoch();
@@ -4674,6 +4989,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_lifecycle_protects_retained_snapshots_until_explicitly_included() {
         let log = write_test_log(
             "retained-lifecycle-protection",
@@ -4712,6 +5028,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_ephemeral_branch_named_clone_uses_lifecycle_and_precedes_origin() {
         let log = write_test_log(
             "ephemeral-branch-clone-lifecycle",
@@ -4747,6 +5064,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_unknown_lifecycle_is_never_authorized_by_ah_name() {
         let _log = test_log("unknown-lifecycle-name-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4763,6 +5081,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_skips_too_recent_resources() {
         let _log = test_log("apply-skips-too-recent");
         let old = old_zfs_creation_epoch();
@@ -4819,6 +5138,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_protects_missing_or_unparseable_creation_times() {
         let _log = test_log("apply-protects-missing-unparseable");
         let runner = FakeZfsRunner::default()
@@ -4884,6 +5204,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_still_requires_valid_creation_timestamps() {
         let _log = test_log("min-age-zero");
         let runner = FakeZfsRunner::default()
@@ -4900,6 +5221,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_inherited_authority_without_destructive_commands() {
         let log = write_test_log(
             "inherited-authority-no-command",
@@ -4932,6 +5254,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_default_received_and_duplicate_authority_without_commands() {
         let log = write_test_log(
             "nonlocal-duplicate-authority-no-command",
@@ -4987,6 +5310,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_zero_negative_and_malformed_expiries_without_commands() {
         let log = write_test_log(
             "invalid-expiries-no-command",
@@ -5045,6 +5369,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_clone_origin_identity_mismatch_without_commands() {
         let log = write_test_log(
             "origin-identity-mismatch-no-command",
@@ -5077,6 +5402,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_multiple_clones_for_one_origin_without_commands() {
         let log = write_test_log(
             "multiple-clones-one-origin-no-command",
@@ -5103,6 +5429,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_duplicate_and_ambiguous_list_rows_without_commands() {
         let log = write_test_log(
             "duplicate-ambiguous-list-no-command",
@@ -5132,6 +5459,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protected_clone_makes_shared_origin_closure_non_deletable() {
         let log = write_test_log(
             "protected-clone-shared-origin-no-command",
@@ -5173,6 +5501,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_clone_failure_never_attempts_origin_destroy() {
         let log = write_test_log(
             "clone-failure-preserves-origin",
@@ -5200,6 +5529,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_with_valid_timestamp_deletes_exact_pair() {
         let log = write_test_log(
             "min-age-zero-valid-pair",
@@ -5230,6 +5560,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn retained_include_does_not_bypass_owner_lease_or_age_checks() {
         let log = write_test_log(
             "retained-include-normal-gates",
@@ -5287,5 +5618,75 @@ exit 1
         assert!(report.candidates.is_empty(), "log={}", log.display());
         assert_eq!(report.protected.len(), 3, "log={}", log.display());
         assert!(runner.commands().is_empty(), "log={}", log.display());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_job_in_use_tests {
+    //! The sandbox-job half of the in-use check reads a real ledger directory
+    //! written in the server's on-disk record format; no doubles.
+    use super::*;
+
+    fn record(id: &str, state: &str, starting_point: &str, branch: bool) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "tenant": "t",
+            "idempotencyKey": null,
+            "ownsWorkingDirectory": false,
+            "workingDirectory": "/w",
+            "cleanupPayload": {},
+            "workspaceBranch": branch.then(|| serde_json::json!({
+                "execPath": "/w", "workingCopy": "isolated", "provider": "zfs",
+                "cleanupToken": "tok"
+            })),
+            "job": {
+                "id": id, "name": id, "substrate": "local-sandbox", "state": state,
+                "terminationReason": null, "exitCode": null, "error": null, "labels": {},
+                "command": ["true"], "createdAt": "2026-09-24T12:00:00Z", "startedAt": null,
+                "endedAt": null, "expiresAt": "2026-09-24T18:00:00Z",
+                "tombstoneExpiresAt": null, "ttlSeconds": 21600, "idleTimeoutSeconds": null,
+                "cleanupToken": "t",
+                "host": { "serverId": "s", "os": "linux", "arch": "x86_64" },
+                "links": { "self": "/a", "logs": "/b" },
+                "startingPoint": {
+                    "snapshotId": starting_point, "repo": "r", "ref": null,
+                    "kind": "clean-build", "sourceCommit": "c",
+                    "createdAt": "2026-09-24T11:00:00Z"
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn starting_points_held_by_sandbox_jobs_are_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, state, sp, branch) in [
+            ("sbj_live", "running", "sp-live", true),
+            ("sbj_pending_drop", "destroyed", "sp-pending-drop", true),
+            ("sbj_done", "exited", "sp-done", false),
+        ] {
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::to_vec(&record(id, state, sp, branch)).unwrap(),
+            )
+            .unwrap();
+        }
+        let checker = SandboxJobsInUseChecker::new(DefaultInUseChecker, dir.path());
+        assert!(checker.is_in_use("sp-live").await);
+        assert!(
+            checker.is_in_use("sp-pending-drop").await,
+            "its branch still exists"
+        );
+        assert!(!checker.is_in_use("sp-done").await);
+        assert!(!checker.is_in_use("sp-other").await);
+
+        // No ledger: nothing held.
+        let none = SandboxJobsInUseChecker::new(DefaultInUseChecker, &dir.path().join("missing"));
+        assert!(!none.is_in_use("sp-live").await);
+        // An unreadable ledger fails closed.
+        let file = dir.path().join("sbj_live.json");
+        let closed = SandboxJobsInUseChecker::new(DefaultInUseChecker, &file);
+        assert!(closed.is_in_use("anything").await);
     }
 }

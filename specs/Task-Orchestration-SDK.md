@@ -1763,15 +1763,16 @@ request, and every request repeats its `contractVersion` so the server refuses
 one it would misread (`unsupported_contract_version`) instead of dropping
 fields it does not know. `kinds` lists what the server EXECUTES; the contract
 vocabulary is wider and the rest is refused before anything is recorded.
-`script` and `workflow` need a local executor, so a read-only replay server
-does not list them, and neither does a hosted deployment, whose sessions run
-on the organization's own executors, which can only be asked to run an agent
-([issue](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org));
+`script` and `workflow` need an executor that runs operation programs, so a
+read-only replay server does not list them, and a hosted deployment, whose
+sessions run on the organization's own executors, lists them for a task only
+while its fleet has a reachable executor advertising `operations.program`
+([Graph Workflows](Graph-Workflows.md#operation-executions-on-an-organizations-executor));
 `integration` is listed only by single-tenant servers, because its registry
 and credentials are the operator's
 ([Graph Workflows](Graph-Workflows.md#shared-operation-api)); `observation` is
 listed by no server yet. A hosted server therefore lists `session` and
-`wait`.
+`wait`, and `script` and `workflow` when such an executor is connected.
 
 `waitOperation` (TypeScript) and `wait_operation` (Python) loop over the
 server's long poll until the operation settles or the caller's deadline
@@ -1865,7 +1866,17 @@ wait registered first, and the feedback subsystem. Every replica's operation
 progress driver advances unsettled operations with no client reading them.
 `reconcileOperation`, `deliverWaitEvent` and `listWaitEvents` join the SDK.
 
-☐ Graph constructors emit these operation specifications. Structured loops
-materialize acyclic rounds through the existing task graph scheduler; free
-cycles remain invalid. Version non-session node kinds and advertise
-capabilities. See [Graph Workflows](Graph-Workflows.md#shared-operation-api).
+✓ Typed graph constructors ship in `@agent-harbor/workflow-sdk` and the Python
+`agent_harbor.graph` module (Graph-Workflows GW3): they build
+`WorkflowDefinition` data with typed ports, refuse closures, pin script assets,
+and serialize the canonical semantic graph (the server's bytes and digest)
+apart from its layout. `negotiateWorkflowGraph()` / `negotiate_workflow_graph()`
+read `contracts.workflowGraph` and `limits.graphNodes`/`graphDepth` from
+`GET /sdk` and refuse a server that does not read the builder's
+`schemaVersion`; both SDKs validate with ports of the server's validator, held
+to it by shared golden fixtures, and free dependency cycles are refused. See
+[Graph Workflows](Graph-Workflows.md#graph-validation).
+
+☐ Structured loops materialize acyclic rounds through the existing task graph
+scheduler, and non-session node kinds run through the same scheduler (GW4).
+See [Graph Workflows](Graph-Workflows.md#lowering-and-durable-execution).

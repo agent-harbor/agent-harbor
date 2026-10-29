@@ -9,7 +9,7 @@
 //! - Mock slurp execution with test fixtures
 
 use ah_cli::agent::followers::{FollowersCommands, HostSlurpResult, SlurpOutput};
-use ah_cli::{AgentCommands, Cli, Commands, Parser};
+use ah_cli::{AgentCommands, Commands};
 use ah_domain_types::OperatingSystem;
 use std::path::PathBuf;
 
@@ -30,7 +30,7 @@ fn test_cli_parsing_slurp_basic() {
         "/var/log/app.log",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
@@ -64,7 +64,7 @@ fn test_cli_parsing_slurp_with_dest() {
         "/tmp/slurped",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
@@ -96,7 +96,7 @@ fn test_cli_parsing_slurp_with_json() {
         "--json",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
@@ -132,7 +132,7 @@ fn test_cli_parsing_slurp_multiple_hosts() {
         "/app/logs",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
@@ -167,7 +167,7 @@ fn test_cli_parsing_slurp_requires_path() {
     let args = vec!["ah", "agent", "followers", "slurp", "--all"];
 
     // Parse-time MUST succeed under the M28 contract.
-    let cli = Cli::try_parse_from(args).expect(
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).expect(
         "post-M28 slurp must parse without --path or <FILESET>; the runtime guard rejects later",
     );
 

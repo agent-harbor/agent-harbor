@@ -105,6 +105,14 @@ pub enum ServerError {
     #[error("Data source not granted: {0}")]
     DataSourceNotGranted(String),
 
+    /// SDS7: the session's LLM account is outside a data source's allowed
+    /// providers or accounts, or the source's sets do not intersect what the
+    /// session already read. `403`, problem type
+    /// `…/errors/disjoint-data-source-policy`
+    /// (`specs/Sensitive-Data-Sources.md` § "Session availability").
+    #[error("{0}")]
+    DisjointDataSourcePolicy(String),
+
     /// A human UI's content read needs a step-up first: its read budget is
     /// exhausted, or the source is `human-access = "step-up"`
     /// (`crate::data_access`). `403`, problem type `…/errors/step-up-required`,
@@ -459,6 +467,16 @@ impl ServerError {
                 detail: reason.clone(),
                 errors: Default::default(),
             },
+            ServerError::DisjointDataSourcePolicy(reason) => ProblemDetails {
+                problem_type: format!(
+                    "https://docs.example.com/errors/{}",
+                    ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE
+                ),
+                title: "Disjoint Data-Source Policy".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
             ServerError::StepUpRequired { reason, methods } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/step-up-required".to_string(),
                 title: "Step-Up Required".to_string(),
@@ -764,6 +782,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn internal_errors_do_not_expose_diagnostic_detail_to_clients() {
         let upstream = "POST https://gitlab.internal/oauth/token: connection refused";
         let problem = ServerError::Internal(upstream.to_string()).to_problem();

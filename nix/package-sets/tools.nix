@@ -1377,6 +1377,27 @@
           pkgs.podman
           pkgs.docker-compose
           pkgs.incus
+          # The sandbox the Linux session-boundary tests actually exec, not just
+          # a runtime we might want. `ah-cli`'s
+          # `agent::start::tests::sub_session_reporting_launch_contract` runs
+          # `Command::new("bwrap")` unconditionally under
+          # `#[cfg(target_os = "linux")]` -- no availability guard -- to prove a
+          # real private-/tmp, read-only-root boundary. Without `bwrap` on PATH
+          # that is `Os { code: 2, kind: NotFound }`, which is how the test
+          # failed on the x86_64-linux leg of run 40068765958.
+          #
+          # It was NOT reachable before: this repository ships
+          # `pkgs.bubblewrap` only into the codex wrapper's own `makeBinPath`
+          # (see the `codex` derivation above), never into the dev shell, so the
+          # test could pass only on a host that happened to have bubblewrap
+          # installed system-wide. Declaring the prerequisite keeps the
+          # filesystem-boundary assertion rather than skipping it, which is
+          # what `ci_skip_tracker::skip!` would have cost.
+          #
+          # Verified on a NixOS host: `bwrap --unshare-user --ro-bind / /
+          # --tmpfs /tmp --clearenv` runs, with 513787 user namespaces
+          # available, so no sysctl relaxation is needed for this to work.
+          pkgs.bubblewrap
         ];
 
         # Version control systems

@@ -1,0 +1,165 @@
+#+TITLE: A killed sandbox job leaves its branch closure running for days
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-10-27: the owner-liveness worker leaves its owner's session and scope; owner registry + leak GC; the gc command gaps remain open)
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor sensitive-data-sources @ c38f240343; a 2026-10-24 run of crates/ah-cli/tests/sandbox_jobs_rest.rs (before fcdb53954d pinned job launchers to their daemon), as analysed by the operator; the leaked snapshot itself was not touched
+  :area: the ah sandbox launcher's clone teardown under a delegated systemd scope; the filesystem-resource reaper; ah gc zfs-snapshots (age guard and destroy path)
+  :END:
+
+* Observed
+
+  The sandbox job =sbj_ab0ed12f3ea54cce9af0108a6b8fbee1= ran in a delegated
+  systemd scope (=ah-sandbox-2974169-…=). The test's cancel/kill path stopped
+  it: systemd sent the scope =SIGTERM= and then =SIGKILL= before the launcher
+  had removed its clone. The branch closure
+  =branch-adc30e2f-2b77-4518-a286-342e8c19323a= therefore stayed =running= in
+  its intent ledger, with its snapshot of the whole home dataset
+  (=@ah_snapshot_branch-adc30e2f-2b77-4518-a286-342e8c19323a=). The daemon
+  that owned it, the test's temporary daemon, then exited and its state
+  directory went away.
+
+  Nothing reclaimed it promptly:
+
+  - the reaper judged the row by its 24-hour lease, not by its owner's
+    liveness, so a closure whose owner is provably gone waits out the lease;
+  - =ah gc zfs-snapshots= applies a 72-hour creation-time age guard, so the
+    explicit GC surface does not offer it either.
+
+  The snapshot pinned about 1 TB of the pool, and so most of the host's free
+  space, for days.
+
+  (The job reached the machine-wide snapshot daemon and the home dataset only
+  because of the launcher-environment leak fixed in fcdb53954d,
+  issues/2026-10-25-sandbox-job-launchers-fell-back-to-the-default-daemon-db-and-the-system-snapshot-daemon.org;
+  the teardown and reaping gaps here are independent of it.)
+
+* Expected
+
+  =specs/Task-Resource-Management.md=:
+
+  - § 1, "The teardown is not interrupted by the caller's impatience": a
+    =SIGTERM= the launcher receives only cuts the agent's grace short; the
+    launcher still removes the clone. A scope stop that follows =SIGTERM=
+    with =SIGKILL= before the clone is removed defeats that. The scope's stop
+    timeout (or the launcher's handling of the scope's =SIGTERM=) has to
+    leave the teardown time to finish, or the clone's removal has to happen
+    outside the scope that is being killed.
+  - § 4: an intent row whose owner is gone or abandoned past the salvage
+    window is set to =desired=terminated= and reaped. Owner liveness (the
+    owning daemon's pid and start time, or its heartbeat) should decide,
+    with the lease only a backstop, so a row whose owner is provably gone is
+    reaped once the salvage window passes, not after 24 hours.
+  - § 6, explicit GC surfaces: =ah gc zfs-snapshots= previews AH-owned
+    resources under a creation-time age guard. A 72-hour guard is right for
+    snapshots whose owner may still be alive; a snapshot whose intent row's
+    owner is gone could be offered regardless of age (still previewed
+    first), since the age guard exists to protect live owners.
+
+* The GC surface cannot destroy what it selects
+
+  On 2026-10-25, with the operator's authorization, the closure was first
+  attempted with =ah gc zfs-snapshots --apply --dataset-prefix <home dataset>=.
+  The preview selected exactly that closure, but the apply failed with
+  "cannot unmount … permission denied; sudo fallback failed": the GC command
+  runs =zfs destroy= itself, with a =sudo= fallback, instead of going through
+  the privileged =ah-fs-snapshots-daemon= as =ah branch rm= does. =ah branch rm
+  -y branch-adc30e2f-…= then destroyed the clone and the snapshot through that
+  daemon.
+
+  § 6 says the explicit GC commands "share the same provider
+  =destroy=/=recover= paths the inbox action invokes"; =ah gc zfs-snapshots=
+  should destroy through the snapshot daemon too, so it works for an
+  unprivileged user exactly where =ah branch rm= does.
+
+* Orphaned origin snapshots no command can reclaim
+
+  The same host holds two orphaned origin snapshots, of branches
+  =747942e3-…= and =2a8ce284-…=, holding 166 GB together. Each is tagged
+  =ah:lifecycle=ephemeral-workspace=, its clone is already destroyed, its
+  lease expired on 2026-10-12, and it has no user holds (=userrefs= 0).
+
+  - =ah branch rm= refuses them ("no branch in the local resource-intent
+    ledger"): their branches survive only in an older daemon database.
+  - =ah gc zfs-snapshots= protects them permanently as an "incomplete or mixed
+    ephemeral closure": =crates/ah-cli/src/gc.rs= deletes an ephemeral snapshot
+    only as an exact one-clone/one-origin pair, so an origin whose clone is
+    already gone can never qualify.
+
+  § 6 makes the GC commands the surface that reclaims leaked resources, and
+  R3 (§ 2, "Make resources self-describing for discovery") tags every
+  resource so that ownership can be reconstructed without the database. An
+  ephemeral-workspace origin with no clone, no holds and an expired lease is
+  exactly such a leak, and the GC should offer it (previewed, behind the age
+  guard) instead of protecting it forever. Not fixed here; the two snapshots
+  were left untouched.
+
+* Evidence
+
+  - the job id, scope prefix and branch id above (operator's analysis of the
+    2026-10-24 run);
+  - =zfs list -t snapshot= on the home dataset lists
+    =@ah_snapshot_branch-adc30e2f-2b77-4518-a286-342e8c19323a= as of
+    2026-10-25;
+  - the operator removed the closure on 2026-10-25 with =ah branch rm= (see above); this review did not touch it.
+
+* Root cause (2026-10-27)
+
+  Confirmed in the code at origin/agents d99fdcbdc:
+
+  - *The teardown and its fallback died together.* =ah sandbox= relaunches
+    itself into a delegated scope; on a stop signal the outer =ah= runs
+    =terminate_delegated_scope=, which sends the signal to *every* process in
+    the scope (=systemctl kill --kill-whom=all=), waits 250 ms and then sends
+    =SIGKILL= to all of them. In that scope were the inner =ah= — which did not
+    request the launcher lifecycle, so =SIGTERM= killed it outright, before
+    its clone teardown — and the owner-liveness worker
+    (=ah agent workspace heartbeat=), the component meant to tear the clone
+    down when its owner dies, which =spawn_workspace_owner_heartbeat= started
+    as an ordinary child: same cgroup, same session, same process group.
+  - *Then nothing could reap it.* The job's intent row lived in the test
+    daemon's database, which was deleted with the test. To every other
+    reconciler the closure was an intent-less AH resource, which § 4 only
+    quarantines ("expired lease is quarantine evidence only"); a reconciler
+    that did hold the row would have waited out the 24 h salvage window plus
+    the 24 h lease. =ah gc zfs-snapshots= applies its own age guard and runs
+    only when a person runs it.
+
+* Fixed (2026-10-27)
+
+  - The worker no longer dies with its owner: it runs in a session of its own
+    and, when its owner is in a delegated =ah sandbox= scope, in a transient
+    systemd scope of its own (=escape_delegated_scope_prefix= in
+    =crates/ah-cli/src/sandbox.rs=), so a scope stop, a Ctrl-C or a
+    process-group kill reaches the owner but not the worker. When the owner
+    dies, the worker tears the closure down through the ledger, as before.
+  - =ah sandbox= requests the launcher lifecycle, so the inner =ah= survives
+    the scope's =SIGTERM= (it is forwarded to the sandbox) and runs its own
+    teardown when the workload ends within the scope's grace.
+  - Owner liveness, not the lease, decides — for closures whose ledger is
+    gone too: the launcher records the closure and its owner's exact identity
+    (pid, start time, boot id) in a per-user owner registry independent of the
+    daemon database, and the =ah= daemon's leak GC destroys the closure 10
+    minutes after the owner is provably dead, through the snapshots daemon's
+    exact operations (so it works unprivileged, like =ah branch rm=). This
+    answers the § 4 expectation above for every closure that has a record.
+  - See issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org
+    "Status 2026-10-27 (later)" for the whole change, its tests, and the spec
+    section (=specs/Task-Resource-Management.md= § "Owner death and the leak
+    GC").
+
+* Still open
+
+  - The ledger reconciler itself still judges a stale session intent by its
+    24 h salvage window and lease; the leak GC covers registered closures
+    instead of changing that rule.
+  - =ah gc zfs-snapshots= still destroys with =zfs destroy= (and a =sudo=
+    fallback) instead of through the snapshots daemon, and still protects an
+    ephemeral origin whose clone is gone (the "Orphaned origin snapshots"
+    section above). The leak GC does not cover such legacy workspace objects:
+    an AH workspace clone or snapshot with no owner record is never destroyed
+    automatically, because a persistent branch carries the same ZFS properties
+    (a persistent branch under a ledger the GC cannot read would otherwise be
+    destroyed). =ah health= reports them for an operator to remove; only
+    unattributed retained snapshots are collected (past 72 h).

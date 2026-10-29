@@ -353,6 +353,13 @@ impl AuthConfig {
     /// - Invalid signature gets "Invalid JWT signature"
     /// - Missing required claims get specific messages
     pub fn validate_jwt(&self, token: &str) -> Result<Claims, ServerError> {
+        self.validate_key_bound_jwt(token).map(|claims| claims.claims)
+    }
+
+    /// [`Self::validate_jwt`], keeping the [`API_KEY_NAME_CLAIM`] of a session
+    /// exchanged for a named API key: the client the session belongs to
+    /// (milestone AL16 binds a device to it).
+    pub fn validate_key_bound_jwt(&self, token: &str) -> Result<KeyBoundClaims, ServerError> {
         if let Some(secret) = &self.jwt_secret {
             let decoding_key = DecodingKey::from_secret(secret.as_ref());
 
@@ -401,7 +408,7 @@ impl AuthConfig {
                 }
             }
 
-            Ok(token_data.claims.claims)
+            Ok(token_data.claims)
         } else {
             Err(ServerError::Auth(
                 "JWT authentication not configured".to_string(),
@@ -424,6 +431,26 @@ impl AuthConfig {
         self.named_api_keys.as_ref().is_some_and(|keys| {
             keys.session_binding_is_current(name, binding, session_secret.as_bytes())
         })
+    }
+
+    /// The client a request's REST credential belongs to (milestone AL16):
+    /// the name of the named per-client API key it presents
+    /// (`ApiKey <key>`), or that the session it presents (`Bearer <jwt>`) was
+    /// exchanged for. `Ok(None)` for a valid credential that names no client:
+    /// the shared key, a per-user key, a session minted otherwise. An invalid
+    /// credential is an error. The credential is never logged.
+    pub fn client_name_of(&self, authorization: &str) -> Result<Option<String>, ServerError> {
+        let (scheme, credential) = authorization
+            .split_once(' ')
+            .ok_or_else(|| ServerError::Auth("malformed Authorization header".to_string()))?;
+        let credential = credential.trim();
+        match scheme {
+            "ApiKey" => Ok(self.authenticate_api_key(credential)?.key_name),
+            "Bearer" => Ok(self.validate_key_bound_jwt(credential)?.api_key_name),
+            _ => Err(ServerError::Auth(
+                "unsupported Authorization scheme".to_string(),
+            )),
+        }
     }
 
     /// Extract authentication headers for HTTP requests
@@ -678,6 +705,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_alg_none_rejected() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
 
@@ -713,6 +741,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_expired_rejected() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
 
@@ -740,6 +769,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_wrong_issuer_rejected() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
             .with_issuers(vec!["trusted-issuer".to_string()]);
@@ -770,6 +800,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_valid_token_accepted() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
         let claims = valid_claims();
@@ -787,6 +818,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_wrong_secret_rejected() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
         let claims = valid_claims();
@@ -808,6 +840,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_correct_issuer_accepted() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
             .with_issuers(vec!["trusted-issuer".to_string()]);
@@ -825,6 +858,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_missing_issuer_when_required() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
             .with_issuers(vec!["trusted-issuer".to_string()]);
@@ -841,6 +875,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_audience_validation() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
             .with_audiences(vec!["agent-harbor".to_string()]);
@@ -868,6 +903,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jwt_malformed_token_rejected() {
         let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
 
@@ -895,6 +931,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_constant_time_compare_equal() {
         assert!(constant_time_compare(b"hello", b"hello"));
         assert!(constant_time_compare(b"", b""));
@@ -906,6 +943,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_constant_time_compare_not_equal() {
         assert!(!constant_time_compare(b"hello", b"world"));
         assert!(!constant_time_compare(b"hello", b"Hello")); // Case sensitive
@@ -914,6 +952,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_constant_time_compare_different_lengths() {
         assert!(!constant_time_compare(b"hello", b"hell"));
         assert!(!constant_time_compare(b"hello", b"hello!"));
@@ -926,18 +965,21 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_api_key_valid() {
         let config = AuthConfig::with_api_key("secret-api-key".to_string());
         assert!(config.validate_api_key("secret-api-key").is_ok());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_api_key_invalid() {
         let config = AuthConfig::with_api_key("secret-api-key".to_string());
         assert!(config.validate_api_key("wrong-key").is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_api_key_not_configured() {
         let config = AuthConfig::default();
         let result = config.validate_api_key("any-key");
@@ -953,6 +995,7 @@ mod tests {
     // sinks. The manual `Debug` impl MUST redact both fields while keeping
     // their present/absent shape and the non-secret issuer/audience lists.
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_redacts_api_key_and_jwt_secret() {
         let secret_api_key = "sk-live-attack-api-key-should-not-leak";
         let secret_jwt = "hs256-attack-jwt-signing-secret-should-not-leak";
@@ -999,6 +1042,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_of_empty_auth_config_shows_none_without_leaking() {
         let config = AuthConfig::default();
         let rendering = format!("{config:?}");
@@ -1037,6 +1081,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn named_keys_authenticate_as_the_owner_under_their_name() {
         let config = AuthConfig::with_api_key("shared".to_string())
             .with_named_api_keys(named(&[("laptop", "key-a"), ("ci", "key-b")]));
@@ -1057,6 +1102,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_empty_named_key_set_still_requires_auth() {
         let config = AuthConfig::default().with_named_api_keys(named(&[]));
         assert!(
@@ -1067,6 +1113,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_bound_to_a_removed_key_is_refused() {
         let both_keys = named(&[("laptop", "key-a"), ("ci", "key-b")]);
         let with_both = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
@@ -1097,6 +1144,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_bound_to_a_replaced_key_value_is_refused() {
         // A compromised client's key is replaced in place: same name, new
         // value. Sessions exchanged for the old value must die with it.
@@ -1128,6 +1176,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn key_bound_claims_use_the_documented_claim_names() {
         let claims = KeyBoundClaims {
             claims: valid_claims(),

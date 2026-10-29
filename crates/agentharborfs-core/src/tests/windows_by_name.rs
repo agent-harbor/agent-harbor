@@ -154,3 +154,68 @@ fn an_object_outside_the_workspace_is_the_hosts_own() {
     assert_eq!(queried.host_object.as_deref(), Some(outside.as_path()));
     assert_eq!(queried.file_index, 0);
 }
+
+/// A query through a handle answers for the handle's object whatever becomes
+/// of its name — the WinFsp adapter asks it of its own handle on an object a
+/// program holds open (`agentharborfs_proto::handle_query`): its answer is
+/// the query by name's while the object has its name; after a rename it is
+/// still the object's, with only its change time moved (ReFS) — the name is
+/// someone else's, and another object made there answers by name — and
+/// after a delete with POSIX semantics took the name, the object's with no
+/// link left, where by name nothing is found.
+#[test]
+fn a_query_through_a_handle_answers_for_its_object_once_its_name_is_gone() {
+    use std::os::windows::io::AsHandle;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("held.txt");
+    let moved = dir.path().join("held.moved");
+    std::fs::write(&path, b"HELD").expect("seed");
+    // `std` shares read, write and delete, as the adapter's handles do.
+    let held = std::fs::File::open(&path).expect("open");
+    let ask = || {
+        win_host_object::query_handle_class(held.as_handle(), FILE_STAT_INFORMATION, FILE_STAT_SIZE)
+            .expect("query through the handle")
+    };
+    let named = ask();
+    assert_eq!(named.len(), FILE_STAT_SIZE);
+    let by_name = win_host_object::query_by_name(&path, FILE_STAT_INFORMATION, FILE_STAT_SIZE)
+        .expect("query by name");
+    assert_eq!(named, by_name, "while it has its name, the query by name's");
+    let links = |reply: &[u8]| u32::from_le_bytes(reply[64..68].try_into().unwrap());
+    assert_eq!(links(&named), 1);
+
+    // Renamed, and another object made at the name.
+    std::fs::rename(&path, &moved).expect("rename");
+    std::fs::write(&path, b"ANOTHER OBJECT").expect("replace");
+    let renamed = ask();
+    // A rename leaves every field but `ChangeTime` (bytes 32..40), which
+    // ReFS moves.
+    assert_eq!(renamed[..32], named[..32], "identity and times");
+    assert_eq!(renamed[40..], named[40..], "sizes, attributes, links");
+    let other = win_host_object::query_by_name(&path, FILE_STAT_INFORMATION, FILE_STAT_SIZE)
+        .expect("the other object");
+    assert_ne!(
+        u64_at(&other, 0),
+        u64_at(&named, 0),
+        "by name: another object"
+    );
+
+    // Its name taken by a delete with POSIX semantics (`DeleteFileW`'s
+    // first try on Windows 10 1709 and later).
+    std::fs::remove_file(&moved).expect("delete");
+    assert!(
+        win_host_object::query_by_name(&moved, FILE_STAT_INFORMATION, FILE_STAT_SIZE).is_err(),
+        "by name, nothing"
+    );
+    let deleted = ask();
+    assert_eq!(u64_at(&deleted, 0), u64_at(&named, 0), "the same object");
+    assert_eq!(u64_at(&deleted, 48), 4, "its data");
+    assert_eq!(links(&deleted), 0, "no link left, as the host reports");
+
+    // A class the host refuses is its status.
+    assert_eq!(
+        win_host_object::query_handle_class(held.as_handle(), FILE_STAT_INFORMATION, 8),
+        Err(0xC000_0004_u32 as i32),
+        "STATUS_INFO_LENGTH_MISMATCH"
+    );
+}

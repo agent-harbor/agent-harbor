@@ -276,6 +276,7 @@ mod tests {
     /// Real stopped children prove that CONT delivers a pending TERM, and
     /// a filtered scan never broadens termination to an unrelated child.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn retirement_filtered_stopped_child_receives_term_then_cont() {
         logged(
             "retirement_filtered_stopped_child_receives_term_then_cont",
@@ -365,6 +366,7 @@ mod tests {
         );
     }
     #[test]
+    #[serial_test::parallel(process_state)]
     fn retirement_filtered_force_kills_only_selected_descendants() {
         use std::os::unix::process::ExitStatusExt;
         logged(
@@ -416,6 +418,7 @@ mod tests {
     /// tree does not pass a second copy on to its child.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(process_state)]
     fn retirement_marks_its_graceful_signal_as_tree_wide() {
         logged("retirement_marks_its_graceful_signal_as_tree_wide", |log| {
             let mut ready = [0; 2];
@@ -516,23 +519,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(process_state)]
     fn session_adoption_and_signal_deferral_restore_prior_state() {
         logged(
             "session_adoption_and_signal_deferral_restore_prior_state",
             |log| {
                 const ROLE: &str = "AH_CONTAIN_SCOPED_STATE_TEST";
                 if std::env::var_os(ROLE).is_none() {
+                    let name = "session_adoption_and_signal_deferral_restore_prior_state";
                     let (status, output) = crate::test_log::rerun(
                         module_path!(),
-                        "session_adoption_and_signal_deferral_restore_prior_state",
+                        name,
                         &[(ROLE, std::ffi::OsStr::new("child"))],
                         Duration::from_secs(10),
                     )?;
-                    log.line(output);
+                    log.line(&output);
                     ensure!(
                         log,
                         status.is_some_and(|status| status.success()),
                         "scoped process state restored: {status:?}"
+                    );
+                    let judged = crate::test_log::ran_exactly_once(&output, module_path!(), name);
+                    ensure!(
+                        log,
+                        judged.is_ok(),
+                        "the re-run did not run exactly `{name}` once: {judged:?}"
                     );
                     return Ok(());
                 }

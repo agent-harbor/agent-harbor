@@ -20,32 +20,45 @@ fn toml_to_json(t: toml::Value) -> J {
     serde_json::to_value(t).expect("TOML->JSON conversion should not fail")
 }
 
+/// The configuration schema as JSON, built once per process: the document
+/// [`compiled_schema`] validates with, and the one [`crate::cli_value`] reads a
+/// key's value types from.
+pub(crate) fn schema_json() -> &'static J {
+    use std::sync::OnceLock;
+
+    static SCHEMA: OnceLock<J> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let rs = schemars::schema_for!(crate::schema::SchemaRoot);
+        serde_json::to_value(rs).unwrap()
+    })
+}
+
 /// The compiled configuration schema, built once per process.
 fn compiled_schema() -> &'static jsonschema::JSONSchema {
     use jsonschema::{Draft, JSONSchema};
     use std::sync::OnceLock;
 
-    static SCHEMA: OnceLock<J> = OnceLock::new();
-    let schema = SCHEMA.get_or_init(|| {
-        let rs = schemars::schema_for!(crate::schema::SchemaRoot);
-        serde_json::to_value(rs).unwrap()
-    });
-
     static VALIDATOR: OnceLock<JSONSchema> = OnceLock::new();
     VALIDATOR.get_or_init(|| {
         JSONSchema::options()
             .with_draft(Draft::Draft202012)
-            .compile(schema)
+            .compile(schema_json())
             .expect("Schema compilation should not fail")
     })
 }
 
-/// Validate JSON against the configuration schema
+/// Validate JSON against the configuration schema.
+///
+/// The error is built from [`schema_faults`], so it names each failing key and
+/// a schema-derived reason and never quotes a value: `jsonschema`'s own
+/// `Display` embeds the instance, which is where a secret would be.
 pub fn validate_against_schema(v: &J) -> Result<()> {
-    let validation_result = compiled_schema().validate(v);
-    if let Err(errors) = validation_result {
-        let error_msg = errors.map(|e| e.to_string()).collect::<Vec<_>>().join("\n  - ");
-        anyhow::bail!("Config schema validation failed:\n  - {}", error_msg);
+    let faults = schema_faults(v);
+    if !faults.is_empty() {
+        anyhow::bail!(
+            "Config schema validation failed: {}",
+            crate::LayerFault::join(&faults)
+        );
     }
 
     Ok(())
@@ -173,6 +186,7 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
         .map_err(|error| vec![crate::LayerFault::from_toml_error(content, &error)])?;
     let mut json = toml_to_json(toml);
     flatten_general_section(&mut json);
+    unwrap_legacy_default_agents_table(&mut json);
 
     let mut faults = retired_key_faults(&json);
     faults.extend(reserved_extension_name_faults(&json));
@@ -282,5 +296,53 @@ pub fn flatten_general_section(json: &mut J) {
     for (key, value) in general_obj {
         // Root-level keys take precedence over [general] keys.
         root.entry(&key).or_insert(value);
+    }
+}
+
+/// The key of the default agent selections: a top-level array of
+/// `AgentChoice` entries (`specs/Configuration.md`, `default-agents`).
+const DEFAULT_AGENTS_KEY: &str = "default-agents";
+
+/// The one key of the table the TUI Settings dialog used to write
+/// `default-agents` as.
+const LEGACY_DEFAULT_AGENTS_SUBKEY: &str = "agents";
+
+/// Read the `default-agents` shapes the TUI Settings dialog wrote before
+/// FSA2w as the top-level array the schema defines.
+///
+/// From its first version (commit 9c031e6ee) until FSA2w the dialog saved the
+/// selection as a table, `[default-agents] agents = [...]`, and clearing the
+/// selection left an empty `[default-agents]` table. The schema
+/// (`ah_config_types::ui`, `default_agents: Option<Vec<AgentChoice>>`) rejects
+/// both, and a rejected key drops the whole layer (`specs/Configuration.md`,
+/// "A layer that does not load"), so every user who saved Settings with an
+/// agent selected lost their entire user file at the next start. The dialog
+/// now writes the array and replaces the table on its next save; this keeps
+/// the files it already wrote loading meanwhile:
+///
+/// - a table whose only key is `agents` holding an array becomes that array;
+/// - an empty table is removed (no selection, as when the key is absent).
+///
+/// Any other table is left for the schema to report, as are the array form
+/// and every other value.
+pub fn unwrap_legacy_default_agents_table(json: &mut J) {
+    let Some(root) = json.as_object_mut() else {
+        return;
+    };
+    let Some(J::Object(table)) = root.get(DEFAULT_AGENTS_KEY) else {
+        return;
+    };
+    let replacement = match table.get(LEGACY_DEFAULT_AGENTS_SUBKEY) {
+        None if table.is_empty() => None,
+        Some(agents @ J::Array(_)) if table.len() == 1 => Some(agents.clone()),
+        _ => return,
+    };
+    match replacement {
+        Some(agents) => {
+            root.insert(DEFAULT_AGENTS_KEY.to_string(), agents);
+        }
+        None => {
+            root.remove(DEFAULT_AGENTS_KEY);
+        }
     }
 }

@@ -40,6 +40,13 @@ pub struct BootstrapTokenScope {
     /// binding trustworthy: the daemon never gets to nominate its own owner.
     pub owner_user_id: Option<String>,
     pub project_id: Option<String>,
+    /// Executor-Enrollment §3.1.1: the session a **per-session VM** enrolls
+    /// for. `Some` makes the issued SVID session-scoped (never a placement
+    /// candidate, delivered only that session's work, renewed only while the
+    /// session is live); `None` for every executor of an organization's
+    /// fleet. Carried on the server-minted token for the reason
+    /// `owner_user_id` is: the redeeming daemon never chooses its own scope.
+    pub session: Option<ah_local_db::SvidSessionScope>,
     /// Hint about which capabilities the VM is expected to
     /// advertise once it comes up. The server treats it as
     /// opaque for now (recorded in the JWT claims, surfaced in
@@ -80,9 +87,59 @@ pub struct BootstrapTokenClaims {
     /// Optional project identifier.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
+    /// Executor-Enrollment §3.1.1: `"session"` for a per-session VM's token,
+    /// absent (or `"executor"`) for an executor of the organization's fleet.
+    /// A token minted before the field decodes as the latter.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scope: Option<String>,
+    /// The session a `"session"`-scoped token enrolls for.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub session_id: Option<String>,
+    /// The session's instance lease, when one records the VM.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub lease_id: Option<String>,
     /// Opaque hint about expected capability set.
     #[serde(default)]
     pub feature_set_hint: Vec<String>,
+}
+
+impl BootstrapTokenClaims {
+    /// The session this token binds the SVID it redeems to, if it is a
+    /// per-session VM's (Executor-Enrollment §3.1.1). A scope this binary
+    /// does not know, or a session scope naming no session, is an invalid
+    /// token: it must never redeem into an executor of the pool.
+    pub fn session_scope(
+        &self,
+    ) -> Result<Option<ah_local_db::SvidSessionScope>, BootstrapTokenError> {
+        match (self.scope.as_deref(), self.session_id.as_deref()) {
+            (None | Some(ah_local_db::SVID_SCOPE_EXECUTOR), _) => Ok(None),
+            (Some(ah_local_db::SVID_SCOPE_SESSION), Some(session_id))
+                if !session_id.trim().is_empty() =>
+            {
+                Ok(Some(ah_local_db::SvidSessionScope {
+                    session_id: session_id.to_string(),
+                    lease_id: self.lease_id.clone().filter(|lease| !lease.trim().is_empty()),
+                }))
+            }
+            (Some(scope), _) => Err(BootstrapTokenError::InvalidToken(format!(
+                "token scope {scope:?} names no usable session"
+            ))),
+        }
+    }
+}
+
+/// The scope, session and lease claims of a token minted for `session`.
+fn session_claims(
+    session: Option<ah_local_db::SvidSessionScope>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match session {
+        None => (None, None, None),
+        Some(session) => (
+            Some(ah_local_db::SVID_SCOPE_SESSION.to_string()),
+            Some(session.session_id),
+            session.lease_id,
+        ),
+    }
 }
 
 /// Successful mint result returned by [`BootstrapTokenIssuer::mint`].
@@ -146,9 +203,22 @@ impl BootstrapTokenIssuer {
 
     /// Mint a per-VM bootstrap token.
     pub fn mint(&self, scope: BootstrapTokenScope) -> Result<MintedToken, BootstrapTokenError> {
+        self.mint_with_jti(scope, Uuid::new_v4().to_string())
+    }
+
+    /// [`Self::mint`] under a `jti` the caller chose, for a caller that names
+    /// something after the token before minting it: `/vm-sessions/launch`
+    /// derives the session id from the `jti`, and the session id is part of
+    /// a per-session VM's token. The `jti` must be fresh and unguessable (a
+    /// UUIDv4); its single use is enforced at redemption as for any token.
+    pub fn mint_with_jti(
+        &self,
+        scope: BootstrapTokenScope,
+        jti: String,
+    ) -> Result<MintedToken, BootstrapTokenError> {
         let now = Utc::now().timestamp();
         let exp = scope.expires_at.map(|t| t.timestamp()).unwrap_or(now + self.default_ttl_secs);
-        let jti = Uuid::new_v4().to_string();
+        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
         let claims = BootstrapTokenClaims {
             jti: jti.clone(),
             iss: ISS.to_string(),
@@ -160,6 +230,9 @@ impl BootstrapTokenIssuer {
             team_id: scope.team_id,
             owner_user_id: scope.owner_user_id,
             project_id: scope.project_id,
+            scope: scope_claim,
+            session_id,
+            lease_id,
             feature_set_hint: scope.feature_set_hint,
         };
         let token = encode(
@@ -184,6 +257,7 @@ impl BootstrapTokenIssuer {
     ) -> Result<MintedToken, BootstrapTokenError> {
         let jti = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
+        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
         let claims = BootstrapTokenClaims {
             jti: jti.clone(),
             iss: ISS.to_string(),
@@ -195,6 +269,9 @@ impl BootstrapTokenIssuer {
             team_id: scope.team_id,
             owner_user_id: scope.owner_user_id,
             project_id: scope.project_id,
+            scope: scope_claim,
+            session_id,
+            lease_id,
             feature_set_hint: scope.feature_set_hint,
         };
         let token = encode(
@@ -253,12 +330,48 @@ mod tests {
             org_id: "tenant-bar".to_string(),
             team_id: None,
             project_id: Some("proj".to_string()),
+            session: None,
             feature_set_hint: vec!["browser.automation".to_string()],
             expires_at: None,
         }
     }
 
+    /// A per-session VM's token carries its session, and a token's scope
+    /// claims decide the scope at redemption; an unknown scope or a session
+    /// scope without a session is refused rather than read as a pool
+    /// executor's.
     #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_scoped_token_carries_its_session_and_a_bad_scope_is_refused() {
+        let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
+        let session = ah_local_db::SvidSessionScope {
+            session_id: "vm-session-1".to_string(),
+            lease_id: Some("lease-1".to_string()),
+        };
+        let minted = issuer
+            .mint_with_jti(
+                BootstrapTokenScope {
+                    session: Some(session.clone()),
+                    ..scope()
+                },
+                "jti-1".to_string(),
+            )
+            .expect("mint");
+        assert_eq!(minted.jti, "jti-1");
+        let claims = issuer.validate(&minted.token).expect("validate");
+        assert_eq!(claims.session_scope().expect("scope"), Some(session));
+        let pool = issuer.validate(&issuer.mint(scope()).expect("mint").token).expect("valid");
+        assert_eq!(pool.session_scope().expect("scope"), None);
+        let mut bad = claims.clone();
+        bad.scope = Some("tenant-wide".to_string());
+        assert!(bad.session_scope().is_err());
+        let mut sessionless = claims;
+        sessionless.session_id = None;
+        assert!(sessionless.session_scope().is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn mint_then_validate_roundtrips() {
         let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
         let minted = issuer.mint(scope()).expect("mint");
@@ -271,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expired_token_returns_expired_error() {
         let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
         // 1h in the past.
@@ -283,6 +397,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tampered_token_rejected_with_invalid() {
         let issuer = BootstrapTokenIssuer::with_secret(b"sec".to_vec());
         let minted = issuer.mint(scope()).expect("mint");
@@ -294,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrong_secret_rejected() {
         let issuer_a = BootstrapTokenIssuer::with_secret(b"sec-a".to_vec());
         let issuer_b = BootstrapTokenIssuer::with_secret(b"sec-b".to_vec());

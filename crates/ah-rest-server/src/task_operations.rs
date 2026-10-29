@@ -1322,6 +1322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn digest_ignores_contract_version_and_key_order_but_not_input() {
         let a = normalize_request(&session_request("p")).unwrap();
         let mut bumped = session_request("p");
@@ -1338,6 +1339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn oversized_requests_are_refused() {
         let huge = "x".repeat(MAX_OPERATION_REQUEST_BYTES + 1);
         let err = normalize_request(&session_request(&huge)).unwrap_err();
@@ -1345,6 +1347,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_with_a_valid_result_succeeds() {
         let mut op = stored(OperationStatus::Running);
         let schema = json!({"type": "object", "required": ["ok"]});
@@ -1364,6 +1367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_without_the_declared_result_fails_with_no_result() {
         let mut op = stored(OperationStatus::Running);
         let schema = json!({"type": "object"});
@@ -1382,6 +1386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_with_an_invalid_result_is_an_output_schema_violation() {
         let mut op = stored(OperationStatus::Running);
         let schema = json!({"type": "object", "required": ["ok"]});
@@ -1399,6 +1404,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_without_a_schema_succeeds_with_whatever_was_recorded() {
         let mut op = stored(OperationStatus::Running);
         settle_from_session(
@@ -1412,6 +1418,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn failed_cancelled_and_resource_terminal_sessions_supply_no_result() {
         for (status, expected, code) in [
             (
@@ -1454,6 +1461,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failure_reason_reaches_the_error_detail() {
         let mut op = stored(OperationStatus::Running);
         let observed = ObservedExecution {
@@ -1466,6 +1474,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn live_sessions_and_non_running_operations_do_not_settle() {
         let mut op = stored(OperationStatus::Running);
         assert!(!settle_from_session(
@@ -1485,6 +1494,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recovery_requires_both_operation_and_attempt_labels() {
         let op = "op_0123456789abcdef0123456789abcdef";
         let mine = HashMap::from([
@@ -1515,6 +1525,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn lifecycle_transitions() {
         use OperationStatus::*;
         for status in [Pending, Running, Blocked, Deferred] {
@@ -1543,6 +1554,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_bound_session_executes_an_operation_past_pending() {
         use OperationStatus::*;
         // The sweep decides from the row's columns; the answer must be the
@@ -1571,6 +1583,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn event_log_is_bounded_and_sequence_numbers_never_repeat() {
         let mut op = stored(OperationStatus::Pending);
         for _ in 0..(MAX_OPERATION_EVENTS + 10) {
@@ -1586,6 +1599,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rows_round_trip_with_the_claim_in_its_columns() {
         let mut op = stored(OperationStatus::Pending);
         op.push_event(OperationEventKind::IntentRecorded, "t0", None, None, None);
@@ -1610,6 +1624,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_row_that_disagrees_with_its_document_is_refused() {
         let op = stored(OperationStatus::Running);
         let mut row = op.to_row().unwrap();
@@ -1632,6 +1647,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claims_lapse_at_their_deadline_and_unparsable_deadlines_are_errors() {
         let now = chrono::Utc::now();
         let claim = new_claim(1, "replica-a", now, std::time::Duration::from_secs(5));
@@ -1646,6 +1662,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn etags_follow_the_revision_and_if_match_accepts_star_and_lists() {
         let mut op = stored(OperationStatus::Pending);
         let before = op.etag();
@@ -1675,6 +1692,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execution_reports_settle_with_the_boundary_checks_of_a_session() {
         let schema = json!({"type": "object", "required": ["ok"]});
         let cases = [
@@ -1769,6 +1787,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_report_of_a_session_the_operation_does_not_bind_changes_nothing() {
         let mut op = script_op(OperationStatus::Running);
         op.execution_report = Some(report(
@@ -1796,6 +1815,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interruption_is_read_from_the_lease_of_the_bound_session() {
         let now = chrono::Utc::now();
         let period = std::time::Duration::from_secs(30);
@@ -1870,6 +1890,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_interrupted_run_is_retried_only_when_repeating_it_is_safe() {
         // Started and not idempotent: an ambiguous effect, blocked.
         let mut ambiguous = script_op(OperationStatus::Running);
@@ -1902,6 +1923,7 @@ mod tests {
     /// executor cleaning up a run it no longer owns) is an interruption, not
     /// a cancellation: a started non-idempotent run is an ambiguous effect.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_run_whose_session_was_stopped_under_it_is_an_interruption() {
         let mut ambiguous = script_op(OperationStatus::Running);
         apply_stopped_execution(&mut ambiguous, &SessionStatus::Cancelled, true, false, "t1");
@@ -1934,6 +1956,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reconcile_settles_performed_with_a_validated_result_or_retries() {
         use ah_rest_api_contract::workflow::ReconcileOperationRequest;
         let schema = json!({"type": "object", "required": ["id"]});
@@ -2002,6 +2025,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn waits_reach_deadlines_time_out_and_follow_awaited_operations() {
         let now = chrono::Utc::now();
         assert!(deadline_reached(&(now - chrono::Duration::seconds(1)).to_rfc3339(), now).unwrap());
@@ -2042,6 +2066,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn exhausted_repairs_are_an_output_schema_violation() {
         let mut op = stored(OperationStatus::Running);
         let observed = ObservedExecution {
@@ -2057,6 +2082,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn server_state_rides_in_the_document_but_never_on_the_wire_record() {
         let mut op = script_op(OperationStatus::Running);
         op.execution_report = Some(report("s-1", ExecutionOutcome::Exited { result: None }));

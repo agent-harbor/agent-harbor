@@ -21,6 +21,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+# Out of the GuiAssert desktop substrate's scope (see
+# run_linux_computer_use_suite.sh): it tests the native Appium backend itself. This test exercises the
+# native substrate, so it selects it; GuiAssert is the Linux default.
+export AH_DESKTOP_SUBSTRATE=native
+
 echo "=== e2e_linux_appium_backend_attaches_to_gtk_fixture ==="
 
 # Only run on Linux

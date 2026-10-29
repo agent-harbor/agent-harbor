@@ -147,6 +147,8 @@ fn make_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -218,7 +220,6 @@ async fn e2e_login_completion_resumes_parked_session() {
     // electron-side carry-gate drives once the automation profile re-verifies.
     let resp = transition_login_request(
         Extension(tenant.clone()),
-        None,
         State(state.clone()),
         Path(login_id.clone()),
         Json(TransitionLoginRequest {
@@ -290,7 +291,6 @@ async fn e2e_login_completion_unblocks_long_poll() {
 
     let resp = transition_login_request(
         Extension(tenant.clone()),
-        None,
         State(state.clone()),
         Path(login_id.clone()),
         Json(TransitionLoginRequest {

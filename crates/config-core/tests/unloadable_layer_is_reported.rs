@@ -558,3 +558,102 @@ fn every_documented_default_agents_shape_loads_as_a_layer() {
         );
     }
 }
+
+/// An **empty** user `config.toml` is an empty layer: it resolves exactly as a
+/// missing one does, under both file policies, and reports nothing.
+///
+/// A sandbox launch creates the user configuration files that are missing as
+/// empty files, so that the sandbox has a path to seal read-only and the
+/// workload cannot create one of its own there
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` § 5.2,
+/// `ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig`). That is
+/// sound only if the placeholder changes nothing: not the resolved values, not
+/// the provenance's layer list, and not the strict policy's verdict.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn an_empty_user_layer_resolves_like_a_missing_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp.path().join("missing").join("config.toml");
+    let empty = write(tmp.path(), "");
+    for policy in [
+        FileLayerPolicy::IgnoreInvalid,
+        FileLayerPolicy::RejectInvalid,
+    ] {
+        let absent = load_all_with_policy(&user_scope_only(&missing), None, &[], policy)
+            .expect("resolve without a user file");
+        let placeholder = load_all_with_policy(&user_scope_only(&empty), None, &[], policy)
+            .expect("an empty user file must load under either policy");
+        assert_eq!(
+            placeholder.json, absent.json,
+            "{policy:?}: an empty user file changed the resolved configuration"
+        );
+        assert!(
+            placeholder.layer_errors.is_empty(),
+            "{policy:?}: an empty user file reported {:?}",
+            placeholder.layer_errors
+        );
+        let contributing = |resolved: &config_core::Resolved| {
+            resolved
+                .sandbox_effective_config()
+                .layers()
+                .iter()
+                .filter(|layer| layer.document.as_object().is_some_and(|o| !o.is_empty()))
+                .count()
+        };
+        assert_eq!(
+            contributing(&placeholder),
+            contributing(&absent),
+            "{policy:?}: an empty user file contributed a non-empty layer"
+        );
+    }
+}
+
+/// A misspelled key inside `[credentials]` is reported **by name**, and the
+/// registry keys `ah_credentials` reads load.
+///
+/// `credentials` is typed with its own schema (not `anyOf [section, null]`),
+/// so the fault names the unexpected key; under the `anyOf` it was only "the
+/// value matches none of the permitted shapes" at `credentials`, which tells
+/// the operator nothing about which of the section's keys to fix.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn a_misspelled_credentials_key_is_named() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // PREMISE: the documented registry keys load as a layer.
+    let good = write(
+        tmp.path(),
+        "[credentials]\nstorage-path = \"/srv/credentials\"\n\
+         default-accounts = { codex = \"work\" }\n\
+         [credentials.auto-verify]\non-start = true\n",
+    );
+    let resolved = load_all(&user_scope_only(&good), None).expect("resolve a valid layer");
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "the documented [credentials] keys must load, got {:?}",
+        resolved.layer_errors
+    );
+    assert_eq!(
+        resolved.json.pointer("/credentials/default-accounts/codex"),
+        Some(&serde_json::json!("work"))
+    );
+
+    let misspelled = write(
+        tmp.path(),
+        "[credentials]\nstorage-pth = \"/srv/credentials\"\n",
+    );
+    let resolved = load_all(&user_scope_only(&misspelled), None).expect("lenient policy resolves");
+    let error = resolved.layer_errors.first().expect("the dropped layer is recorded");
+    assert!(
+        error.faults.iter().any(|fault| matches!(
+            fault,
+            LayerFault::Key { key, problem } if key == "credentials" && problem.contains("storage-pth")
+        )),
+        "the fault must name the misspelled key, got {:?}",
+        error.faults
+    );
+}

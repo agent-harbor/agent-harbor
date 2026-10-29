@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-proxy-ca-custody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Where the private keys of Agent Harbor's LLM proxy CAs are kept: the OS secret store under the chat-history key policy (RLP-AREQ3)"
+
+# Kept free of C dependencies so it type-checks for aarch64-apple-darwin from
+# a Linux host (`cargo check --target aarch64-apple-darwin -p ah-proxy-ca-custody`).
+[dependencies]
+# The OS keystore plumbing the chat-history master key uses: the native store
+# installer and the bounded, prompt-aware keystore calls.
+ah-vault = { workspace = true }
+keyring-core = "1.0"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ah-macos-keychain = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# geteuid(2) and O_NOFOLLOW for reading a systemd credential (decision Q62);
+# bindings only, no C library is built.
+libc = { workspace = true }

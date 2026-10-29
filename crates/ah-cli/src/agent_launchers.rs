@@ -517,6 +517,10 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "AH_GROK_MAX_TURNS",
         ],
         AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_HOME", "AGY_API_BASE_URL"],
+        // Muse's synthetic HOME (HOME, the XDG roots, the file credential
+        // backend) is built by its adapter inside the recorded child; only the
+        // key and the binary override come from the caller's environment.
+        AgentSoftware::Muse => &["META_API_KEY", "AH_MUSE_BINARY"],
         _ => &[],
     };
 
@@ -597,7 +601,7 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
     // empty snapshot distinguishes a top-level recorder re-exec from a fresh
     // `ah agent start` invoked inside an existing session.
     let enclosing = std::env::var("AH_SESSION_ID").ok();
-    let supervisor = std::env::var("AH_SUPERVISOR_SESSION_ID").ok();
+    let supervisor = crate::session_progress::notify_session_from_env();
     let inherited = std::env::var("AH_LAUNCH_REPORTING_CONTEXT")
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -637,7 +641,11 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
 /// and a regular file is read only up to [`DETACH_TITLE_READ_LIMIT`]. A file
 /// that cannot be read falls back to the placeholder: a missing file is the
 /// detached run's failure to report.
-fn detach_summary(prompt: Option<&str>, prompt_file: Option<&Path>, agent: &str) -> String {
+pub(crate) fn detach_summary(
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+    agent: &str,
+) -> String {
     let file_prompt = match (prompt, prompt_file) {
         (None, Some(path)) => read_title_prefix(path),
         _ => None,
@@ -968,6 +976,58 @@ fn secret_shielding_launch_args() -> Vec<String> {
     args
 }
 
+/// The capture proxy's flags for `[monitoring] record-llm-traffic-in-ahr` and
+/// `llm-traffic-max-bytes` (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM
+/// traffic capture in AHR"), from the configuration of the directory the
+/// launch runs in.
+///
+/// A configuration that will not load captures nothing: the key's default is
+/// off, and a launch is not refused over a layer the floor reports elsewhere.
+fn llm_traffic_capture_launch_args() -> Vec<String> {
+    match crate::config::load_config(None, None, None) {
+        Ok(resolved) => llm_traffic_capture_args_from(&resolved),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Failed to load the configuration; the LLM traffic is not captured in the AHR file"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// [`llm_traffic_capture_launch_args`] for an already-resolved configuration.
+///
+/// The switch is read through the policy floor, never from the merged
+/// document, so a repository scope cannot turn the capture on by itself. A
+/// **refused** verdict (the session runs under a third-party grant) still
+/// passes the flag: the proxy then refuses the launch with
+/// `ahr_raw_body_capture_forbidden`, the spec's error, instead of the session
+/// running silently uncaptured. The size cap is unordered in the floor and
+/// is passed as configured; the proxy validates it.
+pub(crate) fn llm_traffic_capture_args_from(resolved: &crate::config::ConfigResult) -> Vec<String> {
+    use crate::security_floor::FloorVerdict;
+    match resolved.clamped_keys.llm_traffic_capture() {
+        FloorVerdict::Decided(true) | FloorVerdict::Refused => {}
+        FloorVerdict::Decided(false) | FloorVerdict::NoOpinion => return Vec::new(),
+    }
+    let mut args = vec!["--record-llm-traffic-in-ahr".to_string()];
+    let max_bytes =
+        resolved
+            .resolved_json
+            .pointer("/monitoring/llm-traffic-max-bytes")
+            .and_then(|value| match value {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+    if let Some(max_bytes) = max_bytes {
+        args.push("--llm-traffic-max-bytes".to_string());
+        args.push(max_bytes);
+    }
+    args
+}
+
 /// Export the resolved Outbound Secret Shielding config as the
 /// `AH_SECRET_SHIELD_*` environment pairs the recorder session carries and that
 /// [`secret_shielding_launch_args`] reads back to build the proxy launch flags.
@@ -1261,6 +1321,21 @@ fn find_node_connect_shim() -> Option<PathBuf> {
     None
 }
 
+/// The local proxy's device CA directory, on a platform that has one
+/// (macOS) and only when its certificate exists
+/// (`llm_api_proxy::device_ca`; `specs/Remote-LLM-Proxy-Trust.md` § CA trust
+/// and key custody).
+fn local_device_ca_dir() -> Option<PathBuf> {
+    if !llm_api_proxy::device_ca::platform_uses_device_ca(
+        ah_proxy_ca_custody::CustodyPlatform::current(),
+    ) {
+        return None;
+    }
+    let state_dir = crate::llm_proxy_client::default_state_dir().ok()?;
+    let dir = llm_api_proxy::device_ca::device_ca_dir(&state_dir);
+    dir.join(llm_api_proxy::remote::state::CA_CERT_FILE).is_file().then_some(dir)
+}
+
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // Node.js-based clients need the Node connect-redirection shim (the native
     // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
@@ -1428,15 +1503,18 @@ pub(crate) enum CodexCaptureAuth {
     /// key and no base URL, because a base URL would also move a ChatGPT login
     /// off `chatgpt.com`.
     Native,
-    /// There is no credential to keep, or a test chose a scenario key with
+    /// A hermetic test chose a scenario key with
     /// `AH_REQUEST_CAPTURE_CODEX_API_KEY`. The wrapper pins Codex to the
-    /// OpenAI API origin with that non-secret key, so a broken redirect is
-    /// rejected by the real provider instead of reaching it with a user token.
-    Placeholder,
+    /// OpenAI API origin with that key (and a fresh AH-owned `CODEX_HOME`), so
+    /// the test's capture route answers it. Production never takes this route:
+    /// a launch with nothing to keep is [`Self::Native`] too, because the
+    /// non-secret `ah-mock-api-key` sent to the real provider only ever
+    /// produced a 401 (the first fleet matrix, HL11).
+    ScenarioKey,
 }
 
 /// [`wrap_command_with_transparent_request_capture_backend`] with no backend
-/// override and [`CodexCaptureAuth::Placeholder`], the shape most wrapper
+/// override and [`CodexCaptureAuth::ScenarioKey`], the shape most wrapper
 /// tests check. Production calls the full form, which `ah agent start` needs
 /// for the Codex authentication choice.
 #[cfg(test)]
@@ -1454,10 +1532,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         session_id,
         agent_version,
         None,
-        CodexCaptureAuth::Placeholder,
+        CodexCaptureAuth::ScenarioKey,
+        false,
     )
 }
 
+// Each argument is an independent launch fact the caller resolved; bundling
+// them into a struct for this one internal builder would add a type without
+// removing any of them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent: AgentSoftware,
     command: String,
@@ -1466,6 +1549,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent_version: Option<&str>,
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
+    inside_local_sandbox: bool,
 ) -> Option<(String, Vec<String>, String)> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
@@ -1551,7 +1635,26 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     if !capture_dir_is_writable(&out_dir) {
         return None;
     }
-    let notification_socket = match std::env::var_os("AH_NOTIFICATION_SOCKET") {
+    // A wrapper the Linux local sandbox runs cannot bind the recorder's
+    // socket: its directory is an Agent Harbor endpoint directory, sealed
+    // read-only inside the sandbox so a sandboxed process can never put a
+    // listener where an unsandboxed client connects
+    // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1). Binding it
+    // there failed the whole launch with EROFS before the agent started. The
+    // wrapper binds its own socket in the sandbox's private temp directory
+    // instead, and the recorder reports the degraded capture capability, as
+    // it does for every launch whose capture never attaches.
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
+        if inside_local_sandbox {
+            tracing::info!(
+                "request capture runs inside the local sandbox, which seals the recorder's \
+                 notification socket directory read-only; the capture binds its own socket \
+                 and the recorder will not receive captured requests"
+            );
+        }
+        !inside_local_sandbox
+    });
+    let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
             let socket = request_capture_notification_socket(session_id);
@@ -1584,6 +1687,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // RLP-AREQ2: on macOS the listener signs with the device CA that the
+    // installation trusted, so agents that verify only against the system
+    // trust settings (Go agents such as agy) accept it. The proxy falls back
+    // to a per-session CA, with a warning naming `ah health fix-proxy-trust`,
+    // when the device CA is unusable; nothing here changes any trust.
+    if let Some(dir) = local_device_ca_dir() {
+        wrapper_args.push("--device-ca-dir".to_string());
+        wrapper_args.push(dir.to_string_lossy().to_string());
+    }
     // TPWI **M20** deliverable 2. The plaintext request/response writer is no
     // longer on by default in the proxy — `monitoring.plaintext-artifacts`'s
     // declared default is off, which the launcher had never honoured — so a
@@ -1605,6 +1717,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     {
         wrapper_args.push("--plaintext-artifacts".to_string());
     }
+    // HD-AREQ5: the session's full LLM traffic in its AHR file, when
+    // `[monitoring] record-llm-traffic-in-ahr` says so.
+    wrapper_args.extend(llm_traffic_capture_launch_args());
     // Consolidated request-recorder tee (Agent-Request-Fixtures "single
     // request-capture mechanism"): a LIVE transparent-capture session stamps the
     // agent identity + resolved version onto every served inference request and
@@ -1753,15 +1868,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // origin: `api.openai.com` for a key, `chatgpt.com/backend-api/codex`
         // for a ChatGPT login. Both hosts are capture routes, and the proxy
         // environment above already sends either one through the MITM.
-        if codex_auth == CodexCaptureAuth::Placeholder {
-            // Use the OpenAI-compatible provider origin so transparent capture
-            // has a deterministic route and can intercept either HTTPS or
-            // WebSocket Responses traffic. The key is intentionally
-            // non-secret: if redirect setup is broken, the real provider
-            // rejects the request instead of leaking a user's account token.
-            // Tests may override it with a mock-scenario key such as
-            // `test-key-main_agent`.
-            let codex_api_key = request_capture_codex_api_key();
+        // A hermetic test's scenario key pins the OpenAI-compatible provider
+        // origin, so its capture route answers either HTTPS or WebSocket
+        // Responses traffic deterministically. Without a scenario key nothing
+        // is pinned: there is no placeholder to fall back to, because a
+        // placeholder at the real provider is only a 401.
+        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey)
+            .then(request_capture_codex_api_key)
+            .flatten();
+        if let Some(codex_api_key) = scenario_key {
             for assignment in [
                 "OPENAI_BASE_URL=https://api.openai.com/v1",
                 "OPENAI_API_BASE=https://api.openai.com/v1",
@@ -1829,6 +1944,120 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     ))
 }
 
+/// What an agent-screen collection (Account Limits Dashboard AL19) needs to
+/// wrap an agent in the capture proxy: the proxy, the routes and origins the
+/// transparent-capture launch uses for that agent, and the connect
+/// redirector (the Node shim for Node agents, else the native shim).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionCapturePlan {
+    /// The `llm-api-proxy` executable.
+    pub proxy: PathBuf,
+    /// `HOST=UPSTREAM` routes, as `--route` takes them.
+    pub routes: Vec<String>,
+    /// The origin addresses the redirector sends to the listener.
+    pub origins: Vec<SocketAddr>,
+    /// The Node connect-redirect preload, for Node agents.
+    pub node_connect_shim: Option<PathBuf>,
+    /// The native command-trace shim, for every other agent.
+    pub native_shim: Option<PathBuf>,
+}
+
+impl CollectionCapturePlan {
+    /// The plan of a transparent-capture launch of `agent` on this host
+    /// (the same routes, origins, proxy and shims as
+    /// [`wrap_command_with_transparent_request_capture_backend`], with its
+    /// environment overrides), or `None` when the host cannot provide one.
+    pub fn for_agent(agent: AgentSoftware) -> Option<Self> {
+        let routes = request_capture_routes(agent);
+        if routes.is_empty() {
+            return None;
+        }
+        let origins = request_capture_origins(&routes);
+        if origins.is_empty() {
+            return None;
+        }
+        let proxy = find_llm_api_proxy_bin()?;
+        let node_connect_shim = request_capture_node_connect_shim(agent);
+        let native_shim = match node_connect_shim {
+            Some(_) => None,
+            None => Some(find_native_command_trace_shim_for_proxy(&proxy)?),
+        };
+        Some(Self {
+            proxy: PathBuf::from(proxy),
+            routes,
+            origins,
+            node_connect_shim,
+            native_shim,
+        })
+    }
+
+    /// The `raw-tls-mitm-launch` arguments that run `program args` in
+    /// collection mode (`--collection-mode <agent>`, spec § Rank 3, active,
+    /// "No model quota"): only the agent's allow-list is forwarded, every
+    /// other request is refused locally and counted in `out_dir`. The child
+    /// inherits the caller's stdio (the collector's pseudo-terminal or
+    /// pipes), trusts the per-run CA through every injected variable, and is
+    /// told to use the listener as its HTTP(S) proxy as well as being
+    /// connect-redirected, so a host without a route reaches the listener
+    /// too and is refused rather than dialled. No plaintext artifact, request
+    /// log, session attribution or notification socket is asked for: a
+    /// collection is not a session.
+    pub fn wrapper_args(
+        &self,
+        agent: AgentSoftware,
+        out_dir: &Path,
+        program: &Path,
+        args: &[String],
+    ) -> Vec<String> {
+        let mut wrapper = vec![
+            "raw-tls-mitm-launch".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "--inherit-child-stdio".to_string(),
+            "--collection-mode".to_string(),
+            agent.cli_arg().to_string(),
+            "--inject-node-extra-ca".to_string(),
+            "--inject-curl-ca".to_string(),
+            "--inject-codex-ca".to_string(),
+        ];
+        append_raw_mitm_proxy_child_env(&mut wrapper);
+        for route in &self.routes {
+            wrapper.push("--route".to_string());
+            wrapper.push(route.clone());
+        }
+        for origin in &self.origins {
+            wrapper.push("--origin".to_string());
+            wrapper.push(origin.to_string());
+        }
+        if let Some(path) = &self.node_connect_shim {
+            wrapper.push("--node-connect-shim".to_string());
+            wrapper.push(path.to_string_lossy().to_string());
+        } else if let Some(path) = &self.native_shim {
+            if matches!(agent, AgentSoftware::Claude | AgentSoftware::Codex) {
+                wrapper.push("--native-hide-preload-skip-count".to_string());
+                wrapper.push("2".to_string());
+            }
+            wrapper.push("--shim".to_string());
+            wrapper.push(path.to_string_lossy().to_string());
+        }
+        for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+            wrapper.push("--child-env-template".to_string());
+            wrapper.push(format!("{key}=0"));
+        }
+        if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        {
+            wrapper.push("--upstream-ca-cert".to_string());
+            wrapper.push(upstream_ca_cert.to_string_lossy().to_string());
+        }
+        wrapper.push("--".to_string());
+        wrapper.push(program.to_string_lossy().to_string());
+        wrapper.extend(args.iter().cloned());
+        wrapper
+    }
+}
+
 /// Add the session's first-response `ah agent monitor` bootstrap (Agent
 /// Notification Channel M9) to a transparent-capture wrapper command line
 /// built by [`wrap_command_with_transparent_request_capture_backend`]: the
@@ -1884,6 +2113,226 @@ pub(crate) fn with_proxy_note_args(
     wrapper_args
 }
 
+/// Where a capture wrapper's limit recorder sends its observations
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", "Sink").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountLimitsSink {
+    /// Sink (a), a launch on the host (milestone AL2b): the daemon database
+    /// (`ah_local_db::Database::default_daemon_path`), which the wrapper
+    /// writes directly.
+    Database(PathBuf),
+    /// Sink (b), a sandboxed launch (milestone AL2c): the daemon's ingest
+    /// route on its token-only session listener, with the limit-ingest
+    /// capability the daemon minted for this session. The sandbox hides the
+    /// database; neither the token nor the URL is ever an argv element
+    /// ([`with_account_limits_env`]).
+    SessionListener(ah_server::rpc::client::SessionIngestCapability),
+}
+
+/// What a capture-wrapped launch hands the wrapper's limit recorder
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", milestones AL2b and AL2c): where the observations go, this
+/// device's id, and the stored account (of `agent`) whose credential the
+/// launch projected, so that every observation is attributed to
+/// `<agent>:<account>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountLimitsRecording {
+    /// Where the observations go.
+    pub sink: AccountLimitsSink,
+    /// This device's id, as the base-URL proxy path stamps it.
+    pub device_id: String,
+    /// The agent whose account the observations name.
+    pub agent: AgentSoftware,
+    /// The stored account the launch runs on.
+    pub account: String,
+}
+
+impl AccountLimitsRecording {
+    /// The recording of a launch, or `None` — and a debug line saying why —
+    /// when one of its parts is missing: then nothing is recorded, rather
+    /// than observations attributed to a guessed account or written to a
+    /// guessed database.
+    ///
+    /// - `account` is the stored account whose credential the launch
+    ///   projected; `None` for an environment-credential launch, whose
+    ///   account Agent Harbor does not know.
+    /// - `database` is the daemon database the launch resolved. It must
+    ///   already exist: the daemon creates and migrates it, and a launch
+    ///   must not create one at a path the daemon does not read. A path that
+    ///   is not UTF-8 cannot be handed over as one argument intact, and is
+    ///   treated as no database rather than as a lossy, different path.
+    /// - `device_id` resolves this device's id. It is asked only when the
+    ///   rest is present, since resolving it reads the configuration.
+    pub fn for_launch(
+        agent: AgentSoftware,
+        account: Option<&str>,
+        database: Option<&std::path::Path>,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Option<Self> {
+        let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
+            tracing::debug!(
+                %agent,
+                "account limits: the launch runs on no stored account, so its capture wrapper \
+                 records no limits"
+            );
+            return None;
+        };
+        let Some(database) = database.filter(|path| path.is_file() && path.to_str().is_some())
+        else {
+            tracing::debug!(
+                %agent,
+                database = ?database,
+                "account limits: no daemon database exists, so the capture wrapper records no \
+                 limits"
+            );
+            return None;
+        };
+        let Some(device_id) =
+            device_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+        else {
+            tracing::debug!(
+                %agent,
+                "account limits: no device id, so the capture wrapper records no limits"
+            );
+            return None;
+        };
+        Some(Self {
+            sink: AccountLimitsSink::Database(database.to_path_buf()),
+            device_id,
+            agent,
+            account: account.to_string(),
+        })
+    }
+
+    /// The recording of a sandboxed launch (milestone AL2c), whose wrapper
+    /// posts to the daemon's session listener with `capability` (sink (b)),
+    /// or `None` — and a debug line saying why — without a stored account,
+    /// a capability or a device id. The capability is asked only for a
+    /// stored account (`capability` is not called otherwise), since minting
+    /// one costs a round trip to the daemon.
+    pub async fn for_session_listener<F, Fut>(
+        agent: AgentSoftware,
+        account: Option<&str>,
+        capability: F,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Option<Self>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Option<ah_server::rpc::client::SessionIngestCapability>>,
+    {
+        let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
+            tracing::debug!(
+                %agent,
+                "account limits: the sandboxed launch runs on no stored account, so its capture \
+                 wrapper records no limits"
+            );
+            return None;
+        };
+        let Some(device_id) =
+            device_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+        else {
+            tracing::debug!(
+                %agent,
+                "account limits: no device id, so the capture wrapper records no limits"
+            );
+            return None;
+        };
+        let qualified =
+            ah_account_limits::account_id(agent, ah_domain_types::account_label(account));
+        let capability = capability(qualified).await?;
+        Some(Self {
+            sink: AccountLimitsSink::SessionListener(capability),
+            device_id,
+            agent,
+            account: account.to_string(),
+        })
+    }
+}
+
+/// The wrapper options that name an account the MITM attributes traffic to:
+/// with one of them the wrapper already knows the account, and a second name
+/// would only compete with it.
+const WRAPPER_ACCOUNT_OPTIONS: &[&str] = &[
+    "--credential-account",
+    "--account-credential",
+    "--active-account",
+    "--active-account-file",
+];
+
+/// Add the limit recorder's options (milestone AL2b) to a transparent-capture
+/// wrapper command line built by
+/// [`wrap_command_with_transparent_request_capture_backend`]:
+/// `--account-limits-database`, `--account-limits-device-id`,
+/// `--account-limits-agent`, and `--credential-account` naming the launch's
+/// stored account unless the line already names an account
+/// ([`WRAPPER_ACCOUNT_OPTIONS`]). `llm-api-proxy` builds its recorder only
+/// from all three `--account-limits-*` options, and attributes what it
+/// records to the active `--account-credential` profile, else to
+/// `--credential-account`.
+///
+/// Without a `recording` the line is returned unchanged, as is a line
+/// without the `--` that starts the child command. Every option is written
+/// as one `--option=value` token, so that no value (an account name, a path)
+/// can be read as an option of its own. None of them is a secret.
+pub(crate) fn with_account_limits_args(
+    mut wrapper_args: Vec<String>,
+    recording: Option<&AccountLimitsRecording>,
+) -> Vec<String> {
+    let Some(recording) = recording else {
+        return wrapper_args;
+    };
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let names_an_account = wrapper_args[..separator].iter().any(|arg| {
+        WRAPPER_ACCOUNT_OPTIONS.iter().any(|option| {
+            arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let sink = match &recording.sink {
+        AccountLimitsSink::Database(database) => {
+            format!("--account-limits-database={}", database.to_string_lossy())
+        }
+        // The coordinates travel in the wrapper's environment
+        // (`with_account_limits_env`), never here: argv is world-readable.
+        AccountLimitsSink::SessionListener(_) => "--account-limits-ingest".to_string(),
+    };
+    let mut inserted = vec![
+        sink,
+        format!("--account-limits-device-id={}", recording.device_id),
+        format!("--account-limits-agent={}", recording.agent.cli_arg()),
+    ];
+    if !names_an_account {
+        inserted.push(format!("--credential-account={}", recording.account));
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
+/// The wrapper environment of a sandboxed launch's limit recorder (sink (b),
+/// milestone AL2c): the session listener's URL and the limit-ingest token,
+/// as `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`.
+/// Empty for sink (a) and for no recording. `llm-api-proxy` reads them for
+/// `--account-limits-ingest` and removes them from its agent's environment.
+pub(crate) fn with_account_limits_env(
+    recording: Option<&AccountLimitsRecording>,
+) -> Vec<(&'static str, String)> {
+    match recording.map(|recording| &recording.sink) {
+        Some(AccountLimitsSink::SessionListener(capability)) => vec![
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
+                capability.session_url.clone(),
+            ),
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV,
+                capability.token.clone(),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// Detect the real agent binary nested in an ACP client command.
 ///
 /// `ah_agents::acp::prepare_launch` passes it as
@@ -1919,19 +2368,16 @@ fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
 
 /// The scenario key a hermetic test chose for a captured Codex launch with
 /// `AH_REQUEST_CAPTURE_CODEX_API_KEY`, if any. Choosing one selects
-/// [`CodexCaptureAuth::Placeholder`] even when a native credential exists.
-pub(crate) fn request_capture_codex_scenario_api_key() -> Option<String> {
+/// [`CodexCaptureAuth::ScenarioKey`] even when a native credential exists.
+///
+/// There is deliberately no fallback: outside such a test a captured Codex
+/// launch is given no key at all (`specs/LLM-Request-Capture.md` § "Codex
+/// keeps its own authentication").
+pub(crate) fn request_capture_codex_api_key() -> Option<String> {
     std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-/// The key a [`CodexCaptureAuth::Placeholder`] launch gives Codex: the test's
-/// scenario key, else the non-secret Codex placeholder.
-pub(crate) fn request_capture_codex_api_key() -> String {
-    request_capture_codex_scenario_api_key()
-        .unwrap_or_else(|| ah_agents::llm_credentials::CODEX_PLACEHOLDER_API_KEY.to_string())
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -2127,6 +2573,25 @@ impl AgentLaunch {
             .await?;
         }
 
+        // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal
+        // (`specs/Inbox-Prioritization.md`). Resolved once, here, before the
+        // detach decision: an invalid level refuses the launch before any work
+        // is done, the session row the launch registers (detached or recorded
+        // foreground) records the level, and writing it back into the flag
+        // hands every later consumer (the Direct API request, the re-exec'd
+        // child) the same answer.
+        let resolved_priority =
+            crate::session_priority::resolve_session_priority_with_source_from_config(
+                self.common.priority,
+                &crate::config::load_config(
+                    self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                    None,
+                    None,
+                )?,
+            )?;
+        let priority = resolved_priority.level;
+        self.common.priority = Some(priority);
+
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
         // detached launch costs the caller a liveness grace and not an
@@ -2164,8 +2629,16 @@ impl AgentLaunch {
             json,
             branch: self.common.branch.clone(),
             final_message: self.final_message_format(),
+            priority: Some(priority),
         };
-        crate::detach::run_detachable(work, self.run_in_this_process()).await
+        // The same session facts the detached registration writes, for the
+        // row a recorded foreground launch registers itself.
+        let launch_session = work.launch_session();
+        crate::detach::run_detachable(
+            work,
+            self.run_in_this_process(launch_session, resolved_priority),
+        )
+        .await
     }
 
     /// Where this launch's agent leaves its final message in the detached log,
@@ -2206,7 +2679,11 @@ impl AgentLaunch {
         }
     }
 
-    async fn run_in_this_process(self) -> anyhow::Result<()> {
+    async fn run_in_this_process(
+        self,
+        launch_session: crate::detach::LaunchSession,
+        priority: crate::session_priority::ResolvedPriority,
+    ) -> anyhow::Result<()> {
         let agent = self.agent;
         // Check recording flags before consuming self
         let should_record = !self.common.no_record;
@@ -2218,8 +2695,27 @@ impl AgentLaunch {
         if should_record {
             // Wrap execution with the recorder: re-invoke ourselves
             // with --no-record as a child of RecordArgs.
-            return self.run_with_recording(headless, prompt).await;
+            return self.run_with_recording(headless, prompt, launch_session).await;
         }
+
+        // An unrecorded launch. Its level reaches a session record only when
+        // something holds one (`crate::session_priority::session_record_holder`,
+        // the same answer `ah agent start` acts on): a remote server, the
+        // launcher that started this process, or the task manager an enclosing
+        // recorder reports to — and when that recorder reports to the local
+        // daemon and nothing wrote the row yet (a bare `ah agent record … --
+        // ah <agent> --no-record`), this launch writes it. Otherwise nothing
+        // that lists sessions will ever see this launch, and a level a layer
+        // asked for is said to be dropped rather than dropped in silence.
+        let adopted = crate::session_priority::settle_unrecorded_launch_priority(
+            &priority,
+            None,
+            move || launch_session,
+            "a `--no-record` launch creates no session record that a session list, the \
+             inbox or `ah session priority` can see; launch without `--no-record` (or with \
+             `--detach`) to give the session a priority",
+        )
+        .await;
 
         // No recording — run the agent directly
         let mut common = self.common;
@@ -2242,7 +2738,17 @@ impl AgentLaunch {
         // was re-split on whitespace and only its `KEY=VALUE` tokens survived
         // (as environment variables), so nothing after `--` reached the agent.
         args.passthrough_args = self.extra_args;
-        args.run().await
+        // The agent run below may end this process (`process::exit`) rather
+        // than return, so it is told which row to settle first, and is given
+        // the stop-signal handling to take over before it re-runs itself.
+        adopted.hand_to(&mut args);
+        // Boxed, as `ah agent start`'s dispatch in `main.rs` is: inline, the
+        // launch future sets the debug-build frame of this launcher within
+        // reach of the entrypoint stack
+        // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+        let result = Box::pin(args.run()).await;
+        adopted.settle(&result).await;
+        result
     }
 
     /// Whether this is an **empty start**, refusing the combinations
@@ -2292,6 +2798,7 @@ impl AgentLaunch {
         self,
         headless: bool,
         prompt: Option<String>,
+        launch_session: crate::detach::LaunchSession,
     ) -> anyhow::Result<()> {
         let agent = self.agent;
         // In a detached child, the session IS the one the launcher registered
@@ -2304,8 +2811,9 @@ impl AgentLaunch {
         // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
         // `ah review`, whose documentation calls an unpinned child "the single
         // worst outcome available here".
-        let session_id = crate::detach::detached_child_session_id()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let detached_session_id = crate::detach::detached_child_session_id();
+        let foreground = detached_session_id.is_none();
+        let session_id = detached_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // `subcommand_words`, not a hard-coded 1: `--no-record` has to land
         // after the whole subcommand path, and `ah session new` is two
         // words where `ah claude` is one.
@@ -2338,6 +2846,16 @@ impl AgentLaunch {
 
         let mut env_vars = recording_env_vars_for_agent(agent);
         env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
+        // Tells the `--no-record` child this recorder re-execs that the
+        // session it runs in has a session row — registered below for a
+        // foreground launch, by the launcher for a detached one — so the
+        // child does not warn that its priority is not stored. Scrubbed from
+        // the agent's environment (`crate::agent::start::INTERNAL_ENV_VARS`),
+        // so a launch the agent makes of its own is judged on its own.
+        env_vars.push(format!(
+            "{}={session_id}",
+            crate::session_priority::LAUNCH_SESSION_REGISTERED_ENV
+        ));
 
         // THE FORK CAPABILITY's primary host (agentic-UX M10).
         //
@@ -2443,14 +2961,14 @@ impl AgentLaunch {
             self.common.cwd.as_deref(),
             self.common.llm_api_proxy_url.as_deref(),
             agent,
-            matches!(
+            crate::agent::start::guest_network_for(
                 crate::agent::start::ExecutionTarget::resolve(
                     !self.common.no_sandbox,
-                    &self.common.sandbox_type
+                    &self.common.sandbox_type,
                 ),
-                crate::agent::start::ExecutionTarget::Devcontainer
-                    | crate::agent::start::ExecutionTarget::Vm
-            ),
+                &self.common.vm_orchestrator,
+            )
+            .as_ref(),
             &session_id,
             self.common.account.as_deref(),
         )
@@ -2461,6 +2979,32 @@ impl AgentLaunch {
                 crate::agent::remote_llm_proxy::RECORD_LLM_PROXY_ENV
             ));
         }
+
+        // M-S4 (d): the home the agent will really be presented, resolved
+        // HERE — one level before the recorder is spawned — because the
+        // recorder cannot see it otherwise.
+        //
+        // `ah agent start` derives the same path in `build_agent_config`
+        // (`managed_agent_home_path` under the AH-managed state root when
+        // home isolation is on, the real user home otherwise), but it does so
+        // *inside* the recorded child, where the session's removal policy has
+        // already been built. Without this field that policy protects the
+        // recorder's home instead of the agent's, and the agent's is left to
+        // the writable-root rule — which is weaker exactly when the launcher
+        // binds the isolated home read-write.
+        //
+        // A failure to resolve it is not fatal: the recorder then falls back
+        // to the child's own `HOME`, which is what it did before.
+        let agent_home = if self.common.home_isolation.enabled() {
+            crate::agent::start::ah_managed_state_root()
+                .map(|root| {
+                    crate::agent::start::AgentStartArgs::managed_agent_home_path(&root, agent)
+                })
+                .ok()
+        } else {
+            ah_core::resolve_real_user_home()
+        }
+        .map(|home| home.display().to_string());
 
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
@@ -2476,9 +3020,11 @@ impl AgentLaunch {
             brotli_q: 4,
             repo,
             cols: None,
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            follow_native_session: None,
+            follow_native_session_in_place: false,
             process_timeouts_mode: None,
             rows: None,
             headless,
@@ -2497,6 +3043,8 @@ impl AgentLaunch {
             hooks_available,
             no_monitoring: !monitoring_enabled,
             task_manager_socket: recording_task_manager_socket(monitoring_enabled),
+            // Set below, from the foreground registration's daemon start.
+            daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -2542,12 +3090,22 @@ impl AgentLaunch {
             // because `safety-prompts` is a category `all` does not include
             // (`specs/Agent-Safety-Prompts.md`).
             session_state_dir: None,
+            agent_home,
             auto_answer: self
                 .common
                 .auto_answer
                 .clone()
                 .or_else(ah_tui::record::auto_answer_from_env),
             safety_prompt_notifier: None,
+            // HL11: a one-shot launch is watched for its agent's login prompt
+            // and for long silence (`specs/CLI/direct-launchers.md`
+            // § "One-shot launches fail fast").
+            one_shot_agent: ah_agents::one_shot::is_one_shot_launch(
+                agent,
+                self.common.non_interactive,
+                &self.extra_args,
+            )
+            .then_some(agent),
         };
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
@@ -2605,6 +3163,36 @@ impl AgentLaunch {
             {
                 record_args.task_manager_socket = None;
             }
+        }
+
+        // A recorded launch is a session every session view lists — the
+        // daemon reconstructs it from its recording even with no row — so a
+        // foreground one registers a session ROW before its recorder starts,
+        // exactly as the detached launcher registers one before its child
+        // starts. The row carries the level the launch resolved, is what
+        // `PATCH /api/v1/sessions/{id}` (`ah session priority`) changes, and is
+        // where the prompt and workspace are read from
+        // (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle). A
+        // detached child's row is its launcher's, already written. The daemon
+        // is started first only when the recorder will dial it.
+        let registered = if foreground {
+            let registration = crate::detach::register_launch_session(
+                &launch_session,
+                &session_id,
+                crate::detach::FOREGROUND_LAUNCH_ROLE,
+                record_args.task_manager_socket.is_some(),
+            )
+            .await;
+            // The daemon this launch just failed to start is the one the
+            // recorder would dial next; tell it so, rather than have the
+            // launch wait for the same failing discovery twice.
+            record_args.daemon_unreachable_after = registration.daemon_unreachable_after();
+            registration.registered()
+        } else {
+            None
+        };
+
+        let result = if recording_backend == RecordingBackend::PassthroughApi {
             await_direct_launcher_owned_recorded_child(
                 ah_tui::record::execute_with_passthrough_api(record_args),
             )
@@ -2630,16 +3218,37 @@ impl AgentLaunch {
                     );
                 }
             }
-            let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
+            match crate::tui::TuiArgs::get_headless_record_dependencies(
                 None,               // repo
                 None,               // experimental_features
                 None,               // repositories config
                 Default::default(), // tui config
             )
-            .await?;
-            await_direct_launcher_owned_recorded_child(ah_tui::record::execute(deps, record_args))
-                .await
+            .await
+            {
+                Ok(deps) => {
+                    await_direct_launcher_owned_recorded_child(ah_tui::record::execute(
+                        deps,
+                        record_args,
+                    ))
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        };
+
+        // The row this launch registered reaches a terminal state whichever
+        // way the recorder ended. (The daemon also settles it when the
+        // recorder drains cleanly; an operator's `stopped` is kept.)
+        if foreground {
+            let outcome = if result.is_ok() {
+                ah_notification_routing::TerminalOutcome::Succeeded
+            } else {
+                ah_notification_routing::TerminalOutcome::Failed
+            };
+            crate::detach::settle_launch_session(registered.as_ref(), &session_id, outcome).await;
         }
+        result
     }
 }
 
@@ -2757,6 +3366,8 @@ define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
 
+define_agent_launcher!(MuseArgs, AgentSoftware::Muse, "Launch Muse Code agent");
+
 define_agent_launcher!(
     AntigravityGuiArgs,
     AgentSoftware::Antigravity,
@@ -2775,11 +3386,374 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
+    /// A wrapper command line as `wrap_command_with_transparent_request_capture_backend`
+    /// shapes it: wrapper options, `--`, the child command.
+    fn wrapper_line(options: &[&str]) -> Vec<String> {
+        let mut line: Vec<String> = ["raw-tls-mitm-launch", "--out-dir", "/capture"]
+            .iter()
+            .chain(options)
+            .map(|arg| arg.to_string())
+            .collect();
+        line.extend(["--", "claude", "--print"].map(String::from));
+        line
+    }
+
+    /// The `--option=value` tokens of a wrapper line before its `--`.
+    fn wrapper_options(line: &[String]) -> Vec<&str> {
+        let separator = line.iter().position(|arg| arg == "--").expect("a `--`");
+        line[..separator].iter().map(String::as_str).collect()
+    }
+
+    /// Account Limits Dashboard AL2b: a launch on a stored account hands the
+    /// capture wrapper all three `--account-limits-*` options and names the
+    /// account, so `llm-api-proxy` builds its recorder and attributes every
+    /// observation to `claude:<account>`; a launch on no stored account, with
+    /// no daemon database or no device id hands it none of them. All values
+    /// are invented.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_capture_wrapper_records_limits_only_for_a_stored_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let device = || Some("device-fixture-al2b".to_string());
+
+        // ---- a stored account: all four options, before the child command ----
+        let recording = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            device,
+        )
+        .expect("a stored account with a database and a device id records");
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&recording));
+        let options = wrapper_options(&line);
+        for expected in [
+            format!("--account-limits-database={}", database.to_string_lossy()),
+            "--account-limits-device-id=device-fixture-al2b".to_string(),
+            "--account-limits-agent=claude".to_string(),
+            "--credential-account=work-fixture".to_string(),
+        ] {
+            assert!(
+                options.contains(&expected.as_str()),
+                "{expected} is a wrapper option: {line:?}"
+            );
+        }
+        assert_eq!(
+            &line[line.len() - 3..],
+            ["--", "claude", "--print"],
+            "the child command is unchanged"
+        );
+
+        // ---- a line that already names the account keeps its own ----
+        for named in [
+            "--account-credential=work-fixture=/profiles/a.json",
+            "--active-account-file=/run/active",
+            "--credential-account=work-other",
+        ] {
+            let line = with_account_limits_args(wrapper_line(&[named]), Some(&recording));
+            let options = wrapper_options(&line);
+            assert!(
+                !options.contains(&"--credential-account=work-fixture"),
+                "{named}: no second account name: {line:?}"
+            );
+            assert!(
+                options.contains(&"--account-limits-agent=claude"),
+                "{named}: the recorder is still configured: {line:?}"
+            );
+        }
+
+        // ---- no stored account: no option, and the device id is not resolved ----
+        let resolved = std::cell::Cell::new(false);
+        let none = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            None,
+            Some(&database),
+            || {
+                resolved.set(true);
+                Some("device-fixture-al2b".to_string())
+            },
+        );
+        assert_eq!(
+            none, None,
+            "an environment-credential launch records nothing"
+        );
+        assert!(!resolved.get(), "no device id is resolved for it");
+        assert_eq!(
+            with_account_limits_args(wrapper_line(&[]), none.as_ref()),
+            wrapper_line(&[]),
+            "and its wrapper line is unchanged"
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("  "),
+                Some(&database),
+                device
+            ),
+            None,
+            "a blank account name is no account"
+        );
+
+        // ---- no daemon database, or no device id: nothing either ----
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&dir.path().join("missing.sqlite")),
+                device,
+            ),
+            None,
+            "a database the daemon never created is not created by a launch"
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                None,
+                device
+            ),
+            None
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&database),
+                || None,
+            ),
+            None,
+            "an unresolvable device id records nothing"
+        );
+
+        // ---- a line without `--` is left alone ----
+        let bare = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_account_limits_args(bare.clone(), Some(&recording)),
+            bare
+        );
+    }
+
+    /// `llm-api-proxy` refuses a launch whose `--account-limits-agent` it
+    /// cannot parse, so the spelling the wrapper is given must parse back to
+    /// the same agent for every agent a launch can run.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_agent_spelling_handed_to_the_limit_recorder_parses_back() {
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                agent.cli_arg().parse::<AgentSoftware>().ok(),
+                Some(*agent),
+                "{} parses back",
+                agent.cli_arg()
+            );
+        }
+    }
+
+    /// A daemon database whose path is not UTF-8 cannot travel as one intact
+    /// `--account-limits-database=` token, and a lossy spelling would name
+    /// another file the recorder then creates: no recording instead. (Linux
+    /// only: macOS file systems refuse such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_daemon_database_whose_path_is_not_utf8_records_nothing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join(std::ffi::OsStr::from_bytes(b"daemon-\xff.sqlite"));
+        std::fs::write(&database, b"").expect("a daemon database file");
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&database),
+                || Some("device-fixture-al2b".to_string()),
+            ),
+            None
+        );
+    }
+
+    /// Every agent's capture-wrapped launch takes the same path to the
+    /// recorder (`prepare_agent_command_with_optional_request_capture` adds
+    /// these options for whichever agent it wraps), so each agent's wrapper
+    /// line names that agent, and its stored account, and nothing else
+    /// differs. The three agents the operator checks live are spelled out.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_agents_wrapper_line_names_that_agent_for_the_limit_recorder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let line_for = |agent: AgentSoftware| {
+            let recording = AccountLimitsRecording::for_launch(
+                agent,
+                Some("work-fixture"),
+                Some(&database),
+                || Some("device-fixture-al2b".to_string()),
+            )
+            .expect("a stored account records");
+            with_account_limits_args(wrapper_line(&[]), Some(&recording))
+        };
+        for (agent, spelling) in [
+            (AgentSoftware::Claude, "claude"),
+            (AgentSoftware::Codex, "codex"),
+            (AgentSoftware::Gemini, "gemini"),
+        ] {
+            let line = line_for(agent);
+            let options = wrapper_options(&line);
+            assert!(
+                options.contains(&format!("--account-limits-agent={spelling}").as_str()),
+                "{agent}: {line:?}"
+            );
+            assert!(
+                options.contains(&"--credential-account=work-fixture"),
+                "{agent}: {line:?}"
+            );
+        }
+        for agent in AgentSoftware::all() {
+            let line = line_for(*agent);
+            let agent_options: Vec<&str> = wrapper_options(&line)
+                .into_iter()
+                .filter(|option| option.starts_with("--account-limits-agent="))
+                .collect();
+            assert_eq!(
+                agent_options,
+                [format!("--account-limits-agent={}", agent.cli_arg()).as_str()],
+                "exactly one agent option, naming {agent}"
+            );
+        }
+    }
+
+    /// Account Limits Dashboard AL2c: a sandboxed launch's wrapper records
+    /// through the daemon's session listener. Its line names the ingest sink,
+    /// the device, the agent and the stored account, never the database; the
+    /// token and the URL travel only in the wrapper's environment. The
+    /// capability is minted for the qualified account, and not at all
+    /// without a stored account or a device id.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sandboxed_launch_hands_the_wrapper_the_ingest_sink_and_never_the_database() {
+        use ah_server::rpc::client::SessionIngestCapability;
+        let token = "invented-ingest-token-al2c";
+        let url = "http://127.0.0.1:41733/api/v1";
+        let minted_for = std::sync::Mutex::new(Vec::<String>::new());
+        let mint = |account: String| {
+            minted_for.lock().expect("lock").push(account);
+            async {
+                Some(SessionIngestCapability {
+                    token: token.to_string(),
+                    session_url: url.to_string(),
+                })
+            }
+        };
+        let recording = AccountLimitsRecording::for_session_listener(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            mint,
+            || Some("device-fixture-al2c".to_string()),
+        )
+        .await
+        .expect("a stored account records through the listener");
+        assert_eq!(
+            *minted_for.lock().expect("lock"),
+            vec!["claude:work-fixture".to_string()],
+            "the capability names the qualified account"
+        );
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&recording));
+        let options = wrapper_options(&line);
+        for expected in [
+            "--account-limits-ingest",
+            "--account-limits-device-id=device-fixture-al2c",
+            "--account-limits-agent=claude",
+            "--credential-account=work-fixture",
+        ] {
+            assert!(options.contains(&expected), "{expected}: {line:?}");
+        }
+        assert!(
+            line.iter().all(|arg| !arg.starts_with("--account-limits-database")),
+            "never the database: {line:?}"
+        );
+        assert!(
+            line.iter().all(|arg| !arg.contains(token) && !arg.contains("41733")),
+            "neither the token nor the URL is an argument: {line:?}"
+        );
+        assert_eq!(
+            with_account_limits_env(Some(&recording)),
+            vec![
+                (
+                    ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
+                    url.to_string()
+                ),
+                (
+                    ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV,
+                    token.to_string()
+                ),
+            ]
+        );
+        assert!(
+            !format!("{recording:?}").contains(token),
+            "Debug redacts the token"
+        );
+
+        // Sink (a) has no environment; nothing has none either.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let host = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            || Some("device-fixture-al2c".to_string()),
+        )
+        .expect("a host launch records");
+        assert!(with_account_limits_env(Some(&host)).is_empty());
+        assert!(with_account_limits_env(None).is_empty());
+
+        // No stored account, or no device id: nothing is minted or recorded.
+        let never = |_account: String| async {
+            panic!("no capability is minted for a launch that records nothing");
+            #[allow(unreachable_code)]
+            None
+        };
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                None,
+                never,
+                || Some("device-fixture-al2c".to_string()),
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                never,
+                || None,
+            )
+            .await
+            .is_none()
+        );
+        // A daemon that refuses (or is unreachable) records nothing.
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                |_account: String| async { None },
+                || Some("device-fixture-al2c".to_string()),
+            )
+            .await
+            .is_none()
+        );
+    }
+
     /// Agent notification channel M9: the monitor bootstrap reaches the
     /// transparent-capture wrapper as its own options — the spec and the
     /// session it names, explicitly, since the wrapper would otherwise read a
     /// scrubbed `AH_SESSION_ID` — never as part of the child command.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_monitor_bootstrap_goes_to_the_wrapper_before_the_child_command() {
         let capability = ah_agents::notification_capability::notification_capability(
             &ah_core::AgentType::ClaudeCode,
@@ -2833,6 +3807,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_proxy_note_goes_to_the_wrapper_before_the_child_command() {
         let spec = ah_domain_types::proxy_note::ProxyNoteSpec {
             agent: "goose".into(),
@@ -2905,6 +3880,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_launcher_macro_threads_branch_and_role_for_every_generated_agent() {
         /// One (command spelling, generated type, agent) row, asserted in full.
         macro_rules! assert_threads_branch_and_role {
@@ -2987,6 +3963,7 @@ mod tests {
             "opencode" => OpencodeArgs, AgentSoftware::Opencode;
             "qwen" => QwenArgs, AgentSoftware::Qwen;
             "grok" => GrokArgs, AgentSoftware::Grok;
+            "muse" => MuseArgs, AgentSoftware::Muse;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
         };
@@ -3010,10 +3987,10 @@ mod tests {
     /// naming the known roles.
     ///
     /// The flag's own cell, above
-    /// `role_prompt::tests::test_the_role_registry_resolves_through_three_configuration_layers`
+    /// `ah_prompt_assembly::role::tests::test_the_role_registry_resolves_through_three_configuration_layers`
     /// which pins the resolution rule: here the path runs from the parsed flag
-    /// through `AgentStartArgs::resolve_role_prompt` to loaded prompt text and
-    /// a delivery channel, which is what a caller actually gets.
+    /// through `AgentStartArgs::resolve_prompt_snapshot` to the assembled
+    /// prompt and a delivery channel, which is what a caller actually gets.
     ///
     /// Fails if an unknown role silently yields an unconfigured session, which
     /// is indistinguishable from a working one until its output is wrong — and
@@ -3024,6 +4001,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly() {
         let parse = |role: &str| {
             let matches = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
@@ -3039,21 +4017,25 @@ mod tests {
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped");
         let resolved = reviewer
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect("a built-in role resolves")
             .expect("--role was given, so a prompt comes back");
         assert_eq!(resolved.role, "reviewer");
+        let reviewer_prompt = ah_lib_loader::AhLib::default()
+            .role_prompt("reviewer", "lite")
+            .expect("the built-in reviewer prompt");
+        let reviewer_heading = reviewer_prompt.lines().next().expect("a first line");
         assert!(
-            resolved.text.to_ascii_lowercase().contains("review"),
+            resolved.system_text.contains(reviewer_heading),
             "the reviewer role's own prompt, not some other role's: {}",
-            &resolved.text[..resolved.text.len().min(200)]
+            &resolved.system_text[..resolved.system_text.len().min(200)]
         );
         // Claude has an append flag, so `auto` resolves to the dedicated
         // channel rather than to assembly. This is the difference between the
         // role reaching the model's system prompt and riding in a user turn.
         assert_eq!(
-            resolved.delivery,
-            crate::role_prompt::RolePromptDelivery::Append
+            resolved.delivery().expect("a recorded delivery"),
+            ah_prompt_assembly::role::RolePromptDelivery::Append
         );
 
         // A second role resolves to different text, so the flag selects rather
@@ -3062,10 +4044,10 @@ mod tests {
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped")
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect("implementation is a built-in role")
             .expect("a prompt");
-        assert_ne!(implementation.text, resolved.text);
+        assert_ne!(implementation.system_text, resolved.system_text);
 
         // And no `--role` at all resolves to nothing, which is what keeps every
         // existing launch unchanged.
@@ -3077,17 +4059,17 @@ mod tests {
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped");
-        assert!(bare.resolve_role_prompt().expect("no role resolves").is_none());
+        assert!(bare.resolve_prompt_snapshot().expect("no role resolves").is_none());
 
         // The refusal, which is the deliverable's own sentence.
         let error = parse("nonsense")
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped")
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect_err("an unknown role is refused");
-        let message = error.to_string();
-        for role in crate::role_prompt::BUILT_IN_ROLES {
+        let message = format!("{error:#}");
+        for role in ah_prompt_assembly::role::BUILT_IN_ROLES {
             assert!(
                 message.contains(role),
                 "the refusal lists {role}, so a caller can fix the flag: {message}"
@@ -3118,12 +4100,15 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_no_record_reexec_respects_a_two_word_subcommand() {
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec!["ah".into(), "claude".into(), "--non-interactive".into()],
-            Some(OsString::from("/tmp/ah")),
-            1,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah".into(), "claude".into(), "--non-interactive".into()],
+                Some(OsString::from("/tmp/ah")),
+                1,
+            )
+        })
         .expect("one-word subcommand");
         assert_eq!(
             args,
@@ -3134,16 +4119,18 @@ mod tests {
             ],
         );
 
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec![
-                "ah".into(),
-                "session".into(),
-                "new".into(),
-                "--non-interactive".into(),
-            ],
-            Some(OsString::from("/tmp/ah")),
-            2,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec![
+                    "ah".into(),
+                    "session".into(),
+                    "new".into(),
+                    "--non-interactive".into(),
+                ],
+                Some(OsString::from("/tmp/ah")),
+                2,
+            )
+        })
         .expect("two-word subcommand");
         assert_eq!(
             args,
@@ -3157,11 +4144,13 @@ mod tests {
         );
 
         // A depth longer than the argv cannot push the flag past the end.
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec!["ah".into(), "claude".into()],
-            Some(OsString::from("/tmp/ah")),
-            9,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah".into(), "claude".into()],
+                Some(OsString::from("/tmp/ah")),
+                9,
+            )
+        })
         .expect("clamped");
         assert_eq!(args, vec!["claude".to_string(), "--no-record".to_string()]);
     }
@@ -3169,14 +4158,20 @@ mod tests {
     /// Rebuild the recorder's `--no-record` re-exec argv for `argv` (with its
     /// `argv[0]`), and prove clap accepts the result as the real `ah` would.
     fn rebuilt_no_record_argv(argv: &[&str], subcommand_words: usize) -> Vec<String> {
-        let (_program, args) = build_no_record_command_from_args_at(
-            argv.iter().map(OsString::from).collect(),
-            Some(OsString::from("/tmp/ah")),
-            subcommand_words,
-        )
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                argv,
+                Some(OsString::from("/tmp/ah")),
+                subcommand_words,
+            )
+        })
         .expect("rebuild the no-record argv");
-        let reparsed = std::iter::once("ah".to_string()).chain(args.iter().cloned());
-        if let Err(error) = <crate::Cli as clap::Parser>::try_parse_from(reparsed) {
+        let reparsed: Vec<String> =
+            std::iter::once("ah".to_string()).chain(args.iter().cloned()).collect();
+        if let Err(error) =
+            crate::on_ah_main_stack(move || <crate::Cli as clap::Parser>::try_parse_from(reparsed))
+        {
             panic!("clap must accept the rebuilt argv {args:?}: {error}");
         }
         args
@@ -3198,6 +4193,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_no_record_reexec_lands_after_the_subcommand_behind_global_flags() {
         let tail = [
             "--branch",
@@ -3297,6 +4293,7 @@ mod tests {
     /// @tag session-supervision
     /// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime() {
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -3506,6 +4503,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn native_shim_discovery_resolves_the_host_platform_artifact() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
         let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
@@ -3525,6 +4523,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_discovers_native_shim_without_env_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
@@ -3557,22 +4556,25 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_record_command_with_ah_bin_drops_original_argv0() {
         let log = write_test_log(
             "no-record-command-ah-bin-argv0",
             "verifies AH_BIN overrides the child program without becoming a subcommand\n",
         );
 
-        let (program, args) = build_no_record_command_from_args_at(
-            vec![
-                "/workspace/target/debug/ah".into(),
-                "codex".into(),
-                "--prompt-file".into(),
-                "/tmp/review.prompt.md".into(),
-            ],
-            Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
-            1,
-        )
+        let (program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec![
+                    "/workspace/target/debug/ah".into(),
+                    "codex".into(),
+                    "--prompt-file".into(),
+                    "/tmp/review.prompt.md".into(),
+                ],
+                Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
+                1,
+            )
+        })
         .expect("UTF-8 recursive command should be representable by RecordArgs");
 
         assert_eq!(
@@ -3595,6 +4597,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_record_command_without_ah_bin_uses_current_executable_not_argv0() {
         let log = write_test_log(
             "no-record-command-current-executable-fallback",
@@ -3606,11 +4609,13 @@ mod tests {
             .into_string()
             .expect("test executable path must be UTF-8");
 
-        let (program, args) = build_no_record_command_from_args_at(
-            vec!["ah-from-ambient-path".into(), "codex".into()],
-            None,
-            1,
-        )
+        let (program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah-from-ambient-path".into(), "codex".into()],
+                None,
+                1,
+            )
+        })
         .expect("current executable should be representable by RecordArgs");
 
         assert_eq!(program, expected, "{}", log_failure_hint(&log));
@@ -3623,6 +4628,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owned_ah_command_pins_program_and_recursive_environment_to_one_path() {
         let log = write_test_log(
             "owned-ah-command-pins-program-and-environment",
@@ -3648,6 +4654,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn owned_ah_command_preserves_non_utf8_executable_bytes() {
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
@@ -3679,6 +4686,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_recursion_rejects_non_utf8_ah_bin_without_lossy_execution() {
         use std::os::unix::ffi::OsStringExt as _;
 
@@ -3702,6 +4710,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn review_accepted_report_wrapper_exits_zero_and_cleans_child_process_tree() {
         let log = write_test_log(
             "review-accepted-report-wrapper-cleanup",
@@ -3762,6 +4771,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn cursor_recording_forwards_mock_protocol_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
         let _token = EnvGuard::set("CURSOR_AUTH_TOKEN", "test-token");
         let _force_file = EnvGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
@@ -3776,9 +4786,66 @@ mod tests {
         assert!(env_vars.contains(&"AH_CURSOR_FORCE_HTTP1_AGENT=1".to_string()));
     }
 
+    /// The task executor and the REST server launch every agent whose
+    /// `has_direct_launcher()` is true as `ah <cli_arg>`, so each of them must
+    /// be a subcommand (or an alias of one) — otherwise those launches fail as
+    /// an unknown command. Muse campaign M4 turned it on for `ah muse`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_direct_launcher_agent_is_an_ah_subcommand() {
+        let subcommands: Vec<String> = crate::on_ah_main_stack(|| {
+            use clap::CommandFactory;
+            crate::Cli::command()
+                .get_subcommands()
+                .flat_map(|command| {
+                    std::iter::once(command.get_name().to_string())
+                        .chain(command.get_all_aliases().map(str::to_string))
+                })
+                .collect()
+        });
+        let launched: Vec<AgentSoftware> = AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(AgentSoftware::has_direct_launcher)
+            .collect();
+        assert!(launched.contains(&AgentSoftware::Muse));
+        for agent in launched {
+            assert!(
+                subcommands.iter().any(|name| name == agent.cli_arg()),
+                "{agent:?} has a direct launcher, so `ah {}` must exist",
+                agent.cli_arg()
+            );
+        }
+    }
+
+    /// Muse campaign M4: the recorded `ah muse` child gets the Meta key and the
+    /// binary override, and none of the foreign provider variables its adapter
+    /// strips anyway.
+    #[test]
+    #[serial_test::serial(env)]
+    fn muse_recording_forwards_meta_key_and_binary_override_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _key = EnvGuard::set("META_API_KEY", "invented-meta-key");
+        let _binary = EnvGuard::set("AH_MUSE_BINARY", "/opt/invented/muse");
+        let _openai = EnvGuard::set("OPENAI_API_KEY", "invented-openai-key");
+        let _xai = EnvGuard::set("XAI_API_KEY", "invented-xai-key");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Muse);
+
+        assert!(env_vars.contains(&"META_API_KEY=invented-meta-key".to_string()));
+        assert!(env_vars.contains(&"AH_MUSE_BINARY=/opt/invented/muse".to_string()));
+        assert!(
+            !env_vars
+                .iter()
+                .any(|value| value.starts_with("OPENAI_") || value.starts_with("XAI_")),
+            "Muse's recorded child must not be handed another provider's key: {env_vars:?}"
+        );
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn codex_recording_forwards_proxy_environment_without_cursor_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
         let _openai_base = EnvGuard::set("OPENAI_BASE_URL", "http://127.0.0.1:23456/");
         let _openai_key = EnvGuard::set("OPENAI_API_KEY", "test-openai-key");
@@ -3797,6 +4864,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_env_forwards_private_daemon_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _pid = EnvGuard::set("AH_DAEMON_PID_FILE", "/tmp/review-run/server.pid");
         let _control = EnvGuard::set("AH_DAEMON_CONTROL_SOCK", "/tmp/review-run/daemon.sock");
         let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", "/tmp/review-run");
@@ -3828,6 +4896,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_forwards_complete_request_capture_contract() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let capture_env = [
             ("AH_REQUEST_CAPTURE", "required"),
             ("AH_REQUEST_CAPTURE_BACKEND", "http://192.0.2.10:18081"),
@@ -3889,6 +4958,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn sub_session_reporting_recorder_captures_parent_before_reexec() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "reporting-launch-context",
             "parent resolution before recorder re-exec\n",
@@ -3905,6 +4975,7 @@ mod tests {
         );
         let _context = EnvGuard::unset("AH_LAUNCH_REPORTING_CONTEXT");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _parent = EnvGuard::unset("AH_SESSION_ID");
         let read = || {
             let env = recording_infrastructure_env_vars_for_session("new-child");
@@ -3926,7 +4997,14 @@ mod tests {
         let _supervisor = EnvGuard::set("AH_SUPERVISOR_SESSION_ID", "supervising");
         assert_eq!(
             read()["parent_session_ids"],
-            serde_json::json!(["supervising"])
+            serde_json::json!(["supervising"]),
+            "the deprecated alias still names the recipient"
+        );
+        let _notify = EnvGuard::set("AH_NOTIFY_SESSION_ID", "notified");
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!(["notified"]),
+            "AH_NOTIFY_SESSION_ID outranks its deprecated alias"
         );
         assert_eq!(read()["session_id"], "new-child");
     }
@@ -3944,7 +5022,8 @@ mod tests {
     /// sub-session publish to itself, in a database nobody had open
     /// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
     /// So the displaced value is asserted to survive under
-    /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
+    /// `AH_NOTIFY_SESSION_ID` (and its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`), with the database that holds its queue
     /// beside it — "not lost" and "not the session id" are different claims and
     /// both are made here.
     ///
@@ -3954,6 +5033,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_env_for_session_forwards_recorder_session_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-infrastructure-session-id",
             "verifies recorded children inherit the recorder-owned session id used as a remote parent alias\n",
@@ -3961,6 +5041,7 @@ mod tests {
         let home = tempfile::tempdir().expect("temp AH_HOME");
         let _stale = EnvGuard::set("AH_SESSION_ID", "stale-parent-session");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _supervisor_db = EnvGuard::unset("AH_SUPERVISOR_DAEMON_DB_PATH");
         let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
         let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
@@ -3978,7 +5059,8 @@ mod tests {
             log_failure_hint(&log)
         );
         assert!(
-            env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
+            env_vars.contains(&"AH_NOTIFY_SESSION_ID=stale-parent-session".to_string())
+                && env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
             "the session the recorder-owned id displaced is the notification recipient, so it \
              must survive under its own name rather than being dropped; {}\n{env_vars:#?}",
             log_failure_hint(&log)
@@ -3997,6 +5079,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn computed_recording_path_honors_ah_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "computed-recording-path-ah-home",
             "verifies direct launcher fallback recordings stay inside isolated AH_HOME\n",
@@ -4033,6 +5116,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn computed_recording_path_prefers_recordings_dir_over_ah_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "computed-recording-path-recordings-dir",
             "verifies explicit AH_RECORDINGS_DIR wins over AH_HOME for direct launcher recordings\n",
@@ -4068,6 +5152,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_titles_a_prompt_file_launch_with_its_first_line() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("task.md");
@@ -4096,6 +5181,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_shortens_a_long_first_line() {
         let line = "é".repeat(DETACH_TITLE_MAX_CHARS + 40);
         let title = detach_summary(Some(&line), None, "claude");
@@ -4105,6 +5191,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_never_reads_a_pipe_given_as_the_prompt_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fifo = dir.path().join("prompt.fifo");
@@ -4127,6 +5214,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_prompt_prefers_environment_label_over_prompt_file_body() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-task-prompt-prefers-env",
             "verifies review-provided task labels avoid exposing the full prompt-file body in metadata\n",
@@ -4157,6 +5245,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_workspace_provider_reads_environment_label() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-workspace-provider-env",
             "verifies review-provided workspace provider labels reach RecordArgs metadata\n",
@@ -4181,6 +5270,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn copilot_recording_forwards_custom_provider_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _base = EnvGuard::set("COPILOT_PROVIDER_BASE_URL", "http://127.0.0.1:12345/v1");
         let _kind = EnvGuard::set("COPILOT_PROVIDER_TYPE", "openai");
         let _key = EnvGuard::set("COPILOT_PROVIDER_API_KEY", "test-key");
@@ -4201,6 +5291,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn claude_recording_forwards_mock_protocol_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _base = EnvGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:12345");
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "test-key-main_agent");
         let _traffic = EnvGuard::set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
@@ -4213,6 +5304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
         // Non-headless calls always resolve to the full recorder — no
         // platform exception applies because interactive sessions have a
@@ -4250,6 +5342,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_manager_socket_uses_existing_dashboard_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
 
         assert_eq!(
@@ -4261,6 +5354,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_manager_socket_defaults_to_daemon_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::unset("AH_TASK_MANAGER_SOCKET");
 
         assert_eq!(
@@ -4272,6 +5366,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn no_monitoring_disables_daemon_session_reporting() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
 
         assert_eq!(recording_task_manager_socket(false), None);
@@ -4280,6 +5375,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_default_routes_cover_supported_agent_hosts() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _backend = EnvGuard::unset("AH_REQUEST_CAPTURE_BACKEND");
 
         let claude = request_capture_default_routes(AgentSoftware::Claude);
@@ -4321,6 +5417,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_default_routes_keep_grok_oauth_forward_only_with_backend() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _backend = EnvGuard::set("AH_REQUEST_CAPTURE_BACKEND", "http://127.0.0.1:18080");
 
         let grok = request_capture_default_routes(AgentSoftware::Grok);
@@ -4349,6 +5446,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_backend_override_routes_antigravity_without_process_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "request-capture-antigravity-backend-override",
             "checking explicit AntiGravity backend routing\n",
@@ -4383,6 +5481,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_recorder_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let socket = std::env::temp_dir().join("agent-harbor-test-events.sock");
         let socket = socket.to_string_lossy().to_string();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
@@ -4408,6 +5507,32 @@ mod tests {
         .expect("wrapper should be configured");
 
         assert_eq!(used_socket, socket);
+
+        // The same launch run by the Linux local sandbox: the recorder's
+        // socket lives in an endpoint directory the sandbox seals read-only,
+        // so the wrapper inside must bind one of its own rather than fail the
+        // launch with EROFS (specs/Sandboxing/Local-Sandboxing-on-Linux.md
+        // §5.4.1).
+        let (_program, sandboxed_args, sandboxed_socket) =
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                CodexCaptureAuth::ScenarioKey,
+                true,
+            )
+            .expect("wrapper should be configured");
+        assert_ne!(
+            sandboxed_socket, socket,
+            "a sandboxed wrapper must not bind the recorder's socket"
+        );
+        assert!(
+            !sandboxed_args.iter().any(|arg| arg == &socket),
+            "nor be handed it: {sandboxed_args:?}"
+        );
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
@@ -4421,6 +5546,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_request_recorder_tee_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4469,6 +5595,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_omits_agent_version_when_unknown() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4506,6 +5633,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_the_shim_quiet_unless_asked() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let existing_file = existing_test_file();
         let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
         let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
@@ -4554,6 +5682,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_codex_websockets_interceptable() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4566,23 +5695,48 @@ mod tests {
         );
         let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
         let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
-        let _codex_capture_key = EnvGuard::unset("AH_REQUEST_CAPTURE_CODEX_API_KEY");
+        let wrap = || {
+            wrap_command_with_transparent_request_capture(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+            )
+            .expect("wrapper should be configured")
+            .1
+        };
 
-        let (_program, args, _used_socket) = wrap_command_with_transparent_request_capture(
-            AgentSoftware::Codex,
-            "codex".to_string(),
-            vec!["exec".to_string(), "say hi".to_string()],
-            "session",
-            None,
-        )
-        .expect("wrapper should be configured");
+        // HL11: without a test's scenario key there is no key to pin, and
+        // never the `ah-mock-api-key` placeholder the first fleet matrix saw
+        // at OpenAI.
+        let unset = EnvGuard::unset("AH_REQUEST_CAPTURE_CODEX_API_KEY");
+        let args = wrap();
+        let pinned: Vec<&String> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--child-env-template")
+            .map(|pair| &pair[1])
+            .filter(|template| {
+                ["OPENAI_API_KEY=", "CODEX_API_KEY=", "OPENAI_BASE_URL="]
+                    .iter()
+                    .any(|prefix| template.starts_with(prefix))
+            })
+            .collect();
+        assert!(
+            pinned.is_empty(),
+            "no scenario key, no pinned key or origin: {pinned:?}"
+        );
+        drop(unset);
 
+        let _codex_capture_key =
+            EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "test-key-main_agent");
+        let args = wrap();
         for expected in [
             "OPENAI_BASE_URL=https://api.openai.com/v1",
             "OPENAI_API_BASE=https://api.openai.com/v1",
             "CODEX_API_BASE=https://api.openai.com/v1",
-            "OPENAI_API_KEY=ah-mock-api-key",
-            "CODEX_API_KEY=ah-mock-api-key",
+            "OPENAI_API_KEY=test-key-main_agent",
+            "CODEX_API_KEY=test-key-main_agent",
         ] {
             assert!(
                 args.windows(2)
@@ -4621,6 +5775,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_codex_auth() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4640,6 +5795,7 @@ mod tests {
             None,
             None,
             CodexCaptureAuth::Native,
+            false,
         )
         .expect("wrapper should be configured");
 
@@ -4686,6 +5842,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn configured_llm_api_proxy_must_exist() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().expect("tempdir");
         // Named as the program is on this platform (`llm-api-proxy.exe` on
         // Windows, where a bare name resolves to its `.exe` as `Command`
@@ -4718,6 +5875,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_allows_codex_test_api_key_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4761,6 +5919,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_secret_shielding_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -4833,6 +5992,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn session_trust_class_flag_follows_the_grant_marker() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::session_trust::SessionTrustClass;
 
         let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
@@ -4893,6 +6053,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_launch_args_off_is_empty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _mode = EnvGuard::unset("AH_SECRET_SHIELD_MODE");
         assert!(secret_shielding_launch_args().is_empty());
         let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
@@ -4908,6 +6069,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_config_exports_round_trip_to_launch_args() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::{
             SecretShieldMode, SecretShieldingConfig, SecretSource,
         };
@@ -4980,6 +6142,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_notification_socket_prefers_existing_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let socket = std::env::temp_dir().join("agent-harbor-existing-events.sock");
         let socket = socket.to_string_lossy().to_string();
         let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket);
@@ -4994,6 +6157,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_short_default_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5046,6 +6210,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_agent_specific_ca_injection() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5080,6 +6245,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_node_connect_shim_for_node_agents() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5121,6 +6287,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_applies_cursor_transport_to_acp_nested_agent() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5170,6 +6337,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_grok_native_redirect_and_curl_ca() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5247,6 +6415,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_routes_antigravity_through_connect_proxy() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5320,6 +6489,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_redirect_for_claude_wrapper_chain() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5364,6 +6534,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_injects_codex_specific_ca_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5398,6 +6569,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_passes_custom_upstream_ca_when_configured() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::NamedTempFile::new().expect("temp upstream ca");
         let upstream_ca = temp.path().to_string_lossy().to_string();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
@@ -5458,6 +6630,67 @@ mod tests {
         repo
     }
 
+    /// HD-AREQ5: `[monitoring] record-llm-traffic-in-ahr` reaches the capture
+    /// proxy as `--record-llm-traffic-in-ahr` (with the cap), read through the
+    /// policy floor: a trusted (user) scope turns it on, a repository scope
+    /// alone cannot, and the absent key is the default, off.
+    #[test]
+    #[serial_test::serial(env)]
+    fn llm_traffic_capture_flags_follow_the_floored_monitoring_config() {
+        let flags = |user: &str, repo: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            llm_traffic_capture_args_from(&resolved)
+        };
+        let on =
+            "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = \"64MiB\"\n";
+
+        assert_eq!(
+            flags(on, ""),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "64MiB"
+            ],
+            "a user-scope opt-in is honoured, with its cap"
+        );
+        assert_eq!(
+            flags(
+                "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = 1048576\n",
+                ""
+            ),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "1048576"
+            ],
+            "an integer cap is passed as bytes"
+        );
+        assert!(
+            flags("", on).is_empty(),
+            "a repository cannot turn the capture on by itself (the floor keeps the default)"
+        );
+        assert!(flags("", "").is_empty(), "absent: off");
+        assert!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = false\n", "").is_empty(),
+            "explicitly off"
+        );
+
+        // Under a third-party grant the floor refuses the key, and the flag is
+        // still passed so the proxy refuses the launch with the spec's id
+        // instead of the session running silently uncaptured.
+        let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
+        assert_eq!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = true\n", "")
+                .first()
+                .map(String::as_str),
+            Some("--record-llm-traffic-in-ahr")
+        );
+    }
+
     /// Config-file-only (NO CLI flags) must activate shielding: a project-level
     /// `[secret-shielding]` manifest yields the `AH_SECRET_SHIELD_*` exports /
     /// an active effective config. This is the headline config-manifest-driven
@@ -5465,6 +6698,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_effective_config_activates_from_layered_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::SecretShieldMode;
 
         let (_home, _home_guard) = isolated_config_home();
@@ -5520,6 +6754,7 @@ from-files = [".env"]
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_cli_override_wins_scalar_and_accumulates_sources() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::{
             SecretShieldMode, SecretShieldingConfig, SecretSource,
         };
@@ -5587,6 +6822,7 @@ values = ["from-config"]
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_agent_start_path_exports_from_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_home, _home_guard) = isolated_config_home();
         let repo = write_repo_secret_shielding(
             r#"

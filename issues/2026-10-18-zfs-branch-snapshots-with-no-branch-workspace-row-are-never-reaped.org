@@ -194,6 +194,27 @@
   reap the pair; and a test in which a low =available= value must refuse the
   snapshot.
 
+* Update 2026-10-25 — item 3 (free-space guard) addressed, opt-in
+
+  =ZfsProvider::allocate_workspace_plan= (=crates/ah-fs-snapshots/src/zfs.rs=)
+  now refuses to take a *new* branch snapshot when the source dataset's
+  available space is below an operator-configured floor
+  =AH_ZFS_MIN_FREE_BYTES= (bytes, or an integer with a K/M/G/T binary suffix).
+  The guard is **off unless the variable is set**: the floor is an operator
+  policy with host-wide blast radius (a guessed default could block unrelated
+  branch creates on a shared host), so the default behaviour is unchanged and a
+  host opts in. Only fresh branches carry a =private_snapshot=; a re-clone from
+  an existing snapshot (resume) has none and is never blocked. The probe is an
+  unprivileged =zfs get -Hp -o value available= and fails open, so a read error
+  never blocks a create. The refusal names the floor, the current free value
+  and the remediation (=ah branch rm=, =ah gc zfs-snapshots=). Pure
+  parse/decision helpers are unit-tested (=min_free_floor_parses_*=,
+  =min_free_floor_rejects_*=, =free_space_refusal_fires_only_below_the_floor=).
+
+  Items 1 (write the branch record before the snapshot) and 2 (reap
+  snapshot+clone pairs that no branch record names) remain open — both are
+  larger, and item 2 is destructive, safety-critical reaper work.
+
 * Related
 
   - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]]:

@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// An `AH_HOME` of this test process's own, set before `main`: these tests
+// build the dashboard view model, whose Settings dialog saves to the User
+// scope.
+#[path = "support/user_config_home.rs"]
+mod user_config_home;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

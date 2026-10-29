@@ -1,0 +1,82 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-breakage-report"
+description = "The breakage report contract shared by Agent Harbor clients and the breakage ingest service: closed v1 types, the registry, the validator, the disguised-data detectors, the field path builder, the fingerprint and hourly aggregation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Breakage-Ingestion-API.md § Placement: the default feature set is pure
+# (no I/O, no network) so that `ah-account-limits` can take it without
+# reaching `ah-credentials`, which its dependency-closure test forbids.
+# `tests/dependency_closure.rs` enforces this over the resolved graph.
+
+[features]
+default = []
+# `utoipa::ToSchema` on the report types, for the ingest service's generated
+# OpenAPI 3.1 document.
+utoipa = ["dep:utoipa"]
+# The test-only `breakage-selftest` subsystem in the registry. The production
+# ingest service is built without it and refuses its reports.
+test-registry = []
+# The client runtime (milestone BI5, `src/client/`): the consent gate, the
+# outbox, the sender, the installation credential and the local log. Every
+# dependency it adds is optional and named only here, so the default features
+# stay pure; `tests/dependency_closure.rs` pins the split.
+client = ["dep:ah-config-types", "dep:rand", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+# `secret_patterns::contains_secret`, the canonical secret detector that DS5
+# reuses (shared with chat-history indexing and REST redaction).
+ah-domain-types = { workspace = true }
+# The grammars of registry ids, versions and field-path segments.
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+# SHA-256 of the shape fingerprint and the group key (spec § Grouping and
+# aggregation); the workspace's version, already in the lock file.
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+utoipa = { version = "5", optional = true }
+
+# `client` only. The `[breakage-reports]` keys and the policy floor that
+# resolves them (the consent gate is their only consumer).
+ah-config-types = { workspace = true, optional = true }
+# `client` only. The jitter of the retry backoff and the 0-10 minute delay
+# after each hour, drawn from the OS generator (`rand::rngs::OsRng`). Already
+# in the lock through `ah-automation-pacing`.
+rand = { version = "0.8", optional = true }
+# `client` only. The HTTPS client of the sender (rustls, no native TLS).
+reqwest = { workspace = true, optional = true }
+# `client` only. The sender's sleeps (`tokio::time`).
+tokio = { workspace = true, optional = true }
+
+[[test]]
+name = "client_gate"
+required-features = ["client"]
+
+[[test]]
+name = "client_sender"
+required-features = ["client"]
+
+[dev-dependencies]
+# tests/registry.rs checks the `account-limits` registry entry against the
+# account limits model (`LimitProvider`, `LimitSource`, `UsageEndpoint`).
+# Test-only: the dependency-closure test ignores dev-dependencies, and only
+# plain strings cross between the two crates, so the cycle that AL22 will
+# create (ah-account-limits depending on this crate) stays harmless.
+ah-account-limits = { workspace = true }
+# The client tests (`client_gate.rs`, `client_sender.rs`): a loopback fixture
+# server standing in for the ingest service (each file's header justifies it),
+# the real configuration loader, and temporary state directories.
+axum = { version = "0.7", default-features = false, features = [
+  "http1",
+  "tokio",
+] }
+config-core = { path = "../config-core" }
+tempfile = { workspace = true }
+tokio = { workspace = true }

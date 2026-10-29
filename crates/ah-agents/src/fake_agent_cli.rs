@@ -284,6 +284,7 @@ mod tests {
     /// child is the meaningful check, and it keeps this unit test free of
     /// process-global environment mutation.
     #[test]
+    #[serial_test::parallel(env)]
     fn renders_shell_equivalent_logs() {
         let dir = tempdir().expect("tempdir");
         let argv_log = dir.path().join("argv.log");
@@ -324,6 +325,7 @@ mod tests {
     /// A name carrying an extension would make two fakes in one directory share
     /// a spec file, so it is rejected rather than silently misbehaving.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_a_name_that_would_alias_the_spec_path() {
         let dir = tempdir().expect("tempdir");
         let fixture = dir.path().join("fixture");
@@ -341,6 +343,7 @@ mod tests {
     /// will look it up from — the contract that keeps the writer and the reader
     /// in agreement across platforms.
     #[test]
+    #[serial_test::parallel(env)]
     fn install_writes_the_spec_the_fake_reads_back() {
         let dir = tempdir().expect("tempdir");
         let fixture = dir.path().join("fixture");

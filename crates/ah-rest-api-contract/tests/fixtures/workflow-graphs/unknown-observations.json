@@ -1,0 +1,82 @@
+{
+  "description": "exists() over an observation would turn an unknown observation into a definite false.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "observe",
+          "id": "ci",
+          "observation": "ci.status",
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "green": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "merge-if-green",
+          "test": {
+            "op": "exists",
+            "path": "ci.green"
+          },
+          "whenTrue": {
+            "kind": "action",
+            "id": "merge",
+            "action": "forge.merge"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "merge-if-green-ok",
+          "test": {
+            "op": "ref",
+            "path": "ci.green"
+          },
+          "whenTrue": {
+            "kind": "action",
+            "id": "merge2",
+            "action": "forge.merge"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "not-red",
+          "test": {
+            "op": "not",
+            "arg": {
+              "op": "exists",
+              "path": "ci"
+            }
+          },
+          "whenFalse": {
+            "kind": "action",
+            "id": "merge3",
+            "action": "forge.merge"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unknown_coerced",
+        "field": "body.steps[1].test.path",
+        "node": "merge-if-green"
+      },
+      {
+        "code": "unknown_coerced",
+        "field": "body.steps[3].test.arg.path",
+        "node": "not-red"
+      }
+    ]
+  }
+}

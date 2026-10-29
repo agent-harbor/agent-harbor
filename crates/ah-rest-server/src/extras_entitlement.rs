@@ -144,6 +144,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_base_url_is_unknown_fail_closed() {
         let source = PlatformEntitlementSource::new(None, None);
         assert!(matches!(
@@ -159,6 +160,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_is_percent_encoded_per_segment() {
         let source = PlatformEntitlementSource::new(Some("https://p.example/".to_string()), None);
         assert_eq!(

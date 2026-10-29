@@ -142,7 +142,11 @@ fn e2e_recorded_session_ahr_carries_fused_tool_events() {
         // Also set CODEX_HOME on the recorder process so its watcher-root
         // discovery resolves the codex native session dir even if `--env` is not
         // reflected back into the recorder's own environment.
-        .env("CODEX_HOME", &codex_home);
+        .env("CODEX_HOME", &codex_home)
+        // The recorder's own state root: it lists the native session it pins
+        // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
+        // the real user's.
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
 
@@ -248,7 +252,11 @@ fn e2e_passthrough_recorded_session_ahr_carries_fused_tool_events() {
         // Also set CODEX_HOME on the recorder process so its watcher-root
         // discovery resolves the codex native session dir even if `--env` is not
         // reflected back into the recorder's own environment.
-        .env("CODEX_HOME", &codex_home);
+        .env("CODEX_HOME", &codex_home)
+        // The recorder's own state root: it lists the native session it pins
+        // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
+        // the real user's.
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
 
@@ -358,7 +366,11 @@ fn e2e_local_claude_recording_excludes_ambient_same_workspace_session() {
         // This is deliberately process ambient rather than a `--env` child
         // override. Discovery must stay in AH_HOME even though the shell child
         // inherits this unrelated native-agent home.
-        .env("CLAUDE_CONFIG_DIR", &ambient_claude_config);
+        .env("CLAUDE_CONFIG_DIR", &ambient_claude_config)
+        // The recorder's own state root too: it lists the native session it
+        // pins in `$AH_HOME/recorded-native-sessions.jsonl`, which must never
+        // be the real user's.
+        .env("AH_HOME", &ah_home);
     let output = run_with_timeout(command, Duration::from_secs(60));
 
     let log_dir =
@@ -530,7 +542,10 @@ fn e2e_remote_command_never_consumes_changed_host_native_session() {
         .arg("host-command-must-not-run")
         .current_dir(&workspace)
         .env("CLAUDE_CONFIG_DIR", &claude_config)
-        .env("AH_REMOTE_COMMAND_EXEC_SOCKET", &socket_path);
+        .env("AH_REMOTE_COMMAND_EXEC_SOCKET", &socket_path)
+        // Never the real user's state root (the ledger of recorded native
+        // sessions lives there).
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(command, Duration::from_secs(60));
     let request = server.join().expect("mock remote server panicked");

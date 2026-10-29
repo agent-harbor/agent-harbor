@@ -183,6 +183,7 @@ fn operator_row(name: &str, server: &str) -> EnrollmentEntry {
         state: EnrollmentState::Paused,
         source: EnrollmentSource::Operator,
         last_error: None,
+        operations_config: None,
     }
 }
 

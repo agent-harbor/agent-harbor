@@ -12,6 +12,7 @@ from .sdk import (
     OperationNotSucceeded,
     OperationRejected,
     OperationWaitTimeout,
+    ScriptAssetError,
     SdkError,
     SdkScopeViolation,
     TaskOrchestrationSDK,
@@ -19,6 +20,7 @@ from .sdk import (
     create_sdk,
     infer_script_interpreter,
     pin_script_asset,
+    read_script_asset,
 )
 
 __all__ = [
@@ -32,6 +34,7 @@ __all__ = [
     "OperationNotSucceeded",
     "OperationRejected",
     "OperationWaitTimeout",
+    "ScriptAssetError",
     "SdkError",
     "SdkScopeViolation",
     "TaskOrchestrationSDK",
@@ -39,4 +42,5 @@ __all__ = [
     "create_sdk",
     "infer_script_interpreter",
     "pin_script_asset",
+    "read_script_asset",
 ]

@@ -387,6 +387,7 @@ mod tests {
 
     /// Verifies editor discovery respects the EDITOR environment variable.
     #[test]
+    #[serial_test::serial(env)]
     fn test_discover_editor_with_env_var() {
         // Test with EDITOR set
         env::set_var("EDITOR", "vim");
@@ -401,6 +402,7 @@ mod tests {
 
     /// Verifies editor_available can check for common editors without panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_editor_available() {
         // Should be able to check availability of editors
         // Note: In some environments, no editors may be available, which is fine
@@ -411,6 +413,7 @@ mod tests {
 
     /// Verifies template processing removes hints and normalizes line endings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_process_template() {
         let hint_with_newline = format!("\n{}", EDITOR_HINT);
         let hint_without_newline = EDITOR_HINT.to_string();
@@ -434,6 +437,7 @@ mod tests {
 
     /// Verifies empty content and hint-only content become empty strings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_process_template_empty_content() {
         // Empty content should remain empty
         assert_eq!(process_template(String::new()), "");
@@ -449,6 +453,7 @@ mod tests {
 
     /// Verifies that hint-only file content is detected as empty after processing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_validation() {
         // Create a temporary file with only the hint
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -467,6 +472,7 @@ mod tests {
     /// on, so pin its three recognizable parts: the basename prefix, the pid
     /// segment, and the dedicated extension.
     #[test]
+    #[serial_test::parallel(env)]
     fn scratch_file_name_follows_the_editor_contract() {
         for (kind, extension, prefix) in [
             (PromptKind::Task, "ahtask", "ah-task-prompt-"),
@@ -500,6 +506,7 @@ mod tests {
     /// Non-prompt paths must not be mistaken for prompt scratch files; in
     /// particular the extension alone is not enough, and neither is the prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_prompt_path_rejects_near_misses() {
         for candidate in [
             "/tmp/notes.ahtask",
@@ -519,6 +526,7 @@ mod tests {
     /// Two concurrent invocations must never be handed the same path, even
     /// though they share a pid segment within one process.
     #[test]
+    #[serial_test::parallel(env)]
     fn concurrent_scratch_files_do_not_collide() {
         let files: Vec<_> = (0..32)
             .map(|_| create_scratch_file(PromptKind::Task).expect("scratch file"))
@@ -537,6 +545,7 @@ mod tests {
     /// observe the file in the state the real editor would see it.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn editor_sees_a_named_file_that_already_holds_the_hint() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -614,6 +623,7 @@ mod tests {
     /// The scratch directory must be private to this user.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scratch_dir_is_private() {
         use std::os::unix::fs::PermissionsExt;
 

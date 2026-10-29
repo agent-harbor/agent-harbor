@@ -535,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn png_dimensions_are_read_from_ihdr() {
         assert_eq!(png_dimensions(PNG_1X1).unwrap(), [1, 1]);
         assert_eq!(
@@ -547,6 +548,7 @@ mod tests {
     /// failed capture leaves behind must all be refused, because "the file
     /// exists" is what a test that measures nothing would accept.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_screenshot_that_is_not_a_png_is_refused() {
         // Zero bytes — what a capture that never produced a frame leaves.
         let err = png_dimensions(&[]).unwrap_err().to_string();
@@ -617,6 +619,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_recordings_duration_and_size_are_read_from_its_container() {
         let props = quicktime_properties(&movie(600, 1800, &[(1024, 768)])).unwrap();
         assert_eq!(props.dimensions, [1024, 768]);
@@ -631,6 +634,7 @@ mod tests {
     /// reader that took the first `trak` it found would report a soundtrack's
     /// zero dimensions as the video's.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_first_track_without_dimensions_is_skipped() {
         let props = quicktime_properties(&movie(600, 600, &[(0, 0), (1920, 1080)])).unwrap();
         assert_eq!(props.dimensions, [1920, 1080]);
@@ -639,6 +643,7 @@ mod tests {
     /// The anti-vacuity control for the recording half. Each of these is a file
     /// that exists, is non-empty for all but the first, and must still not pass.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_recording_that_does_not_decode_is_refused() {
         // Zero bytes.
         let err = quicktime_properties(&[]).unwrap_err().to_string();
@@ -679,6 +684,7 @@ mod tests {
     // --- argv ---------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn still_argv_spells_the_flags_screencapture_expects() {
         assert_eq!(
             still_argv(Path::new("/var/tmp/shot.png"), None),
@@ -693,6 +699,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn video_argv_attaches_whole_seconds_to_capital_v() {
         assert_eq!(
             video_argv(Path::new("/var/tmp/clip.mov"), 3.0).unwrap(),
@@ -701,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_second_recording_is_refused_rather_than_rounded() {
         // Rounding 0.4 up to 1 would hand the caller two and a half times the
         // recording they asked for and call it success.
@@ -713,6 +721,7 @@ mod tests {
     // --- output paths -------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dispatched_capture_requires_an_absolute_output() {
         let err = dispatch_output_path(None).unwrap_err().to_string();
         assert!(err.contains("needs an explicit --output"), "{err}");
@@ -720,13 +729,17 @@ mod tests {
         let err = dispatch_output_path(Some("shot.png")).unwrap_err().to_string();
         assert!(err.contains("must be absolute"), "{err}");
 
+        // Absolute on the platform the check runs on (a rooted Unix path is
+        // not absolute on Windows).
+        let absolute = ah_test_paths::platform_absolute("/var/tmp/agent-harbor/isolated/shot.png");
         assert_eq!(
-            dispatch_output_path(Some("/var/tmp/agent-harbor/isolated/shot.png")).unwrap(),
-            PathBuf::from("/var/tmp/agent-harbor/isolated/shot.png")
+            dispatch_output_path(Some(&absolute)).unwrap(),
+            PathBuf::from(&absolute)
         );
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_quicktime_capture_is_not_labelled_as_mp4() {
         assert_eq!(video_mime_for(Path::new("/x/clip.mov")), "video/quicktime");
         assert_eq!(video_mime_for(Path::new("/x/clip.MOV")), "video/quicktime");
@@ -751,6 +764,7 @@ mod tests {
     /// @tag computer-use
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_macos_capture_unavailability_is_named_before_and_after_capture() {
         use super::super::capture::CaptureUnavailable;
 

@@ -679,6 +679,7 @@ mod tests {
     /// launch sets explicitly is still set even when it is also named.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_env_remove_hides_inherited_variables() -> anyhow::Result<()> {
         let mut log = TestLog::new("env-remove")?;
         let dir = tempfile::tempdir()?;
@@ -709,6 +710,7 @@ mod tests {
     /// callback has run by the time the handle resolves.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_contained_command_gets_only_its_own_environment_and_cwd() -> anyhow::Result<()> {
         let mut log = TestLog::new("contained-env-cwd")?;
         let dir = tempfile::tempdir()?;
@@ -752,6 +754,7 @@ mod tests {
     /// outcome says it timed out rather than that it failed on its own.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_contained_command_is_retired_at_its_timeout() -> anyhow::Result<()> {
         let mut log = TestLog::new("contained-timeout")?;
         let started = std::time::Instant::now();
@@ -808,6 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_concurrent_final_handle_drops_request_stop() -> anyhow::Result<()> {
         let mut log = TestLog::new("concurrent-drops")?;
         for iteration in 0..32 {
@@ -846,6 +850,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_lost_root_reservation_refuses_signalling_and_retirement()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("lost-root")?;

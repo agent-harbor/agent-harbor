@@ -54,7 +54,6 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -75,7 +74,10 @@ use mock_vault_relay::{MockVaultRelay, write_session};
 
 #[path = "common/sync_host.rs"]
 mod sync_host;
-use sync_host::{Conv, SyncHost, failure_answer, thread_answer, whole_page};
+use sync_host::{
+    Conv, SyncHost, failure_answer, invented_account_id, invented_account_key, thread_answer,
+    whole_page,
+};
 
 const SUITE: &str = "chat-history-backfill-outcomes";
 const PASSPHRASE: &str = "backfill-outcomes-passphrase";
@@ -275,10 +277,7 @@ fn strings(value: &Value) -> Vec<String> {
 /// Write an executable stand-in automation host from `script`.
 fn write_host(dir: &Path, name: &str, script: &str) -> PathBuf {
     let host = dir.join(name);
-    std::fs::write(&host, script).expect("write stand-in automation host");
-    let mut perms = std::fs::metadata(&host).expect("host metadata").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&host, perms).expect("chmod stand-in automation host");
+    ah_test_process_tree::write_executable(&host, script).expect("write stand-in automation host");
     host
 }
 
@@ -287,7 +286,8 @@ fn write_host(dir: &Path, name: &str, script: &str) -> PathBuf {
 /// `listConversationEnvelopes` and `fetchConversations`
 /// (`specs/Chat-History-Sync-State.md` §5.7): a signed-out page (`-32003`), a
 /// signed-in account with no conversations, a failed listing (`-32603`), a
-/// sweep with one unreadable conversation, and a rate-limited one.
+/// sweep with one unreadable conversation, and a rate-limited one; each
+/// signed-in result carries its account's provider account id (HBR8, §4.1.1).
 const OUTCOMES_HOST: &str = r#"#!/bin/sh
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 while IFS= read -r request; do
@@ -307,35 +307,35 @@ while IFS= read -r request; do
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Listing gemini conversations failed: no conversation rows and no MaZiqc answer (login status=authenticated)","data":{"provider":"gemini"}}}\n' "$id"
       ;;
     *'/empty-account"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"empty.example@example.test","contexts":["default"],"items":[],"end":true,"listingSource":"api"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000001","accountEmail":"empty.example@example.test","contexts":["default"],"items":[],"end":true,"listingSource":"api"}}\n' "$id"
       ;;
     *'/partial-account"'*)
       if [ "$kind" = list ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"partial.example@example.test","contexts":["default"],"items":[{"id":"c-partial-1","archived":false,"accountContext":"default"},{"id":"c-partial-2","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","accountEmail":"partial.example@example.test","contexts":["default"],"items":[{"id":"c-partial-1","archived":false,"accountContext":"default"},{"id":"c-partial-2","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
       else
         case "$request" in
           *'"id":"c-partial-1"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[{"id":"c-partial-1","title":"Readable","turns":[{"role":"user","content":"question one"},{"role":"assistant","content":"answer one"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","threads":[{"id":"c-partial-1","title":"Readable","turns":[{"role":"user","content":"question one"},{"role":"assistant","content":"answer one"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
             ;;
           *)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-partial-2","status":500,"kind":"server","error":"HTTP 500"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","threads":[],"empty":[],"failures":[{"id":"c-partial-2","status":500,"kind":"server","error":"HTTP 500"}],"deferred":[]}}\n' "$id"
             ;;
         esac
       fi
       ;;
     *'/throttled-account"'*)
       if [ "$kind" = list ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"throttled.example@example.test","contexts":["default"],"items":[{"id":"c-thr-1","archived":false,"accountContext":"default"},{"id":"c-thr-2","archived":false,"accountContext":"default"},{"id":"c-thr-3","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","accountEmail":"throttled.example@example.test","contexts":["default"],"items":[{"id":"c-thr-1","archived":false,"accountContext":"default"},{"id":"c-thr-2","archived":false,"accountContext":"default"},{"id":"c-thr-3","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
       else
         case "$request" in
           *'"id":"c-thr-1"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[{"id":"c-thr-1","title":"Read before the limit","turns":[{"role":"user","content":"question two"},{"role":"assistant","content":"answer two"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[{"id":"c-thr-1","title":"Read before the limit","turns":[{"role":"user","content":"question two"},{"role":"assistant","content":"answer two"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
             ;;
           *'"id":"c-thr-2"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-thr-2","status":429,"kind":"client","error":"HTTP 429"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[],"empty":[],"failures":[{"id":"c-thr-2","status":429,"kind":"client","error":"HTTP 429"}],"deferred":[]}}\n' "$id"
             ;;
           *)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-thr-3","status":403,"kind":"forbidden","error":"HTTP 403"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[],"empty":[],"failures":[{"id":"c-thr-3","status":403,"kind":"forbidden","error":"HTTP 403"}],"deferred":[]}}\n' "$id"
             ;;
         esac
       fi
@@ -791,6 +791,7 @@ fn list(host: &SyncHost, profile: &str, email: &str, ids: &[&str], page: bool) {
     first["accountEmail"] = Value::from(email);
     first["contexts"] = serde_json::json!(["default"]);
     host.answer_list(profile, "first", &first);
+    host.sign_in(profile, email);
     host.answer_list(profile, "default-0-start", &whole_page(&convs));
     host.answer_list(profile, "default-1-start", &whole_page(&[]));
 }
@@ -1169,15 +1170,15 @@ fn backfill_reports_page_scraped_fallback_as_partial() {
     // The captured row is untouched, byte for byte (an overwrite reseals it
     // under a fresh nonce), and still reads back with its own turns.
     assert_eq!(store_rows(&device, blobs_sql), before);
+    // A new session's id carries its account (spec §6.4).
+    let session = format!(
+        "chatgpt:{}:conv-0101",
+        invented_account_key("chatgpt", DANA)
+    );
     let shown = device.run_json(
         &mut log,
         "show conv-0101",
-        &[
-            "chat-history",
-            "show",
-            "chatgpt:page-profile:conv-0101",
-            "--json",
-        ],
+        &["chat-history", "show", &session, "--json"],
     );
     assert_eq!(
         shown["payload"]["turns"][1]["content"], "captured answer",
@@ -1373,7 +1374,10 @@ fn backfill_keeps_captured_row_when_capture_check_fails() {
     assert_eq!(swept["keptCapturedCount"], 0, "{report}");
     let error = swept["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("chatgpt:check-profile:conv-0301") && error.contains("integer overflow"),
+        error.contains(&format!(
+            "chatgpt:{}:conv-0301",
+            invented_account_key("chatgpt", DANA)
+        )) && error.contains("integer overflow"),
         "the error must name the session and the failed check's cause: {report}"
     );
     assert_eq!(
@@ -1623,7 +1627,9 @@ fn backfill_reports_unrecordable_throttle_window_as_error() {
     );
     assert_eq!(captured_ids(&device, "chatgpt"), vec!["conv-0501"]);
 
-    // Text mode: the sweep line shows the same reason, and the run fails.
+    // Text mode: the sweep line names the reason (`store-error`, HBR7: the
+    // reason stands in place of the error's text, which the JSON keeps), and
+    // the run fails.
     // The account's window was recorded (it is a table of its own,
     // `specs/Chat-History-Sync-State.md` §4.2), so the sweep is forced.
     throttled();
@@ -1641,14 +1647,251 @@ fn backfill_reports_unrecordable_throttle_window_as_error() {
     assert!(
         stdout.lines().any(|line| {
             line.starts_with("  chatgpt/unrecorded-profile: error (")
-                && line.contains(" - throttled, but the throttle window could not be recorded: ")
-                && line.contains("invented refusal of the throttle window")
+                && line.ends_with(" - store-error")
         }),
-        "the text report must carry the error line (see the test log)"
+        "the text report must name the store-error reason (see the test log)"
     );
     assert_eq!(
         store_rows(&device, state_sql),
         stored,
         "the refused write must leave the stored state as it was"
+    );
+}
+
+/// HBR7 and HBR8 (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons",
+/// `specs/Chat-History-Sync-State.md` §4.1.1, §7.1): every failing sweep carries the
+/// reason of where its failure arose, in `backfill --json` (with
+/// `timeoutSecs` where a limit applies) and in the profile's recorded
+/// outcome columns. Each failure is produced by the scripted host of
+/// `common/sync_host.rs` (a JSON-RPC error object, a host that never reports
+/// ready, never answers, or exits, or a replacement host signed in to
+/// another account) or by the real store refusing a write (a trigger), never
+/// by the CLI's own code. The messages deliberately name
+/// other reasons: the code decides.
+#[test]
+fn e2e_backfill_reports_reason_per_failure_origin() {
+    let mut log = FailureLog::new(SUITE, "e2e_backfill_reports_reason_per_failure_origin");
+    let device = Device::new();
+    let host = scripted_host(&device);
+    let mimic = "Not authenticated with chatgpt; the browser timed out (url=https://chatgpt.com/)";
+    let unavailable = |stage: &str| {
+        serde_json::json!({
+            "code": -32006,
+            "message": mimic,
+            "data": { "stage": stage, "timeoutMs": 29_001, "provider": "chatgpt" },
+        })
+    };
+    let profiles = [
+        "p-signed-out",
+        "p-launch",
+        "p-attach",
+        "p-page-load",
+        "p-never-ready",
+        "p-hang",
+        "p-exit",
+        "p-listing",
+        "p-no-id",
+        "p-changed",
+        "p-ok",
+        "p-store",
+    ];
+    for profile in profiles {
+        device.write_profile(profile, &[]);
+    }
+    host.fail_profile(
+        "p-signed-out",
+        &serde_json::json!({ "code": -32003, "message": "the browser could not be started; timed out" }),
+    );
+    for stage in ["launch", "attach", "page-load"] {
+        host.fail_profile(&format!("p-{stage}"), &unavailable(stage));
+    }
+    host.hang_profile("p-hang");
+    host.exit_on_profile("p-exit");
+    host.fail_profile(
+        "p-listing",
+        &serde_json::json!({ "code": -32603, "message": mimic }),
+    );
+    // HBR8 (§4.1.1): the host answers `-32007` for a session without a valid
+    // account id; the profile's recorded email is no fallback.
+    let no_id_meta = device.profiles_dir().join("p-no-id/metadata.json");
+    let mut meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(&no_id_meta).expect("metadata"))
+            .expect("json");
+    meta["email"] = Value::from(DANA);
+    meta["providerEmails"] = serde_json::json!({ "chatgpt": DANA, "claude": DANA });
+    std::fs::write(&no_id_meta, meta.to_string()).expect("write metadata");
+    host.fail_profile(
+        "p-no-id",
+        &serde_json::json!({
+            "code": -32007,
+            "message": mimic,
+            "data": { "check": "chatgpt-user-id-missing", "provider": "chatgpt" },
+        }),
+    );
+    // The account changes during the sweep: the host dies at the second
+    // read, and its replacement reports another account.
+    list(&host, "p-changed", DANA, &["conv-ch1", "conv-ch2"], false);
+    host.answer_fetch_default(
+        "p-changed",
+        &thread_answer("chatgpt", "__ID__", "an answer", true),
+    );
+    list(&host, "p-ok", DANA, &["conv-ok1"], false);
+    host.answer_fetch_default(
+        "p-ok",
+        &thread_answer("chatgpt", "__ID__", "an answer", true),
+    );
+    list(&host, "p-store", ERIN, &["conv-st1"], false);
+
+    let mut run = |label: &str, profile: &str, extra_env: &[(&str, &str)], timeout: &str| {
+        host.new_run();
+        if profile == "p-changed" {
+            host.sign_in_id_from_start(
+                profile,
+                "chatgpt",
+                host.starts() + 2,
+                &invented_account_id("chatgpt", ERIN),
+            );
+            host.exit_at_fetch(2);
+        }
+        let mut command = device.command(&[
+            "chat-history",
+            "backfill",
+            "--timeout",
+            timeout,
+            "--request-spacing-ms",
+            "0",
+            "--service",
+            "chatgpt",
+            "--browser-profile",
+            profile,
+            "--json",
+        ]);
+        command
+            .env("AH_ELECTRON_PATH", &host.path)
+            .env("WAYLAND_DISPLAY", "ah-test-wayland");
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let output = command.output().expect("spawn ah backfill");
+        log.output(label, &output);
+        output
+    };
+
+    let ok = run("p-ok", "p-ok", &[], "30");
+    assert!(ok.status.success(), "the account sweeps (see the test log)");
+    store_exec(
+        &device,
+        "CREATE TRIGGER invented_refusal BEFORE INSERT ON chat_sync_conversations \
+         WHEN NEW.provider_conversation_id = 'conv-st1' \
+         BEGIN SELECT RAISE(ABORT, 'invented store refusal'); END;",
+    );
+
+    // (profile, extra environment, --timeout, reason, timeoutSecs)
+    type Case<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a str,
+        &'a str,
+        Option<u64>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        ("p-signed-out", &[], "30", "signed-out", None),
+        ("p-launch", &[], "30", "browser-unreachable", Some(30)),
+        ("p-attach", &[], "30", "browser-unreachable", Some(30)),
+        ("p-page-load", &[], "30", "browser-unreachable", Some(30)),
+        ("p-exit", &[], "30", "browser-unreachable", None),
+        ("p-listing", &[], "30", "listing-failed", None),
+        ("p-no-id", &[], "30", "account-id-unavailable", None),
+        ("p-changed", &[], "30", "account-changed", None),
+        ("p-store", &[], "30", "store-error", None),
+        (
+            "p-never-ready",
+            &[("AH_ELECTRON_READY_TIMEOUT_SECS", "1")],
+            "30",
+            "browser-unreachable",
+            Some(1),
+        ),
+        ("p-hang", &[], "1", "timed-out", Some(1)),
+    ];
+    for (profile, env, timeout, reason, limit) in cases {
+        if profile == "p-never-ready" {
+            host.never_ready(true);
+        }
+        let output = run(profile, profile, env, timeout);
+        host.never_ready(false);
+        let report = failed_report(&output, profile);
+        let swept = sweep(&report, profile);
+        let outcome = if reason == "signed-out" {
+            "not-authenticated"
+        } else {
+            "error"
+        };
+        assert_eq!(swept["outcome"], outcome, "{profile}: {report}");
+        assert_eq!(swept["reason"], reason, "{profile}: {report}");
+        assert_eq!(
+            swept["timeoutSecs"],
+            serde_json::json!(limit),
+            "{profile}: {report}"
+        );
+        let row = store_rows(
+            &device,
+            &format!(
+                "SELECT last_reason, last_timeout_secs, last_outcome_at, last_error_detail, \
+                 last_success_at, last_account_key FROM chat_backfill_cursors \
+                 WHERE provider = 'chatgpt' AND profile_name = '{profile}'"
+            ),
+        );
+        let row = row.first().unwrap_or_else(|| panic!("{profile}: no recorded outcome"));
+        assert_eq!(text_of(&row[0]).as_deref(), Some(reason), "{profile}");
+        assert_eq!(text_of(&row[1]), limit.map(|l| l.to_string()), "{profile}");
+        assert!(text_of(&row[2]).is_some(), "{profile}: last_outcome_at");
+        let detail = text_of(&row[3]).unwrap_or_default();
+        assert!(
+            !detail.is_empty() && !detail.contains('\n') && detail.chars().count() <= 300,
+            "{profile}: {detail}"
+        );
+        assert_eq!(
+            text_of(&row[4]),
+            None,
+            "{profile}: a failed sweep is not a success"
+        );
+        // Only the sweeps that obtained an account id (§4.1.1, §7.1) record
+        // one: an account change keeps the id the sweep started with.
+        let expected_key = match profile {
+            "p-changed" => Some(invented_account_key("chatgpt", DANA)),
+            "p-store" => Some(invented_account_key("chatgpt", ERIN)),
+            _ => None,
+        };
+        assert_eq!(
+            text_of(&row[5]),
+            expected_key,
+            "{profile}: last_account_key"
+        );
+    }
+    // The successful sweep moved `last_success_at` and recorded its account.
+    let ok_row = store_rows(
+        &device,
+        "SELECT last_reason, last_success_at, last_account_key FROM chat_backfill_cursors \
+         WHERE profile_name = 'p-ok'",
+    );
+    assert_eq!(text_of(&ok_row[0][0]), None);
+    assert!(text_of(&ok_row[0][1]).is_some());
+    assert_eq!(
+        text_of(&ok_row[0][2]),
+        Some(invented_account_key("chatgpt", DANA))
+    );
+    // Nothing of ERIN's account was recorded: p-changed's replacement host
+    // reported it, and p-store's first page, which would have recorded it,
+    // was refused by the trigger and rolled back with it.
+    assert!(
+        store_rows(
+            &device,
+            &format!(
+                "SELECT 1 FROM chat_accounts WHERE account_key = '{}'",
+                invented_account_key("chatgpt", ERIN)
+            ),
+        )
+        .is_empty(),
+        "no account row for the other account"
     );
 }

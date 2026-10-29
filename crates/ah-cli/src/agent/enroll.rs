@@ -1364,6 +1364,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_spiffe_identity_mode() {
         let cli = TestCli::parse_from([
             "test",
@@ -1389,6 +1390,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_files_identity_mode() {
         let cli = TestCli::parse_from([
             "test",
@@ -1411,6 +1413,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_vault_identity_mode() {
         let cli = TestCli::parse_from([
             "test",
@@ -1433,6 +1436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_exec_identity_mode() {
         let cli = TestCli::parse_from([
             "test",
@@ -1452,6 +1456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_default_identity_is_spiffe() {
         let cli = TestCli::parse_from(["test", "--remote-server", "https://ap.example.com"]);
 
@@ -1463,6 +1468,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_server_is_required() {
         let result = TestCli::try_parse_from(["test"]);
         assert!(result.is_err());
@@ -1471,6 +1477,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_files_identity_requires_cert_file() {
         let cli = TestCli::parse_from([
             "test",
@@ -1488,6 +1495,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_files_identity_requires_key_file() {
         let cli = TestCli::parse_from([
             "test",
@@ -1505,6 +1513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_vault_identity_requires_vault_addr() {
         let cli = TestCli::parse_from([
             "test",
@@ -1522,6 +1531,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_vault_identity_requires_pki_role() {
         let cli = TestCli::parse_from([
             "test",
@@ -1539,6 +1549,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_exec_identity_requires_command() {
         let cli = TestCli::parse_from([
             "test",
@@ -1558,6 +1569,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_follower_settings() {
         let cli = TestCli::parse_from([
             "test",
@@ -1584,6 +1596,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_settings() {
         let cli = TestCli::parse_from([
             "test",
@@ -1601,6 +1614,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_execution_settings() {
         let cli = TestCli::parse_from([
             "test",
@@ -1615,6 +1629,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_connection_settings() {
         let cli = TestCli::parse_from([
             "test",
@@ -1635,12 +1650,14 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_linux() {
         assert_eq!(parse_os("linux").unwrap(), OperatingSystem::Linux);
         assert_eq!(parse_os("LINUX").unwrap(), OperatingSystem::Linux);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_macos() {
         assert_eq!(parse_os("macos").unwrap(), OperatingSystem::Macos);
         assert_eq!(parse_os("darwin").unwrap(), OperatingSystem::Macos);
@@ -1648,12 +1665,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_windows() {
         assert_eq!(parse_os("windows").unwrap(), OperatingSystem::Windows);
         assert_eq!(parse_os("win").unwrap(), OperatingSystem::Windows);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_invalid() {
         assert!(parse_os("unsupported").is_err());
     }
@@ -1663,11 +1682,13 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_direct() {
         assert_eq!(parse_transport("direct").unwrap(), TransportMethod::Direct);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_connect() {
         assert_eq!(
             parse_transport("connect").unwrap(),
@@ -1676,11 +1697,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_relay() {
         assert_eq!(parse_transport("relay").unwrap(), TransportMethod::Relay);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_invalid() {
         assert!(parse_transport("invalid").is_err());
     }
@@ -1690,6 +1713,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_identity_provider_display() {
         assert_eq!(format!("{}", IdentityProvider::Spiffe), "spiffe");
         assert_eq!(format!("{}", IdentityProvider::Files), "files");

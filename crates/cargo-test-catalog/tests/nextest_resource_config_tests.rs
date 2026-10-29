@@ -155,7 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
-    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
+    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
@@ -237,6 +237,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-cli",
         cargo_target_args: &["--test", "executor_gateway_org_lease"],
         nextest_target: "ah-cli::executor_gateway_org_lease",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/hosted_executor_identity.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "hosted_executor_identity"],
+        nextest_target: "ah-cli::hosted_executor_identity",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-cli/tests/hosted_executor_workspace.rs",
@@ -6430,6 +6436,250 @@ fn cleanup_test_processes_scans_proc_without_invoking_ps() {
         panic_with_log(
             "Linux cleanup must enumerate /proc without invoking ps",
             &log,
+        );
+    }
+}
+
+/// `scripts/run-test-suite.sh` fails a run that wrote the real agent
+/// configuration (`scripts/check-real-agent-homes.sh`). The Grok launcher
+/// once wrote the sandbox-mode matrix's `--llm-api` endpoint
+/// (`http://127.0.0.1:9/v1`) into the developer's real `~/.grok/config.toml`
+/// from an `ah` child of a test that redirected only `HOME`, which no
+/// assertion inside a single nextest process could see.
+///
+/// The "real" home here is a scratch directory named by both `HOME` and
+/// `_AH_TEST_HOME` (the passwd-home stand-in), so this test never touches the
+/// developer's home; the wrapper checks the passwd home as well, which this
+/// test leaves alone and so must stay unchanged.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(git_init.status.success(), "git init failed: {git_init:?}");
+
+    let run = |label: &str, home: &Path, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("HOME", home)
+            .env("_AH_TEST_HOME", home)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-real-grok-config-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let pollute = "mkdir -p \"$HOME/.grok\" && printf '[endpoints]\\nmodels_base_url = \
+                   \"http://127.0.0.1:9/v1\"\\n' >> \"$HOME/.grok/config.toml\"";
+
+    // A run that leaves the home alone passes, also when it reads the file.
+    let quiet = temp.path().join("quiet-home");
+    fs::create_dir_all(quiet.join(".grok")).expect("create quiet home");
+    fs::write(quiet.join(".grok/config.toml"), "[ui]\nyolo = false\n").expect("seed config");
+    let (output, log) = run(
+        "quiet",
+        &quiet,
+        "cat \"$HOME/.grok/config.toml\" >/dev/null",
+    );
+    assert!(
+        output.status.success(),
+        "a run that wrote nothing must pass; log={}",
+        log.display()
+    );
+
+    // Changing the user's config, or creating one where there was none,
+    // fails the run even though the command itself succeeded.
+    for (label, seeded) in [("changed", true), ("created", false)] {
+        let home = temp.path().join(format!("{label}-home"));
+        fs::create_dir_all(&home).expect("create home");
+        if seeded {
+            fs::create_dir_all(home.join(".grok")).expect("create grok home");
+            fs::write(home.join(".grok/config.toml"), "[ui]\nyolo = false\n").expect("seed config");
+        }
+        let (output, log) = run(label, &home, pollute);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let config = home.join(".grok/config.toml").canonicalize().expect("config written");
+        assert!(
+            !output.status.success(),
+            "a run that wrote the real ~/.grok/config.toml must fail ({label}); log={}",
+            log.display()
+        );
+        assert!(
+            stderr.contains(&format!("{label}: {}", config.display())),
+            "the failure must name the written file ({label}); log={}",
+            log.display()
+        );
+        assert!(
+            !stderr.contains("127.0.0.1:9"),
+            "the guard must not print the file's content; log={}",
+            log.display()
+        );
+    }
+}
+
+/// `scripts/run-test-suite.sh` fails a run that left a Git worktree in the
+/// real Agent Harbor cache (`scripts/check-real-git-worktrees.sh`). Test
+/// launches prepared Git workspaces of the agent-harbor checkout itself in
+/// the developer's `~/.cache/ah/git-worktrees` and an early return left them
+/// there, ~100 MB each, registered in the checkout's `git worktree list`.
+///
+/// The "real" cache is `.cache` of a scratch home named by `HOME` and
+/// `_AH_TEST_HOME`, so this test never touches the developer's cache. The
+/// wrapper runs in a scratch repository, which is "this checkout" to the
+/// guard.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let other_repo = temp.path().join("other-repository");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+    for repo in [&fake_repo, &other_repo] {
+        fs::create_dir_all(repo).expect("create repository");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output =
+                Command::new("git").args(args).current_dir(repo).output().expect("run git");
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        }
+    }
+
+    let run = |label: &str, home: &Path, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("HOME", home)
+            .env("_AH_TEST_HOME", home)
+            .env("OTHER_REPOSITORY", &other_repo)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-real-git-worktrees-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let add = |repo: &str, name: &str| {
+        format!(
+            "git -C \"{repo}\" worktree add -q --detach \
+             \"$HOME/.cache/ah/git-worktrees/{name}\" HEAD"
+        )
+    };
+
+    // An entry that was there before the run is neither reported nor removed.
+    let home = temp.path().join("home");
+    let cache = home.join(".cache/ah/git-worktrees");
+    fs::create_dir_all(&cache).expect("create the stand-in cache");
+    let existing = cache.join("ah_1_1_0_main");
+    let output = Command::new("git")
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&existing)
+        .arg("HEAD")
+        .current_dir(&fake_repo)
+        .output()
+        .expect("seed an existing worktree");
+    assert!(output.status.success(), "seed failed: {output:?}");
+
+    // A run that leaves no new entry passes.
+    let (output, log) = run(
+        "quiet",
+        &home,
+        "ls \"$HOME/.cache/ah/git-worktrees\" >/dev/null",
+    );
+    assert!(
+        output.status.success(),
+        "a run that left no worktree must pass; log={}",
+        log.display()
+    );
+
+    // A worktree a concurrent run of another repository left is named but
+    // does not fail this run.
+    let foreign = cache.join("ah_3_3_0_main");
+    let (output, log) = run("foreign", &home, &add("$OTHER_REPOSITORY", "ah_3_3_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a worktree registered in another repository must not fail the run; log={}",
+        log.display()
+    );
+    assert!(
+        stderr.contains(&foreign.canonicalize().expect("foreign entry").display().to_string()),
+        "the foreign worktree must be named; log={}",
+        log.display()
+    );
+
+    // A worktree of this checkout the run left behind fails it, named, while
+    // the command itself succeeded; nothing is removed.
+    let leaked = cache.join("ah_2_2_0_main");
+    let (output, log) = run("leaked", &home, &add(".", "ah_2_2_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a run that left a worktree of this checkout must fail; log={}",
+        log.display()
+    );
+    let canonical = |path: &Path| path.canonicalize().expect("entry exists").display().to_string();
+    assert!(
+        stderr.contains("ERROR: the test run left Git worktrees")
+            && stderr.contains(&canonical(&leaked)),
+        "the failure must name the leaked worktree; log={}",
+        log.display()
+    );
+    assert!(
+        !stderr.contains(&format!("{} (", canonical(&existing))),
+        "an entry from before the run must not be reported; log={}",
+        log.display()
+    );
+    for entry in [&existing, &leaked, &foreign] {
+        assert!(
+            entry.join(".git").is_file(),
+            "the guard must not remove {}; log={}",
+            entry.display(),
+            log.display()
         );
     }
 }

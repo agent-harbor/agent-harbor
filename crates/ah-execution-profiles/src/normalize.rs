@@ -123,6 +123,10 @@ pub struct TaskLaunchInput {
     pub allow_desktop_sharing: bool,
     /// The session events fan out to.
     pub parent_session_id: Option<String>,
+    /// The priority the task's sessions start at
+    /// (`specs/Inbox-Prioritization.md`, Session Priority): how the caller
+    /// ranks the work, not how it executes.
+    pub priority: Option<ah_domain_types::SessionPriority>,
     /// The supervisor of the sub-session envelope: bound at launch.
     pub sub_session_supervisor: Option<SubSessionSupervisor>,
     /// The execution profile the launch names and its explicit overrides: the
@@ -130,6 +134,14 @@ pub struct TaskLaunchInput {
     /// fields. Neither a profile field nor launch input proper; carried so a
     /// rebuilt request names what the original named.
     pub execution_profile: Option<LaunchExecutionProfile>,
+    /// The per-task tool allow-list (`CreateTaskRequest::allowed_tools`).
+    ///
+    /// Launch input rather than a profile field, like `llm_provider`: it is
+    /// the dispatcher's statement of what this one launch may do, sent with
+    /// every launch, and a profile cannot widen it. Carried here so a request
+    /// rebuilt from its contract keeps it; dropping it would hand the agent
+    /// every tool of its CLI while the caller believed it had bounded them.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 /// A launch split into its anonymous profile and caller-owned input.
@@ -228,6 +240,8 @@ pub fn normalize_create_task_request(
         allow_desktop_sharing,
         parent_session_id,
         execution_profile,
+        priority,
+        allowed_tools,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -413,8 +427,10 @@ pub fn normalize_create_task_request(
             with_desktop: with_desktop.clone(),
             allow_desktop_sharing: *allow_desktop_sharing,
             parent_session_id: parent_session_id.clone(),
+            priority: *priority,
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
+            allowed_tools: allowed_tools.clone(),
         },
     })
 }
@@ -637,6 +653,8 @@ pub fn launch_request(
         allow_desktop_sharing: input.allow_desktop_sharing,
         parent_session_id: input.parent_session_id.clone(),
         execution_profile: input.execution_profile.clone(),
+        priority: input.priority,
+        allowed_tools: input.allowed_tools.clone(),
     };
     if diagnostics.is_empty() {
         Ok(request)

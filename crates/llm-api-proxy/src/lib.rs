@@ -6,7 +6,9 @@ pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod anti_halting;
 pub mod backends;
+pub mod breakage_outbox;
 pub mod browser_backend;
+pub mod collection_mode;
 pub mod compaction;
 pub mod config;
 pub mod converters;
@@ -19,6 +21,7 @@ pub mod converters;
 #[cfg(unix)]
 pub mod credential_broker;
 pub mod cursor_proto;
+pub mod device_ca;
 pub mod error;
 pub mod expected_events;
 pub mod metrics;
@@ -29,6 +32,7 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
 /// RAR5: the wait-out policy, client hold limits, session binding and the
@@ -47,6 +51,9 @@ pub mod subscription_mode;
 /// reach it in the same OpenAI shape as native ones (Credential-Automation M23
 /// part T2B).
 pub mod tool_calling;
+/// Halt Discovery HD-AREQ5: the full, redacted LLM traffic of a session,
+/// published for the recorder to keep in the session's AHR file.
+pub mod traffic_capture;
 pub mod translation_common;
 /// Process-scoped trust injection for an intercepting proxy CA, shared by the
 /// local launch and the remote-proxy launch.

@@ -17,13 +17,16 @@
 //! ```
 //!
 //! Goose 1.28 uses one shared SQLite database in WAL mode. Legacy releases'
-//! per-session `YYYYMMDD_HHMMSS.jsonl` transcripts remain supported.
+//! (1.0-1.9) per-session `YYYYMMDD_HHMMSS.jsonl` transcripts remain supported.
 //!
 //! # Entry Format
 //!
 //! SQLite sessions are selected by id and read from the structured `sessions`
-//! and `messages` tables. In legacy JSONL, the first line is a metadata header
-//! and subsequent lines are role/content messages.
+//! and `messages` tables. In legacy JSONL, the first line is Goose's
+//! `SessionMetadata` header (no session id: the file stem is the id) and every
+//! other line is a `Message`, whose content blocks serialize exactly as a
+//! `sessions.db` row's `content_json` does. Both are documented in
+//! `docs/research/Goose-Session-File-Format.md`.
 //!
 //! # Usage
 //!
@@ -59,11 +62,12 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession,
+    SqliteStoreSession, recorded_time_span_ms, strip_leading_bom,
 };
 
-// Re-export Goose session entry types for parsing
-use crate::goose::{GooseContentBlock, GooseHeader, GooseMessage};
+// The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
+// ([`GooseSessionWatcher::legacy_message_entries`]).
+use crate::goose::GooseContentBlock;
 
 /// Goose session file watcher.
 ///
@@ -191,8 +195,9 @@ impl GooseSessionWatcher {
     pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // A one-shot read of a foreign file: full untrusted-database
-        // hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let has_working_dir = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
@@ -206,20 +211,123 @@ impl GooseSessionWatcher {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT id, {working_dir}, \
-                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id) \
+                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id), \
+                 (SELECT MIN(created_timestamp) FROM messages \
+                  WHERE messages.session_id = sessions.id), \
+                 (SELECT MAX(created_timestamp) FROM messages \
+                  WHERE messages.session_id = sessions.id) \
                  FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC"
             ))
             .map_err(sqlite_error)?;
         let sessions = stmt
             .query_map([], |row| {
+                // `created_timestamp` is in seconds (Goose's
+                // `Message::created`).
+                let millis =
+                    |seconds: Option<i64>| seconds.and_then(|seconds| seconds.checked_mul(1000));
+                let recorded_times_ms =
+                    recorded_time_span_ms([millis(row.get(3)?), millis(row.get(4)?)]);
                 Ok(SqliteStoreSession {
                     id: row.get(0)?,
                     cwd: row.get::<_, Option<String>>(1)?.filter(|cwd| !cwd.trim().is_empty()),
                     message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                    recorded_times_ms,
                 })
             })
             .map_err(sqlite_error)?;
         sessions.map(|session| session.map_err(sqlite_error)).collect()
+    }
+
+    /// Whether the legacy JSONL session `jsonl_path` is wholly a session of
+    /// the `sessions.db` beside it, so that a reader of the whole store reads
+    /// the store's copy and counts the file as a duplicate.
+    ///
+    /// Goose 1.10 replaced the per-session JSONL files with `sessions.db`.
+    /// When it creates the store (only then), it imports every legacy file
+    /// into it under the file's stem as the session id, one `messages` row
+    /// per message line with the line's `role` and `created` as the row's
+    /// `role` and `created_timestamp`, and leaves the file in place
+    /// (`SessionStorage::import_legacy` and `replace_conversation` in
+    /// `crates/goose/src/session/session_manager.rs`, and `load_session` in
+    /// `crates/goose/src/session/legacy.rs`, <https://github.com/block/goose>,
+    /// tag `v1.10.0`). The store's copy is the one Goose 1.10+ resumes and
+    /// appends to (`docs/research/Goose-Session-File-Format.md`, "Legacy
+    /// JSONL sessions").
+    ///
+    /// The file counts as held only when every one of its messages has a row
+    /// of the same role and creation time in that session (as a multiset), so
+    /// that nothing the file holds is left unread: a Goose 1.9 or older that
+    /// kept appending to the file after the import, a line Goose's own import
+    /// skipped as unparseable, or a message without a `created` time keeps
+    /// the file a session of its own.
+    ///
+    /// `Ok(false)` when there is no `sessions.db` beside the file, or it holds
+    /// no session of the file's stem.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, or the store exists but cannot be opened or
+    /// queried.
+    pub fn sqlite_store_holds_legacy_session(jsonl_path: &Path) -> SessionWatcherResult<bool> {
+        let Some(session_id) = jsonl_path.file_stem().and_then(|stem| stem.to_str()) else {
+            return Ok(false);
+        };
+        let Some(db_path) = jsonl_path.parent().map(|dir| dir.join("sessions.db")) else {
+            return Ok(false);
+        };
+        if !db_path.is_file() {
+            return Ok(false);
+        }
+        // The file's messages by (role, created). A line that is no message
+        // with a `created` time cannot be matched to a row: unless it is the
+        // `SessionMetadata` header, the file is not held.
+        let mut unmatched: HashMap<(String, i64), usize> = HashMap::new();
+        let text = std::fs::read_to_string(jsonl_path)?;
+        // The converter reads past a leading byte order mark
+        // (`IncrementalJsonlParser`), so this check does too: the header
+        // line is matched as the header it is.
+        let text = strip_leading_bom(&text);
+        for (index, line) in text.lines().filter(|line| !line.trim().is_empty()).enumerate() {
+            let value = serde_json::from_str::<serde_json::Value>(line).ok();
+            let role = value.as_ref().and_then(|v| v.get("role")).and_then(|r| r.as_str());
+            let created = value.as_ref().and_then(|v| v.get("created")).and_then(|c| c.as_i64());
+            match (role, created) {
+                (Some(role), Some(created)) => {
+                    *unmatched.entry((role.to_string(), created)).or_default() += 1;
+                }
+                // The header has no `role`.
+                (None, _) if index == 0 && value.as_ref().is_some_and(|v| v.is_object()) => {}
+                _ => return Ok(false),
+            }
+        }
+        let io_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new().without_side_files())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let in_store = conn
+            .prepare("SELECT 1 FROM sessions WHERE id = ?1")
+            .and_then(|mut stmt| stmt.exists([session_id]))
+            .map_err(io_error)?;
+        if !in_store {
+            return Ok(false);
+        }
+        let mut stmt = conn
+            .prepare("SELECT role, created_timestamp FROM messages WHERE session_id = ?1")
+            .map_err(io_error)?;
+        let rows = stmt
+            .query_map([session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(io_error)?;
+        for row in rows {
+            let key = row.map_err(io_error)?;
+            if let Some(count) = unmatched.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    unmatched.remove(&key);
+                }
+            }
+        }
+        Ok(unmatched.is_empty())
     }
 
     fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
@@ -235,43 +343,72 @@ impl GooseSessionWatcher {
         }
     }
 
-    /// Parse a Goose session entry into a SessionFileEvent.
+    /// Parse one line of a legacy Goose JSONL session into its events.
     ///
-    /// This method tries to parse the line as either a header or a message.
-    fn parse_entry(
+    /// The format is what Goose 1.0-1.9 wrote to
+    /// `sessions/<YYYYMMDD_HHMMSS>.jsonl` before `sessions.db`
+    /// (`crates/goose/src/session/storage.rs` in
+    /// <https://github.com/block/goose>, e.g. tag `v1.7.0`):
+    ///
+    /// - The first line is `SessionMetadata` ([`Self::legacy_header_entry`]).
+    ///   Goose itself accepts a file whose first line is a message, so a
+    ///   first line with `role` and `content` is read as one.
+    /// - Every other line is a `conversation::message::Message`
+    ///   (`{"role","created","content":[…]}`), whose `content` blocks are the
+    ///   same `MessageContent` serialization `sessions.db` stores in
+    ///   `messages.content_json`. Each block converts as a row's block does
+    ///   ([`Self::content_block_to_entry`]), so a line yields one event per
+    ///   block, in order, each keeping the whole line as its raw record.
+    ///
+    /// A line that is not a JSON object, or a message without a `role` or a
+    /// `content` array, fails to parse (`specs/Native-Session-Migration.md`
+    /// R2).
+    pub fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
         is_first_line: bool,
-    ) -> SessionWatcherResult<SessionFileEvent> {
-        let entry_type = if is_first_line {
-            // First line should be the header
-            self.try_parse_header(line_offset, json_line)?
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let parse_error = |message: String| SessionWatcherError::JsonParse {
+            offset: line_offset,
+            message,
+        };
+        let value: serde_json::Value = serde_json::from_str(json_line)
+            .map_err(|e| parse_error(format!("Failed to parse Goose JSONL line: {e}")))?;
+        let Some(record) = value.as_object() else {
+            return Err(parse_error(
+                "Goose JSONL line is not a JSON object".to_string(),
+            ));
+        };
+        let is_message = record.contains_key("role") && record.contains_key("content");
+        let entries = if is_first_line && !is_message {
+            vec![self.legacy_header_entry(&value)]
         } else {
-            // Subsequent lines are messages
-            self.try_parse_message(line_offset, json_line)?
+            Self::legacy_message_entries(&value).map_err(parse_error)?
         };
 
-        let event_id = format!("goose-{}", Uuid::new_v4());
-        let mut event = SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Goose);
-        event.raw_json = Some(json_line.to_string());
-
-        // Detect sub-agent activity: Goose can delegate to sub-agents via specific
-        // tool names. Check for known sub-agent dispatch patterns in ToolUse events.
-        if let SessionEntryType::ToolUse {
-            ref tool_name,
-            ref tool_id,
-            ..
-        } = event.entry_type
-        {
-            if Self::is_sub_agent_tool(tool_name) {
-                if let Some(id) = tool_id {
-                    event.sub_agent_id = Some(id.clone());
+        Ok(entries
+            .into_iter()
+            .map(|entry_type| {
+                let event_id = format!("goose-{}", Uuid::new_v4());
+                let mut event =
+                    SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Goose);
+                event.raw_json = Some(json_line.to_string());
+                // Detect sub-agent activity: Goose can delegate to sub-agents
+                // via specific tool names.
+                if let SessionEntryType::ToolUse {
+                    ref tool_name,
+                    tool_id: Some(ref id),
+                    ..
+                } = event.entry_type
+                {
+                    if Self::is_sub_agent_tool(tool_name) {
+                        event.sub_agent_id = Some(id.clone());
+                    }
                 }
-            }
-        }
-
-        Ok(event)
+                event
+            })
+            .collect())
     }
 
     /// Check whether a tool name indicates a sub-agent dispatch.
@@ -292,99 +429,95 @@ impl GooseSessionWatcher {
             || tool_name.ends_with("__delegate")
     }
 
-    /// Try to parse a line as a Goose header.
-    fn try_parse_header(
-        &self,
-        line_offset: u64,
-        json_line: &str,
-    ) -> SessionWatcherResult<SessionEntryType> {
-        let header: GooseHeader =
-            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
-                offset: line_offset,
-                message: format!("Failed to parse GooseHeader: {}", e),
-            })?;
-
-        Ok(SessionEntryType::SessionHeader {
-            session_id: header.session_id,
-            cwd: header.working_dir,
-            metadata: serde_json::json!({
-                "description": header.description,
-                "message_count": header.message_count,
-                "total_tokens": header.total_tokens,
-                "model": header.model,
-                "provider": header.provider,
-                "created": header.created,
-            }),
-        })
-    }
-
-    /// Try to parse a line as a Goose message.
-    fn try_parse_message(
-        &self,
-        line_offset: u64,
-        json_line: &str,
-    ) -> SessionWatcherResult<SessionEntryType> {
-        let message: GooseMessage =
-            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
-                offset: line_offset,
-                message: format!("Failed to parse GooseMessage: {}", e),
-            })?;
-
-        self.convert_message(&message)
-    }
-
-    /// Convert a GooseMessage into a SessionEntryType.
-    fn convert_message(&self, message: &GooseMessage) -> SessionWatcherResult<SessionEntryType> {
-        // Check if this is a tool request or response
-        for block in &message.content {
-            match block {
-                GooseContentBlock::ToolRequest {
-                    id,
-                    tool_name,
-                    arguments,
-                } => {
-                    return Ok(SessionEntryType::ToolUse {
-                        tool_name: tool_name.clone(),
-                        tool_id: Some(id.clone()),
-                        args: arguments.clone(),
-                    });
-                }
-                GooseContentBlock::ToolResponse {
-                    id,
-                    tool_name: _,
-                    content,
-                } => {
-                    return Ok(SessionEntryType::ToolResult {
-                        tool_id: id.clone(),
-                        content: content.clone(),
-                        is_error: false, // Goose doesn't have explicit error flag
-                    });
-                }
-                _ => {}
-            }
+    /// The session header of a legacy JSONL session's first line, Goose's
+    /// `SessionMetadata`: `working_dir`, `description`, `schedule_id`,
+    /// `message_count`, the token counters (`total_tokens`, `input_tokens`,
+    /// `output_tokens` and their `accumulated_*` totals) and
+    /// `extension_data`.
+    ///
+    /// `SessionMetadata` holds no session id: Goose names a session by its
+    /// file stem (`20250625_135230`), so the header does too. Agent Harbor's
+    /// earlier synthetic fixtures wrote a `session_id` field, which still
+    /// wins when present. Every field is kept as the header's metadata.
+    fn legacy_header_entry(&self, header: &serde_json::Value) -> SessionEntryType {
+        let text = |key: &str| header.get(key).and_then(serde_json::Value::as_str);
+        let session_id = text("session_id")
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.session_path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string)
+            })
+            .unwrap_or_default();
+        SessionEntryType::SessionHeader {
+            session_id,
+            cwd: text("working_dir").unwrap_or_default().to_string(),
+            metadata: header.clone(),
         }
+    }
 
-        // Extract text content
-        let text = message
-            .content
+    /// The events of one legacy JSONL `Message`: one per content block, in
+    /// order. A block is read as Goose's `MessageContent`
+    /// ([`GooseStoredContentBlock`]); one that does not deserialize as that
+    /// is read as the shape Agent Harbor's own earlier fixtures wrote
+    /// ([`GooseContentBlock`]: `tool_name`/`arguments` on a request,
+    /// `tool_name`/`content` on a response), and else becomes an `Unknown`
+    /// entry, so a block is never dropped unseen.
+    fn legacy_message_entries(
+        message: &serde_json::Value,
+    ) -> Result<Vec<SessionEntryType>, String> {
+        let role = message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "Goose message has no string `role`".to_string())?;
+        let blocks = message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "Goose message has no `content` array".to_string())?;
+        Ok(blocks
             .iter()
-            .filter_map(|b| {
-                if let GooseContentBlock::Text { text } = b {
-                    Some(text.as_str())
-                } else {
-                    None
+            .filter_map(|block| {
+                match serde_json::from_value::<GooseStoredContentBlock>(block.clone()) {
+                    Ok(stored) => Self::content_block_to_entry(stored, role),
+                    Err(error) => {
+                        match serde_json::from_value::<GooseContentBlock>(block.clone()) {
+                            Ok(fixture) => Some(Self::fixture_block_to_entry(fixture, role)),
+                            Err(_) => Some(SessionEntryType::Unknown {
+                                description: format!(
+                                    "Malformed Goose JSONL content block: {error}"
+                                ),
+                            }),
+                        }
+                    }
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect())
+    }
 
-        if message.role == "user" {
-            Ok(SessionEntryType::UserMessage { content: text })
-        } else {
-            Ok(SessionEntryType::AgentMessage {
+    /// A block of the JSONL shape Agent Harbor's earlier fixtures wrote
+    /// ([`GooseContentBlock`]), which Goose itself never wrote.
+    fn fixture_block_to_entry(block: GooseContentBlock, role: &str) -> SessionEntryType {
+        match block {
+            GooseContentBlock::Text { text } if role == "user" => {
+                SessionEntryType::UserMessage { content: text }
+            }
+            GooseContentBlock::Text { text } => SessionEntryType::AgentMessage {
                 content: text,
-                is_thinking: false, // Goose doesn't have thinking blocks
-            })
+                is_thinking: false,
+            },
+            GooseContentBlock::ToolRequest {
+                id,
+                tool_name,
+                arguments,
+            } => SessionEntryType::ToolUse {
+                tool_name,
+                tool_id: Some(id),
+                args: arguments,
+            },
+            GooseContentBlock::ToolResponse { id, content, .. } => SessionEntryType::ToolResult {
+                tool_id: id,
+                content,
+                is_error: false,
+            },
         }
     }
 
@@ -417,13 +550,11 @@ impl GooseSessionWatcher {
         trimmed.starts_with("<turn-context>") && trimmed.ends_with("</turn-context>")
     }
 
-    /// Convert a single Goose SQLite `messages.content_json` block into a
-    /// `SessionEntryType`.
-    ///
-    /// Current Goose persists sessions to a SQLite `sessions.db` (not the
-    /// reverse-engineered JSONL format the [`GooseHeader`]/[`GooseMessage`]
-    /// types model). Each `messages.content_json` is a JSON array of tagged
-    /// blocks:
+    /// Convert a single Goose `MessageContent` block into a
+    /// `SessionEntryType`: an element of a `sessions.db` row's
+    /// `messages.content_json`, or of a legacy JSONL message's `content`
+    /// (both are Goose's own serialization of the block,
+    /// `crates/goose/src/conversation/message.rs`). The blocks are tagged:
     ///
     /// - text:         `{"type":"text","text":"..."}`
     /// - toolRequest:  `{"type":"toolRequest","id":"call_1",
@@ -439,7 +570,10 @@ impl GooseSessionWatcher {
     ///
     /// A `user` row holding only goose's own `<turn-context>` envelope is not
     /// projected at all; see [`Self::is_turn_context_envelope`].
-    fn sqlite_content_block_to_entry(
+    ///
+    /// [`Self::project_sqlite_block`] is the same projection for a block the
+    /// caller has not deserialized.
+    fn content_block_to_entry(
         block: GooseStoredContentBlock,
         role: &str,
     ) -> Option<SessionEntryType> {
@@ -463,8 +597,16 @@ impl GooseSessionWatcher {
                     tool_id: Some(id),
                     args: value.arguments.unwrap_or_else(|| serde_json::json!({})),
                 }),
-                GooseStoredResult::Error { error } => Some(SessionEntryType::Unknown {
-                    description: format!("Goose tool request {id} failed to deserialize: {error}"),
+                // Goose could not turn the model's call into a tool call (an
+                // unknown tool, arguments that are not JSON); it records the
+                // error in place of the call and answers it with a failed
+                // `toolResponse` of the same id. The call is kept, named
+                // `unknown` as R2 names a call whose source gives no name,
+                // with the error as its arguments, so that result pairs.
+                GooseStoredResult::Error { error } => Some(SessionEntryType::ToolUse {
+                    tool_name: "unknown".to_string(),
+                    tool_id: Some(id),
+                    args: serde_json::json!({ "error": error }),
                 }),
             },
             GooseStoredContentBlock::ToolResponse { id, tool_result } => match tool_result {
@@ -504,14 +646,47 @@ impl GooseSessionWatcher {
         }
     }
 
+    /// Project one block of a Goose SQLite `messages.content_json` array, as
+    /// the SQLite watcher does: `None` for a block that maps to no entry (a
+    /// variant this projection does not model, or goose's own
+    /// `<turn-context>` row), and [`SessionEntryType::Unknown`] for a block
+    /// that does not deserialize.
+    ///
+    /// `ah session import` converts a stored session block by block with it,
+    /// and keeps a block that yields `None` or `Unknown` as a raw record
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn project_sqlite_block(block: &serde_json::Value, role: &str) -> Option<SessionEntryType> {
+        match serde_json::from_value::<GooseStoredContentBlock>(block.clone()) {
+            Ok(block) => Self::content_block_to_entry(block, role),
+            Err(error) => Some(SessionEntryType::Unknown {
+                description: format!("Malformed Goose SQLite content block: {error}"),
+            }),
+        }
+    }
+
+    /// The text of a tool result's MCP `Content` items: a text item's
+    /// `text`; an image or audio item as `[image <mimeType>]` (or `audio`),
+    /// so that the base64 `data` of a screenshot never reaches the AHR's
+    /// text or the index (the raw record keeps it); any other item as its
+    /// JSON.
     fn render_tool_response_content(content: &[serde_json::Value]) -> String {
         content
             .iter()
             .map(|item| {
-                item.get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| item.to_string())
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                    return text.to_owned();
+                }
+                let kind = item.get("type").and_then(serde_json::Value::as_str);
+                match kind {
+                    Some(kind @ ("image" | "audio")) => {
+                        let mime = item
+                            .get("mimeType")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown");
+                        format!("[{kind} {mime}]")
+                    }
+                    _ => item.to_string(),
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -559,9 +734,13 @@ impl GooseSessionWatcher {
         // Goose's store is a foreign file, reopened on every poll: the
         // untrusted-database hardening applies, without the whole-file
         // `quick_check` an every-poll reopen cannot afford (see
-        // `ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // `ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`). No file is
+        // created or written beside the store (`ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().polling(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match selected_session_id.as_ref() {
             Some(session_id) => session_id.clone(),
@@ -650,7 +829,7 @@ impl GooseSessionWatcher {
                 }
                 let entry_type = match serde_json::from_value::<GooseStoredContentBlock>(raw_block)
                 {
-                    Ok(block) => Self::sqlite_content_block_to_entry(block, &role),
+                    Ok(block) => Self::content_block_to_entry(block, &role),
                     Err(error) => Some(SessionEntryType::Unknown {
                         description: format!(
                             "Malformed Goose SQLite content block in session {session_id}: {error}"
@@ -868,10 +1047,12 @@ impl GooseSessionWatcher {
                         line_count += 1;
 
                         match watcher.parse_entry(line_offset, &json_line, is_first_line) {
-                            Ok(event) => {
-                                if event_tx.send(event).await.is_err() {
-                                    running.store(false, Ordering::Relaxed);
-                                    return;
+                            Ok(events) => {
+                                for event in events {
+                                    if event_tx.send(event).await.is_err() {
+                                        running.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1084,6 +1265,17 @@ mod tests {
         }
     }
 
+    /// The one event a line must yield.
+    fn single_event(parsed: SessionWatcherResult<Vec<SessionFileEvent>>) -> SessionFileEvent {
+        let mut events = parsed.expect("Should parse");
+        assert_eq!(
+            events.len(),
+            1,
+            "one event per single-block line: {events:?}"
+        );
+        events.remove(0)
+    }
+
     /// Helper to create a Goose header.
     fn make_header(session_id: &str) -> String {
         format!(
@@ -1129,6 +1321,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/20250115_120000.jsonl");
         let watcher = GooseSessionWatcher::new(path.clone());
@@ -1139,11 +1332,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_header() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_header("test-session-001");
 
-        let event = watcher.parse_entry(0, &json, true).expect("Should parse");
+        let event = single_event(watcher.parse_entry(0, &json, true));
 
         match event.entry_type {
             SessionEntryType::SessionHeader {
@@ -1160,11 +1354,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_user_message("Hello, Goose!");
 
-        let event = watcher.parse_entry(100, &json, false).expect("Should parse");
+        let event = single_event(watcher.parse_entry(100, &json, false));
 
         match event.entry_type {
             SessionEntryType::UserMessage { content } => {
@@ -1175,11 +1370,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_assistant_message("I'll help you!");
 
-        let event = watcher.parse_entry(100, &json, false).expect("Should parse");
+        let event = single_event(watcher.parse_entry(100, &json, false));
 
         match event.entry_type {
             SessionEntryType::AgentMessage {
@@ -1194,11 +1390,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_request() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_request("developer__shell", "tc_abc123");
 
-        let event = watcher.parse_entry(200, &json, false).expect("Should parse");
+        let event = single_event(watcher.parse_entry(200, &json, false));
 
         match event.entry_type {
             SessionEntryType::ToolUse {
@@ -1215,11 +1412,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_response() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_response("tc_abc123", "file1.txt\\nfile2.txt");
 
-        let event = watcher.parse_entry(300, &json, false).expect("Should parse");
+        let event = single_event(watcher.parse_entry(300, &json, false));
 
         match event.entry_type {
             SessionEntryType::ToolResult {
@@ -1240,6 +1438,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1292,6 +1491,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1328,6 +1528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1377,6 +1578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_tool_request_and_response() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1425,6 +1627,7 @@ mod tests {
     /// A store-wide reader lists every session of the shared store, most
     /// recently updated first, with its working directory and message count.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_sqlite_sessions_reports_cwd_and_message_count() -> anyhow::Result<()> {
         let temp_dir = TempDir::new()?;
         let db_path = temp_dir.path().join("sessions.db");
@@ -1452,18 +1655,120 @@ mod tests {
                     id: "newer".to_string(),
                     cwd: None,
                     message_count: 0,
+                    recorded_times_ms: Vec::new(),
                 },
                 SqliteStoreSession {
                     id: "older".to_string(),
                     cwd: Some("/work/a".to_string()),
                     message_count: 2,
+                    // Its messages' `created_timestamp`s, 1 s and 2 s.
+                    recorded_times_ms: vec![1_000, 2_000],
                 },
             ]
         );
         Ok(())
     }
 
+    /// A legacy JSONL session that Goose 1.10+ imported into `sessions.db`
+    /// is held by the store whether or not the file starts with a UTF-8 byte
+    /// order mark (Windows PowerShell 5.1 writes one when it rewrites a
+    /// file), as the converter reads past one: the BOM-prefixed header is
+    /// still the header. A BOM before a later line is that line's own text,
+    /// which keeps the file a session of its own.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_leading_bom_does_not_unhold_an_imported_legacy_session() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('legacy', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:00');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('legacy', 'user', '[]', 1740823000), \
+                 ('legacy', 'assistant', '[]', 1740823005);",
+        )?;
+        drop(conn);
+        let header = r#"{"working_dir":"/work/a","description":"d","message_count":2}"#;
+        let messages = concat!(
+            r#"{"role":"user","created":1740823000,"content":[]}"#,
+            "\n",
+            r#"{"role":"assistant","created":1740823005,"content":[]}"#,
+            "\n",
+        );
+        let legacy = temp_dir.path().join("legacy.jsonl");
+        for prefix in ["", "\u{feff}"] {
+            std::fs::write(&legacy, format!("{prefix}{header}\n{messages}"))?;
+            assert!(
+                GooseSessionWatcher::sqlite_store_holds_legacy_session(&legacy)?,
+                "held with prefix {prefix:?}"
+            );
+        }
+        std::fs::write(&legacy, format!("{header}\n\u{feff}{messages}"))?;
+        assert!(!GooseSessionWatcher::sqlite_store_holds_legacy_session(
+            &legacy
+        )?);
+        Ok(())
+    }
+
+    /// Goose's `sessions.db` belongs to Goose: the store-wide listing and the
+    /// watcher's poll leave its directory as it was, creating no `-wal` or
+    /// `-shm` and writing none
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_sqlite_reads_create_and_write_no_file_beside_the_store() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('invented', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:05');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('invented', 'user', '[{\"type\":\"text\",\"text\":\"hello\"}]', 1);",
+        )?;
+        drop(conn);
+        crate::test_support::assert_reads_leave_store_untouched(
+            "goose_sqlite_store",
+            &db_path,
+            |db_path| {
+                let sessions =
+                    GooseSessionWatcher::list_sqlite_sessions(db_path).expect("list the sessions");
+                assert_eq!(sessions.len(), 1);
+                let mut selected = None;
+                let events = GooseSessionWatcher::read_latest_sqlite_events(
+                    db_path,
+                    &mut selected,
+                    &mut HashSet::new(),
+                    false,
+                    &mut 0,
+                )
+                .expect("poll the store");
+                assert_eq!(selected.as_deref(), Some("invented"));
+                assert!(!events.is_empty(), "the poll read the session");
+            },
+        );
+        Ok(())
+    }
+
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_pins_session_across_concurrent_updates() -> anyhow::Result<()> {
         let log = GooseWatcherTestLog::new("sqlite-pinning-and-compaction-deduplication")?;
         let temp_dir = TempDir::new()
@@ -1623,6 +1928,7 @@ mod tests {
     /// watcher reads both committed WAL rows and later appends without relying
     /// on the removed per-session JSONL format.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_128_wal_store_is_discovered_and_captured() -> anyhow::Result<()> {
         let log = GooseWatcherTestLog::new("goose-1.28-wal-discovery-capture")?;
         let temp = TempDir::new().context("create Goose 1.28 fixture")?;
@@ -1904,10 +2210,11 @@ mod tests {
     /// (`live-goose-direct-pty-send-prompt-projects-events-2286024-*.log`),
     /// with the workspace path replaced.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_turn_context_row_is_not_projected_as_a_user_message() {
         let envelope = "<turn-context>\n                        <current-time>2026-10-02 07:24:00 +03:00</current-time>\n                        <working-directory>/workspace</working-directory>\n\n                        Current tasks and notes:\n                        Once given a task, immediately update your todo with all explicit and                         implicit requirements\n\n                        </turn-context>";
         assert!(
-            GooseSessionWatcher::sqlite_content_block_to_entry(
+            GooseSessionWatcher::content_block_to_entry(
                 GooseStoredContentBlock::Text {
                     text: envelope.to_string(),
                 },
@@ -1926,7 +2233,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    GooseSessionWatcher::sqlite_content_block_to_entry(
+                    GooseSessionWatcher::content_block_to_entry(
                         GooseStoredContentBlock::Text {
                             text: prompt.to_string(),
                         },
@@ -1937,5 +2244,111 @@ mod tests {
                 "a real user turn must stay projected: {prompt:?}"
             );
         }
+    }
+
+    /// FSA2m class M8: a session as Goose's per-session JSONL store (before
+    /// `sessions.db`, Goose 1.0-1.9) wrote it. The header is Goose's
+    /// `SessionMetadata` (no session id, model or provider: the id is the
+    /// file stem), and every message is Goose's `Message`, whose tool request
+    /// and response wrap the call and the result in the `tool_result_serde`
+    /// envelope (`{"status":"success","value":…}` or
+    /// `{"status":"error","error":…}`). The reader used to reject the header
+    /// and the tool request, losing the session's identity and the call. The
+    /// shape is synthetic, built from Goose's `session/storage.rs` and
+    /// `conversation/message.rs` (v1.7.0).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn legacy_jsonl_session_converts_header_and_enveloped_tool_calls() -> anyhow::Result<()> {
+        let log = GooseWatcherTestLog::new(
+            "legacy_jsonl_session_converts_header_and_enveloped_tool_calls",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let session_path = temp_dir.path().join("20250301_101500.jsonl");
+        let lines = [
+            r#"{"working_dir":"/work/project","description":"synthetic legacy session","schedule_id":null,"message_count":6,"total_tokens":120,"input_tokens":100,"output_tokens":20,"accumulated_total_tokens":120,"accumulated_input_tokens":100,"accumulated_output_tokens":20}"#,
+            r#"{"role":"user","created":1740823000,"content":[{"type":"text","text":"show the readme"}]}"#,
+            r#"{"role":"assistant","created":1740823001,"content":[{"type":"text","text":"Reading it."},{"type":"toolRequest","id":"toolu_read","toolCall":{"status":"success","value":{"name":"developer__text_editor","arguments":{"path":"/work/project/README"}}}}]}"#,
+            r#"{"role":"user","created":1740823002,"content":[{"type":"toolResponse","id":"toolu_read","toolResult":{"status":"success","value":[{"type":"text","text":"synthetic readme","annotations":{"audience":["assistant"]}},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUg==","mimeType":"image/png","annotations":{"priority":0.0}}]}}]}"#,
+            r#"{"role":"assistant","created":1740823003,"content":[{"type":"toolRequest","id":"toolu_bad","toolCall":{"status":"error","error":"synthetic: could not interpret tool call"}}]}"#,
+            r#"{"role":"user","created":1740823004,"content":[{"type":"toolResponse","id":"toolu_bad","toolResult":{"status":"error","error":"synthetic: tool not found"}}]}"#,
+            r#"{"role":"assistant","created":1740823005,"content":[{"type":"text","text":"Done."}]}"#,
+        ];
+        std::fs::write(&session_path, lines.join("\n") + "\n")?;
+
+        let mut watcher = GooseSessionWatcher::new(session_path.clone());
+        let events = crate::session_watchers::read_complete_session_file(&mut watcher).await?;
+        let failures = watcher.entry_parse_failures().map(|f| f.count()).unwrap_or_default();
+        for event in &events {
+            log.append(format!("{:?}", event.entry_type))?;
+        }
+        log.append(format!("parse_failures={failures}"))?;
+        let hint = log.failure_hint();
+
+        assert_eq!(failures, 0, "no record may be rejected; {hint}");
+        let kinds: Vec<_> = events.iter().map(|event| &event.entry_type).collect();
+        assert!(
+            matches!(
+                kinds.first(),
+                Some(SessionEntryType::SessionHeader { session_id, cwd, metadata })
+                    if session_id == "20250301_101500"
+                        && cwd == "/work/project"
+                        && metadata["description"] == "synthetic legacy session"
+                        && metadata["accumulated_total_tokens"] == 120
+            ),
+            "the header names the session by its file stem and keeps its metadata; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(kind, SessionEntryType::AgentMessage { content, .. } if content == "Reading it.")),
+            "the text beside a tool request is kept; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                SessionEntryType::ToolUse { tool_name, tool_id, args }
+                    if tool_name == "developer__text_editor"
+                        && tool_id.as_deref() == Some("toolu_read")
+                        && args["path"] == "/work/project/README"
+            )),
+            "the enveloped tool request is a call; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                SessionEntryType::ToolResult { tool_id, content, is_error }
+                    if tool_id == "toolu_read"
+                        && content.contains("synthetic readme")
+                        && content.contains("image/png")
+                        && !content.contains("iVBORw0KGgo")
+                        && !*is_error
+            )),
+            "the result keeps its text and names its image without its bytes; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                SessionEntryType::ToolUse { tool_name, tool_id, args }
+                    if tool_name == "unknown"
+                        && tool_id.as_deref() == Some("toolu_bad")
+                        && args["error"] == "synthetic: could not interpret tool call"
+            )),
+            "a tool request Goose could not interpret is a call named unknown, so its failed result pairs; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                SessionEntryType::ToolResult { tool_id, content, is_error }
+                    if tool_id == "toolu_bad" && content == "synthetic: tool not found" && *is_error
+            )),
+            "the failed result is kept as a failure; {hint}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(kind, SessionEntryType::AgentMessage { content, .. } if content == "Done.")),
+            "the read reaches the last record; {hint}"
+        );
+        assert!(
+            !kinds.iter().any(|kind| matches!(kind, SessionEntryType::Unknown { .. })),
+            "every record converts; {hint}"
+        );
+        Ok(())
     }
 }

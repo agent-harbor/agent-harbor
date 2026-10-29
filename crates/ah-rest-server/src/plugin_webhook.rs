@@ -184,6 +184,7 @@ mod tests {
     /// missing one is refused, a tampered body mismatches. Now expressed through the
     /// tenant router with a single default-tenant candidate.
     #[test]
+    #[serial_test::parallel(env)]
     fn accepts_valid_rejects_missing_and_tampered() {
         let secret = b"whsec".to_vec();
         let candidates = vec![(DEFAULT_TENANT.to_string(), secret.clone())];
@@ -205,6 +206,7 @@ mod tests {
     /// routes to B. A payload signed with an unknown secret routes to neither. This
     /// is the non-leakage proof at the routing seam: HMAC keys the attribution.
     #[test]
+    #[serial_test::parallel(env)]
     fn routes_to_the_signing_tenant_only_never_leaks() {
         let a_secret = b"tenant-a-secret".to_vec();
         let b_secret = b"tenant-b-secret".to_vec();
@@ -243,6 +245,7 @@ mod tests {
     /// worker normalizes the right event kind. This is the only server-side change
     /// Round 2 needs — tenant routing + verification are untouched.
     #[test]
+    #[serial_test::parallel(env)]
     fn extracts_forge_event_type_header_for_every_provider() {
         use axum::http::HeaderValue;
 
@@ -274,7 +277,9 @@ mod tests {
     /// signature is refused (401) and NOTHING is forwarded. Serialized against the
     /// process-wide hub + env, so this test owns those for its duration.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn verified_webhook_is_forwarded_unverified_is_not() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use axum::http::HeaderValue;
 
         // Drain any residue so the assertions see only this test's deliveries.

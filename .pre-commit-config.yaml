@@ -9,8 +9,11 @@
 #   - Linux/macOS: Tools provided by the Nix devshell
 #   - Windows: Tools provided by the Reprobuild dev environment
 #
-# Installation:
-#   prek install --install-hooks
+# Installation (the dev shell does this on entry):
+#   just reinstall-pre-commit-hooks
+# which runs scripts/install-git-hooks.sh: `prek install`, then each hook is
+# wrapped so that, run outside the dev shell, it re-enters it first. A bare
+# `prek install` works too, but its hooks then need the dev shell's PATH.
 #
 # Usage:
 #   prek run              # Run on staged files
@@ -28,6 +31,10 @@
 minimum_pre_commit_version: '3.0.0'
 
 default_stages: [pre-commit]
+
+# `prek install` installs both: the pre-push stage carries the release-tag
+# warning of migrations-release-tags (specs/Database-Promotion-Gates.md).
+default_install_hook_types: [pre-commit, pre-push]
 
 # Vendored third-party sources keep their upstream formatting and licensing.
 exclude: ^vendor/
@@ -171,35 +178,94 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: tpwi-ledger-citations
+        name: TPWI ledger citations resolve to their parts
+        # M14 residual 10 split the campaign ledger into an index plus six
+        # parts. Platform's own `tpwi_m28_ledger_parts.rs` gates the citations
+        # under `platform/crates/`, driven from the sources it walks -- it
+        # cannot gate this repository's, because a source-driven parent walk is
+        # 5 329 files / 155 MB against platform's 349 / 12.1 MB, and the
+        # list-driven alternative is the transcribed-list anti-pattern the same
+        # unit's method forbids.
+        #
+        # A hook over the files prek SELECTS has neither cost. It gates a
+        # citation when its file is touched rather than continuously, which is
+        # the right shape: a reference breaks when someone edits it or when the
+        # ledger moves, and the ledger moving touches the parts.
+        #
+        # The needle is a PART filename, so the ~40 references to the SPEC
+        # document (`Third-Party-Web-Integration.md`, which the split did not
+        # touch) are excluded by shape rather than by a filter list. A quoted
+        # phrase is checked against the cited milestone's OWN extent, because a
+        # phrase found in a neighbouring milestone is a citation that resolves
+        # to the wrong place while looking correct.
+        entry: python3 scripts/hooks/check-ledger-citations.py
+        language: system
+        files: \.(rs|ts|tsx|toml|org|md)$
+        types: [file]
+
       - id: migrations-append-only
-        name: database migrations are append-only (comment edits excepted)
-        # Refuses a commit that deletes or renames an existing file under a
-        # database migration root (crates/ah-local-db/migrations,
-        # crates/ah-notification-routing/migrations), adds one whose version
-        # is not above every existing one, or edits one beyond its comments
-        # and whitespace. The migration runner validates the recorded
-        # checksum of every applied migration's NORMALIZED SQL on each open,
-        # so a changed statement makes every already-migrated database
-        # unopenable while a reworded comment does not; schema changes are
-        # shipped as a NEW, higher-numbered migration instead. See
-        # docs/Database-Migrations.md and the pin test in
-        # crates/ah-local-db/tests/migration_policy.rs.
+        name: migrations in the freeze set are frozen (comment edits excepted)
+        # The commit gate of specs/Database-Promotion-Gates.md § Gates by
+        # branch. Static checks only, no network: file naming and up/down
+        # pairing, no duplicate version in the staged tree, both backends
+        # paired, and every migration file of the LOCALLY KNOWN freeze set
+        # (`origin/dev` as last fetched) unchanged in normalized SQL unless the
+        # change is a registered flatten. A migration the commit adds below the
+        # freeze set's maximum is only warned about. Outside the freeze set
+        # (feature branches, `agents`) migrations may be rewritten freely. The
+        # runner validates the recorded checksum of every applied migration's
+        # NORMALIZED SQL on each open, so a reworded comment is always allowed.
+        # See docs/Database-Migrations.md and the pin test in
+        # crates/ah-local-db/tests/migration_policy.rs. `SKIP` is honoured
+        # here; the promotion gate (migration-promotion-gate.yml) runs the
+        # same script's range check directly and never reads it.
         entry: python3 scripts/hooks/check-migrations-append-only.py
         language: system
         # `always_run`: pre-commit's changed-file list excludes deletions, and
-        # deleting a migration is exactly what must be caught. The hook is one
-        # `git diff --cached` call, so running it on every commit is cheap.
+        # deleting a migration is exactly what must be caught. The hook reads
+        # the index and one local ref, so running it on every commit is cheap.
         always_run: true
         pass_filenames: false
-        stages: [pre-commit, pre-push, manual]
+        stages: [pre-commit, manual]
+
+      - id: migrations-release-tags
+        name: warn when a push rewrites release-tagged migrations
+        # The release-tag check of specs/Database-Promotion-Gates.md
+        # § Release refs outside the dev gates. For a push to a ref listed in
+        # release-refs.toml it fetches the remote's `v*` tags (into
+        # refs/ah-migration-hooks/, never over local tags) and reports each
+        # migration of a tag of the current lineage that the pushed commit
+        # renumbers, edits beyond comments or deletes, and each added one below
+        # a tag's newest version, unless the push is a registered flatten.
+        # prek hands the hook git's pre-push values (the remote's current value
+        # of the ref included) as PRE_COMMIT_* variables. It WARNS and always
+        # exits 0, so `verbose` is what makes the warning visible.
+        entry: python3 scripts/hooks/check-migrations-append-only.py --pre-push
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
 
       - id: verify-migrations-append-only-guard
-        name: verify the append-only migrations guard
+        name: verify the migration gates
         entry: python3 -m unittest scripts.test_check_migrations_append_only
         language: system
         # The corpus is the cross-implementation agreement proof with the Rust
         # normalizer, so a corpus change re-runs the Python half here.
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        files: ^(?:\.pre-commit-config\.yaml|release-refs\.toml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        pass_filenames: false
+
+      - id: verify-git-hook-install
+        name: verify the installed hooks enter the dev shell
+        # scripts/install-git-hooks.sh wraps prek's shims so a commit or push
+        # made outside the dev shell runs its `language: system` hooks inside
+        # it. The installer is wired into the dev shell (nix/devshell.nix) and
+        # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
+        entry: python3 -m unittest scripts.test_install_git_hooks
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -327,6 +393,30 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
         pass_filenames: false
 
+      - id: verify-credential-switch-probe
+        name: verify the credential-switch probe's classification and coverage gate
+        # The probe's verdicts (switched / kept the old login / no retry) are
+        # what the agent specs' credential-switching sections and the shim's
+        # per-agent strategy rest on; a regression in telling a retry from a
+        # parallel title request silently changes them.
+        entry: python3 -m unittest scripts/test_probe_agent_credential_switch.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:probe_agent_credential_switch|test_probe_agent_credential_switch)\.py)$
+        pass_filenames: false
+
+      - id: credential-switch-coverage
+        name: every pinned agent version has its credential-switch measurement
+        # A pinned-version change (nix/agent-versions.nix) must come with the
+        # probe's measurements of the new versions
+        # (`just probe-agent-credential-switch-versions <agent> <ver>`;
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md), and the
+        # strategy table (agent-credential-switching/strategy.toml) must cover
+        # every pinned and recorded version with the rows the records select.
+        entry: python3 scripts/probe_agent_credential_switch.py check-coverage
+        language: system
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.(?:jsonl|toml)|scripts/probe_agent_credential_switch\.py)$
+        pass_filenames: false
+
       - id: verify-platform-runner
         name: verify platform tests require PostgreSQL
         entry: just test-platform-runner
@@ -350,8 +440,10 @@ repos:
         name: clippy
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
@@ -394,8 +486,10 @@ repos:
         name: commitlint
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping commitlint in nix build." >&2
             exit 0
           fi
@@ -734,8 +828,10 @@ repos:
         name: webui type-check
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping webui-type-check in nix build." >&2
             exit 0
           fi

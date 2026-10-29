@@ -33,6 +33,10 @@
 //!    table is refused with `403`; a path without the prefix is `404`.
 //! 7. `POST /.well-known/agent-harbor/capture-sessions` (authenticated, no
 //!    upstream) issues a capture session ([`super::capture`]).
+//! 8. `POST /.well-known/agent-harbor/credential-shim` (authenticated, bound
+//!    to the capture session it names, no upstream) upgrades the connection
+//!    to the session's credential shim channel ([`super::shim_link`]),
+//!    attached to the session's switch coordinator until it closes.
 //!
 //! # Credential injection
 //!
@@ -58,17 +62,18 @@
 //! change the upstream of a host already in that table (tests point it at a
 //! loopback simulator); it can never add a host.
 //!
-//! The token endpoint hosts of held logins (`auth.openai.com`, `auth.x.ai`)
-//! are in that table, but nothing a device sends there is forwarded: their
+//! The token endpoint hosts of the logins the proxy refreshes
+//! (`auth.openai.com`, `auth.x.ai`, `oauth2.googleapis.com`) are in that
+//! table, but nothing a device sends there is forwarded: their
 //! connections get [`super::auth_host::AuthHostHooks`], which answer a
 //! placeholder refresh and the issuer's discovery document themselves and
 //! refuse everything else. A `--route` for one of them redirects the proxy's
 //! own refreshes (`serve-remote` hands it to the held-login refresher) and
-//! its issuer-document fetches. A CA generated before these hosts joined the
-//! table does not permit them: the listener then keeps serving every other
-//! host, routes neither auth host, and refuses a capture session for a held
-//! login with `remote_proxy_ca_rotation_required` until the CA is rotated
-//! (decision Q26).
+//! its issuer-document fetches. A CA generated before an auth host joined
+//! the table does not permit it: the listener then keeps serving every other
+//! host, does not route that auth host, and refuses a capture session whose
+//! placeholder refreshes there with `remote_proxy_ca_rotation_required`
+//! until the CA is rotated (decision Q26, per host since Q32).
 //!
 //! # Revocation
 //!
@@ -128,11 +133,12 @@ use super::auth::{
 use super::auth_host::{AuthHostHooks, CA_ROTATION_REQUIRED, IssuerUpstream, is_auth_host};
 use super::ca::PublicName;
 use super::capture::{
-    CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits, CaptureSessions,
-    WELL_KNOWN_CAPTURE_SESSIONS,
+    AccountEventLine, CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits,
+    CaptureSessions, WELL_KNOWN_CAPTURE_SESSIONS,
 };
 use super::injection::{
-    ConnectionInjection, InjectionError, UpstreamCredentialSource, has_injection_rule,
+    ConnectionInjection, InjectionError, RemoteAccounts, UpstreamCredentialSource,
+    has_injection_rule,
 };
 use super::server_verifier::CaChangeSink;
 use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
@@ -195,6 +201,15 @@ pub struct RemoteProxyConfig {
     pub listen_addr: SocketAddr,
     /// The CA state directory.
     pub state_dir: PathBuf,
+    /// Where the CA key is kept (RLP-AREQ3): the OS secret store, with
+    /// whether a host without one may fall back to `ca-key.pem`; `None`
+    /// keeps the key in `ca-key.pem` (a debug build under a test harness).
+    pub ca_key_store: Option<(Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)>,
+    /// The CA key as a systemd credential (decision Q62): read before the
+    /// store and the file when the unit loads it
+    /// (`$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`); never
+    /// written.
+    pub ca_key_credential: Option<ah_proxy_ca_custody::SystemdCredential>,
     /// Names the listener is reachable under; its certificate covers them
     /// and the CA permits them. At least one is required.
     pub public_names: Vec<PublicName>,
@@ -302,12 +317,15 @@ struct Generation {
     ca_json: Vec<u8>,
     listener_acceptor: TlsAcceptor,
     interceptor: MitmInterceptor,
-    /// Whether the CA permits the token endpoint hosts of held logins
-    /// ([`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`]). A CA generated before
-    /// they joined the intercepted set does not: the listener then routes
-    /// neither of them and refuses a capture session for a held login with
-    /// [`CA_ROTATION_REQUIRED`] until `serve-remote rotate-ca` (decision Q26).
-    auth_hosts_permitted: bool,
+    /// The hosts of [`ah_domain_types::remote_proxy_optional_ca_hosts`] (the
+    /// auth hosts and agy's identity host) the CA permits. A CA generated
+    /// before such a host joined the intercepted set does not permit it: the
+    /// listener then does not route it and refuses a capture session whose
+    /// placeholder needs it with [`CA_ROTATION_REQUIRED`] until `serve-remote
+    /// rotate-ca` (decision Q26; per host since Q32, so a CA rotated for the
+    /// Codex and grok hosts keeps serving them before the Google hosts are
+    /// permitted).
+    permitted_optional_hosts: Vec<&'static str>,
 }
 
 impl Generation {
@@ -318,16 +336,19 @@ impl Generation {
         // they joined the intercepted set keeps serving everything else, and
         // the auth hosts are not routed until the CA is rotated.
         let constraints = &ca.metadata().name_constraints;
-        let auth_hosts_permitted = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS
-            .iter()
-            .all(|host| dns_name_permitted(constraints, host));
+        let (permitted_optional_hosts, missing_optional_hosts): (
+            Vec<&'static str>,
+            Vec<&'static str>,
+        ) = ah_domain_types::remote_proxy_optional_ca_hosts()
+            .partition(|host| dns_name_permitted(constraints, host));
         let mut routes = settings.routes.clone();
-        if !auth_hosts_permitted {
-            routes.retain(|host, _| !is_auth_host(host));
+        if !missing_optional_hosts.is_empty() {
+            routes.retain(|host, _| !missing_optional_hosts.contains(&host.as_str()));
             tracing::warn!(
                 sha256 = %ca.metadata().sha256,
-                "the proxy CA predates the token endpoint hosts of held logins (auth.openai.com, \
-                 auth.x.ai) in its name constraints; held Codex and grok accounts are refused \
+                missing = %missing_optional_hosts.join(", "),
+                "the proxy CA predates these intercepted hosts in its name constraints; the \
+                 accounts whose placeholder needs them are refused \
                  ({CA_ROTATION_REQUIRED}) until `llm-api-proxy serve-remote rotate-ca`"
             );
         }
@@ -381,6 +402,7 @@ impl Generation {
                 monitor_bootstrap: None,
                 notification_injector: None,
                 task_tracker: None,
+                collection_mode: None,
             },
             ca.cert_pem(),
             ca.key_pem(),
@@ -392,8 +414,16 @@ impl Generation {
             ca_json,
             listener_acceptor: TlsAcceptor::from(Arc::new(tls_config)),
             interceptor,
-            auth_hosts_permitted,
+            permitted_optional_hosts,
         })
+    }
+
+    /// Whether `host` may be served: any host but one of the optional CA
+    /// hosts the CA does not permit (decision Q26, per host).
+    fn host_permitted(&self, host: &str) -> bool {
+        let host = crate::mitm::normalize_host(host);
+        !ah_domain_types::remote_proxy_optional_ca_hosts().any(|optional| optional == host)
+            || self.permitted_optional_hosts.contains(&host.as_str())
     }
 }
 
@@ -402,7 +432,9 @@ struct Shared {
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
     credentials: Arc<dyn UpstreamCredentialSource>,
-    capture_sessions: CaptureSessions,
+    capture_sessions: Arc<CaptureSessions>,
+    /// Account selection and runtime switching (`super::selection`).
+    accounts: Arc<RemoteAccounts>,
     current: RwLock<Arc<Generation>>,
     /// Told the CA the listener serves (see
     /// [`RemoteProxyServer::set_ca_change_sink`]).
@@ -493,6 +525,7 @@ impl Shared {
                     sha256 = %generation.ca.metadata().sha256,
                     "reloaded rotated CA"
                 );
+                report_key_source(&self.state, &generation.ca);
                 let generation = Arc::new(generation);
                 *self.current.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     generation.clone();
@@ -509,6 +542,25 @@ impl Shared {
                 current
             }
         }
+    }
+}
+
+/// Log where the CA key came from and record it in `ca-key-source.json`
+/// for `ah health` (decision Q62). A failed record is a warning: the proxy
+/// serves either way.
+fn report_key_source(state: &CaStateDir, ca: &crate::remote::ProxyCa) {
+    tracing::info!(
+        sha256 = %ca.metadata().sha256,
+        key_source = ?ca.key_source(),
+        "the proxy CA key was loaded from {}",
+        ca.key_source().describe()
+    );
+    if let Err(error) = state.record_key_source(ca) {
+        tracing::warn!(
+            %error,
+            "could not record where the proxy CA key came from; `ah health --proxy-state-dir` \
+             cannot report a systemd credential"
+        );
     }
 }
 
@@ -551,11 +603,33 @@ impl RemoteProxyServer {
             issuers: Arc::new(issuers),
         };
         let capture_root = config.state_dir.clone();
-        let state = CaStateDir::new(config.state_dir);
+        let state = match config.ca_key_store {
+            Some((store, file_fallback)) => {
+                CaStateDir::new(config.state_dir).with_key_store(store, file_fallback)
+            }
+            None => CaStateDir::new(config.state_dir),
+        }
+        .with_systemd_credential(config.ca_key_credential);
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
+        report_key_source(&state, &ca);
         // After the CA load: that checked the state directory is private.
-        let capture_sessions = CaptureSessions::open(&capture_root, config.capture_session_limits)
-            .map_err(RemoteProxyError::CaptureLogs)?;
+        let capture_sessions = Arc::new(
+            CaptureSessions::open(&capture_root, config.capture_session_limits)
+                .map_err(RemoteProxyError::CaptureLogs)?,
+        );
+        let accounts = Arc::new(RemoteAccounts {
+            source: config.credentials.clone(),
+            book: Arc::default(),
+            sessions: capture_sessions.clone(),
+            selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: super::switch_coordinator::SwitchCoordinator::default(),
+        });
+        // Account health (decision Q95) is kept in the store's health file,
+        // restored here so an unhealthy mark survives a restart, and read by
+        // `ah credentials status` on this host.
+        if let Some(dir) = config.credentials.health_store() {
+            accounts.book.health().attach_store(dir);
+        }
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -571,6 +645,7 @@ impl RemoteProxyServer {
                 verifier: config.verifier,
                 credentials: config.credentials,
                 capture_sessions,
+                accounts,
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 live_tokens: Arc::default(),
@@ -589,6 +664,48 @@ impl RemoteProxyServer {
     /// Metadata of the CA currently in use.
     pub fn ca_metadata(&self) -> CaMetadata {
         self.shared.current().ca.metadata().clone()
+    }
+
+    /// Report the limit windows of every response the listener serves to
+    /// `reporter` (sink (c): the server ingest, milestone AL17). Set once; a
+    /// second call is ignored and returns `false`.
+    pub fn set_limit_reporter(
+        &self,
+        reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
+    ) -> bool {
+        self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Check accounts that answered a `401` through `check`
+    /// (Credential-Automation's account page; decision Q95, § The second
+    /// channel). Without one, the persistence rule alone marks an account
+    /// unhealthy. Set once; a second call is ignored and returns `false`.
+    pub fn set_second_channel_check(
+        &self,
+        check: Arc<dyn ah_credentials::account_health::SecondChannelCheck>,
+    ) -> bool {
+        self.shared.accounts.book.health().set_second_channel(check)
+    }
+
+    /// Attach the credential shim of the capture session its endpoint names
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`): from then on
+    /// a switch of that session reaches its agent through the agent's own
+    /// login where the agent's measured strategy allows (M1), and by
+    /// substitution otherwise. The transport that carries the channel (the
+    /// device relay) attaches it once the shim connected and detaches it
+    /// when the channel closes. Returns whether an earlier channel of the
+    /// session was replaced.
+    pub fn attach_credential_shim(
+        &self,
+        channel: ah_credentials::switch_shim::SharedShimChannel,
+    ) -> bool {
+        self.shared.accounts.coordinator.attach(channel)
+    }
+
+    /// Detach the credential shim of `capture_session_id`; its switches are
+    /// substituted again. Returns whether one was attached.
+    pub fn detach_credential_shim(&self, capture_session_id: &str) -> bool {
+        self.shared.accounts.coordinator.detach(capture_session_id)
     }
 
     /// Hand every CA the listener serves to `sink`: the current one now, and
@@ -634,6 +751,21 @@ impl RemoteProxyServer {
                 }
             }))
         });
+        // Decision Q86: this proxy's live sessions per account reach every
+        // other device (through the limit reporter, the server's ingest) as
+        // `load` reports, checked every minute.
+        let _load_reports = {
+            let accounts = self.shared.accounts.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut schedule = ah_account_limits::LoadReportSchedule::new();
+                let mut ticks = tokio::time::interval(Duration::from_secs(60));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    accounts.report_load(&mut schedule).await;
+                }
+            }))
+        };
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
@@ -731,6 +863,8 @@ async fn handle_connection(
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
         serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+    } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
+        serve_credential_shim(&shared, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
         serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
@@ -817,10 +951,10 @@ impl Refusal {
         let status = error.http_status();
         Self {
             status,
-            reason: if status == 503 {
-                "Service Unavailable"
-            } else {
-                "Bad Gateway"
+            reason: match status {
+                503 => "Service Unavailable",
+                403 => "Forbidden",
+                _ => "Bad Gateway",
             },
             code: error.code(),
             message: error.to_string(),
@@ -884,18 +1018,19 @@ fn bound_session(
     })
 }
 
-/// The refusal of a held login while the CA predates the auth hosts
-/// (decision Q26).
-fn ca_rotation_required() -> Refusal {
+/// The refusal of a login that needs `host` (its placeholder's token
+/// endpoint host, or agy's identity host) while the CA does not permit it
+/// (decision Q26, per host).
+fn ca_rotation_required(host: &str) -> Refusal {
     Refusal {
         status: 502,
         reason: "Bad Gateway",
         code: CA_ROTATION_REQUIRED,
-        message: "the remote LLM proxy's CA does not permit the token endpoint hosts of held \
-                  logins (auth.openai.com, auth.x.ai), so a held Codex or grok login cannot be \
-                  served; run `llm-api-proxy serve-remote rotate-ca` on the proxy host, then \
-                  launch again"
-            .to_string(),
+        message: format!(
+            "the remote LLM proxy's CA does not permit {host}, which the selected login needs \
+             (the agent's token endpoint or identity host), so it cannot be served; run \
+             `llm-api-proxy serve-remote rotate-ca` on the proxy host, then launch again"
+        ),
         retry_after_secs: None,
     }
 }
@@ -909,10 +1044,10 @@ async fn connection_hooks(
     device: &AuthenticatedDevice,
     host: &str,
 ) -> Result<Arc<dyn crate::mitm::UpstreamRequestHooks>, Refusal> {
+    if !generation.host_permitted(host) {
+        return Err(ca_rotation_required(host));
+    }
     if is_auth_host(host) {
-        if !generation.auth_hosts_permitted {
-            return Err(ca_rotation_required());
-        }
         let session = bound_session(shared, device)?;
         return Ok(Arc::new(AuthHostHooks::new(
             session,
@@ -952,7 +1087,7 @@ async fn connection_injection(
             host: host.to_string(),
         }));
     }
-    let credential = shared.credentials.resolve(session.selection()).await.map_err(refuse)?;
+    let credential = shared.accounts.credential_for(&session).await.map_err(refuse)?;
     if !credential.serves_host(host) {
         return Err(refuse(InjectionError::HostNotServed {
             account: credential.account_name().to_string(),
@@ -962,6 +1097,7 @@ async fn connection_injection(
     Ok(Arc::new(ConnectionInjection::new(
         credential,
         session.clone(),
+        shared.accounts.clone(),
     )))
 }
 
@@ -1000,8 +1136,18 @@ where
         Ok(parsed) => parsed,
         Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
     };
-    let credential = match shared.credentials.resolve(&selection).await {
-        Ok(credential) => credential,
+    // The account: named, the session's affinity, or the proxy host's
+    // selection (`specs/Remote-LLM-Proxy-Account-Selection.md`). An unnamed
+    // choice reads the live load, so it is serialized with the issue that
+    // adds to it: concurrent openings see each other's sessions and the
+    // per-account cap holds under concurrency, not only between sequential
+    // openings. A named account reads no load and takes no turn.
+    let selection_turn = match body.account {
+        None => Some(shared.accounts.selection_turn.lock().await),
+        Some(_) => None,
+    };
+    let selected = match shared.accounts.select_for(&body, selection.agent).await {
+        Ok(selected) => selected,
         Err(error) => {
             tracing::info!(
                 device_id = %device.identity.device_id,
@@ -1013,30 +1159,54 @@ where
             return Refusal::injection(&error).send(&mut stream).await;
         }
     };
+    let credential = selected.credential;
     let placeholder = credential.placeholder().cloned();
-    if placeholder.is_some() && !generation.auth_hosts_permitted {
+    if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
+        placeholder
+            .proxy_hosts()
+            .into_iter()
+            .find(|host| !generation.host_permitted(host))
+    }) {
         tracing::warn!(
             device_id = %device.identity.device_id,
             agent = %selection.agent.cli_arg(),
             account = %credential.account_name(),
+            host = missing,
             code = CA_ROTATION_REQUIRED,
-            "refused a capture session for a held login: the CA predates the auth hosts"
+            "refused a capture session: the CA predates a host the login needs"
         );
-        return ca_rotation_required().send(&mut stream).await;
+        return ca_rotation_required(missing).send(&mut stream).await;
     }
-    let session = match shared.capture_sessions.issue(device, &body) {
+    let account = credential.account_name().to_string();
+    let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(%error, "cannot issue a capture session");
             return Refusal::capture_session(&error).send(&mut stream).await;
         }
     };
+    // Decision Q34: the AH session's next capture session (a relay that
+    // reopens one, crash restore, `switch-os`) lands on the same account.
+    shared
+        .capture_sessions
+        .record_affinity(selection.agent, &body.ah_session_id, &account);
+    drop(selection_turn);
+    session.record_event(&AccountEventLine {
+        at: chrono::Utc::now(),
+        event: "account_selected".to_string(),
+        account: account.clone(),
+        from_account: None,
+        reason: selected.reason.as_str().to_string(),
+        reset_at_ms: None,
+        wait_seconds: None,
+    });
     let record = session.record();
     tracing::info!(
         device_id = %record.device_id,
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
-        account = record.account.as_deref().unwrap_or("<host default>"),
+        account = %account,
+        selection_reason = selected.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1045,6 +1215,7 @@ where
         ah_session_id: record.ah_session_id.clone(),
         agent: record.agent.clone(),
         account: record.account.clone(),
+        selection_reason: Some(selected.reason.as_str().to_string()),
         created_at: record.created_at,
         placeholder,
     };
@@ -1057,6 +1228,204 @@ where
         &body,
     )
     .await
+}
+
+/// How often an attached shim link checks that its capture session is still
+/// open (a revoked device token closes it).
+const SHIM_LINK_SESSION_CHECK: Duration = Duration::from_secs(5);
+
+/// A refusal of a shim link, with its code.
+fn shim_refusal(status: u16, reason: &'static str, code: &'static str, message: &str) -> Refusal {
+    Refusal {
+        status,
+        reason,
+        code,
+        message: message.to_string(),
+        retry_after_secs: None,
+    }
+}
+
+/// Answer `POST /.well-known/agent-harbor/credential-shim`
+/// ([`super::shim_link`]): check the request, answer `101`, attach the
+/// connection to the session's switch coordinator as its shim channel, and
+/// detach it when the connection ends or the session is closed.
+///
+/// Refused, with nothing attached: another method (`405`), no `Upgrade` to
+/// the shim protocol or a malformed body (`400`), a capture session not
+/// issued to this device and token (`403`, as every proxied request), an
+/// agent that is not the session's (`400`), and an agent version whose
+/// strategy writes no native login (`409`: the shim would only be asked to
+/// do nothing, and the device should not have started one).
+async fn serve_credential_shim<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    use super::shim_link::{CREDENTIAL_SHIM_PROTOCOL, ShimAttachRequest};
+    use ah_credentials::switch_shim::{LineShimChannel, SharedShimChannel, ShimEndpoint};
+    use ah_credentials::switch_strategy::StrategyTable;
+
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "POST")],
+            b"a credential shim link is opened with POST",
+        )
+        .await;
+    }
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if !header("upgrade").is_some_and(|value| value.eq_ignore_ascii_case(CREDENTIAL_SHIM_PROTOCOL))
+    {
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_upgrade_required",
+            &format!("a credential shim link upgrades to {CREDENTIAL_SHIM_PROTOCOL}"),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let session = match bound_session(shared, device) {
+        Ok(session) => session,
+        Err(refusal) => return refusal.send(&mut stream).await,
+    };
+    let attach = match ShimAttachRequest::parse(&request.body) {
+        Ok(attach) => attach,
+        Err(message) => {
+            return shim_refusal(400, "Bad Request", "remote_proxy_shim_bad_request", message)
+                .send(&mut stream)
+                .await;
+        }
+    };
+    let agent = ah_domain_types::AgentSoftware::from_str(&attach.agent).ok();
+    if agent != Some(session.agent()) {
+        tracing::warn!(
+            device_id = %device.identity.device_id,
+            capture_session_id = %session.id(),
+            "refused a credential shim link for another agent than the session's"
+        );
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_agent_mismatch",
+            "the credential shim runs beside another agent than the capture session's",
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let agent = session.agent();
+    let strategy = StrategyTable::measured().lookup(agent, Some(&attach.version));
+    if !strategy.writes_native_login() {
+        return shim_refusal(
+            409,
+            "Conflict",
+            "remote_proxy_shim_not_needed",
+            &format!(
+                "{} {} is switched by substitution ({}); it needs no credential shim",
+                agent.cli_arg(),
+                attach.version,
+                strategy.selection.as_str()
+            ),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: \
+                 {CREDENTIAL_SHIM_PROTOCOL}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .context("write the shim link's 101")?;
+    stream.flush().await.context("flush the shim link's 101")?;
+
+    // The channel the coordinator orders through is one end of an
+    // in-memory pipe; this task carries the pipe's bytes over the
+    // connection, so the connection's end is seen even while no order is
+    // pending.
+    let (proxy_end, mut link_end) =
+        tokio::io::duplex(super::shim_link::MAX_ATTACH_REQUEST_BYTES * 64);
+    let (reader, writer) = tokio::io::split(proxy_end);
+    let endpoint = ShimEndpoint {
+        session: session.id().to_string(),
+        key: attach.key.clone(),
+        agent,
+        version: Some(attach.version.clone()),
+        root: attach.root,
+    };
+    let channel: SharedShimChannel = Arc::new(LineShimChannel::new(endpoint, reader, writer));
+    let coordinator = &shared.accounts.coordinator;
+    let replaced = coordinator.attach(Arc::clone(&channel));
+    let account = session.binding().account.unwrap_or_default();
+    let event = |name: &str, reason: String| AccountEventLine {
+        at: chrono::Utc::now(),
+        event: name.to_string(),
+        account: account.clone(),
+        from_account: None,
+        reason,
+        reset_at_ms: None,
+        wait_seconds: None,
+    };
+    session.record_event(&event(
+        "shim_attached",
+        format!("{} {}", agent.cli_arg(), attach.version),
+    ));
+    tracing::info!(
+        device_id = %device.identity.device_id,
+        capture_session_id = %session.id(),
+        agent = agent.cli_arg(),
+        version = %attach.version,
+        replaced,
+        "credential shim attached"
+    );
+
+    let (mut link_read, mut link_write) = tokio::io::split(&mut link_end);
+    let (mut remote_read, mut remote_write) = tokio::io::split(stream);
+    let mut checks = tokio::time::interval(SHIM_LINK_SESSION_CHECK);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let session_closed = async {
+        loop {
+            checks.tick().await;
+            if session.is_closed() {
+                return;
+            }
+        }
+    };
+    let ended = tokio::select! {
+        result = tokio::io::copy(&mut remote_read, &mut link_write) => match result {
+            Ok(_) => "link_closed",
+            Err(_) => "link_failed",
+        },
+        _ = tokio::io::copy(&mut link_read, &mut remote_write) => "link_failed",
+        () = session_closed => "session_closed",
+    };
+    let _ = remote_write.shutdown().await;
+    let detached = coordinator.detach_channel(session.id(), &channel);
+    if detached {
+        session.record_event(&event("shim_detached", ended.to_string()));
+    }
+    tracing::info!(
+        capture_session_id = %session.id(),
+        reason = ended,
+        detached,
+        "credential shim link ended"
+    );
+    Ok(())
 }
 
 /// Unwrap one step of reading the proxy request, answering `400` for a
@@ -1095,10 +1464,10 @@ where
 {
     // An auth host the current CA cannot sign for is refused with the
     // reason, rather than as an unrouted host (decision Q26).
-    if connect_authority_host(&request.target).is_some_and(|host| is_auth_host(&host))
-        && !generation.auth_hosts_permitted
+    if let Some(host) =
+        connect_authority_host(&request.target).filter(|host| !generation.host_permitted(host))
     {
-        return ca_rotation_required().send(&mut stream).await;
+        return ca_rotation_required(&host).send(&mut stream).await;
     }
     let decision = decide_connect(
         generation.interceptor.routes(),
@@ -1178,8 +1547,8 @@ where
         )
         .await;
     };
-    if is_auth_host(&host) && !generation.auth_hosts_permitted {
-        return ca_rotation_required().send(&mut stream).await;
+    if !generation.host_permitted(&host) {
+        return ca_rotation_required(&host).send(&mut stream).await;
     }
     if !generation.interceptor.routes().contains_key(&host) {
         tracing::info!(

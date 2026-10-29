@@ -84,7 +84,7 @@ PRECOMMIT_CONFIG := ""
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
 # name and the `agentharborfs-winfsp` Windows-friendly alias (see
-# `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
+# `ah sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
 # decoder).  We emit the Windows alias on Windows so bench reports
 # name the transport users actually see (WinFSP), and the canonical
 # kernel-mount name everywhere else.
@@ -242,7 +242,10 @@ CARGO_BUILD_STUCK_BINARIES := "-p stuck-binaries"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
-CARGO_BUILD_AH_CLI := "-p ah-cli"
+# `account-limits-test-support` (crates/ah-cli/Cargo.toml): the test `ah` is
+# built as `cargo test -p ah-cli` builds it, so its daemon account limits
+# collectors never call a real provider (Account Limits AL25).
+CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -698,10 +701,13 @@ generate-completions shell:
 verify-homebrew-formula:
     ./scripts/verify-homebrew-formula.sh
 
+# Install the git hooks: prek's shims, wrapped so that a commit or push made
+# outside the dev shell enters it first (scripts/install-git-hooks.sh). The
+# dev shell also runs the installer on entry.
 reinstall-pre-commit-hooks:
     git config --unset-all --local core.hooksPath || true
     git config --unset-all --global core.hooksPath || true
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
+    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} -f --hook-type pre-commit --hook-type pre-push
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -964,13 +970,12 @@ test-results-output name *args:
 # Reads the JUnit XML (auto-detected) to build a nextest filter expression,
 # then runs those tests with the single profile.
 # Pass extra nextest args after the target name (e.g. --no-capture).
+# A line recipe, so it runs in the dev shell (see `test-rust-package`).
 [positional-arguments]
 test-rust-rerun-failed *args: build-rust-test-binaries
-    #!/usr/bin/env bash
-    set -euo pipefail
-    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter)
-    echo "Rerunning failed tests with filter:"
-    echo "  $filter"
+    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter); \
+    echo "Rerunning failed tests with filter:"; \
+    echo "  $filter"; \
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
         bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter'$({{quote-args}})"
 
@@ -979,31 +984,33 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 # is not skipped just because the first leg failed — and the recipe exits
 # non-zero if either failed, so a red platform suite cannot hide behind a green
 # parent one. Set AH_SKIP_PLATFORM_TESTS=1 to run only this workspace.
+#
+# The platform leg runs only for an UNQUALIFIED `just test-rust`. Two reasons,
+# both about not doing something surprising with the arguments:
+#   1. Meaning. Selectors written for this workspace do not transfer — an
+#      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
+#      on an empty selection, so forwarding would fail a run the user had
+#      deliberately narrowed.
+#   2. Surprise. A narrowed run is a request about THIS workspace; widening it
+#      to a second workspace the caller did not name would run tests they did
+#      not ask for.
+# Narrowed runs therefore say so rather than half-doing it; `just test-platform
+# <args>` remains available for narrowing the platform side.
+#
+# A line recipe (one shell command joined with `\`), so it runs in the dev
+# shell: a shebang recipe bypasses `set shell` (see `test-rust-package`).
 
 # Run Rust tests (this workspace + the commercial platform workspace)
 [positional-arguments]
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -uo pipefail
-    status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    # The platform leg runs only for an UNQUALIFIED `just test-rust`. Two
-    # reasons, both about not doing something surprising with the arguments:
-    #   1. Meaning. Selectors written for this workspace do not transfer — an
-    #      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
-    #      on an empty selection, so forwarding would fail a run the user had
-    #      deliberately narrowed.
-    #   2. Surprise. A narrowed run is a request about THIS workspace; widening
-    #      it to a second workspace the caller did not name would run tests
-    #      they did not ask for.
-    # Narrowed runs therefore say so rather than half-doing it; `just
-    # test-platform <args>` remains available for narrowing the platform side.
-    if [ "$#" -eq 0 ]; then
-      just test-platform || status=$?
-    else
-      echo "note: extra args given, so the commercial platform leg was skipped."
-      echo "      run 'just test-platform' (or 'just test-platform <args>') for it."
-    fi
+    status=0; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    if [ "$#" -eq 0 ]; then \
+      just test-platform || status=$?; \
+    else \
+      echo "note: extra args given, so the commercial platform leg was skipped."; \
+      echo "      run 'just test-platform' (or 'just test-platform <args>') for it."; \
+    fi; \
     exit $status
 
 # Single-test runs fall through to the commercial platform workspace when the
@@ -1026,32 +1033,37 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # through to the platform workspace, because the named package already says
 # where the test lives. `test-rust-package-focused` remains the narrow recipe:
 # this one still pre-builds the helper binaries.
+#
+# Nextest's exit 4 ("no tests to run") falls through to the platform workspace
+# only when there is actually a second workspace to search. Without the `-f`
+# guard an absent submodule would turn it into the no-op success of
+# `test-platform-impl`, so a typo'd test name would report GREEN having run
+# nothing at all.
+#
+# A LINE recipe (one shell command joined with `\`), not a `#!/usr/bin/env
+# bash` one: a shebang recipe bypasses `set shell` (`scripts/nix-env.sh`), so
+# outside the dev shell it ran with the caller's PATH, without the dev shell's
+# cargo-nextest and PostgreSQL (see `test-rust-package`).
 [doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -uo pipefail
-    status=0
-    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'
-    package_selected=0
-    for a in "$@"; do
-      case "$a" in
-        -p|-p?*|--package|--package=*) package_selected=1 ;;
-      esac
-    done
-    if [ "$package_selected" -eq 1 ]; then
-      selector=''
-    fi
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    # Only fall through when there is actually a second workspace to search.
-    # Without the `-f` guard an absent submodule would turn nextest's exit 4
-    # ("no tests to run") into the no-op success of `test-platform-impl`, so a
-    # typo'd test name would report GREEN having run nothing at all.
-    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then
-      echo "No match in this workspace — retrying in the commercial platform workspace..."
-      status=0
-      just test-platform-single "$@" || status=$?
-    fi
+    status=0; \
+    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'; \
+    package_selected=0; \
+    for a in "$@"; do \
+      case "$a" in \
+        -p|-p?*|--package|--package=*) package_selected=1 ;; \
+      esac; \
+    done; \
+    if [ "$package_selected" -eq 1 ]; then \
+      selector=''; \
+    fi; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then \
+      echo "No match in this workspace — retrying in the commercial platform workspace..."; \
+      status=0; \
+      just test-platform-single "$@" || status=$?; \
+    fi; \
     exit $status
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
@@ -1066,20 +1078,23 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # `*args` reach nextest one-for-one with their quoting intact, so a multi-term
 # filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
 # (see `quote-args` at the top of this file).
+#
+# A LINE recipe, not a `#!/usr/bin/env bash` one: a shebang recipe bypasses
+# `set shell` (`scripts/nix-env.sh`), so run from a terminal outside the dev
+# shell it found the user's own cargo but not the dev shell's PostgreSQL, and
+# `with-ephemeral-postgres.sh` refused with "'initdb' not found on PATH" while
+# `test-rust-package-focused` (a line recipe) passed. `"$1"` is `pkg`; the
+# caller's `*args` are `"${@:2}"`.
 [doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # "$1" is `pkg`; what remains is the caller's `*args`.
-    shift
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
-         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
-      echo "{{pkg}} is a commercial platform crate — running it there."
-      exec just test-platform-package "{{pkg}}" "$@"
-    fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
+         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then \
+      echo "{{pkg}} is a commercial platform crate — running it there."; \
+      exec just test-platform-package "{{pkg}}" "${@:2}"; \
+    fi; \
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
@@ -1110,6 +1125,21 @@ test-fleet-connect-e2e *args:
     # for "no tests to run" would fail the recipe for the wrong reason.
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
+
+# DBISO-M7, exact embedding (specs/Database-Promotion-Gates.md § Rules, rule 4):
+# copy the tree to a scratch directory, build ah-local-db's
+# `embedded_migration_sets` example with a scratch CARGO_TARGET_DIR, then add,
+# edit and delete migration files (both roots) without touching a Rust source,
+# rebuild incrementally each time and check that the head version and set
+# digest the binary reports follow the files on disk. The real tree and the
+# shared target are never written; the scratch copy is removed afterwards.
+# `--falsify` makes the build script watch only itself (the pre-fix
+# behaviour) and passes only if the test then reports a stale embedding.
+# Other flags: `--jobs N`, `--keep`, `--source DIR`.
+[doc('Prove that adding/editing/deleting a migration file changes the embedded set on an incremental rebuild')]
+[positional-arguments]
+test-incremental-migration-embedding *args:
+    python3 "{{root-dir}}/scripts/test-incremental-migration-embedding.py" "$@"
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
@@ -1184,6 +1214,24 @@ bench-sqlite-engines *args:
     cargo run --release --locked -p ah-sqlite-engine-bench -- "$@"
     cargo run --release --locked -p ah-sqlite-engine-bench --features sqlcipher -- "$@"
 
+# Sensitive Data Sources SDS14: CPU, GPU, memory, battery and bytes per hour of
+# the three screen-activity capture pipelines (accessibility snapshots on
+# change, SSIM-gated keyframes plus diffs, continuous video in software and
+# hardware), each replaying the same scripted hour of desktop activity in a
+# fresh private GuiAssert headless session, plus a GuiAssert CLI-versus-serve
+# transport probe. Writes `report-<os>-<arch>.json` and `.md` under
+# `$CARGO_TARGET_DIR/screen-capture-bench` (`--out-dir` to change it) and
+# removes its scratch (videos, archives) unless `--keep-artifacts`. The full
+# hour per pipeline is the default; `--duration 5m` runs a shortened replay
+# with the same mix, extrapolated linearly in the report (approximate: it
+# underestimates content-dependent costs, so use it for tests). Linux is measured;
+# other platforms report every pipeline as pending. Needs no AgentHarborFS,
+# snapshot or database; never touches the operator's display. Results are
+# recorded in specs/Screen-Activity-Archive.md.
+[positional-arguments]
+bench-screen-capture *args:
+    cargo run --release --locked -p ah-screen-capture-bench -- "$@"
+
 # The ah-cli integration suites that need only the `ah` binary nextest builds,
 # python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
 # cgroup delegation, no ZFS -- so they run on the generic Linux shard (ci.yml
@@ -1236,24 +1284,35 @@ list-sandbox-repository-boundary-zfs-tests:
 test-gosti-binding *args: clean-ci-skipped-tests
     AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)"'"$({{quote-args}})"
 
-# GuiAssert Desktop Substrate GA3 gate (specs/Computer-Use/GuiAssert-Substrate.md
+# GuiAssert Desktop Substrate GA3/GA4 gate (specs/Computer-Use/GuiAssert-Substrate.md
 # § Correctness gate): the `ah-desktop-guiassert` binding's unit tests and its
 # contract tests against the Nix-pinned `guiassert-fixture` (CLI and
-# `guiassert serve`), then `ah-cli`'s substrate-selection test
-# (`test_ah_desktop_substrate_defaults_to_native`). AH_REQUIRE_GUIASSERT_FIXTURE=1
-# turns a missing `guiassert-fixture` into a failure instead of a recorded skip.
+# `guiassert serve`; on Linux also the X11 scroll test against the real
+# `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks (the
+# vision verbs, and on Linux the SDS15 capture building blocks in private
+# GuiAssert headless sessions: snapshots, exclusions and their negative
+# controls, an AT-SPI timeout), `ah-private-desktop` (the isolation harness
+# they and the benchmark share), the SDS14 `ah-screen-capture-bench` (its unit
+# tests and a 6-second `bench-screen-capture` smoke run in private GuiAssert
+# headless sessions on Linux; the pending-platform report elsewhere), then
+# `ah-cli`'s substrate-selection test
+# (`e2e_linux_desktop_substrate_default_is_guiassert`) and the SDS15 `ah desktop
+# snapshot` test (`desktop_snapshot_cli`). AH_REQUIRE_GUIASSERT_FIXTURE=1 turns a
+# missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb` / `tesseract` /
+# GTK 4) into a failure instead of a recorded skip.
 #
 # Unlike `test-gosti-binding` there is no ephemeral Postgres: nothing here opens
 # a database, mounts AgentHarborFS or takes a snapshot — the tests spawn only the
-# GuiAssert binary (and `ah` with the mock desktop backend). The run still goes
-# through scripts/run-test-suite.sh, because every nextest run in this repo does
-# (its resource guard refuses a bare `cargo nextest`). The two packages run as
-# two nextest invocations so only `ah-cli`'s one test binary is built, not its
-# whole integration suite. `--no-tests=fail`: a renamed test cannot turn the gate
-# into a run of nothing.
+# GuiAssert binaries (private Xvfb sessions, GTK 4 fixture apps, and `ah` with
+# the mock desktop backend or a fixture AH_HOME). The run still goes through
+# scripts/run-test-suite.sh, because every nextest run in this repo does (its
+# resource guard refuses a bare `cargo nextest`). `ah-cli` runs in a second
+# nextest invocation so only its two test binaries are built, not its whole
+# integration suite. `--no-tests=fail`: a renamed test cannot turn the gate into
+# a run of nothing.
 [positional-arguments]
 test-guiassert-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-private-desktop -p ah-screen-activity -p ah-screen-capture-bench --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection --test desktop_snapshot_cli "$@"' bash "$@"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
@@ -1348,34 +1407,39 @@ test-just-variadic-args:
 # `just test-platform-filter '<expr>'`, which predates that, carries the
 # expression in AH_NEXTEST_FILTER_EXPR instead and expands it as a quoted array
 # element below; both routes remain supported.
+#
+# A missing platform/ is skipped, which is right for a developer without
+# submodule access but WRONG for a job that exists to run these tests: a
+# checkout that silently failed to fetch the submodule would otherwise report
+# success having run nothing. Anything that requires the platform sets
+# AH_REQUIRE_PLATFORM=1.
+#
+# A filter expression narrows the run, so a stale exported
+# AH_NEXTEST_FILTER_EXPR would make a suite that ran almost nothing look green;
+# it is announced on stderr whenever it is in force. The database gate always
+# runs: missing tooling must fail before nextest, otherwise the *_pg suites can
+# return early and falsely report success.
+#
+# A LINE recipe (one shell command joined with `\`), not a `#!/usr/bin/env
+# bash` one: a shebang recipe bypasses `set shell` (`scripts/nix-env.sh`), so
+# outside the dev shell it ran without the dev shell's cargo-nextest and
+# PostgreSQL (see `test-rust-package`). `"$1"` is `profile`.
 [private]
 [positional-arguments]
 test-platform-impl profile *args:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    if [ ! -f "{{commercial-manifest}}" ]; then
-      # Skipping is right for a developer without submodule access, but WRONG
-      # for a job that exists to run these tests: a checkout that silently
-      # failed to fetch the submodule would otherwise report success having run
-      # nothing. Anything that requires the platform sets AH_REQUIRE_PLATFORM=1.
-      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then
-        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2
-        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2
-        exit 1
-      fi
-      echo "platform/ submodule not checked out — skipping commercial platform tests."
-      echo "  run: git submodule update --init platform"
-      exit 0
-    fi
-    # A filter expression narrows the run, so a stale exported
-    # AH_NEXTEST_FILTER_EXPR would make a suite that ran almost nothing look
-    # green. Announce it on stderr whenever it is in force: a narrowing nobody
-    # can see is the "falsely report success" failure one level up.
-    if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then
-      echo "note: platform run NARROWED by AH_NEXTEST_FILTER_EXPR=${AH_NEXTEST_FILTER_EXPR}" >&2
-    fi
-    # Always use the database gate: missing tooling must fail before nextest,
-    # otherwise the *_pg suites can return early and falsely report success.
+    if [ ! -f "{{commercial-manifest}}" ]; then \
+      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then \
+        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2; \
+        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2; \
+        exit 1; \
+      fi; \
+      echo "platform/ submodule not checked out — skipping commercial platform tests."; \
+      echo "  run: git submodule update --init platform"; \
+      exit 0; \
+    fi; \
+    if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then \
+      echo "note: platform run NARROWED by AH_NEXTEST_FILTER_EXPR=${AH_NEXTEST_FILTER_EXPR}" >&2; \
+    fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" \
       "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
       bash -c 'filter_args=(); if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then filter_args=(-E "$AH_NEXTEST_FILTER_EXPR"); fi; CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} "${filter_args[@]}"'"$(shift; {{quote-args}})"
@@ -3129,6 +3193,16 @@ build-sbx-helper:
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
 
+# Local consumers build the CLI through the producer and ask for its output
+# path. The dev shell may put Cargo artifacts outside this checkout.
+build-cli-dev:
+    {{CARGO_DEBUG_ENV}} cargo build --locked {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_CLI}} --bin ah
+
+# Reprobuild's producer edge publishes the stable executable export. Cargo
+# remains responsible for compiler freshness; do not skip it when output exists.
+build-cli-repro: build-cli-dev
+    @python3 -c 'import os, pathlib, shutil, tempfile; source = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" / ("ah.exe" if os.name == "nt" else "ah"); dest = pathlib.Path("build/bin") / source.name; dest.parent.mkdir(parents=True, exist_ok=True); fd, name = tempfile.mkstemp(prefix=".ah-", dir=dest.parent); os.close(fd); temp = pathlib.Path(name); shutil.copy2(source, temp); temp.replace(dest)'
+
 # Build the two PRODUCT binaries that the library-unit corpus resolves from the
 # target directory. Deliberately NOT `build-rust-test-binaries`: that set exists
 # for the integration suites and is exactly what `test-rust-unit-shard` declines
@@ -3175,7 +3249,7 @@ build-rust-unit-test-binaries:
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
-# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+# The cgroup E2E must never substitute sbx-helper for `ah sandbox`.
 build-cgroup-tests:
     cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
@@ -3227,7 +3301,7 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah agent sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`. These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
@@ -3916,6 +3990,10 @@ webui-build-mock:
     # launcher's preflight would report the binary missing.
     CARGO_TARGET_DIR="{{target_dir}}" cargo build \
         --manifest-path "{{commercial-manifest}}" -p ah-admin-api --bin ah-admin-api
+    # The breakage ingest + triage service (BI6): start-servers.sh runs its
+    # serve-ingest and serve-triage processes for the admin breakage spec.
+    CARGO_TARGET_DIR="{{target_dir}}" cargo build \
+        --manifest-path "{{commercial-manifest}}" -p ah-breakage-ingest --bin ah-breakage-ingest
     cargo build -p ah-cli --bin ah
 
 # Exercise E2E harness path resolution, lock cleanup, and browser provisioning
@@ -4475,6 +4553,35 @@ test-private-submodule-checkout-contract:
 test-publish-release-workflow-contract:
     @bash "{{root-dir}}/tests/publish-release-workflow-contract-test"
 
+# DBISO-M1: validate that release.yml builds with AH_BUILD_CHANNEL=release only
+# after its ancestry check against release-refs.toml and a clean checkout
+# (release_workflow_checks_ancestry_against_release_refs).
+test-release-channel-ancestry-contract:
+    @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
+# DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
+# synthetic repositories: the range check of the promotion gate (renumber,
+# edit, deletion, back-dated addition, collisions, recomputed manifest lines,
+# merges, the statement allow-list, flatten registration, the stable check,
+# SKIP ignored), the commit hook, and the release-tag warning of the push hook
+# (also driven through prek). One log per test under
+# .result/test-logs/migration-hooks/.
+test-migration-range-check:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
+
+# The installed git hooks enter the dev shell when run outside it
+# (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
+# and a shell that cannot be entered is reported as such. Stub prek and stub
+# nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
+test-git-hook-install:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
+
+# DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
+# pull requests into dev and stable and in the merge queue, directly (no SKIP),
+# with full history; executes the step and rejects its regressions.
+test-migration-promotion-gate-contract:
+    @bash "{{root-dir}}/tests/migration-promotion-gate-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
@@ -4494,6 +4601,16 @@ test-sweep-cargo-target:
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
+# DBISO-M1: from a committed snapshot of the working tree, `ah` and
+# `agent-harbor` report `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` and `agent-harbor-release` report `channel release`;
+# every Cargo build in each release output's closure (also the aarch64-darwin
+# `agent-harbor-macos-app-release`, by evaluation) is release-channel; from a
+# dirty tree or a `path:` source every release output fails to evaluate.
+# Builds the CLI twice with Nix, plus the release daemons.
+test-nix-package-channel:
+    @"{{root-dir}}/tests/nix-package-channel-test"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -5561,6 +5678,10 @@ register-fskit-extension:
 download-mac-sandbox-docs:
     {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
 
+# Download a research note's cited papers into resources/papers/ (gitignored), verifying pinned hashes
+download-research-papers manifest="docs/research/Evals/LLM-As-A-Judge.papers.json":
+    bash scripts/download-research-papers.sh "{{manifest}}"
+
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude
 #        just mitm curl https://api.anthropic.com/v1/models
@@ -5627,6 +5748,57 @@ probe-agent-credential-reload agent timeout="90" *args:
 # List active and fail-closed credential reload probe targets.
 probe-agent-credential-reload-list:
     ./scripts/probe_agent_credential_reload.py --list
+
+# specs/3rd-Party-Agents/Credential-Switching-Measurement.md: the agent's own
+# default configuration and native login file, HTTPS_PROXY routing to a
+# fault-injecting backend, fake accounts, a temporary HOME, and a network
+# namespace with only loopback.
+# Usage: just probe-agent-credential-switch claude
+#        just probe-agent-credential-switch claude --fault-status 401
+#        just probe-agent-credential-switch codex --method programmatic --session app-server
+#        just probe-agent-credential-switch grok --session interactive --fault-status 0
+# Measure how one vanilla agent reacts to a credential switch mid-session.
+probe-agent-credential-switch agent *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py run "{{agent}}" {{args}}
+
+# `versions` is `pinned` (the whole rolling window in nix/agent-versions.nix)
+# or a comma-separated list; the native-file switch with the required
+# faults, skipping versions already recorded; the records go to
+# agent-credential-switching/<agent>.jsonl. Run it for every version an
+# agent upgrade adds; `check-agent-credential-switch-coverage` names the
+# ones still missing.
+# Usage: just probe-agent-credential-switch-versions claude 2.1.290,2.1.291
+# Measure and record pinned versions of one agent.
+probe-agent-credential-switch-versions agent versions="pinned" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --agents "{{agent}}" --versions "{{versions}}" --only-missing {{args}}
+
+# The re-run after an agent-version bump: every measurement the pinned
+# versions lack, for every agent.
+# Measure what the pinned versions of every agent still lack.
+probe-agent-credential-switch-changed *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --only-missing {{args}}
+
+# Second-session login, programmatic login and the agent's own UI, for the
+# default pinned version of each agent (or of one).
+# Usage: just probe-agent-credential-switch-methods claude
+# Measure the switch methods other than the native-file rewrite.
+probe-agent-credential-switch-methods agent="" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix {{ if agent != "" { "--agents " + agent } else { "" } }} --versions default --methods second-session-login,programmatic,ui-login {{args}}
+
+# The tables are the source of each agent spec's credential-switching section.
+# Print the stored measurements as per-version-range tables.
+probe-agent-credential-switch-render agent="":
+    ./scripts/probe_agent_credential_switch.py render {{ if agent != "" { "--agents " + agent } else { "" } }}
+
+# Offline; parses nix/agent-versions.nix and agent-credential-switching/.
+# Failing names the recipe that fixes it.
+# Merge gate: every pinned agent version has its credential-switch measurements.
+check-agent-credential-switch-coverage:
+    python3 "{{root-dir}}/scripts/probe_agent_credential_switch.py" check-coverage
 
 # Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
@@ -6127,12 +6299,32 @@ start-rest-server-multi-tenant:
 # the M1/M4-style multi-bind INSERT regression guard + durable_execution_m9/m11)
 # and the `ah-cli` durable_execution_* tests, which run the same stores against
 # the configured Postgres when DATABASE_URL is a Postgres URL.
+#
+# Build scope: the packages and test targets are named explicitly. A bare
+# `cargo nextest run -E <filter>` builds the workspace's default members
+# (`default-members = ["crates/ah-cli"]`) and only then filters, which had two
+# consequences, both measured on the Durable-HA Postgres CI job:
+#   * no `ah-local-db` test was ever built, so its whole `package(ah-local-db)`
+#     arm matched nothing ("48 tests across 9 binaries (260 binaries skipped)",
+#     all of them `ah-cli`) and the `*_pg` corpus this gate exists for never ran;
+#   * every one of `ah-cli`'s ~270 test binaries was compiled and linked to run
+#     9 of them: on a cold ephemeral runner that overran the job's 45-minute
+#     timeout, and in other runs an unrelated binary failing to link
+#     (`scheduled_task_cli`, `starting_points_capture`: `ld returned 139`)
+#     failed the gate.
+# The `--test` list is derived from the same file-name prefixes the filterset
+# names, so a new `durable_execution_*` file is picked up without editing this
+# recipe; the filterset stays the selection of record.
 [positional-arguments]
 test-durable-ha-pg *args:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run \
+        cargo nextest run -p ah-local-db -p ah-cli \
+            $(cd "{{root-dir}}" && for f in \
+                crates/ah-local-db/tests/{durable_execution_,test_postgres,scheduled_tasks_integration,executor_features,test_channel_messages,test_tenant}*.rs \
+                crates/ah-cli/tests/{durable_execution_,local_refresh_m8,remote_refresh_m9}*.rs; do \
+                [ -f "$f" ] && printf -- '--test %s ' "$(basename "$f" .rs)"; done) \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             "$@"
 
@@ -6331,9 +6523,19 @@ build-loop-driver:
 test-loop-driver:
     yarn workspace @agent-harbor/loop-driver run test:run
 
-# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger)
+# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger,
+# graph constructors).
+#
+# Two runners, for the reason `test-sdk` has two: vitest checks runtime
+# behaviour, and `tsc -p tsconfig.eslint.json` type-checks the tests, which is
+# where the graph builder's compile-time claims live (`tests/graph.test.ts`
+# asserts with `@ts-expect-error` that a path its output schema does not declare,
+# or a closure in an expression slot, fails to compile). The package imports
+# `@agent-harbor/sdk` through its `dist/`, so run `just build-loop-driver` first
+# on a clean checkout (`test-typescript` and CI do).
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
+    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.eslint.json
 
 # Run the TaskOrchestrationSDK client tests.
 #
@@ -6436,6 +6638,13 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     epoch="$(git log -1 --format=%ct HEAD)"
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
+    # The dependency first. `@agent-harbor/embed` depends on
+    # `@agent-harbor/embed-protocol`, whose `package.json` resolves to `dist/`,
+    # so `tsc` cannot even resolve the import until the protocol package has
+    # been emitted (TS2307, not a type error). That is the order
+    # `js-libs-embed-check` documents; this recipe was written the day after the
+    # dependency landed and never followed it, so no SDK release has ever built.
+    (cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc)
     (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
     cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
       --dist "{{root-dir}}/js-libs/embed/dist" \
@@ -8200,6 +8409,21 @@ computer-use-linux-substrate:
 # Exercise real pointer and semantic input in an AH-managed headless Sway session
 computer-use-linux-pointer:
     tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
+
+# GuiAssert GS15 e2e_ah_computer_use_suite_on_guiassert_backend (GA5a): the Linux
+# computer-use suite (tests/computer-use/e2e_linux_*) on the default substrate,
+# GuiAssert on Linux, in private linux-sway and linux-xvfb GuiAssert sessions.
+# Arguments go to the script (--sessions, --only, --substrate native for the
+# native opt-out).
+[positional-arguments]
+computer-use-guiassert-linux *args:
+    tests/computer-use/run_linux_computer_use_suite.sh "$@"
+
+# Arguments go to the script (--sessions, --with-native, --evidence).
+# GuiAssert GS13 consumer leg: Linux computer-use scenarios on the GuiAssert substrate
+[positional-arguments]
+computer-use-guiassert-parity-linux *args:
+    tests/computer-use/parity_linux_guiassert_substrate.sh "$@"
 
 # Run the unified E2E test
 [positional-arguments]

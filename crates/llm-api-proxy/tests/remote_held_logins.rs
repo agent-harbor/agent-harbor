@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy.md`
+//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, "Single-holder ownership of rotating logins",
 //! § Verification items 1-3, and the Q10 refusal that stays for logins this
 //! host does not hold).
@@ -1082,9 +1082,11 @@ async fn rotating_logins_not_held_here_are_still_refused() {
     add_login(
         &setup,
         ah_credentials::AgentSoftware::Claude,
-        "claude-oauth",
+        "claude-elsewhere",
+        // Holding is defined for Claude Code's login since G2 (Q40), so the
+        // refusal case is a login another device holds.
         serde_json::json!({ "claudeAiOauth": { "accessToken": "fake-claude-access", "refreshToken": "fake-claude-refresh" } }),
-        Some(THIS_DEVICE),
+        Some(OTHER_DEVICE),
     )
     .await;
     let proxy = setup.start(&mut log, "unheld").await;
@@ -1093,7 +1095,7 @@ async fn rotating_logins_not_held_here_are_still_refused() {
     for (agent, account) in [
         ("codex", "codex-unheld"),
         ("grok", "grok-elsewhere"),
-        ("claude", "claude-oauth"),
+        ("claude", "claude-elsewhere"),
     ] {
         let refused = device.open_session(&proxy, &ca_pem, agent, account).await;
         log.line(format!(
@@ -1581,7 +1583,6 @@ fn files_text(dir: &Path) -> String {
 /// `auth.openai.com` and `auth.x.ai`.
 fn write_pre_q26_ca(state_dir: &Path) -> String {
     use llm_api_proxy::remote::ca;
-    use std::os::unix::fs::PermissionsExt as _;
     let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
     let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
     constraints
@@ -1597,10 +1598,16 @@ fn write_pre_q26_ca(state_dir: &Path) -> String {
         name_constraints: inspected.name_constraints.expect("constraints").constraints,
     };
     std::fs::create_dir_all(state_dir).expect("state dir");
-    std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let key = state_dir.join("ca-key.pem");
     std::fs::write(&key, &generated.key_pem).expect("key");
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    // Owner-only, as the proxy keeps its CA, where the platform has modes;
+    // a Windows file keeps its directory's ACL.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
     std::fs::write(state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
     std::fs::write(
         state_dir.join("ca.json"),
@@ -1707,4 +1714,316 @@ async fn held_logins_need_a_ca_that_permits_the_auth_hosts() {
         "the auth host is intercepted after the rotation",
     );
     assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}
+
+// ---------------------------------------------------------------------------
+// 6. The vault's view decides what the proxy serves (Q76 per credential)
+// ---------------------------------------------------------------------------
+
+/// The vault's view of one account, as the custodian's sync writes it into
+/// the store's `accounts.toml`: the account entry's state and identity, and
+/// this store's credential of it (its secret at the account's key path).
+struct ViewOf {
+    holder: &'static str,
+    state: ah_credentials::vault_account::EntryState,
+    custody: ah_credentials::vault_account::HolderCustody,
+    serves: ah_credentials::vault_account::HolderServes,
+    /// The credential's own identity, when it differs from the account's.
+    other_identity: bool,
+}
+
+impl ViewOf {
+    fn served() -> Self {
+        Self {
+            holder: THIS_DEVICE,
+            state: ah_credentials::vault_account::EntryState::Active,
+            custody: ah_credentials::vault_account::HolderCustody::Held,
+            serves: ah_credentials::vault_account::HolderServes::LlmProxy,
+            other_identity: false,
+        }
+    }
+}
+
+/// Write `view` into the registry entry of the Codex account `name`.
+async fn set_view(setup: &ProxySetup, name: &str, view: ViewOf) {
+    use ah_credentials::vault_account::{
+        AccountIdentity, AccountVaultView, CredentialReuse, EntryState, IdentitySource,
+        LocalCredential,
+    };
+    let config = credentials_config(setup);
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    let entry = registry
+        .accounts
+        .iter_mut()
+        .find(|account| account.name == name)
+        .expect("entry");
+    let identity = "11".repeat(32);
+    entry.vault = Some(AccountVaultView {
+        state: EntryState::Active,
+        retired_at: None,
+        identity: Some(AccountIdentity {
+            provider_account_sha256: identity.clone(),
+            source: IdentitySource::Claims,
+            limit_provider: "openai-chatgpt".into(),
+        }),
+        revision: 1,
+        in_vault: true,
+        metadata_only: false,
+        unclaimed: false,
+        identity_shared_with: Vec::new(),
+        merged_into: None,
+    });
+    let mut holder = ah_credentials::HolderRecord::new(view.holder, "");
+    holder.custody = Some(view.custody);
+    holder.serves = Some(view.serves);
+    if view.custody == ah_credentials::vault_account::HolderCustody::HandoverPending {
+        holder.handover_from = Some(THIS_DEVICE.to_string());
+    }
+    entry.credentials = vec![LocalCredential {
+        id: "c-0123456789ab".into(),
+        label: "proxy-host".into(),
+        kind: CredentialReuse::NonReusable,
+        provider_account_sha256: if view.other_identity {
+            "22".repeat(32)
+        } else {
+            identity
+        },
+        holder: Some(holder),
+        state: view.state,
+        key_path: Some(format!("keys/{name}/codex.json")),
+        in_vault: true,
+        revision: 1,
+        ..LocalCredential::default()
+    }];
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("save registry");
+}
+
+/// Q76 per credential, on the custodian's proxy: the store's view of the
+/// vault (what the custodian's sync recorded) decides what is served, at
+/// every connection, whatever holder record the store keeps. Each Codex
+/// login below has a holder record naming this host:
+///
+/// - the vault records it held here and served: served;
+/// - held by another device (the other device's claim was earlier), or
+///   handed over from here: not served (`remote_proxy_rotating_credential_unsupported`);
+/// - retired, or of another identity than its account: not served
+///   (`remote_proxy_account_inactive`);
+/// - held here for the custodian's own agents (`serves = "device"`, the Free
+///   login): listed, never served;
+/// - held here and its key file gone: `remote_proxy_held_credential_missing`
+///   (new), unless a handover journal explains it (inactive while it
+///   resumes).
+///
+/// No refused login reaches the token endpoint; an unnamed session is
+/// served by the one account that can be (the refusals are per account).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vaults_view_decides_which_held_logins_are_served() {
+    use ah_credentials::vault_account::{EntryState, HolderCustody, HolderServes};
+    let mut log = TestLog::new("the_vaults_view_decides_which_held_logins_are_served");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let mut setup = held_setup(work.path(), &sim).await;
+    // Only held logins: an unnamed session is served by whichever can be.
+    setup.default_accounts.clear();
+    setup.set_config_extra("");
+    let names = [
+        "served",
+        "elsewhere",
+        "handed-over",
+        "retired",
+        "mismatch",
+        "device-only",
+        "missing",
+        "missing-journaled",
+    ];
+    let mut refresh_tokens = std::collections::BTreeMap::new();
+    for name in names {
+        let login = sim.new_login(Style::Codex);
+        refresh_tokens.insert(name, login.refresh_token.clone());
+        add_login(
+            &setup,
+            ah_credentials::AgentSoftware::Codex,
+            name,
+            login.codex_auth_json(),
+            Some(THIS_DEVICE),
+        )
+        .await;
+    }
+    // The default Codex key account of the setup is removed, so that only
+    // held logins can serve an unnamed session.
+    {
+        let config = credentials_config(&setup);
+        let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+        registry.accounts.retain(|account| account.name != HOST_CODEX_ACCOUNT);
+        ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    }
+    set_view(&setup, "served", ViewOf::served()).await;
+    set_view(
+        &setup,
+        "elsewhere",
+        ViewOf {
+            holder: OTHER_DEVICE,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    set_view(
+        &setup,
+        "handed-over",
+        ViewOf {
+            holder: OTHER_DEVICE,
+            custody: HolderCustody::HandoverPending,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    set_view(
+        &setup,
+        "retired",
+        ViewOf {
+            state: EntryState::Retired,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    set_view(
+        &setup,
+        "mismatch",
+        ViewOf {
+            other_identity: true,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    set_view(
+        &setup,
+        "device-only",
+        ViewOf {
+            serves: HolderServes::Device,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    set_view(&setup, "missing", ViewOf::served()).await;
+    set_view(&setup, "missing-journaled", ViewOf::served()).await;
+    for name in ["missing", "missing-journaled"] {
+        std::fs::remove_file(setup.credentials_dir.join(format!("keys/{name}/codex.json")))
+            .expect("delete the key file");
+    }
+    std::fs::write(
+        setup.credentials_dir.join("keys/missing-journaled/.codex.handover.json"),
+        serde_json::json!({
+            "format": "ah-handover-journal/v1",
+            "credential_id": "c-0123456789ab",
+            "target": OTHER_DEVICE,
+            "started_at": "2026-10-27T08:00:00Z",
+            "refresh_token_sha256": sha256_hex(&refresh_tokens["missing-journaled"]),
+            "step": "uploaded",
+            "retired_key_file": "codex.json.retired-20261027T080000Z",
+        })
+        .to_string(),
+    )
+    .expect("write the handover journal");
+
+    let proxy = setup.start(&mut log, "view").await;
+    let ca_pem = setup.ca_pem();
+    let device = Device::new(VALID_TOKEN);
+    let expected = [
+        ("served", 201, ""),
+        (
+            "elsewhere",
+            502,
+            llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
+        ),
+        (
+            "handed-over",
+            502,
+            llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
+        ),
+        ("retired", 502, "remote_proxy_account_inactive"),
+        ("mismatch", 502, "remote_proxy_account_inactive"),
+        (
+            "device-only",
+            502,
+            llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
+        ),
+        (
+            "missing",
+            502,
+            llm_api_proxy::remote::HELD_CREDENTIAL_MISSING,
+        ),
+        ("missing-journaled", 502, "remote_proxy_account_inactive"),
+    ];
+    for (account, status, code) in expected {
+        let answer = device.open_session(&proxy, &ca_pem, "codex", account).await;
+        log.line(format!(
+            "{account}: {} {}",
+            answer.status,
+            answer.body_text()
+        ));
+        log.check(
+            answer.status == status && (status == 201 || error_code(&answer) == code),
+            format!("{account}: {status} {code}"),
+        );
+    }
+    // An unnamed session gets the one account that can be served.
+    let unnamed = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": "unnamed-view-session", "agent": "codex" }),
+    )
+    .await;
+    log.line(format!(
+        "unnamed: {} {}",
+        unnamed.status,
+        unnamed.body_text()
+    ));
+    log.check(
+        unnamed.status == 201
+            && serde_json::from_slice::<serde_json::Value>(&unnamed.body)
+                .is_ok_and(|body| body["account"] == "served"),
+        "an unnamed session is served by the account the view allows",
+    );
+    let presented: Vec<String> = sim.grants().into_iter().map(|grant| grant.presented).collect();
+    log.check(
+        refresh_tokens
+            .iter()
+            .filter(|(name, _)| **name != "served")
+            .all(|(_, token)| !presented.contains(token)),
+        "no refused login reached the token endpoint",
+    );
+    // The view is read at every connection, not once at start: the next
+    // sync's record of a retire applies to the next session.
+    set_view(
+        &setup,
+        "served",
+        ViewOf {
+            state: EntryState::Retired,
+            ..ViewOf::served()
+        },
+    )
+    .await;
+    let after_retire = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({
+            "ah_session_id": "after-retire-view-session",
+            "agent": "codex",
+            "account": "served",
+        }),
+    )
+    .await;
+    log.line(format!(
+        "served after the view retired it: {} {}",
+        after_retire.status,
+        after_retire.body_text()
+    ));
+    log.check(
+        after_retire.status == 502 && error_code(&after_retire) == "remote_proxy_account_inactive",
+        "a retire the view records after the proxy started applies to the next connection",
+    );
 }

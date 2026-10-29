@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -41,12 +42,14 @@ from agent_harbor import (
     OperationNotSucceeded,
     OperationRejected,
     OperationWaitTimeout,
+    ScriptAssetError,
     SdkError,
     SdkScopeViolation,
     TaskOrchestrationSDK,
     UnsupportedContract,
     infer_script_interpreter,
     pin_script_asset,
+    read_script_asset,
 )
 
 
@@ -891,6 +894,29 @@ class Gw2OperationsTests(FakeOperationsCase):
 
         with self.assertRaises(ValueError):
             pin_script_asset("run.py", asset_root=self.asset_root, interpreter="perl")
+
+    def test_pin_script_asset_never_reads_outside_the_asset_root(self) -> None:
+        outside = Path(tempfile.mkdtemp(prefix="agent-harbor-python-sdk-outside-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "secret.py").write_text('print("secret")\n', encoding="utf-8")
+        (self.asset_root / "links").mkdir()
+        # A symlink inside the root whose target is outside, a symlinked
+        # directory leading out, a `..` path and an absolute path: all
+        # refused, none read.
+        (self.asset_root / "links" / "escape.py").symlink_to(outside / "secret.py")
+        (self.asset_root / "links" / "out").symlink_to(outside, target_is_directory=True)
+        for path in ("links/escape.py", "links/out/secret.py", f"../{outside.name}/secret.py", str(outside / "secret.py")):
+            with self.subTest(path=path):
+                with self.assertRaises(ScriptAssetError) as refused:
+                    pin_script_asset(path, asset_root=self.asset_root)
+                self.assertEqual(refused.exception.reason, "outside_root")
+        with self.assertRaises(ScriptAssetError) as missing:
+            read_script_asset("links/missing.py", asset_root=self.asset_root)
+        self.assertEqual(missing.exception.reason, "unreadable")
+        # A symlink that stays inside the root is followed.
+        (self.asset_root / "inside.py").write_text('print("in")\n', encoding="utf-8")
+        (self.asset_root / "links" / "alias.py").symlink_to(self.asset_root / "inside.py")
+        self.assertEqual(pin_script_asset("links/alias.py", asset_root=self.asset_root)["content"], 'print("in")\n')
 
     def test_an_inline_asset_passes_through_untouched(self) -> None:
         FakeOperationsHandler.sdk_body = with_kinds("script")

@@ -1,0 +1,49 @@
+#+TITLE: A sandboxed capture launch fails before the agent starts when TMPDIR is a nix-shell directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ account-limits (AL2c implementation, merged with origin/agents de9d1f84a3); reported while writing the AL2c launch test, see Evidence
+  :area: crates/ah-cli/src/agent_launchers.rs (request_capture_notification_socket); crates/ah-cli/src/agent/start.rs (the Linux local sandbox arm's mounts)
+  :END:
+
+* Observed
+
+  Under a development shell (=nix develop=, =scripts/nix-env.sh=), =TMPDIR=
+  is a per-shell directory such as =/tmp/nix-shell.<random>=. A default,
+  sandboxed, capture-wrapped launch (=ah claude --account <fixture>
+  --non-interactive=, Linux namespace sandbox) then fails before the agent
+  runs: the transparent-capture wrapper (=llm-api-proxy raw-tls-mitm-launch=)
+  cannot bind the recorder's notification socket, which
+  =request_capture_notification_socket= places under =std::env::temp_dir()=,
+  because that directory reaches the sandbox read-only, and the wrapper exits.
+  With =TMPDIR=/tmp= the same launch succeeds (the sandbox's private =/tmp= is
+  writable).
+
+* Expected
+
+  A launch's success must not depend on which temporary directory the
+  operator's shell exports. Either the wrapper's sockets live in a directory
+  the launch creates for them and carries into the sandbox writable (as
+  =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org=
+  proposes for the notification socket: under =AH_SOCKET_DIR=, else
+  =XDG_RUNTIME_DIR/ah=), or a socket that cannot be bound degrades to "no
+  notification socket" with a debug line rather than ending the launch.
+
+* Evidence
+
+  Reported by the AL2c implementation run (2026-10-23) while writing
+  =crates/ah-cli/tests/account_limits_capture_launch.rs=
+  =ah_claude_sandboxed_on_a_stored_account_records_its_limits_through_the_ingest_endpoint=,
+  which therefore sets =TMPDIR=/tmp= for the launch (its comment cites this
+  gap). The mount mode of the carried directory was read from the launch's
+  failure, not measured independently; the review of AL2c did not re-run the
+  failing configuration. Reproduce by removing the test's =TMPDIR= override
+  and running it inside =scripts/nix-env.sh=.
+
+* Related
+
+  - =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org=
+    (the same socket, unreachable from inside the sandbox).
+  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL2c.

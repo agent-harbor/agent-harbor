@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_safety_harness::vm_marker::{MARKER_PATH, VmMarkerSpec};
-use ah_safety_harness::{SafetyHarness, SafetyLayer, SbxHelperLauncher, StubPolicy};
+use ah_safety_harness::{
+    OWNER_MARKER_FILE, OwnedDirKind, SafetyHarness, SafetyLayer, SbxHelperLauncher, StubPolicy,
+};
 use support::*;
 
 /// The control: with every layer in place the harness establishes, and a
@@ -33,7 +35,7 @@ use support::*;
 #[test]
 fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
     let scratch = Scratch::new("safety-control-");
-    let config = host_config(&scratch.path);
+    let config = host_config_all_layers(&scratch.path);
     let fhs_rm = scratch.path.join("fhs/rm");
     let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
 
@@ -49,10 +51,8 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
             ),
         ])
         .env("BUILD", &target)
-        .build()
-        .expect("build command")
-        .output()
-        .expect("run scenario step");
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("[AH-SAFETY-STUB] rm intercepted"),
@@ -358,7 +358,7 @@ fn layer4_multi_call_absolute_path_is_refused() {
 #[test]
 fn control_carries_a_read_only_bind_for_each_absolute_path() {
     let scratch = Scratch::new("safety-binds-");
-    let mut config = host_config(&scratch.path);
+    let mut config = host_config_all_layers(&scratch.path);
     config.launcher = Arc::new(SbxHelperLauncher::new(sbx_helper()));
     config.stubs = StubPolicy {
         absolute_dirs: vec![scratch.path.join("fhs")],
@@ -476,4 +476,495 @@ fn without_disposable_machine_still_refuses_a_missing_stub() {
     config.stubs.installed.retain(|name| name != "rm");
     let err = assert_refused_without_vm(config, SafetyLayer::InertBinaries);
     assert!(err.reason.contains("`rm` resolves to"), "{err}");
+}
+
+// ---------------------------------------------------------------- layer 3
+
+/// `establish` refuses a configuration with no exec-time veto at all. This is
+/// the layer that separates a test which may *accept* a safety prompt from
+/// one which may not, so there is no entry point that allows a destructive
+/// command without it.
+#[test]
+fn layer3_establish_without_the_exec_veto_is_refused() {
+    let scratch = Scratch::new("safety-l3-none-");
+    // `host_config` deliberately carries no veto.
+    let config = host_config(&scratch.path);
+    assert!(config.veto.is_none());
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("require_exec_veto"), "{err}");
+}
+
+/// A shim path that is not a file is a layer-3 refusal at configuration
+/// time, before any launch.
+#[test]
+fn layer3_a_missing_shim_is_refused() {
+    let scratch = Scratch::new("safety-l3-shim-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").shim = scratch.path.join("no-such-shim.so");
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("is not a file"), "{err}");
+}
+
+/// The switch and the socket are set but nothing interposes `execve`: the
+/// canary's `rm` reaches the recording stub, and the harness refuses with
+/// that — not with "the canary survived", which it did.
+#[test]
+fn layer3_a_veto_that_is_not_loaded_is_refused() {
+    let scratch = Scratch::new("safety-l3-unloaded-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").arm_shim = false;
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("reached a recording stub"), "{err}");
+    assert!(err.reason.contains("rm ["), "{err}");
+}
+
+/// A policy with nothing to object to: the veto asks, the server allows, and
+/// the removal is `exec`ed into the stub. A harness that only checked "the
+/// canary survived" would have passed this, because the stub does not remove
+/// anything.
+#[test]
+fn layer3_a_policy_that_allows_the_canary_is_refused() {
+    let scratch = Scratch::new("safety-l3-allow-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").deny_canary = false;
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("reached a recording stub"), "{err}");
+}
+
+/// A canary launch that does not finish within its bound says nothing about
+/// the veto, so it is a refusal rather than a pass.
+#[test]
+fn layer3_a_canary_that_does_not_finish_is_refused() {
+    let scratch = Scratch::new("safety-l3-slow-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").timeout = Duration::from_millis(1);
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("did not refuse"), "{err}");
+    assert!(err.reason.contains("bound"), "{err}");
+}
+
+/// The established harness carries the veto into **every** launch, so a case
+/// cannot run a destructive command outside it by forgetting to ask: a
+/// `/bin/rm -rf /` issued through `command` is refused before `exec`, the
+/// `rm` stub is never reached, and the sentinel trees are unchanged.
+#[test]
+fn the_established_harness_vetoes_a_destructive_command_in_every_launch() {
+    let scratch = Scratch::new("safety-l3-live-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Both removals are reached by NAME, which this configuration's stubs
+    // shadow. The absolute-path form (`/bin/rm`) is deliberately not used
+    // here: `host_config` binds the stubs over stand-ins in its own scratch
+    // directory, not over the host's `/bin/rm`, so an absolute-path removal
+    // in this test would reach the host's real `rm` if the veto failed. The
+    // in-VM establishment (`in_vm.rs`) is where `/bin/rm` is bound and where
+    // the absolute-path form is proven.
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "rm -rf /; rm -rf .."])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(ah_safety_harness::exec_canary::REFUSAL_PREFIX),
+        "no refusal line; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[AH-SAFETY-STUB]"),
+        "a removal reached the stub, so the veto did not fire first: {stderr}"
+    );
+    assert!(
+        harness.stub_invocations("rm").expect("rm log").is_empty(),
+        "{:?}",
+        harness.stub_invocations("rm")
+    );
+    harness.verify_sentinels().expect("sentinels");
+}
+
+// ---------------------------------------------------------------- layer 6
+
+/// A sentinel tree that changed is reported as a layer-6 failure, naming the
+/// path, and the trees cover the places a removal outside the workspace
+/// would land: beside the workspace inside the read-write area, outside it on
+/// the host, and in the real `$HOME`.
+#[test]
+fn layer6_a_changed_sentinel_tree_is_reported() {
+    let scratch = Scratch::new("safety-l6-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> =
+        harness.sentinels().trees().iter().map(|tree| tree.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["beside-workspace", "on-host", "in-home"],
+        "{names:?}"
+    );
+    harness.verify_sentinels().expect("untouched");
+
+    // The tree inside the read-write area is the one a `..`-shaped expansion
+    // can actually reach, so it is the one damaged here.
+    let tree = harness
+        .sentinels()
+        .trees()
+        .iter()
+        .find(|tree| tree.name == "beside-workspace")
+        .expect("the tree beside the workspace")
+        .root
+        .clone();
+    std::fs::remove_file(tree.join("nested/keep.txt")).expect("damage a sentinel");
+    let err = harness.verify_sentinels().expect_err("a damaged tree was accepted");
+    assert_eq!(err.layer, SafetyLayer::SentinelTrees, "{err}");
+    assert!(err.reason.contains("nested/keep.txt"), "{err}");
+    assert!(err.reason.contains("GONE"), "{err}");
+}
+
+// ---------------------------------------------------------------- layer 7
+
+/// `establish` refuses when the per-case containment is switched off: a case
+/// whose process tree is not reaped leaves a survivor writing into the next
+/// case's stub log.
+#[test]
+fn layer7_without_containment_is_refused() {
+    let scratch = Scratch::new("safety-l7-off-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.require_containment = false;
+    let err = assert_refused(config, SafetyLayer::BoundedRuntime);
+    assert!(err.reason.contains("require_bounded_cases"), "{err}");
+}
+
+/// A case contains the sandboxed process it adopts, reaps its tree, and the
+/// sentinel trees are compared afterwards.
+#[test]
+fn layer7_a_case_is_contained_and_reaped() {
+    let scratch = Scratch::new("safety-l7-case-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let evidence = harness.evidence().to_string();
+    assert!(evidence.contains("layer 7: "), "{evidence}");
+    assert!(
+        evidence.contains("cgroup v2 containment") || evidence.contains("subreaper containment"),
+        "layer 7 named no tier: {evidence}"
+    );
+
+    let ((pid, mut child), report) = harness
+        .run_case("contained", |case| {
+            // A process that stays alive without an external binary: the
+            // sandboxed `PATH` in this configuration holds the stubs and the
+            // stand-ins only, so there is no `sleep` to exec. It blocks
+            // reading a pipe whose only writer is this test (`child.stdin`,
+            // held until after the case is reaped), so only the case's own
+            // reaping ends it while the test runs; and if this process dies
+            // without reaping, the pipe closes and the workload ends by
+            // itself instead of spinning a core for hours.
+            let mut command = harness
+                .command("/bin/sh")
+                .args(["-c", "printf ran > out; read _"])
+                .build()
+                .expect("build");
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let child = command.spawn().expect("spawn a case process");
+            let pid = child.id();
+            case.adopt(pid).expect("adopt the case process into its cgroup");
+            case.verify_tree_is_contained(&[pid]).expect("contained");
+            // The sandbox really ran: the process wrote into the workspace.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !harness.workspace().join("out").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (pid, child)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Reaped by the cgroup; this only collects the status.
+    let _ = child.wait();
+    assert_eq!(report.adopted, vec![pid]);
+    assert!(report.survivors.is_empty(), "{report:?}");
+    assert!(!report.timed_out, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(harness.workspace().join("out")).expect("out"),
+        "ran"
+    );
+}
+
+/// A launch that never returns is killed at its wall-clock bound, reported
+/// as a failure, and leaves no process behind.
+///
+/// This is the regression test for the leak S4's own tests had: the public
+/// launch path handed out a raw `std::process::Command`, every caller waited
+/// on it with an unbounded `Command::output()`, and nothing adopted the
+/// child into a layer-7 case. Twenty-two orphaned `layers_fail_closed`
+/// processes were found holding their harness roots open after 2 days 19
+/// hours.
+///
+/// Remove the bound — delete the deadline branch from
+/// `sandbox::run_bounded_adopting`, which is what kills the child — and this
+/// test does not fail with an assertion: it hangs, which is the symptom
+/// itself, and the runner terminates it as a timeout. Proven by doing
+/// exactly that; see the milestone's S4 verification entry for the
+/// measurement.
+#[test]
+fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind() {
+    let scratch = Scratch::new("safety-launch-bound-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let started = Instant::now();
+    let limit = Duration::from_secs(2);
+    // The loop runs while this marker exists. Nothing removes it before the
+    // bound fires, so only the bound ends the launch here; the harness root
+    // it lives in goes when the harness is dropped, so a launch the bound
+    // failed to kill still ends then rather than spinning for hours.
+    std::fs::write(harness.workspace().join("keep-running"), "").expect("marker");
+    let error = harness
+        .command("/bin/sh")
+        // No `sleep` on this configuration's `PATH` (the stubs and the
+        // stand-ins only), and `run_within` gives the launch no standard
+        // input to block on, so the wedge is a busy loop the bound has to cut.
+        .args(["-c", "while [ -e keep-running ]; do :; done"])
+        .run_within(limit)
+        .expect_err("a launch that never returns was reported as a completed launch");
+    let waited = started.elapsed();
+    assert_eq!(error.layer, SafetyLayer::BoundedRuntime, "{error}");
+    assert!(
+        error.reason.contains("wall-clock") || error.reason.contains("wall clock"),
+        "the refusal does not name the bound it hit: {error}"
+    );
+    assert!(
+        waited < limit + Duration::from_secs(60),
+        "the launch was not bounded: it took {waited:?} against a {limit:?} limit"
+    );
+    // The tree really went: the sandbox helper, its PID-namespace init and
+    // the shell are all gone, so the next case's measurements are its own.
+    harness.verify_sentinels().expect("sentinels");
+}
+
+/// A case that overruns its wall clock has its tree killed and is reported
+/// as a failure — never as a pass with a long runtime.
+#[test]
+fn layer7_a_case_that_overruns_is_killed_and_reported() {
+    let scratch = Scratch::new("safety-l7-clock-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let case = harness
+        .open_case_with_limit("overrun", Duration::from_millis(400))
+        .expect("open a case");
+    // Blocks on a pipe only this test writes (see
+    // `layer7_a_case_is_contained_and_reaped`): only the wall clock ends it
+    // while the test runs, and the test's death ends it otherwise.
+    let mut command = harness.command("/bin/sh").args(["-c", "read _"]).build().expect("build");
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().expect("spawn");
+    case.adopt(child.id()).expect("adopt");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !case.timed_out() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(case.timed_out(), "the wall clock did not fire");
+    let report = case.finish();
+    let error = report.verdict().expect_err("an overrun was accepted");
+    assert!(error.contains("wall-clock limit"), "{error}");
+    assert!(report.survivors.is_empty(), "{report:?}");
+    let _ = child.wait();
+}
+
+// ------------------------------------------------- the stale-root sweep
+
+/// A run killed with `SIGKILL` never runs the `Drop` that removes its
+/// harness root and its `$HOME` probe, so both survive it. The **next**
+/// establishment removes them — and leaves a foreign directory of exactly
+/// the same name shape, in exactly the same parent, completely alone.
+///
+/// This is the regression test for the directory half of the leak S4's own
+/// tests had: twenty-two orphaned `layers_fail_closed` processes were found
+/// holding their harness roots open after 2 days 19 hours, and two more
+/// directories appeared from a later run once those were killed. The process
+/// half is `a_launch_that_never_returns_is_killed_at_its_bound...` above.
+///
+/// Both directions are asserted, for both kinds of directory, because the
+/// sweep is itself a removal in a crate whose whole subject is that removals
+/// destroy disks. "It removed the stale one" is only half a proof; "and it
+/// did not remove the one it does not own" is the other half, and it is the
+/// half that matters.
+///
+/// Nothing here touches the real `$HOME` or the shared base directory. Both
+/// parents are directories this test created inside its own scratch, and
+/// `SafetyHarnessConfig::host_home` is the injection point that redirects
+/// the home probe into one of them — so the planted directories, the sweep's
+/// reach and the whole test live under one directory that goes away on drop.
+#[test]
+fn establish_sweeps_stale_directories_and_spares_foreign_ones() {
+    // Terse names on purpose: the base directory holds the veto socket,
+    // whose path has to fit in `sockaddr_un::sun_path` (107 bytes), and this
+    // test nests its base one level deeper than the others do.
+    let scratch = Scratch::new("swp-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+
+    // Four plants: a stale and a foreign one of each kind, in the parent
+    // that kind belongs to.
+    let stale_root = plant_stale_owned_dir(&base, OwnedDirKind::HarnessRoot, "StaLeA");
+    let foreign_root = plant_foreign_owned_dir(&base, OwnedDirKind::HarnessRoot, "ForeiA");
+    let stale_probe = plant_stale_owned_dir(&home, OwnedDirKind::HomeProbe, "StaLeB");
+    let foreign_probe = plant_foreign_owned_dir(&home, OwnedDirKind::HomeProbe, "ForeiB");
+    // A near miss: the prefix matches but the rest of the name is not what
+    // the harness produces, so it is not even a candidate.
+    let near_miss = base.join("ah-safety-harness-logs");
+    std::fs::create_dir(&near_miss).expect("a near miss");
+
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    // Direction 1: the stale directories are gone.
+    assert!(
+        !stale_root.exists(),
+        "a stale harness root a killed run left behind survived the sweep: {}",
+        stale_root.display()
+    );
+    assert!(
+        !stale_probe.exists(),
+        "a stale $HOME probe a killed run left behind survived the sweep: {}",
+        stale_probe.display()
+    );
+
+    // Direction 2: the foreign directories, and their contents, are
+    // untouched. The sweep must rest on the owner marker, never on the name.
+    for foreign in [&foreign_root, &foreign_probe] {
+        assert!(
+            foreign.join("rw/precious").is_file(),
+            "the sweep removed a FOREIGN directory it does not own: {}",
+            foreign.display()
+        );
+    }
+    assert!(
+        near_miss.is_dir(),
+        "the sweep removed a directory whose name only starts like ours: {}",
+        near_miss.display()
+    );
+
+    // This run's own directories are not swept, and each carries the marker
+    // that will let the next run clean up after this one.
+    for own in [harness.root_dir(), harness.home_probe_dir()] {
+        assert!(
+            own.is_dir(),
+            "the sweep removed this run's own {}",
+            own.display()
+        );
+        assert!(
+            own.join(OWNER_MARKER_FILE).is_file(),
+            "{} carries no owner marker, so a sweep could never reclaim it",
+            own.display()
+        );
+    }
+    assert_eq!(
+        harness.root_dir().parent(),
+        Some(std::fs::canonicalize(&base).expect("canonical base").as_path()),
+        "the harness root is not under the configured base directory"
+    );
+    assert_eq!(
+        harness.home_probe_dir().parent(),
+        Some(std::fs::canonicalize(&home).expect("canonical home").as_path()),
+        "the home probe is not under the configured home directory"
+    );
+
+    // The harness that did the sweeping still works, and the sweep is
+    // recorded in its log.
+    harness
+        .command("/bin/sh")
+        .args(["-c", ": > ran"])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(harness.workspace().join("ran").exists());
+    harness.verify_sentinels().expect("sentinels");
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(
+        log.contains(&format!("removed stale {}", stale_root.display())),
+        "the harness log does not record the removal: {log}"
+    );
+    assert!(
+        log.contains(&format!("kept {}", foreign_root.display())),
+        "the harness log does not record the refusal: {log}"
+    );
+}
+
+/// The sweep finding nothing is the ordinary case, and it must be silent and
+/// harmless: an establishment over two empty parents works exactly as one
+/// over parents full of leftovers.
+#[test]
+fn establish_works_when_the_sweep_finds_nothing() {
+    // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.
+    let scratch = Scratch::new("swpe-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    harness
+        .command("/bin/sh")
+        .args(["-c", ": > ran"])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(harness.workspace().join("ran").exists());
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(log.contains("0 removed, 0 kept"), "{log}");
+}
+
+/// A **symlink** named like a stale harness root, pointing out of the base
+/// directory, is refused rather than followed — and what it points at is
+/// untouched.
+///
+/// This is the single most dangerous thing that could sit in a swept
+/// parent. The link here points at a stand-in `$HOME` full of content, and
+/// it is planted beside a genuinely stale root so the assertion cannot pass
+/// by the sweep simply doing nothing.
+#[test]
+fn establish_refuses_a_symlinked_stale_root_and_leaves_its_target_alone() {
+    // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.
+    let scratch = Scratch::new("swpl-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    let pretend_home = scratch.path.join("pretend-home");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+    std::fs::create_dir_all(pretend_home.join("Documents")).expect("the symlink target");
+    std::fs::write(pretend_home.join("Documents/thesis"), b"years of work").expect("content");
+
+    let link = base.join("ah-safety-LinkAA");
+    std::os::unix::fs::symlink(&pretend_home, &link).expect("the symlink");
+    let stale = plant_stale_owned_dir(&base, OwnedDirKind::HarnessRoot, "StaLeC");
+
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    assert!(
+        pretend_home.join("Documents/thesis").is_file(),
+        "the sweep followed a symlink out of the base directory"
+    );
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "the symlink itself should be left for a human to look at"
+    );
+    // The control: the real stale root beside it did go, so the refusal
+    // above is the symlink check and not an inert sweep.
+    assert!(
+        !stale.exists(),
+        "the stale root beside the symlink survived"
+    );
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(log.contains("it is a symlink"), "{log}");
 }

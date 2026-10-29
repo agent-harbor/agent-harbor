@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Capture sessions on the remote proxy (decision Q15 of the remote-proxy
-//! milestones; `specs/Remote-LLM-Proxy.md` § Client side, step 4).
+//! milestones; `specs/Remote-LLM-Proxy-Launch.md` § Client side, step 4).
 //!
 //! A device opens a capture session before it launches an agent:
 //!
@@ -18,9 +18,13 @@
 //! `Proxy-Authorization: Basic base64(<capture_session_id>:<token>)`. The
 //! session does two things:
 //!
-//! - **It carries the device's account selection** (`agent`, optional
-//!   `account`): that is how the proxy knows which of its host's accounts to
-//!   inject ([`super::injection`]).
+//! - **It is bound to one of the proxy host's accounts**, the one named
+//!   (`account`) or the one the proxy selected for it
+//!   (`specs/Remote-LLM-Proxy-Account-Selection.md`, [`super::selection`]),
+//!   under the session's repository LLM policy (`llm_policy`). The binding is
+//!   durable: `session.json` records it, a runtime switch rewrites it, and a
+//!   per-AH-session affinity record (`session-affinity/`) carries it to the
+//!   next capture session of the same AH session.
 //! - **It attributes traffic**: every request served on a connection that
 //!   presented the session is appended to that session's log, and the id is
 //!   recorded in the device's AHR session record, so the proxy's capture can
@@ -39,11 +43,14 @@
 //! ```text
 //! capture-sessions/<id>/session.json    the session record (0600)
 //! capture-sessions/<id>/requests.jsonl  one line per served request (0600)
+//! capture-sessions/<id>/events.jsonl    account selection, switches, waits (0600)
+//! session-affinity/<sha256(agent:ah_session_id)>.json  the AH session's account (0600)
 //! ```
 //!
 //! `session.json` holds the device id, the SHA-256 of the token (the form the
 //! token file and the server store, never the token), the AHR session id, the
-//! agent and the account selection. A request line holds the time, method,
+//! agent, the bound account and why, and the session's portable repository
+//! LLM policy. A request line holds the time, method,
 //! host, path **without its query** (a query can carry a credential),
 //! status, byte counts, latency and the account presented. No request or
 //! response body and no header value is written. Sessions are reloaded from
@@ -85,20 +92,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ah_credentials::remote_policy::PortableRepoLlmPolicy;
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::auth::AuthenticatedDevice;
 use super::injection::AccountSelection;
+use super::selection::SelectionReason;
 use crate::mitm::MitmCapture;
 
 /// Path of the capture-session endpoint.
 pub const WELL_KNOWN_CAPTURE_SESSIONS: &str = "/.well-known/agent-harbor/capture-sessions";
-/// Largest capture-session request body the proxy accepts.
-pub const MAX_CAPTURE_SESSION_REQUEST_BYTES: usize = 4096;
+/// Largest capture-session request body the proxy accepts (room for a
+/// session's portable repository LLM policy).
+pub const MAX_CAPTURE_SESSION_REQUEST_BYTES: usize = 64 * 1024;
 /// Directory under the state directory that holds the session logs.
 pub const CAPTURE_SESSIONS_DIR: &str = "capture-sessions";
+/// Directory under the state directory that holds the per-AH-session
+/// affinity records.
+pub const SESSION_AFFINITY_DIR: &str = "session-affinity";
+/// The per-session account event log.
+const EVENTS_FILE: &str = "events.jsonl";
 /// Longest accepted `ah_session_id`.
 const MAX_AH_SESSION_ID_LEN: usize = 128;
 /// The record of an open session.
@@ -153,10 +168,19 @@ pub struct CaptureSessionRequest {
     pub ah_session_id: String,
     /// The agent the session runs (`claude`, `codex`, …).
     pub agent: String,
-    /// The proxy-host account to present; omitted selects the host's
-    /// default account for the agent.
+    /// The proxy-host account to present (`--account`); omitted lets the
+    /// proxy host select one.
     #[serde(default)]
     pub account: Option<String>,
+    /// The session's persisted `associated_account` on the device (a fork
+    /// child's inherited one, a resumed or migrated session's): a hint the
+    /// proxy honours while the account is still permitted and servable.
+    #[serde(default)]
+    pub associated_account: Option<String>,
+    /// The session's effective repository LLM policy in portable form;
+    /// absent means no policy.
+    #[serde(default)]
+    pub llm_policy: Option<PortableRepoLlmPolicy>,
 }
 
 /// A capture session as stored in `session.json`.
@@ -173,8 +197,16 @@ pub struct CaptureSessionRecord {
     pub ah_session_id: String,
     /// The agent (its CLI name).
     pub agent: String,
-    /// The selected account, if one was named.
+    /// The account the session is bound to. A record written before the
+    /// proxy selected accounts may hold `None` (the host's default at the
+    /// time); such a session is bound on its next use.
     pub account: Option<String>,
+    /// Why it is bound to it ([`SelectionReason`]'s wire spelling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
+    /// The session's portable repository LLM policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<PortableRepoLlmPolicy>,
     /// When the session was issued.
     pub created_at: DateTime<Utc>,
 }
@@ -188,13 +220,17 @@ pub struct CaptureSessionIssued {
     pub ah_session_id: String,
     /// The agent (its CLI name).
     pub agent: String,
-    /// The account the session selects (`None`: the host default).
+    /// The account the session is bound to.
     pub account: Option<String>,
+    /// Why it is bound to it (`named`, `session_affinity`,
+    /// `associated_account`, `only_account`, `policy`, `load_fallback`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
     /// When the session was issued.
     pub created_at: DateTime<Utc>,
     /// For an account whose login this host holds, the login's non-secret
     /// shape, from which the device writes the placeholder login
-    /// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees). Absent
+    /// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees). Absent
     /// for every other account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,
@@ -232,8 +268,11 @@ impl CaptureSessionError {
 /// One issued capture session.
 #[derive(Debug)]
 pub struct CaptureSession {
+    /// The record as issued (the binding lives in `binding`).
     record: CaptureSessionRecord,
-    selection: AccountSelection,
+    agent: AgentSoftware,
+    /// The bound account and why; changed by a runtime switch.
+    binding: Mutex<Binding>,
     dir: PathBuf,
     limits: CaptureSessionLimits,
     /// When the session was last bound or carried a request.
@@ -267,17 +306,75 @@ pub struct CaptureLogEntry {
     pub account: String,
 }
 
+/// The account a session is bound to, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The account (`None` only for a record from before proxy-side
+    /// selection, until its next use binds it).
+    pub account: Option<String>,
+    /// Why.
+    pub reason: Option<SelectionReason>,
+}
+
+/// One line of `events.jsonl`: an account event of the session
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity). Names and
+/// times only, never a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEventLine {
+    /// When.
+    pub at: DateTime<Utc>,
+    /// `account_selected`, `account_switched`, `waiting_for_limit_reset` or
+    /// `limit_wait_completed`; for a switched session with a credential
+    /// shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`),
+    /// `switch_ordered` (the shim wrote the new login, the request got the
+    /// agent's retryable answer), `switch_substituted` (the request was
+    /// substituted; the reason says why), `switch_adopted` and
+    /// `switch_not_adopted`.
+    pub event: String,
+    /// The account the session is (now) bound to.
+    pub account: String,
+    /// For a switch, the account it left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<String>,
+    /// Why (a [`SelectionReason`] spelling, `rate_limit`, `auth_failure`,
+    /// `known_limited`, `within_threshold`, `no_permitted_alternate`,
+    /// `resumed_same_account`).
+    pub reason: String,
+    /// The limit's reset, Unix ms, for a wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<u64>,
+    /// The wait, in seconds, for a wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
+}
+
+/// The per-AH-session affinity record
+/// (`session-affinity/<sha256(agent:ah_session_id)>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AffinityRecord {
+    ah_session_id: String,
+    agent: String,
+    account: String,
+    updated_at: DateTime<Utc>,
+}
+
 impl CaptureSession {
     fn new(
         record: CaptureSessionRecord,
-        selection: AccountSelection,
+        agent: AgentSoftware,
         dir: PathBuf,
         limits: CaptureSessionLimits,
         last_used: DateTime<Utc>,
     ) -> Self {
+        let binding = Binding {
+            account: record.account.clone(),
+            reason: record.account_source.as_deref().and_then(SelectionReason::parse),
+        };
         Self {
             record,
-            selection,
+            agent,
+            binding: Mutex::new(binding),
             dir,
             limits,
             last_used: Mutex::new(last_used),
@@ -291,14 +388,119 @@ impl CaptureSession {
         &self.record.capture_session_id
     }
 
-    /// The stored record.
-    pub fn record(&self) -> &CaptureSessionRecord {
-        &self.record
+    /// The stored record, with the current binding.
+    pub fn record(&self) -> CaptureSessionRecord {
+        let binding = self.binding();
+        CaptureSessionRecord {
+            account: binding.account,
+            account_source: binding.reason.map(|reason| reason.as_str().to_string()),
+            ..self.record.clone()
+        }
     }
 
-    /// The account selection the session carries.
-    pub fn selection(&self) -> &AccountSelection {
-        &self.selection
+    /// The agent.
+    pub fn agent(&self) -> AgentSoftware {
+        self.agent
+    }
+
+    /// The device's AH session id.
+    pub fn ah_session_id(&self) -> &str {
+        &self.record.ah_session_id
+    }
+
+    /// The session's portable repository LLM policy.
+    pub fn llm_policy(&self) -> Option<&PortableRepoLlmPolicy> {
+        self.record.llm_policy.as_ref()
+    }
+
+    /// The current binding.
+    pub fn binding(&self) -> Binding {
+        self.binding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Whether the device named the account (`--account`): such a session
+    /// is never switched (decision Q37).
+    pub fn is_named(&self) -> bool {
+        self.binding().reason == Some(SelectionReason::Named)
+    }
+
+    /// The account the session presents now: its agent and bound account.
+    pub fn selection(&self) -> AccountSelection {
+        AccountSelection {
+            agent: self.agent,
+            account: self.binding().account,
+        }
+    }
+
+    /// Whether the session counts toward its account's live load at `now`:
+    /// open, bound, and used within `window`.
+    pub fn live_account_at(
+        &self,
+        now: DateTime<Utc>,
+        window: std::time::Duration,
+    ) -> Option<String> {
+        if self.is_closed() {
+            return None;
+        }
+        let idle = now.signed_duration_since(self.last_used());
+        (idle < chrono_duration(window)).then(|| self.binding().account).flatten()
+    }
+
+    /// Re-bind the session to `account` (a runtime switch, or the first
+    /// binding of a record from before proxy-side selection) and rewrite
+    /// `session.json` so a restarted proxy reloads the new binding. The
+    /// in-memory binding changes even when the rewrite fails (logged).
+    pub fn rebind(&self, account: &str, reason: SelectionReason) {
+        {
+            let mut binding = self.binding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            binding.account = Some(account.to_string());
+            binding.reason = Some(reason);
+        }
+        if self.is_closed() {
+            return;
+        }
+        if let Err(error) = self.persist() {
+            tracing::warn!(
+                capture_session_id = %self.record.capture_session_id,
+                %error,
+                "cannot rewrite the capture session record after a re-binding"
+            );
+        }
+    }
+
+    /// Write the record with the current binding: to a temporary file, then
+    /// renamed over `session.json`, so a crash leaves the old or the new
+    /// record, never a torn one. The temporary file's name is unique per
+    /// write, so two connections of the session re-binding at once never
+    /// rename each other's half-written file into place; the last rename
+    /// wins, and each write reads the binding current at that time.
+    fn persist(&self) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(&self.record()).map_err(std::io::Error::other)?;
+        let temporary = self.dir.join(format!("{SESSION_FILE}.{}.tmp", uuid::Uuid::now_v7()));
+        let result = open_private(&temporary, OpenMode::CreateNew).and_then(|mut file| {
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, self.dir.join(SESSION_FILE))
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    /// Append an account event to `events.jsonl`. A write failure is logged
+    /// and changes nothing else.
+    pub fn record_event(&self, event: &AccountEventLine) {
+        tracing::info!(
+            capture_session_id = %self.record.capture_session_id,
+            event = %event.event,
+            account = %event.account,
+            from_account = event.from_account.as_deref().unwrap_or(""),
+            reason = %event.reason,
+            "capture session account event"
+        );
+        self.append_line(EVENTS_FILE, event);
     }
 
     fn is_bound_to(&self, device: &AuthenticatedDevice) -> bool {
@@ -416,16 +618,23 @@ impl CaptureSession {
     /// Append `entry` to `requests.jsonl`. A write failure is logged and
     /// does not affect the exchange.
     fn append_entry(&self, entry: &CaptureLogEntry) {
+        self.append_line(REQUESTS_FILE, entry);
+    }
+
+    /// Append one JSON line to the session's `file`. A write failure is
+    /// logged and does not affect the exchange.
+    fn append_line(&self, file: &str, entry: &impl Serialize) {
         let result =
-            serde_json::to_vec(&entry).map_err(std::io::Error::other).and_then(|mut line| {
+            serde_json::to_vec(entry).map_err(std::io::Error::other).and_then(|mut line| {
                 line.push(b'\n');
                 let _guard = self.append.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut file = open_private(&self.dir.join(REQUESTS_FILE), OpenMode::Append)?;
+                let mut file = open_private(&self.dir.join(file), OpenMode::Append)?;
                 file.write_all(&line)
             });
         if let Err(error) = result {
             tracing::warn!(
                 capture_session_id = %self.record.capture_session_id,
+                file,
                 %error,
                 "cannot append to the capture-session log"
             );
@@ -462,6 +671,7 @@ enum StoredSession {
 #[derive(Debug)]
 pub struct CaptureSessions {
     root: PathBuf,
+    affinity_root: PathBuf,
     limits: CaptureSessionLimits,
     sessions: Mutex<HashMap<String, Arc<CaptureSession>>>,
 }
@@ -469,18 +679,112 @@ pub struct CaptureSessions {
 impl CaptureSessions {
     /// Sessions logged under `<state_dir>/capture-sessions`, created `0700`
     /// when missing, bounded by `limits` (a `max_per_device` of 0 counts
-    /// as 1).
+    /// as 1). The affinity records live in `<state_dir>/session-affinity`.
     pub fn open(state_dir: &Path, limits: CaptureSessionLimits) -> std::io::Result<Self> {
         let root = state_dir.join(CAPTURE_SESSIONS_DIR);
         create_private_dir(&root)?;
+        let affinity_root = state_dir.join(SESSION_AFFINITY_DIR);
+        create_private_dir(&affinity_root)?;
         Ok(Self {
             root,
+            affinity_root,
             limits: CaptureSessionLimits {
                 max_per_device: limits.max_per_device.max(1),
                 ..limits
             },
             sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The live sessions at `now` of every agent, per session agent and
+    /// bound account name ([`Self::live_counts`] for all agents at once): an
+    /// account of a login family is bound by sessions of more than one agent
+    /// (decision Q39), so selection counts its load across them.
+    pub fn live_bindings(&self, now: DateTime<Utc>) -> super::selection::LiveBindings {
+        let agents: std::collections::HashSet<AgentSoftware> =
+            self.lock().values().map(|session| session.agent).collect();
+        let mut bindings = super::selection::LiveBindings::new();
+        for agent in agents {
+            for (account, count) in self.live_counts(agent, now) {
+                bindings.insert((agent, account), count);
+            }
+        }
+        bindings
+    }
+
+    /// The live load of `agent`'s accounts at `now`: the open sessions of
+    /// every device bound to each account and used within
+    /// [`super::selection::LIVE_SESSION_WINDOW`]. A session reloaded after a
+    /// restart counts once it is used again (its next request binds it).
+    pub fn live_counts(
+        &self,
+        agent: AgentSoftware,
+        now: DateTime<Utc>,
+    ) -> ah_credentials::LiveSessionCounts {
+        let sessions = self.lock();
+        let bound: Vec<(String, DateTime<Utc>)> = sessions
+            .values()
+            .filter(|session| session.agent == agent)
+            .filter_map(|session| {
+                session
+                    .live_account_at(now, super::selection::LIVE_SESSION_WINDOW)
+                    .map(|account| (account, session.last_used()))
+            })
+            .collect();
+        drop(sessions);
+        super::selection::live_counts(
+            bound.iter().map(|(account, used)| (account.as_str(), *used)),
+            now,
+        )
+    }
+
+    /// The account the proxy last bound `agent`'s AH session `ah_session_id`
+    /// to, across its capture sessions and devices (decision Q34).
+    pub fn affinity(&self, agent: AgentSoftware, ah_session_id: &str) -> Option<String> {
+        let path = self.affinity_path(agent, ah_session_id);
+        let mut text = String::new();
+        let mut file = open_private(&path, OpenMode::Read).ok()?;
+        std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+        let record: AffinityRecord = serde_json::from_str(&text).ok()?;
+        (record.ah_session_id == ah_session_id && record.agent == agent.cli_arg())
+            .then_some(record.account)
+    }
+
+    /// Record that `agent`'s AH session `ah_session_id` is bound to
+    /// `account` (written to a temporary file and renamed into place). A
+    /// write failure is logged: the capture session's own record still
+    /// holds the binding.
+    pub fn record_affinity(&self, agent: AgentSoftware, ah_session_id: &str, account: &str) {
+        let record = AffinityRecord {
+            ah_session_id: ah_session_id.to_string(),
+            agent: agent.cli_arg().to_string(),
+            account: account.to_string(),
+            updated_at: Utc::now(),
+        };
+        let path = self.affinity_path(agent, ah_session_id);
+        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+        let result =
+            serde_json::to_vec_pretty(&record)
+                .map_err(std::io::Error::other)
+                .and_then(|json| {
+                    let mut file = open_private(&temporary, OpenMode::CreateNew)?;
+                    file.write_all(&json)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temporary, &path)
+                });
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            tracing::warn!(%error, "cannot write the session affinity record");
+        }
+    }
+
+    /// `session-affinity/<sha256("<agent>:<ah_session_id>")>.json`: a fixed
+    /// single path component whatever the id spells.
+    fn affinity_path(&self, agent: AgentSoftware, ah_session_id: &str) -> PathBuf {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("{}:{ah_session_id}", agent.cli_arg()));
+        self.affinity_root.join(format!("{}.json", hex::encode(digest)))
     }
 
     /// The directory holding the session logs.
@@ -515,9 +819,12 @@ impl CaptureSessions {
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
-        if let Some(account) = &request.account {
+        for account in [&request.account, &request.associated_account].into_iter().flatten() {
             ah_credentials::validation::validate_account_name(account)
                 .map_err(|_| CaptureSessionError::InvalidRequest("invalid account name"))?;
+        }
+        if let Some(policy) = &request.llm_policy {
+            policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
         }
         Ok(request)
     }
@@ -535,13 +842,16 @@ impl CaptureSessions {
         })
     }
 
-    /// Issue a session for `device` and write its record.
+    /// Issue a session for `device`, bound to `account` for `reason`, and
+    /// write its record.
     pub fn issue(
         &self,
         device: &AuthenticatedDevice,
         request: &CaptureSessionRequest,
+        account: &str,
+        reason: SelectionReason,
     ) -> Result<Arc<CaptureSession>, CaptureSessionError> {
-        self.issue_at(device, request, Utc::now())
+        self.issue_at(device, request, account, reason, Utc::now())
     }
 
     /// [`Self::issue`] at `now`: drops expired sessions and makes room under
@@ -550,6 +860,8 @@ impl CaptureSessions {
         &self,
         device: &AuthenticatedDevice,
         request: &CaptureSessionRequest,
+        account: &str,
+        reason: SelectionReason,
         now: DateTime<Utc>,
     ) -> Result<Arc<CaptureSession>, CaptureSessionError> {
         let selection = Self::selection_of(request)?;
@@ -561,7 +873,9 @@ impl CaptureSessions {
             ah_session_id: request.ah_session_id.clone(),
             // The canonical spelling, so a reload parses it the same way.
             agent: selection.agent.cli_arg().to_string(),
-            account: selection.account.clone(),
+            account: Some(account.to_string()),
+            account_source: Some(reason.as_str().to_string()),
+            llm_policy: request.llm_policy.clone().filter(PortableRepoLlmPolicy::restricts),
             created_at: now,
         };
         let dir = self.root.join(&id);
@@ -573,7 +887,7 @@ impl CaptureSessions {
             .map_err(CaptureSessionError::Storage)?;
         let session = Arc::new(CaptureSession::new(
             record,
-            selection,
+            selection.agent,
             dir,
             self.limits,
             now,
@@ -631,13 +945,9 @@ impl CaptureSessions {
                 let Ok(agent) = record.agent.parse::<AgentSoftware>() else {
                     return Err(CaptureSessionError::Rejected);
                 };
-                let selection = AccountSelection {
-                    agent,
-                    account: record.account.clone(),
-                };
                 let session = Arc::new(CaptureSession::new(
                     record,
-                    selection,
+                    agent,
                     dir,
                     self.limits,
                     last_used,
@@ -851,7 +1161,14 @@ mod tests {
         let sessions =
             CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
         let owner = device("device-a", "aa");
-        let session = sessions.issue(&owner, &request(Some("work"))).expect("issue");
+        let session = sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
         let id = session.id().to_string();
         assert_eq!(
             uuid::Uuid::parse_str(&id).expect("uuid").get_version_num(),
@@ -894,10 +1211,28 @@ mod tests {
         let revoked = device("device-a", "aa");
         let same_device_other_token = device("device-a", "a2");
         let other_device = device("device-b", "bb");
-        let first = sessions.issue(&revoked, &request(None)).expect("issue");
-        let second = sessions.issue(&revoked, &request(None)).expect("issue");
-        let kept = sessions.issue(&same_device_other_token, &request(None)).expect("issue");
-        let other = sessions.issue(&other_device, &request(None)).expect("issue");
+        let first = sessions
+            .issue(&revoked, &request(None), "work", SelectionReason::Named)
+            .expect("issue");
+        let second = sessions
+            .issue(&revoked, &request(None), "work", SelectionReason::Named)
+            .expect("issue");
+        let kept = sessions
+            .issue(
+                &same_device_other_token,
+                &request(None),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
+        let other = sessions
+            .issue(
+                &other_device,
+                &request(None),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
 
         assert_eq!(
             sessions.close_bound_to_token("aa", "device token revoked"),
@@ -939,7 +1274,13 @@ mod tests {
         let sessions = CaptureSessions::open(state.path(), limits(10, 100, 8)).expect("open");
         let owner = device("device-a", "aa");
         let id = sessions
-            .issue_at(&owner, &request(None), at(0))
+            .issue_at(
+                &owner,
+                &request(None),
+                "work",
+                SelectionReason::Policy,
+                at(0),
+            )
             .expect("issue")
             .id()
             .to_string();
@@ -976,7 +1317,15 @@ mod tests {
         ));
 
         // Idle expiry: exactly idle_ttl after the last use.
-        let idle = sessions.issue_at(&owner, &request(None), at(200)).expect("issue");
+        let idle = sessions
+            .issue_at(
+                &owner,
+                &request(None),
+                "work",
+                SelectionReason::Policy,
+                at(200),
+            )
+            .expect("issue");
         assert!(idle.touch_at(at(209)).is_ok());
         assert!(matches!(
             idle.touch_at(at(219)),
@@ -1005,12 +1354,20 @@ mod tests {
         let sessions = CaptureSessions::open(state.path(), limits(1000, 10_000, 2)).expect("open");
         let a = device("device-a", "aa");
         let b = device("device-b", "bb");
-        let a1 = sessions.issue_at(&a, &request(None), at(0)).expect("a1");
-        let a2 = sessions.issue_at(&a, &request(None), at(1)).expect("a2");
-        let b1 = sessions.issue_at(&b, &request(None), at(2)).expect("b1");
+        let a1 = sessions
+            .issue_at(&a, &request(None), "work", SelectionReason::Policy, at(0))
+            .expect("a1");
+        let a2 = sessions
+            .issue_at(&a, &request(None), "work", SelectionReason::Policy, at(1))
+            .expect("a2");
+        let b1 = sessions
+            .issue_at(&b, &request(None), "work", SelectionReason::Policy, at(2))
+            .expect("b1");
         // a1 used after a2 was issued: a2 is now A's least recently used.
         assert!(sessions.bind_at(a1.id(), &a, at(3)).is_ok());
-        let a3 = sessions.issue_at(&a, &request(None), at(4)).expect("a3");
+        let a3 = sessions
+            .issue_at(&a, &request(None), "work", SelectionReason::Policy, at(4))
+            .expect("a3");
         assert!(a2.is_closed());
         assert!(matches!(
             sessions.bind_at(a2.id(), &a, at(5)),
@@ -1024,9 +1381,15 @@ mod tests {
 
         // Ties on last use fall to the older session.
         let c = device("device-c", "cc");
-        let c1 = sessions.issue_at(&c, &request(None), at(10)).expect("c1");
-        let c2 = sessions.issue_at(&c, &request(None), at(10)).expect("c2");
-        let _c3 = sessions.issue_at(&c, &request(None), at(10)).expect("c3");
+        let c1 = sessions
+            .issue_at(&c, &request(None), "work", SelectionReason::Policy, at(10))
+            .expect("c1");
+        let c2 = sessions
+            .issue_at(&c, &request(None), "work", SelectionReason::Policy, at(10))
+            .expect("c2");
+        let _c3 = sessions
+            .issue_at(&c, &request(None), "work", SelectionReason::Policy, at(10))
+            .expect("c3");
         let (smaller, larger) = if c1.id() < c2.id() {
             (&c1, &c2)
         } else {
@@ -1036,7 +1399,9 @@ mod tests {
 
         // Issuing sweeps every device's expired sessions out of the table.
         let later = at(10 + 1000);
-        let _ = sessions.issue_at(&a, &request(None), later).expect("a4");
+        let _ = sessions
+            .issue_at(&a, &request(None), "work", SelectionReason::Policy, later)
+            .expect("a4");
         assert_eq!(sessions.lock().len(), 1);
         assert!(b1.is_closed());
     }
@@ -1048,14 +1413,30 @@ mod tests {
         let (first, second) = {
             let sessions =
                 CaptureSessions::open(state.path(), limits(1000, 10_000, 1)).expect("open");
-            let first = sessions.issue_at(&owner, &request(None), at(0)).expect("first");
+            let first = sessions
+                .issue_at(
+                    &owner,
+                    &request(None),
+                    "work",
+                    SelectionReason::Policy,
+                    at(0),
+                )
+                .expect("first");
             let id = first.id().to_string();
             drop(first);
             // `second` is issued by a fresh table that does not know `first`,
             // so both are open on disk.
             let reopened =
                 CaptureSessions::open(state.path(), limits(1000, 10_000, 1)).expect("reopen");
-            let second = reopened.issue_at(&owner, &request(None), at(1)).expect("second");
+            let second = reopened
+                .issue_at(
+                    &owner,
+                    &request(None),
+                    "work",
+                    SelectionReason::Policy,
+                    at(1),
+                )
+                .expect("second");
             (id, second.id().to_string())
         };
         // A restarted proxy: reloading `first` evicts nothing yet, then
@@ -1076,7 +1457,13 @@ mod tests {
             let sessions =
                 CaptureSessions::open(idle_state.path(), limits(10, 10_000, 4)).expect("open");
             sessions
-                .issue_at(&owner, &request(None), at(0))
+                .issue_at(
+                    &owner,
+                    &request(None),
+                    "work",
+                    SelectionReason::Policy,
+                    at(0),
+                )
                 .expect("issue")
                 .id()
                 .to_string()
@@ -1087,5 +1474,120 @@ mod tests {
             restarted.bind_at(&id, &owner, at(11)),
             Err(CaptureSessionError::Expired)
         ));
+    }
+
+    /// Decision Q34: a re-binding survives a restart, the per-AH-session
+    /// affinity record follows the latest binding, events are logged, and
+    /// the live load counts only recently used sessions of the agent.
+    #[test]
+    fn bindings_are_durable_and_counted_as_live_load() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let now = Utc::now();
+        let first = sessions
+            .issue_at(
+                &owner,
+                &request(None),
+                "alpha",
+                SelectionReason::Policy,
+                now,
+            )
+            .expect("issue");
+        let second = sessions
+            .issue_at(
+                &owner,
+                &request(None),
+                "alpha",
+                SelectionReason::Policy,
+                now,
+            )
+            .expect("issue");
+        let counts = sessions.live_counts(AgentSoftware::Claude, now);
+        assert_eq!(counts.get("alpha"), Some(&2));
+        assert!(sessions.live_counts(AgentSoftware::Codex, now).is_empty());
+        // Idle past the live window: no longer load.
+        let later = now + chrono::Duration::minutes(31);
+        assert!(sessions.live_counts(AgentSoftware::Claude, later).is_empty());
+
+        second.rebind("beta", SelectionReason::Switched);
+        let counts = sessions.live_counts(AgentSoftware::Claude, now);
+        assert_eq!(
+            (counts.get("alpha"), counts.get("beta")),
+            (Some(&1), Some(&1))
+        );
+        second.record_event(&AccountEventLine {
+            at: now,
+            event: "account_switched".into(),
+            account: "beta".into(),
+            from_account: Some("alpha".into()),
+            reason: "rate_limit".into(),
+            reset_at_ms: None,
+            wait_seconds: None,
+        });
+        let events = std::fs::read_to_string(sessions.root().join(second.id()).join(EVENTS_FILE))
+            .expect("events");
+        assert!(events.contains("\"account_switched\"") && events.contains("\"beta\""));
+
+        // A restarted proxy reloads the switched binding.
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        let reloaded = reopened.bind(second.id(), &owner).expect("reload");
+        assert_eq!(reloaded.binding().account.as_deref(), Some("beta"));
+        assert_eq!(reloaded.binding().reason, Some(SelectionReason::Switched));
+        assert!(!reloaded.is_named());
+        assert_eq!(
+            reopened
+                .bind(first.id(), &owner)
+                .expect("reload")
+                .selection()
+                .account
+                .as_deref(),
+            Some("alpha")
+        );
+
+        // The affinity record is per agent and AH session id.
+        assert_eq!(sessions.affinity(AgentSoftware::Claude, "01J-test"), None);
+        sessions.record_affinity(AgentSoftware::Claude, "01J-test", "alpha");
+        sessions.record_affinity(AgentSoftware::Claude, "01J-test", "beta");
+        assert_eq!(
+            reopened.affinity(AgentSoftware::Claude, "01J-test").as_deref(),
+            Some("beta")
+        );
+        assert_eq!(sessions.affinity(AgentSoftware::Codex, "01J-test"), None);
+        assert_eq!(
+            sessions.affinity(AgentSoftware::Claude, "../01J-test"),
+            None
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let affinity_dir = state.path().join(SESSION_AFFINITY_DIR);
+            assert_eq!(
+                std::fs::metadata(&affinity_dir).expect("stat").permissions().mode() & 0o777,
+                0o700
+            );
+            for entry in std::fs::read_dir(&affinity_dir).expect("list") {
+                let entry = entry.expect("entry");
+                assert_eq!(
+                    entry.metadata().expect("stat").permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    entry.path().display()
+                );
+            }
+        }
+
+        // A policy too large or malformed is refused on the wire.
+        let bad = serde_json::json!({
+            "ah_session_id": "s", "agent": "claude",
+            "llm_policy": {"repositories": [{"id": ""}]}
+        });
+        assert!(CaptureSessions::parse_request(bad.to_string().as_bytes()).is_err());
+        let hint = serde_json::json!({
+            "ah_session_id": "s", "agent": "claude", "associated_account": "../x"
+        });
+        assert!(CaptureSessions::parse_request(hint.to_string().as_bytes()).is_err());
     }
 }

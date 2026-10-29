@@ -1234,23 +1234,26 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_transcribe_backend_and_file_flags() {
         let log = TestLog::new("parses_voice_transcribe_backend_and_file_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "transcribe",
-            "--backend",
-            "whisper-local",
-            "--file",
-            "prompt.wav",
-            "--model",
-            "base",
-            "--language",
-            "auto",
-            "--prompt",
-            "Agent Harbor context",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "transcribe",
+                "--backend",
+                "whisper-local",
+                "--file",
+                "prompt.wav",
+                "--model",
+                "base",
+                "--language",
+                "auto",
+                "--prompt",
+                "Agent Harbor context",
+            ])
+        })
         .expect("parse ah voice transcribe flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1278,22 +1281,25 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_synthesize_fixture_flags() {
         let log = TestLog::new("parses_voice_synthesize_fixture_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "synthesize",
-            "--backend",
-            "fixture-tts",
-            "--output",
-            "reply.wav",
-            "--voice",
-            "fixture-voice",
-            "Run",
-            "AgentHarborFS",
-            "tests",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "synthesize",
+                "--backend",
+                "fixture-tts",
+                "--output",
+                "reply.wav",
+                "--voice",
+                "fixture-voice",
+                "Run",
+                "AgentHarborFS",
+                "tests",
+            ])
+        })
         .expect("parse ah voice synthesize flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1317,26 +1323,29 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_say_playback_flags() {
         let log = TestLog::new("parses_voice_say_playback_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "say",
-            "--backend",
-            "fixture-tts",
-            "--output",
-            "reply.wav",
-            "--voice",
-            "fixture-voice",
-            "--sample-rate-hz",
-            "22050",
-            "--player-command",
-            "true",
-            "Hello",
-            "from",
-            "voice",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "say",
+                "--backend",
+                "fixture-tts",
+                "--output",
+                "reply.wav",
+                "--voice",
+                "fixture-voice",
+                "--sample-rate-hz",
+                "22050",
+                "--player-command",
+                "true",
+                "Hello",
+                "from",
+                "voice",
+            ])
+        })
         .expect("parse ah voice say flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1364,22 +1373,25 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_samples_flags() {
         let log = TestLog::new("parses_voice_samples_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "samples",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "samples-out",
-            "--json-report",
-            "samples.json",
-            "--text",
-            "sample text",
-            "--no-adapt",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "samples",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "samples-out",
+                "--json-report",
+                "samples.json",
+                "--text",
+                "sample text",
+                "--no-adapt",
+            ])
+        })
         .expect("parse ah voice samples flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1404,6 +1416,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn voice_vad_uses_threshold_backend_for_file_diagnostics() {
         let mut log = TestLog::new("voice_vad_uses_threshold_backend_for_file_diagnostics");
         let temp_dir = tempfile::tempdir().expect("create VAD temp dir");
@@ -1434,6 +1447,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_duplicate_transcribe_file_sources() {
         let log = TestLog::new("rejects_duplicate_transcribe_file_sources");
         let err = resolve_transcribe_file(Some(Path::new("flag.wav")), Some(Path::new("pos.wav")))
@@ -1446,6 +1460,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_transcribe_whisper_local_file_reports_missing_model_deterministically() {
         let mut log = TestLog::new(
             "voice_transcribe_whisper_local_file_reports_missing_model_deterministically",
@@ -1476,6 +1491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn voice_voices_reports_configured_voices_without_audio_hardware() {
         let mut log = TestLog::new("voice_voices_reports_configured_voices_without_audio_hardware");
         let temp_dir = tempfile::tempdir().expect("create voice config temp dir");
@@ -1529,23 +1545,26 @@ voice = "missing-piper-model"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_bench_flags() {
         let log = TestLog::new("parses_voice_bench_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "bench",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "bench-out",
-            "--json-report",
-            "bench.json",
-            "--markdown",
-            "bench.md",
-            "--measurement-mode",
-            "deterministic",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "bench",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "bench-out",
+                "--json-report",
+                "bench.json",
+                "--markdown",
+                "bench.md",
+                "--measurement-mode",
+                "deterministic",
+            ])
+        })
         .expect("parse ah voice bench flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1570,23 +1589,26 @@ voice = "missing-piper-model"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_voice_budget_flags() {
         let log = TestLog::new("parses_voice_budget_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "budget",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "budget-out",
-            "--json-report",
-            "budget.json",
-            "--markdown",
-            "budget.md",
-            "--measurement-mode",
-            "deterministic",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "budget",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "budget-out",
+                "--json-report",
+                "budget.json",
+                "--markdown",
+                "budget.md",
+                "--measurement-mode",
+                "deterministic",
+            ])
+        })
         .expect("parse ah voice budget flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1611,6 +1633,7 @@ voice = "missing-piper-model"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_bench_fixture_writes_json_and_markdown_reports() {
         let mut log = TestLog::new("voice_bench_fixture_writes_json_and_markdown_reports");
         let temp_dir = tempfile::tempdir().expect("create bench temp dir");
@@ -1671,6 +1694,7 @@ voice = "missing-piper-model"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_budget_fixture_writes_json_and_markdown_reports() {
         let mut log = TestLog::new("voice_budget_fixture_writes_json_and_markdown_reports");
         let temp_dir = tempfile::tempdir().expect("create budget temp dir");
@@ -1700,6 +1724,7 @@ voice = "missing-piper-model"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_synthesize_fixture_tts_produces_valid_wav() {
         let mut log = TestLog::new("voice_synthesize_fixture_tts_produces_valid_wav");
         let temp_dir = tempfile::tempdir().expect("create synthesize temp dir");
@@ -1740,6 +1765,7 @@ voice = "missing-piper-model"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_say_fixture_tts_can_skip_or_fake_playback() {
         let mut log = TestLog::new("voice_say_fixture_tts_can_skip_or_fake_playback");
         let temp_dir = tempfile::tempdir().expect("create say temp dir");
@@ -1799,6 +1825,7 @@ voice = "missing-piper-model"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn voice_samples_generates_fixture_and_skips_unavailable_backend() {
         let mut log = TestLog::new("voice_samples_generates_fixture_and_skips_unavailable_backend");
         let temp_dir = tempfile::tempdir().expect("create samples temp dir");

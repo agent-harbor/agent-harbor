@@ -65,6 +65,19 @@ class AgentHarbor < Formula
     generate_completions_from_executable(bin/"ah", "completions", shells: [:bash, :zsh, :fish])
   end
 
+  # RLP-AREQ2/RLP-AREQ3 (specs/Remote-LLM-Proxy-Trust.md § Installation hooks):
+  # trusting the LLM proxy CA is a privileged change a formula cannot make
+  # (`post_install` runs sandboxed), so the operator runs the repair command.
+  def caveats
+    <<~EOS
+      Go-based agents (such as agy) verify TLS only against the macOS trust
+      settings. To trust Agent Harbor's LLM proxy CA (name-constrained to the
+      provider hosts, its private key kept in your login Keychain), run once:
+        ah health fix-proxy-trust
+      `ah health` reports whether it is still needed.
+    EOS
+  end
+
   test do
     assert_match "ah", shell_output("#{bin}/ah --version")
   end

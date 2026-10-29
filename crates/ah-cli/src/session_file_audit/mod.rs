@@ -13,13 +13,14 @@
 //! of each failure class ([`report`]); records are described by
 //! [`structure`] only. Agent Harbor's own test sessions in the real stores
 //! (`ah_agents::session_pollution`) are counted apart. The other exclusion
-//! of §3, sessions Agent Harbor itself recorded, needs the recorder's
-//! ledger and is built with the upload (FSA6).
+//! of §3, sessions Agent Harbor itself recorded, is applied by the upload
+//! (`crate::session_import_upload`), not by the audit.
 
-mod discovery;
+mod crash_dumps;
+pub(crate) mod discovery;
 mod phases;
 mod report;
-mod session_audit;
+pub(crate) mod session_audit;
 mod structure;
 mod worker;
 
@@ -79,6 +80,18 @@ impl SessionFileAuditArgs {
             let scratch_dir = self.scratch_dir.clone();
             return run_on_thread("ah-audit-worker", move || worker::run_worker(scratch_dir)).await;
         }
+        // The parent reads stores too: discovery lists the sessions of
+        // multi-session stores (OpenCode, Goose, Cursor, AntiGravity, Zed)
+        // and reads their rows' working directories and versions, and SQLite
+        // keeps the pages it read in memory. A crash here would dump that as surely as a
+        // worker's, so the parent takes the workers' guards, before any
+        // store is opened. They stay until the process exits rather than
+        // being undone when the audit returns: freed memory still holds
+        // what was read, and on Unix a zero hard `RLIMIT_CORE` cannot be
+        // raised again anyway. Errors are still reported as usual (the
+        // guards only keep the operating system from writing a crash dump
+        // or a crash report).
+        crash_dumps::keep_crashes_from_dumping();
         if self.jobs == 0 {
             bail!("--jobs must be at least 1");
         }
@@ -174,6 +187,7 @@ pub(crate) fn run_audit(options: &AuditOptions) -> Result<report::AuditReport> {
             timeout_secs: options.file_timeout_secs,
             now: SystemTime::now(),
             roots: &roots,
+            excluded_roots: &[],
         },
     );
     let mut sessions: Vec<AuditedSession> = plan.settled.clone();
@@ -240,4 +254,47 @@ fn run_jobs(
         return Err(error);
     }
     Ok(sessions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parent `ah session-file audit` takes the workers' guards against
+    /// crash dumps before it reads anything (FSA2w): discovery opens SQLite
+    /// stores, whose rows a dump of the parent would hold. Driven through
+    /// [`SessionFileAuditArgs::run`] itself, with arguments it rejects right
+    /// after the guards are set, so the test also shows that the parent's
+    /// ordinary error reporting is unchanged: the error comes back with its
+    /// message. On Windows the guards are taken away first, so the read-back
+    /// shows that `run` set them (on Unix a zero hard core limit cannot be
+    /// raised again, so the test only reads it). Each test runs in its own
+    /// process (nextest), so changing this process's crash handling is
+    /// contained.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn audit_parent_keeps_crash_dumps_away_and_still_reports_errors() {
+        #[cfg(windows)]
+        {
+            crash_dumps::drop_in_process_guards();
+            assert!(
+                !crash_dumps::guards_in_place(),
+                "the guards were taken away before the run"
+            );
+        }
+        let args = SessionFileAuditArgs {
+            agents: Vec::new(),
+            root: None,
+            jobs: 0,
+            file_timeout_secs: DEFAULT_FILE_TIMEOUT_SECS,
+            worker: false,
+            scratch_dir: None,
+        };
+        let error = args.run(true).await.expect_err("--jobs 0 is rejected");
+        assert_eq!(error.to_string(), "--jobs must be at least 1");
+        assert!(
+            crash_dumps::guards_in_place(),
+            "the audit parent left crash dumps possible"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-27
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -17,20 +17,20 @@ All native search hits delivered—whether originating from the local workstatio
 
 ## Implementation Status
 
-| Component                                                 | Status | Notes                                                                                            |
-| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
-| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity |
-| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))               |
-| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                      |
-| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                  |
-| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                   |
-| Search Hit Classification (`session_kind`)                | ☐      | Planned (`agent_harbor` vs `agent_native` discriminant in wire types)                            |
-| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                          |
-| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                          |
-| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | Planned (Brokered via local resident daemon, works offline and connected)                        |
-| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                    |
-| Import of native sessions as recorded sessions            | ☐      | Planned ([Fleet-Session-Archive.md](Fleet-Session-Archive.md), FSA3–FSA6)                        |
-| Native resume in place on an executor (§7.1)              | ☐      | Planned (Fleet-Session-Archive.md, FSA7b)                                                        |
+| Component                                                 | Status | Notes                                                                                                                           |
+| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity                                |
+| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))                                              |
+| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                                                     |
+| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                                                 |
+| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                                                  |
+| Search Hit Classification (`session_kind`)                | ✓      | FSA5: `SessionSearchHit` (`ah-rest-api-contract`); the server returns `agent_harbor` hits                                       |
+| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                                                         |
+| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                                                         |
+| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | `ah search --sessions` asks one server (FSA5); fan-out, merge and `ah session search` planned                                   |
+| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                                                   |
+| Import of native sessions as recorded sessions            | ☐      | FSA3–FSA6 ✓ (indexed, searchable, `ah session import --upload`); fleet backfill FSA8 planned ([spec](Fleet-Session-Archive.md)) |
+| Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)                                            |
 
 ---
 
@@ -168,7 +168,7 @@ The developer issues a search from the CLI (`ah search --sessions <query>`, `ah 
 The local daemon initiates parallel streaming searches across:
 
 1. **Local Node Provider**:
-   - **Unified Encrypted AH Session & Chat History Search (`EncryptedChatHistoryStore`)**: Queries both local Agent Harbor **coding sessions** (`SessionKind::Coding`, indexed from `.ahr` recordings and supervised tasks) and **chat sessions** (`SessionKind::Chat`, interactive human chats, backfilled web threads from ChatGPT/Claude/Gemini/Grok, and `ah ask` consultations) using the HMAC-SHA-256 blind token/trigram index (`chat_blind_index`), encrypted warm BM25 snapshot (`chat_fts_snapshots`), and optional `ah-semantic-index` vector embeddings (see [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)), with `SessionKindFilter` (`All | Coding | Chat`) and `ChatOriginFilter` (`HumanOnly | AgentAskOnly | All`).
+   - **Unified Encrypted AH Session & Chat History Search**: Queries both local Agent Harbor **coding sessions** (`SessionKind::Coding`, indexed from `.ahr` recordings and supervised tasks) and **chat sessions** (`SessionKind::Chat`, interactive human chats, backfilled web threads from ChatGPT/Claude/Gemini/Grok, and `ah ask` consultations) through the `HistoryStore` seam over the page-encrypted `history.sqlite` (SDS3): SQLite FTS5 indexes — `unicode61` for words, phrases and prefixes and `trigram` for substrings — ranked with `bm25()` and a title weight, with optional `ah-semantic-index` vector embeddings (see [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)), and with `SessionKindFilter` (`All | Coding | Chat`) and `ChatOriginFilter` (`HumanOnly | AgentAskOnly | All`). Because every page of `history.sqlite` is SQLCipher-encrypted, the FTS5 inverted lists leak nothing on disk, which is why they replace the former HMAC-SHA-256 blind index and the in-memory BM25 snapshot.
    - **Local Native Scanner**: Runs format-optimized scans across the local workstation's filesystem (`~/.claude/projects`, `~/.codex/sessions`, Goose SQLite, OpenCode multi-file, etc.).
 2. **Upstream Servers**:
    - Every connected upstream server in parallel over persistent HTTP/2 or HTTP/3 streaming connections (`GET /api/v1/search/sessions?stream=true`).
@@ -177,7 +177,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5).
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -205,37 +205,54 @@ As each executor finishes or streams back hits, the server immediately forwards 
 
 Every node in Agent Harbor—whether the local developer workstation running the local resident daemon or a remote enrolled executor running `ah server enrollment-agent`—executes the exact same native discovery logic:
 
-| Agent Software         | Standard Discovery Locations                                                                                                                                                                                                                                         | Format         |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents) | JSONL events   |
-| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                         | JSONL records  |
-| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                                                                                                                                            | SQLite / JSON  |
-| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                                                                                                                                                   | JSONL          |
-| **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                      | SQLite / JSONL |
-| **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                 | JSONL          |
-| **Qwen Code**          | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                             | JSONL          |
-| **GitHub Copilot CLI** | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                                                                                                                                             | JSONL          |
-| **AntiGravity**        | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                                                                                                                                                    | JSONL          |
-| **Cursor CLI**         | `~/.cursor/` (not parsed: `ah session-file` has no Cursor agent yet)                                                                                                                                                                                                 | n/a            |
+| Agent Software           | Standard Discovery Locations                                                                                                                                                                                                                                                                                 | Format               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- |
+| **Claude Code**          | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents)                                         | JSONL events         |
+| **OpenAI Codex CLI**     | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                                                                 | JSONL records        |
+| **OpenCode**             | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`<br>`%LOCALAPPDATA%\opencode\` (Windows)                                                                                                                                                            | SQLite / JSON        |
+| **Google Gemini CLI**    | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl` (before 0.4x `session-*.json`)                                                                                                                                                                                                                            | JSONL                |
+| **Goose**                | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                                                              | SQLite / JSONL       |
+| **Grok (xAI)**           | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                                                         | JSONL                |
+| **Qwen Code**            | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                                                                     | JSONL                |
+| **GitHub Copilot CLI**   | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                                                                                                                                                                                     | JSONL                |
+| **AntiGravity**          | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                                                                                                                                                                                            | JSONL                |
+| **Cursor**               | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI)<br>`~/.cursor/projects/<cwd-slug>/agent-transcripts/<id>/<id>.jsonl` (lossy projection; a sub-agent's under `<parent>/subagents/`)<br>`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (IDE)                                           | SQLite / JSONL       |
+| **VS Code Copilot Chat** | `~/Library/Application Support/Code/User/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before VS Code 1.109) or `.jsonl` (mutation log)<br>`…/User/globalStorage/emptyWindowChatSessions/<id>.json[l]`<br>`Code - Insiders` alike; `~/.config/Code/User` (Linux), `%APPDATA%\Code\User` (Windows) | JSON / JSONL         |
+| **Windsurf**             | `~/.codeium/windsurf/cascade/<id>.pb` (sealed protobuf trajectory, read as AntiGravity's IDE `.pb`)                                                                                                                                                                                                          | Protobuf             |
+| **Zed**                  | `~/Library/Application Support/Zed/threads/threads.db` (many threads; zstd-compressed JSON rows)<br>`…/Zed/threads/threads-db.1.mdb/data.mdb` (legacy LMDB store)<br>`~/.config/zed/conversations/*.zed.json` (text threads); `~/.local/share/zed` (Linux), `%LOCALAPPDATA%\Zed` (Windows)                   | SQLite / LMDB / JSON |
 
 These are the default paths. The parsers honour each agent's own overrides:
 `CLAUDE_CONFIG_DIR` replaces `~/.claude`, `CODEX_HOME` replaces `~/.codex`,
-`XDG_DATA_HOME` moves OpenCode, `GOOSE_PATH_ROOT` and the platform data
+`XDG_DATA_HOME` moves OpenCode (on every platform: OpenCode has no Windows or
+macOS data directory of its own, and on Windows `%LOCALAPPDATA%\opencode`, where
+the conventional `XDG_DATA_HOME=%LOCALAPPDATA%` puts it, is read as well, so
+that a reader running without the environment OpenCode ran with, such as a
+service or a daemon, still finds that store;
+`opencode_data_dir_candidates` in `crates/ah-core/src/agent_paths.rs`),
+`GOOSE_PATH_ROOT` and the platform data
 directory move Goose (`%APPDATA%/Block/goose/data` on Windows), and
 `GROK_HOME`, `GEMINI_CLI_HOME`, `QWEN_RUNTIME_DIR` / `QWEN_HOME`,
-`COPILOT_HOME` and `GEMINI_DIR` (AntiGravity) do the same for theirs. The
+`COPILOT_HOME` and `GEMINI_DIR` (AntiGravity) do the same for theirs, and
+Cursor keeps its CLI stores under `$CURSOR_CONFIG_DIR` (else
+`$XDG_CONFIG_HOME/cursor`) and its transcripts under `$CURSOR_DATA_DIR`; the
+IDE store is `$XDG_CONFIG_HOME/Cursor/User` (default `~/.config`) on Linux and
+`%APPDATA%\Cursor\User` on Windows. The
 table follows the store roots and file filters the parsers are tested
 against: `native_session_watch_roots` and `is_native_session_file` in
 `crates/ah-agents/src/session_watchers/recorder_ingest.rs`, and
-`AgyDataRoots` in `crates/ah-agents/src/agy_session/source.rs`.
+`AgyDataRoots` in `crates/ah-agents/src/agy_session/source.rs`; for Cursor,
+which the recorder does not tail (Agent Harbor reads Cursor sessions but does
+not record its launches through them), `crates/ah-agents/src/cursor_session/paths.rs`.
+The Cursor formats are in `docs/research/Cursor-Session-File-Format.md`.
 
 A reader that covers whole stores, such as the import's dry run
 (`ah session-file audit`, Fleet-Session-Archive.md §6), also reads Codex
 `archived_sessions/`, where Codex moves archived threads, and splits each
 SQLite store that holds many sessions (OpenCode `opencode.db`, Goose
-`sessions.db`) into one session per row (`list_sqlite_sessions` in the
-OpenCode and Goose watchers), where `ah session-file inspect` and `convert`
-read only the most recently updated one. A store session without messages is
+`sessions.db`, the Cursor IDE's `state.vscdb`) into one session per row
+(`list_sqlite_sessions` in the OpenCode, Goose and Cursor watchers), where
+`ah session-file inspect` and `convert` read only the most recently updated
+one. A store session without messages is
 empty, not a session to convert. OpenCode can hold one session several times:
 its JSON-to-SQLite migration leaves the JSON storage in place, and each
 release channel keeps its own store (`opencode.db`, `opencode-<channel>.db`).
@@ -244,9 +261,21 @@ reads one copy (`OpenCodeSessionIndex` in
 `crates/ah-agents/src/session_watchers/opencode_index.rs`; the rule is in
 `docs/research/OpenCode-Session-File-Format.md` § "Storage Migration"), and
 `ah session-file list` leaves out a JSON session file whose session it lists
-as a store. A JSON session without messages is empty too. Of the overrides above, the audit honours
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
-the other agents' default paths.
+as a store. A JSON session without messages is empty too. A Cursor
+conversation is read once as well: an agent transcript is a projection Cursor
+writes from the CLI store of its conversation, so a transcript whose
+conversation (or, for a sub-agent's transcript, whose parent conversation)
+has a readable store is a duplicate copy
+(`ah_agents::cursor_session::keep_one_copy_per_conversation`). Of the overrides above, the audit honours
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`, Cursor's
+`CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (reading
+Cursor's default `~/.cursor` too) and, for
+OpenCode, `XDG_DATA_HOME` (and `LOCALAPPDATA` on Windows), reading OpenCode's
+default directory as well, since a store written before the variable changed
+stays where it was; it reads the other agents' default paths. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit, or the import, with
+`XDG_DATA_HOME` set to that value.
 
 Some store files are no sessions, although they sit among the session files
 or share their extension. Discovery recognizes them by name and place
@@ -262,7 +291,9 @@ watches or converts them:
   derives it from its transcripts, and it holds no transcript of its own.
 - Gemini CLI's `~/.gemini/tmp/<project>/.project_root`, which Gemini CLI
   writes for every project directory, whether or not a chat is ever saved
-  under `chats/`.
+  under `chats/`; its prompt log `logs.json`, whose prompts are also messages
+  of their session files; and its `/chat save` copies,
+  `checkpoint-<tag>.json`, of a conversation its session file holds.
 
 A Grok session directory has a `summary.json` from the moment the session
 starts, and a `chat_history.jsonl` only once it has a message. A directory
@@ -295,15 +326,23 @@ Local search (and executor search) is tailored to the exact storage format of ea
    - Reads compact `transcript.jsonl` matching user turns and planner responses, reading `transcript_full.jsonl` only when hit snippets require expansion. Conversion, inspection and migration always resolve to `transcript_full.jsonl` when it exists, since `transcript.jsonl` elides long fields ([Native-Session-Migration.md](Native-Session-Migration.md) R1).
 5. **Gemini CLI, Qwen Code, GitHub Copilot, Grok (JSONL)**:
    - Scans the per-session JSONL files of the table above (`~/.gemini/tmp/*/chats/`, `~/.qwen/projects/*/chats/`, `~/.copilot/session-state/`, `~/.grok/sessions/`) with the same line scanner as Claude Code and Codex.
-   - Targets message records and user interaction objects. Cursor stores are not scanned until a Cursor parser exists.
+   - Targets message records and user interaction objects.
+6. **Cursor (SQLite and JSONL)**:
+   - Reads each CLI `store.db` (its model messages, compacted ones included) and each Cursor IDE conversation of `state.vscdb` through the Cursor reader, and the agent transcripts of conversations no readable store holds with the line scanner. A transcript whose conversation has a store is a copy of it, and is skipped.
+7. **VS Code Copilot Chat (JSON and JSONL)**:
+   - Reads each session through the Copilot Chat reader: a flat document whole, a `.jsonl` log replayed to the document it describes. A session's flat file beside its log, and a transferred copy, are copies, and are skipped; `chatEditingSessions/` holds editor state, no session (`docs/research/VSCode-Copilot-Chat-Session-Format.md`).
+8. **Windsurf (sealed protobuf)**:
+   - Reads each Cascade through the AntiGravity trajectory decoder; `implicit/<id>.pb` is a merged copy of the Cascades' steps, no session (`docs/research/Windsurf-Session-Format.md`).
+9. **Zed (SQLite, LMDB and JSON)**:
+   - Reads each thread of `threads.db` (opened without side files) and of the legacy LMDB store (parsed in place, no LMDB library, no lock file) through the Zed reader, and each text thread whole. An LMDB thread that `threads.db` also holds is the original of the copy Zed's migration made, and is skipped; the abandoned bincode store `threads-db.0.mdb` is counted, not read (`docs/research/Zed-Agent-Thread-Format.md`).
 
 ### 4.2 Agent Harbor Unified Encrypted Session & Chat History Index
 
-For managed Agent Harbor coding sessions and chat conversations, local search uses the **Unified Encrypted Session & Chat History Index** (`crates/ah-local-db/src/chat_history.rs`, specified in [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)):
+For managed Agent Harbor coding sessions and chat conversations, local search uses the **Unified Encrypted Session & Chat History Index** in the page-encrypted `history.sqlite` (`crates/ah-local-db/src/history/fts_store.rs`, specified in [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)):
 
-1. **HMAC-SHA-256 Blind Index + Encrypted BM25 Ranking (`chat_sessions`, `chat_blind_index`, `chat_fts_snapshots`)**: Both coding sessions (`SessionKind::Coding`, populated from `.ahr` recordings and `SessionStore`) and chat sessions (`SessionKind::Chat`, populated from interactive chats, backfilled web threads, and `ah ask`) are `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` / `XChaCha20-Poly1305`) at rest, indexed via 128-bit keyed HMAC-SHA-256 word and trigram tokens (`K_idx`), and ranked with BM25 in memory after AEAD verification. Callers can filter by `SessionKindFilter` (`All`, `Coding`, `Chat`) and `ChatOriginFilter` (`HumanOnly`, `AgentAskOnly`, `All`).
+1. **On-disk FTS5 inside SQLCipher (`conversations`, `conversations_words`, `conversations_subs`)**: Both coding sessions (`SessionKind::Coding`, populated from `.ahr` recordings and `SessionStore`) and chat sessions (`SessionKind::Chat`, populated from interactive chats, backfilled web threads, and `ah ask`) are stored in `history.sqlite`, whose every page — the conversations, the FTS5 shadow tables and the WAL — is SQLCipher-encrypted (SDS3). Two external-content FTS5 indexes cover the conversations (`unicode61` for words, phrases and prefixes; `trigram` for substrings), ranked with `bm25()` and a title weight. Payloads stay `zstd`-compressed; the former per-row AEAD envelope and the HMAC-SHA-256 blind index are no longer needed, because page encryption hides the index structure. Callers filter by `SessionKindFilter` (`All`, `Coding`, `Chat`) and `ChatOriginFilter` (`HumanOnly`, `AgentAskOnly`, `All`).
 2. **Semantic Vector Index**: When `ah-semantic-index` is enabled (see `specs/Semantic-Index.md`), semantic embeddings match conceptual queries (e.g. "auth failure retry loop") even when exact keywords differ, with vector shards sealed under `K_fts` at rest.
-3. **Graceful Fallback**: If encrypted index snapshots are cold, Tier 1 (`chat_blind_index`) narrows candidates in $O(1)$ B-tree lookups and Tier 2 decrypts only matching candidate rows alongside standard `sessions` metadata.
+3. **Per-reader masking**: The on-disk FTS5 indexes narrow the candidate conversations; the final `bm25()` ranking and the snippet are computed over the decrypted, **masked** candidates, so a secret a reader may not see is dropped from what is matched and quoted (masking is per-principal and cannot live in the shared on-disk index).
 
 ---
 
@@ -336,11 +375,20 @@ pub enum SessionSearchHit {
         native_file_path: Option<String>,  // path on the origin machine
         node_hostname: Option<String>,     // hostname of the origin machine
         working_directory: Option<String>, // cwd recorded in the native file
+                                           // (or in a live session's recording)
+        /// Where the best match was (`pull_request_call`,
+        /// `linked_pull_request`, `user_message`, `assistant_message`,
+        /// `thinking`, `tool_call`, `metadata`, `tool_result`, `log`,
+        /// `urls`); absent when the query's words are spread over the session.
+        matched_in: Option<String>,
+        /// The pull requests the session is linked to.
+        #[serde(default)]
+        pull_requests: Vec<String>,
     },
     /// Discovered 3rd-party agent session running outside Agent Harbor
     AgentNative {
         session_id: String,
-        source_agent: AgentType,      // ClaudeCode, Codex, OpenCode, etc.
+        source_agent: String,         // "claude-code", "codex", "opencode", …
         title: String,
         origin_node: String,          // "local" or executor ID
         origin_server: Option<String>,// None for local, Some("work-server") for remote
@@ -363,6 +411,7 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - `session_id` is the server's session id; `native_session_id` is the id the agent gave it, and `agent_type` is the agent that wrote it.
 - `origin_node` is the executor id of the machine it was imported from, the same id that machine's live `agent_native` hits carry. `node_hostname`, `native_file_path` and `working_directory` are the values recorded on that machine at import.
 - `has_filesystem_snapshots` is `false`: the session ran outside Agent Harbor.
+- A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - `#[serde(default)]` on `imported`, and absent optional fields, keep the type compatible with hits produced before import existed.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
@@ -460,7 +509,7 @@ The on-the-fly streaming pipeline reuses Agent Harbor's battle-tested session co
      - `AntiGravitySessionWatcher` (`agy.rs`)
 2. **Timeline Generation (`crates/ah-cli/src/session_file_cmd.rs`)**:
    - Reuses `read_native_session` and `events_to_timeline` to translate parsed `SessionFileEvent` streams into unified `ObservedEventTimeline` records (`UserMessage`, `AgentMessage`, `ToolExecution`, `TerminalCommand`, `FileModification`).
-   - For AHR generation, `write_timeline_to_ahr` formats the timeline into canonical AHR byte records verified by `tests/e2e-tests/acp-client-runs-scenario/tests/session_format_roundtrip.rs`.
+   - For AHR generation, `ah session import` (`crates/ah-cli/src/session_import.rs`, Fleet-Session-Archive.md §3) converts the native file into `SessionEvent` AHR records, verified by `crates/ah-cli/tests/session_import_fidelity.rs`.
 3. **Streaming Wire Format**: As events are parsed, `rest_session_event_to_observed_kind` / `SessionEvent` records are streamed over a multiplexed QUIC/gRPC channel or SSE stream to the requesting client.
 4. **Client Rendering**: The TUI (`crates/ah-tui/src/viewer.rs`), WebUI session timeline component, and CLI (`ah session inspect`) receive standard `SessionEvent` payloads, rendering syntax-highlighted code blocks, tool executions, and diffs identically to first-class Agent Harbor sessions.
 
@@ -480,7 +529,10 @@ Native sessions discovered on either the local workstation or remote executors s
   - The agent process is wrapped by Agent Harbor's supervisor (`ah agent record`) so that all _subsequent_ turns are captured into Agent Harbor AHR and streamed to the fleet.
 - **Command form**: `ah session resume <id>` already resumes Agent Harbor sessions through the server (`POST /api/v1/sessions/{id}/resume`), so a native session is named with `--native <agent>:<native-id>`, plus `--executor <e>` when it is remote ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §5). A session that has been imported can also be resumed from its archived AHR on any executor (the same section).
 
-**Implementation Status:** ☐ Planned. FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org) builds remote resume in place: the server asks the executor over the enrollment control channel, and the executor refuses a session that a live process owns.
+**Implementation Status:** ◐ Remote resume in place, with the executor named, is built (FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org)); the local form and routing from a search hit are not built (Federated Session Search M5).
+
+- **Built (FSA7b):** `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>` for Claude Code and Codex. The server (`POST /api/v1/native-sessions/resume`) places a continuation on `e` and sends it `PullRpcRequest::ResumeAgent` with the source `ResumeSource::Native` over the enrollment control channel, reusing the placement, durable dispatch and outcome FSA7 built for archived recordings. Only an executor that advertises `sessions.resume` with `native` in its `sources` is sent one. On `e`, the session is found in the agent's own store. An unknown id is refused as `resume_source_not_found`, naming the id. A session that a live process owns is refused as `resume_source_in_use`, naming the evidence: Claude Code's live-session registry, Codex's thread writer lock, an open descriptor, or a write in the last 60 s. Otherwise one non-interactive turn of the agent's own resume runs in the session's recorded working directory, under `ah agent record --follow-native-session`. The transcript grows in place, and the continuation's recording holds only the new turns. The continuation continues no session of the server: it names its source in the label `agentHarbor.continuation.nativeSource`. [Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume), "Native session in place", specifies it.
+- **Not built, and never part of FSA7b:** resuming a local native session through the local daemon (`origin_node: "local"` above), and routing the resume of a native session chosen from a federated search hit to the executor that holds it. FSA7b's deliverable was the remote form with the executor named (`--executor <e>`); both of these remain with M5 of [the Federated Session Search plan](../milestones/2026-09-25-Federated-Session-Search.milestones.org) ("route to executor, locate native session file"), which depends on the search hits of its earlier milestones. The FSA7b resume runs one non-interactive turn, because no terminal is attached to an executor's agent.
 
 ### 7.2 Forking (`ah session fork <id>` / `ah session branch <id>`)
 
@@ -539,6 +591,16 @@ OPTIONS
   --format <text|json>       Output format (default: text)
   --timeout <SECS>           Search timeout per executor in seconds (default: 3)
 ```
+
+Built so far (FSA5, [Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4):
+`--server <NAME|URL>` (one server; without it, this machine's daemon),
+`--agent`, `--limit` and `--format text|table|json` (`table` is the same
+table as `text`: one row per hit, then where it matched and the snippet).
+The server answers from its own index. `--server all`, `--executor`,
+`--include-native` and `--timeout` need the executors' fan-out and the merge
+of several servers, which are planned; so is the example output below.
+`ah session show <ID> --around <QUERY> [--context <N>]` prints the turns of
+one session around the turns that match.
 
 #### Example Output
 

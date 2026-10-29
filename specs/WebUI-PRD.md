@@ -1,5 +1,7 @@
 ## WebUI — Product Requirements and UI Specification
 
+<!-- cspell:words underutilization -->
+
 ### Product Summary
 
 The WebUI provides a browser-based experience for creating, monitoring, and managing agent coding sessions backed by the agent-harbor REST Service. It targets:
@@ -1766,6 +1768,116 @@ principal, metadata-only on every path):
 - `GET/POST /api/v1/credentials/:id/browser-session` — captured browser session
 - `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
   (refused with `400` when the provider has no reset)
+
+**Add-account enrollment step** (M13/M17; design in
+[Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md) § 1.5.2).
+When a sign-in completes and its request recorded a hard-credential enrollment (passkey,
+authenticator code, email channel, long-lived token), the page shows an enrollment panel
+(`data-testid=enrollment-step`): one row per requested credential with its state
+(`Waiting` / `Set up` / `Failed - run the command again`, `data-status` =
+`pending` / `established` / `failed`) and the exact command `ah credentials enroll --request <id>`
+with a copy button. The ceremonies are run by that command on the computer holding the account's
+browser profile and vault, in a window the developer watches; the page never starts them. It polls
+`GET /api/v1/login-requests/:id/enrollment` (metadata only: factor kinds and states) every two
+seconds while pending and shows no seed, code, key, token, credential id or mailbox address. The
+command is shown only if it has exactly the `ah credentials enroll --request <id>` shape
+([enrollment-vm.ts](../webui/shared/src/viewmodel/enrollment-vm.ts)).
+
+### Account Limits Page (`/portal/account-limits`)
+
+> **Full specification**: [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)
+> § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
+> the framework-free view model
+> [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
+> (Account-Limits-Dashboard AL5, AL11b, AL28). Nav label: **Account limits**.
+
+A dense table with one row per account of the credential registry, and behind
+each row a detail with every usage-limit window the account's provider enforces
+and the account's credential expiry. It is not a tab of the Credentials page,
+and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
+
+- **Order and filters (AL28).** A **Sort** control orders the accounts. The
+  default is **5h underutilization**: the accounts whose rolling 5-hour limit
+  is used most slowly compared with linear pacing first, then the accounts with
+  no 5-hour reading, then the depleted ones
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)).
+  The other orders are nearest reset, alphabetical, account age (oldest first),
+  soonest available (the four-group availability order: available now and
+  fresh, lowest peak usage first; available now but stale; available at a
+  known time, earliest first; unknown) and by provider, the only order that
+  groups the accounts, one table per limit provider. The "Account", "5h limit"
+  and "Resets in" column headers select their orders too. The choice is kept
+  in the browser (`localStorage`). Filters by provider and by state
+  (available, limited, signed out, stale).
+- **Dense table (AL28).** One compact row per account
+  ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
+  "Dense table"): the account with its agent, provider and plan; a 5-hour and
+  a weekly bar, each with the percentage and an ideal-burn marker at the
+  elapsed share of the window (green under it, amber over it, red and full
+  when depleted); the compact times to the resets; the bankable resets (a
+  greyed dash for a provider without them, a plain dash for a count not
+  observed yet); and the freshness, age and source of the newest reading, or
+  "Refreshing…" while a refresh runs. The least important columns collapse
+  first on narrow screens. The account's name opens its **row detail**, one at
+  a time (`aria-expanded`, Enter or Space), which holds everything below.
+- **Meters.** One per window (5-hour, weekly, scoped windows such as
+  `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
+  provider gives counts, and a reset countdown that ticks every second against
+  the server's clock, re-based on every list and SSE event. The bar is colored by
+  status (ok, warning, limited, unknown) and the percentage is always written
+  beside it. A **held** window reads "limited until 14:05 (in 22m)". A
+  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
+  empty bar and "0% (presumed)"; the page applies that transition itself when a
+  reset passes while it is open. A **credits** window shows its balance
+  (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
+- **Availability badge.** "Available now", "Available now (stale)",
+  "Available in 22m", or "Unknown (signed out / no observations yet / …)".
+- **Provenance.** The newest observation's source (proxy, provider API,
+  browser, agent output, legacy import), its age, a fresh/stale badge and the
+  observing device. Collector problems show as notes ("Backoff until 14:20
+  (provider throttled)", "Collector needs update (drift)").
+- **Credential.** The newest device's signed-in state, credential kind, plan
+  tier, last verification, and expiry rows (access token, refresh token — "not
+  stated" for a rotating token without one — issued token, browser session),
+  each with the Credentials page's `expirySeverity`. Enrolled factors (kind and
+  label only). Other devices collapse behind "N more devices". Until AL6
+  derives credential facts, most accounts show "Credential expiry not recorded
+  yet".
+- **States.** "No limit source" for a provider that exposes no limits (a state,
+  not an error); "No limit observed yet" for an account nothing has observed.
+- **Refresh (AL11b).** Each row detail with a limit source has a **Refresh** button
+  (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
+  **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
+  `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
+  session cookie on these POSTs. The button reads "Refreshing…" from the
+  request to `refresh_finished` (also for a refresh the CLI or another window
+  started), then a line under it says how it went in plain words ("Refreshed
+  from the provider API (5 windows)", "No refresh source yet for this
+  account"). A `409` gives the reason and, for a backoff or the per-host cap,
+  the time it ends ("Backing off until 14:32"), and the button waits until
+  then. The line is a polite live region and the button is `aria-disabled`, so
+  it keeps keyboard focus.
+- **Live updates.** The page reads `GET /api/v1/account-limits`, then
+  subscribes to `GET /api/v1/account-limits/events` and applies
+  `window_updated` / `credentials_updated` in place (an event for an account the
+  list does not hold re-reads the list). While the stream is unavailable it
+  re-reads the list every 60 s. A header indicator reads "Live" or "Updating
+  every 60 s". From AL26 every refresh (the daemon's staleness-triggered
+  ones included) marks its card "Refreshing… (started 4s ago)" from
+  `refresh_started` to `refresh_finished`, and `refresh_recorded` updates the
+  card's line naming the path that served the last refresh and, when it fell
+  back, what the paths before it answered ("Last refresh 2m ago via browser,
+  after provider API: error (status_5xx)"). The page never asks for a refresh
+  on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
+  refresh", "The WebUI refreshes live").
+- **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
+  not signed in (`401 data-auth-required`) shows "Sign in to see your account
+  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  window sends its `AhUiToken` to `/api/v1/account-limits*`
+  (`electron-app/src/main/daemon-ui-token.ts`).
+- **Never a secret.** The rows render only the view model's whitelist
+  projection (`toAccountCardModel`), so a token, cookie or seed field on a
+  response cannot reach the DOM.
 
 ### Browser Profile Manager
 

@@ -1,0 +1,80 @@
+#+TITLE: The Seatbelt profile builder's AF_UNIX allowances never take effect in a network-denied profile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor @ agents d22c81db84 (found reading the code in the AL19c review; not reproduced on macOS)
+  :area: crates/ah-sandbox-macos/src/lib.rs (SbplBuilder::build, allow_unix_socket); callers crates/ah-cli/src/sandbox.rs (configure_macos_launcher), crates/ah-macos-launcher/src/lib.rs, crates/ah-fs-snapshots-daemon/src/server.rs
+  :END:
+
+* Observed
+
+  =SbplBuilder::allow_unix_socket= is documented as "Allow AF_UNIX connect
+  to an exact socket path without enabling broad networking". =build=
+  emits each one as
+
+  #+begin_example
+  (allow network-outbound (remote unix-socket (path "<socket>")))
+  #+end_example
+
+  (origin/agents d22c81db84, crates/ah-sandbox-macos/src/lib.rs line 276),
+  and later, when the network is not allowed, emits =(deny network*)= (line
+  308). Seatbelt applies the last matching rule (the convention the
+  builder's own comments and the deny-read precedence, the SDS5 port deny
+  and AL19c's listener allowance all rely on), and an AF_UNIX =connect(2)=
+  is a =network-outbound= operation, so the later =(deny network*)=
+  overrides every AF_UNIX allowance. In a network-denied profile (the
+  default: =deny_network= starts true, and =ah-cli= passes its effective
+  allow-network setting, =.allow_network(allow_network)=,
+  crates/ah-cli/src/sandbox.rs line 5348) no allowed socket is reachable.
+
+  Two further problems in the same rule, by reading only:
+
+  - =ah-cli='s =configure_macos_launcher= calls
+    =allow_unix_socket("/tmp")=, ="/private/tmp"= and ="/var/folders"= for
+    "command tracing which creates sockets in temp directories". The rule
+    uses =(path …)=, which matches that one path, not sockets beneath it,
+    so these never match a socket file even with the order fixed.
+  - Under =(deny default)= creating the socket may need its own allowance:
+    Codex's Seatbelt profiles (third-party/codex,
+    =codex-rs/sandboxing/src/seatbelt.rs=, =unix_socket_policy=) add
+    =(allow system-socket (socket-domain AF_UNIX))= next to their
+    =network-outbound (remote unix-socket …)= rules. To be confirmed on
+    macOS.
+
+  The network-allowed path is unaffected (=(allow network*)= covers AF_UNIX
+  connects), which may be why this has not shown up.
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-macOS.md: the default networking
+  policy is "no egress" (§7.1), and in every profile "the daemon socket
+  under =$AH_HOME= stays reachable" (§ "Sensitive state", line 108); the
+  AgentHarborFS interpose socket is mirrored into the chroot for the
+  workload to use (§ launch flow, lines 214 and 352). With the network
+  denied, an AF_UNIX allowance must therefore still let the workload
+  connect to that socket.
+
+  Proposed: emit the AF_UNIX allowances after =(deny network*)= (as AL19c
+  does for =allow_loopback_tcp_ports=), with
+  =(allow system-socket (socket-domain AF_UNIX))= if macOS needs it, and
+  use =(subpath …)= for a directory allowance (or split
+  =allow_unix_socket= into a literal and a subpath form). A macOS test in
+  =ah-sandbox-macos= (as =only_the_allowed_loopback_port_is_reachable_under_the_profile=
+  does for TCP) binds a socket in a temporary directory and shows a probe
+  under a network-denied profile connects to the allowed socket and is
+  refused for another one.
+
+* Evidence
+
+  - Code only, origin/agents d22c81db84: crates/ah-sandbox-macos/src/lib.rs
+    lines 274-282 (the AF_UNIX rules) and 306-309 (=(deny network*)=,
+    after them); crates/ah-cli/src/sandbox.rs line 5520 (the temp-directory
+    allowances).
+  - The AL19c branch (=al19c-macos-seatbelt=) moves =SbplBuilder= out of
+    the macOS-only module unchanged in this respect; its collection-mode
+    profile allows no AF_UNIX socket, so it is not affected.
+  - Not reproduced: this host has no macOS. Whether a macOS sandbox session
+    with the network denied loses its interpose or daemon socket today
+    needs a run on a macOS host.

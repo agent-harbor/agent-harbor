@@ -19,6 +19,7 @@
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
+| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                            |
 
 ## Known Defects
 
@@ -55,7 +56,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
    - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
-   - ☐ Native agent sessions imported into a server ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md), planned in FSA5) are recorded sessions there and are indexed the same way, as coding sessions, from their `events.ahr` when the upload is finalized. Their full content is indexed, tool calls and bounded tool output included. FSA5 also gives these tables a tenant column, created by migrations in both database dialects, so that a multi-tenant server keeps each tenant's sessions apart (Fleet-Session-Archive.md §4, "Tenancy and dialect").
+   - ✓ Every recorded session of a server, live or imported from a native store ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5), has one coding-session entry here: its whole `events.ahr`, tool calls and bounded tool output included, rebuilt when its upload is finalized, extended when a live session's recording is appended, and brought up to date before a search. FSA5 gave `chat_sessions` and `chat_blind_index` a tenant column (`org_id`) and `chat_sessions` the recording sequence an entry covers (`index_source_seq`), and created the three tables the index uses by migration `20261028000100_chat_history_session_index` in both database dialects; each session is indexed under its tenant and searched only by it (`GET /api/v1/search/sessions`). The session index's entries, ranking and bounds are specified there.
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
    - Native Slint UI (`ah-slint-ui` / desktop launcher chat window)
    - Terminal UI dashboard (`ah-tui`)
@@ -469,6 +470,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
     ON chat_sessions (origin_kind, updated_at DESC);
 
+-- HBR8 (Chat-History-Sync-State.md §4.1 and §4.2): `account_key`
+-- ('id:<provider account id>') is appended to chat_sessions by an
+-- ALTER TABLE guard, `account_email` becomes the account's label,
+-- idx_chat_sessions_provider_conv above is removed, and
+-- idx_chat_sessions_account_conv indexes
+-- (provider, account_key, provider_conversation_id), not unique.
+
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated
     ON chat_sessions (session_kind, updated_at DESC);
 
@@ -487,6 +495,17 @@ CREATE TABLE IF NOT EXISTS chat_blind_index (
 
 CREATE INDEX IF NOT EXISTS idx_chat_blind_index_session
     ON chat_blind_index (session_id);
+
+-- FSA5 (Fleet-Session-Archive.md §4): migration
+-- 20261028000100_chat_history_session_index creates chat_history_meta,
+-- chat_sessions and chat_blind_index in both dialects (on SQLite only when
+-- they do not exist) and appends `org_id TEXT NOT NULL` (tenant zero by
+-- default) to chat_sessions and chat_blind_index and `index_source_seq
+-- INTEGER` (the recording sequence a recorded session's entry covers) to
+-- chat_sessions, with idx_chat_sessions_org_updated (org_id, updated_at
+-- DESC) and idx_chat_blind_index_org_token (org_id, token_kind, token_hmac,
+-- session_id). ensure_schema appends the same columns to a store opened on
+-- an unmigrated pool.
 
 -- Encrypted in-memory BM25 / FTS segment snapshots for warm daemon startup.
 CREATE TABLE IF NOT EXISTS chat_fts_snapshots (
@@ -876,6 +895,49 @@ conversations earlier chunks failed to read, so one sweep reads each
 conversation at most once; a conversation that fails in one chunk and is read
 in a later one is not counted as failed.
 
+#### Reasons
+
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
+chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+> §7.1).
+
+Every outcome other than `ok` also carries a **reason**: a stable code that
+says why, so that a report can group sweeps by cause and name one remedy
+per cause without showing the error text. The CLI decides the reason from
+where the failure arose and from the RPC error code, never by matching
+message text.
+
+| `reason`                 | Outcome             | Decided by                                                                                                                                                               | Data          |
+| ------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `signed-out`             | `not-authenticated` | RPC `-32003`                                                                                                                                                             |               |
+| `no-cookies`             | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                            |               |
+| `throttled`              | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6), including RPC `-32007` with `account-id-request-throttled` (Chat-History-Sync-State.md §4.1.1)               | `until`       |
+| `incomplete`             | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                          |               |
+| `browser-unreachable`    | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                     | `timeoutSecs` |
+| `timed-out`              | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                      | `timeoutSecs` |
+| `listing-failed`         | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                              |               |
+| `account-id-unavailable` | `error`             | RPC `-32007` (but `throttled` above): the session gave no valid provider account id (Chat-History-Sync-State.md §4.1.1, §4.1.2). HBR8; replaces HBR7's `account-unknown` | `check`       |
+| `account-changed`        | `error`             | a result reported another account id than the sweep started with (Chat-History-Sync-State.md §4.1.1). HBR8                                                               |               |
+| `store-error`            | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                |               |
+| `host-error`             | `error`             | any other failure                                                                                                                                                        |               |
+
+The automation host answers **`-32006` (`BrowserUnavailable`)** when it
+cannot launch the profile's browser, attach to it, or load the
+provider's page within its timeout, with `data: {"stage": "launch" |
+"attach" | "page-load", "timeoutMs"}`; `timeoutSecs` is `timeoutMs`
+rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`), and
+**`-32007` (`AccountIdUnavailable`, HBR8)** the one after it, with
+`data: {"check"}` naming the failed check of Chat-History-Sync-State.md
+§4.1.2; the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
+start-up, ready and call timeouts are told apart by the type of the error
+its RPC client returns, not by its message.
+
+Each `backfill --json` sweep entry gains `reason` (null for `ok`) and
+`timeoutSecs` (null when not applicable); the text line of a sweep names
+the reason in place of the first line of the error. The `error` field is
+unchanged. The newest reason of each `(provider, profile)` is recorded
+with its outcome (Chat-History-Sync-State.md §7.1).
+
 **Report.** `--json` prints one object whose `sweeps` array has an entry per
 sweep, printed even when a single-profile sweep fails:
 
@@ -1233,9 +1295,15 @@ ends with the `error` (the first line of it), not with the retry time
   `503 Service Unavailable` with problem type
   `https://docs.example.com/errors/history-unavailable` and the reason in
   `detail`; there is no fallback key.
+- The history is the personal history of a single-user server's user. A
+  multi-tenant server answers these endpoints, and `/api/v1/history/*`,
+  `501 Not Implemented`; it serves its tenants' recorded sessions only
+  through the tenant-scoped `GET /api/v1/search/sessions`
+  ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, "Tenancy and
+  dialect", FSA5).
 
 - **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions. That indexing (`sync_live_coding_sessions`) looks only at the first 100 sessions the store lists, indexes those of them not yet indexed (the task prompt and at most 64 events of each, user input and thoughts only), and never refreshes a session it indexed. ☐ [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4 (FSA5) replaces it with indexing at finalize, and on append for live sessions.
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after bringing the coding sessions up to date when the result can contain coding sessions (`index_recorded_sessions`): every recorded session whose entry is missing or older than its recording is indexed whole from its `events.ahr` and session row, up to 32 before the answer and the rest in the background ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5). This replaced a sync that indexed only the first 100 listed sessions, from the task prompt and at most 64 events, once.
   - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
 
     | Parameter      | Values                                                                             | Matches                                                                                            |
@@ -1333,6 +1401,17 @@ encryption that hides its structure. That means encrypting the database pages.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. The old tables are then dropped and
   `VACUUM`ed.
+- **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
+  only through `ah_local_db::history::HistoryStore` (the conversation model of
+  [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
+  Its implementation today, `EncryptedHistoryStore`, narrows a search with the
+  blind index above and verifies it with FTS5 over an in-memory index built
+  per query, and keeps per-source sync cursors in `history_sync_cursors`.
+  SDS3 provides a `HistoryStore` over `history.sqlite` whose on-disk FTS5
+  indexes replace both; the query compiler (`history::query`, FTS5 string
+  literals joined by `AND`, prefixes, `unicode61` and `trigram` tables),
+  the model and every caller are unchanged. The cursor table moves with the
+  history into `history.sqlite`.
 
 #### SDS2 spike results (SQLCipher compatibility)
 
@@ -2026,7 +2105,7 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   | Offset    | Length | Field                                                                        |
   | --------- | ------ | ---------------------------------------------------------------------------- |
   | 0         | 4      | Magic `AHH1`                                                                 |
-  | 4         | 1      | Format version, `1`                                                          |
+  | 4         | 1      | Format version, `2` (HBR8: entries carry the account key; `1` before)        |
   | 5         | 3      | Reserved, zero                                                               |
   | 8         | 1      | `S`, the source device label's length (at most 128)                          |
   | 9         | `S`    | Source device label (UTF-8, no control characters): the exporter's device id |
@@ -2058,6 +2137,17 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   with its turns and citations) and `source` (the source capture, or null).
   The summary is not carried: the upsert derives it from the payload.
 
+  **Format version 2** (✓ HBR8; Chat-History-Sync-State.md §4.1).
+  The entry JSON gains `accountKey` (`id:<provider account id>`, or
+  `archived:<n>` for an archive account of the one-time migration),
+  `accountEmail` (the account's label, or null) and `accountArchived`
+  (bool). The header layout is unchanged; the version byte is `2`. There
+  is no compatibility with version 1: such a bundle carries no account key
+  and is refused (`unsupported-version`). The operator's bundles are
+  exported again after their stores are migrated
+  ([Chat-History-Account-Key-Migration.md](Chat-History-Account-Key-Migration.md)
+  §3 step 11).
+
   `--output` is written through a `0600` temporary file in the same directory
   and a rename. An existing file is replaced only with `--force`. The bundle
   is safe to move over any channel (scp, the server's blob storage).
@@ -2067,7 +2157,8 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      (`not-a-bundle`), version (`unsupported-version`), then the structure:
      every length against the bytes that remain, the label grammar, the
      reserved bytes, entries that tile the body and match `N`, and the exact
-     length. A short file is `truncated`, any other violation `malformed`.
+     length. Since HBR8 a version other than 2 is
+     `unsupported-version`. A short file is `truncated`, any other violation `malformed`.
   2. The wrapped-to key is this vault's identity X25519 key, else
      `wrong-recipient`.
   3. The signer key is this vault's identity Ed25519 key, else
@@ -2080,16 +2171,25 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   6. Every entry opens under its AAD, parses, is a human chat session with
      valid times and a capture of its own provider, and is not a second entry
      for the same session id or provider conversation, else `bad-entry`.
+     Since HBR8 it also carries an `accountKey` of its provider's
+     shape (Chat-History-Sync-State.md §4.1.2), and `accountArchived`
+     agrees with the key's form; a second entry for the same provider
+     conversation means the same provider, account key and conversation id
+     (bare for Gemini), whatever the profile, since two accounts' sessions
+     of one conversation id are two conversations.
 
   The first failure is reported and nothing is written. Then each entry is
   matched to a stored session as the upsert matches it (an alias resolved,
-  then the same provider and conversation id under the account-email rule,
+  then the same provider and conversation id under the account rule,
   whatever the profile; [Chat-History-Sync-State.md](Chat-History-Sync-State.md)
-  §6.4), and decided, for all entries before any write:
-  1. Nothing stored: **inserted**. But when a session the email rule did not
-     match (another account's) holds the entry's session id, or its
-     provider, profile and conversation id, the entry cannot be inserted
-     without overwriting that session: **skipped, account-conflict**.
+  §6.4: the account email until HBR8, the account key after it), and
+  decided, for all entries before any write:
+  1. Nothing stored: **inserted**, with the entry's account recorded in
+     `chat_accounts` when the store has none (HBR8; the store's own label
+     is kept when it has one). But when another account's session holds
+     the entry's session id (and, until HBR8, its provider, profile and
+     conversation id), the entry cannot be inserted without overwriting
+     that session: **skipped, account-conflict**.
   2. The stored session has a source capture and the entry has none (a
      page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
      replaces a captured one.
@@ -2128,3 +2228,15 @@ with another vault's key. A changed byte in each field class and a truncated
 bundle fail and write nothing; a unit test flips every byte. A re-import
 changes nothing, and a captured row survives the import of a page-scraped
 copy.
+
+HBR8: the same tests with format version 2, a round trip that
+preserves each session's account key, label and archive state, and the
+refusal of a version 1 bundle
+([Chat-History-Sync-State.md](Chat-History-Sync-State.md) §9 test 30).
+
+**Review note (2026-10-25).** Accounts are keyed by the provider's account
+id by operator decision ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+§4.1). This page gains the planned format version 2 of the bundle, the
+`account-id-unavailable` and `account-changed` reasons in place of
+`account-unknown` and `account-email-changed`, the host error `-32007`,
+and the account columns of `chat_sessions`.

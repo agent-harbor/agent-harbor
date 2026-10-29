@@ -122,10 +122,24 @@ fn toml_of(doc: &J) -> String {
     toml::to_string(doc).expect("render TOML")
 }
 
+/// The layers whose pins are restricted: the repository's two files and this
+/// test's workspace file, whose loaded revision is uncommitted and so untrusted
+/// (`specs/Configuration.md` §"Non-overridable pins (generalized)": an untrusted
+/// layer pins only a key it sets). Transcribed from the spec, not read from
+/// `Scope::trust_tier`.
+const UNTRUSTED: [Scope; 3] = [Scope::Repo, Scope::RepoUser, Scope::WorkspaceFile];
+
+/// Whether `content`'s pin, declared by the layer at `scope`, is applied: a
+/// trusted layer's always, an untrusted layer's only when it also sets the key
+/// (X10 slice 2a; [`KEY`] is not security-critical).
+fn pin_applies(scope: Scope, content: LayerContent) -> bool {
+    content.pins && (content.sets || !UNTRUSTED.contains(&scope))
+}
+
 /// The expected outcome, computed from [`SPEC_ORDER`] alone.
 ///
-/// A pin by layer `L` masks the key out of every layer above `L`, and the
-/// lowest pin wins, so only layers at or below the lowest pinning layer can
+/// An applied pin by layer `L` masks the key out of every layer above `L`, and
+/// the lowest pin wins, so only layers at or below the lowest pinning layer can
 /// contribute; among them the highest that sets the key wins.
 fn expected_winner(contents: &[(Scope, LayerContent)]) -> Option<Scope> {
     let lowest_first: Vec<Scope> = SPEC_ORDER.iter().rev().copied().collect();
@@ -138,7 +152,7 @@ fn expected_winner(contents: &[(Scope, LayerContent)]) -> Option<Scope> {
     };
     let ceiling = lowest_first
         .iter()
-        .position(|scope| content_of(*scope).pins)
+        .position(|scope| pin_applies(*scope, content_of(*scope)))
         .unwrap_or(lowest_first.len() - 1);
     lowest_first[..=ceiling]
         .iter()
@@ -261,7 +275,7 @@ fn test_workspace_file_scope_precedence_property() {
         if wf.sets {
             let position = |scope: Scope| SPEC_ORDER.iter().position(|s| *s == scope).expect("listed");
             let pinned_below = contents.iter().any(|(scope, content)| {
-                content.pins && position(*scope) > position(Scope::WorkspaceFile)
+                pin_applies(*scope, *content) && position(*scope) > position(Scope::WorkspaceFile)
             });
             if expected == Some(Scope::WorkspaceFile) {
                 won.fetch_add(1, Ordering::Relaxed);

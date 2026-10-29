@@ -1402,6 +1402,7 @@ mod tests {
     /// The bridge's generic default uses the policy label; explicitly named
     /// older model families keep their own labels.
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_default_model_id_maps_to_claude_quality_default() {
         let config = LocalAgentCatalogConfig {
             executable_paths: vec![],

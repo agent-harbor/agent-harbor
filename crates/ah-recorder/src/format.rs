@@ -54,6 +54,58 @@ pub const EVENT_TAG_SUB_AGENT_END: u8 = 7;
 /// `SessionEvent::LinkSpans`. See `specs/Click-To-Open-File.md`.
 pub const EVENT_TAG_LINK_SPANS: u8 = 8;
 
+/// The event kind tag of a `SessionEvent` payload.
+///
+/// Every writer of `SessionEvent` payloads into an AHR file uses this one
+/// mapping, so the readers that filter on the tag before decoding (the REST
+/// server's session-info visitor, for one) see the same tag whichever writer
+/// produced the record: the server's live event writer, or `ah session
+/// import` (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 {
+    use ah_rest_api_contract::SessionEvent;
+    match event {
+        SessionEvent::Thought(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::ToolUse(_) => EVENT_TAG_TOOL_EXECUTION,
+        SessionEvent::ToolResult(_) => EVENT_TAG_TOOL_EXECUTION,
+        SessionEvent::FileEdit(_) => EVENT_TAG_FILE_MODIFICATION,
+        SessionEvent::FileRead(_) => EVENT_TAG_FILE_MODIFICATION,
+        SessionEvent::UserInput(_) => EVENT_TAG_USER_MESSAGE,
+        SessionEvent::Status(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::Log(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::Error(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::Diff(_) => EVENT_TAG_FILE_MODIFICATION,
+        SessionEvent::Plan(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::TurnComplete(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::Workspace(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::SubAgent(_) => EVENT_TAG_SUB_AGENT_START,
+        SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
+        SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::SessionStarted(_)
+        | SessionEvent::SessionAwaitingInput(_)
+        | SessionEvent::SessionResumed(_)
+        | SessionEvent::SessionEnded(_)
+        | SessionEvent::ProxyCredentialRotated(_)
+        | SessionEvent::ProxyRateLimitAbsorbed(_)
+        | SessionEvent::DispatcherRestarted(_)
+        | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::SessionLeadershipMigrated(_)
+        | SessionEvent::AgentQuestion(_)
+        | SessionEvent::Participant(_)
+        | SessionEvent::ContextInjection(_)
+        | SessionEvent::LoginRequired(_)
+        | SessionEvent::SessionWaitingForRateLimitReset(_)
+        | SessionEvent::SessionRateLimitWaitCompleted(_)
+        | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
+        SessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+    }
+}
+
 /// Block header (48 bytes, little-endian)
 /// Describes a single Brotli-compressed block of records
 #[derive(Debug, Clone, PartialEq)]

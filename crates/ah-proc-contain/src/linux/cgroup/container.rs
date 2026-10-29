@@ -461,6 +461,7 @@ mod tests {
 
     /// Test CgroupContainerConfig default values.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_config_defaults() {
         let config = CgroupContainerConfig::default();
         assert_eq!(config.cgroup_root, PathBuf::from(CGROUP_ROOT));
@@ -470,6 +471,7 @@ mod tests {
 
     /// Test CgroupContainerConfig builder methods.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_config_builder() {
         let config = CgroupContainerConfig::default()
             .with_base_path("/custom/path")
@@ -481,6 +483,7 @@ mod tests {
 
     /// Test containment tier detection based on capabilities.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_tier_from_capabilities() {
         // Full containment requires v2, writable, and freeze
         let full_caps = CgroupCapabilities {
@@ -510,6 +513,7 @@ mod tests {
     /// Integration test for container creation.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_container_creation_integration() {
         // This test requires actual cgroup v2 access

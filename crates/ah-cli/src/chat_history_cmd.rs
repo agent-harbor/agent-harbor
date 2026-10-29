@@ -9,9 +9,9 @@ use std::path::Path;
 
 use agent_browser_profiles::{resolve_base_dir, resolve_profile_dir, validate_profile_name};
 use ah_local_db::chat_history::{
-    ChatOriginFilter, ChatRole, ChatSearchQuery, ChatTurn, DecryptedChatSession,
-    EncryptedChatHistoryStore, SessionKindFilter, format_chat_timestamp, normalize_chat_timestamp,
-    parse_chat_timestamp,
+    BackfillOutcomeRecord, ChatOriginFilter, ChatRole, ChatSearchQuery, ChatTurn,
+    DecryptedChatSession, EncryptedChatHistoryStore, SessionKindFilter, SweepReason,
+    format_chat_timestamp, normalize_chat_timestamp, parse_chat_timestamp,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -41,7 +41,7 @@ use crate::cloud_coding::{self, ChatService};
     # Show a specific decrypted conversation transcript
     ah chat-history show gemini:alice@example.com:f081e451e9e11234
 
-    # Inspect database statistics and per-(provider, profile) sync cursors
+    # Whether history is syncing and what needs attention (--details: internals)
     ah chat-history status
 
     # Seal this device's chat history for another device of the same vault
@@ -69,7 +69,8 @@ pub enum ChatHistoryCommands {
     Search(ChatHistorySearchArgs),
     /// Decrypt and display the full transcript of a stored session.
     Show(ChatHistoryShowArgs),
-    /// Show encrypted chat history store statistics and backfill cursor status.
+    /// Whether history is syncing and what needs attention; store internals
+    /// with --details.
     Status(ChatHistoryStatusArgs),
     /// Write chat sessions to an `AHH1` bundle sealed to this vault's identity
     /// key, for import on another device of the same vault.
@@ -213,7 +214,12 @@ pub struct ChatHistoryShowArgs {
 /// Arguments for `ah chat-history status`.
 #[derive(Args, Clone, Debug)]
 pub struct ChatHistoryStatusArgs {
-    /// Output as JSON.
+    /// Also print the store internals (sizes, the search snapshot, sweeps
+    /// with their errors, sync rows, the pre-HBR6 cursors).
+    #[arg(long)]
+    pub details: bool,
+
+    /// Output as JSON (`--details` does not change it).
     #[arg(long)]
     pub json: bool,
 }
@@ -294,6 +300,42 @@ impl SweepOutcome {
             Self::Partial => "partial",
             Self::Error => "error",
             Self::NoCookies => "no-cookies",
+        }
+    }
+
+    /// The outcome a reason implies (`specs/Encrypted-Chat-History-Database.md`
+    /// §6.5 "Reasons"); no reason is `ok`.
+    pub(crate) fn of_reason(reason: Option<SweepReason>) -> Self {
+        match reason {
+            None => Self::Ok,
+            Some(SweepReason::SignedOut) => Self::NotAuthenticated,
+            Some(SweepReason::NoCookies) => Self::NoCookies,
+            Some(SweepReason::Throttled) => Self::Throttled,
+            Some(SweepReason::Incomplete) => Self::Partial,
+            Some(
+                SweepReason::BrowserUnreachable
+                | SweepReason::TimedOut
+                | SweepReason::ListingFailed
+                | SweepReason::AccountIdUnavailable
+                | SweepReason::AccountChanged
+                | SweepReason::StoreError
+                | SweepReason::HostError,
+            ) => Self::Error,
+        }
+    }
+
+    /// The reason of an outcome that no stop explains: `throttled` and
+    /// `partial` have one reason each, `ok` none. An `error` or
+    /// `not-authenticated` outcome always comes with its stop's reason; read
+    /// here it is `host-error` / `signed-out`.
+    fn implied_reason(self) -> Option<SweepReason> {
+        match self {
+            Self::Ok => None,
+            Self::NotAuthenticated => Some(SweepReason::SignedOut),
+            Self::Throttled => Some(SweepReason::Throttled),
+            Self::Partial => Some(SweepReason::Incomplete),
+            Self::Error => Some(SweepReason::HostError),
+            Self::NoCookies => Some(SweepReason::NoCookies),
         }
     }
 
@@ -410,7 +452,11 @@ pub(crate) fn report_open_maintenance(store: &EncryptedChatHistoryStore) {
 }
 
 /// The throttle window of `state` that is still open at `now`, if any.
-fn open_throttle_window(
+///
+/// Public so the account limits browser collector's tests can show that a
+/// window the collector extended stops the next sweep (milestone AL13: the
+/// two jobs share `chat_backfill_cursors.throttled_until`).
+pub fn open_throttle_window(
     state: &ah_local_db::chat_history::BackfillSweepState,
     now: DateTime<Utc>,
 ) -> Option<String> {
@@ -468,6 +514,15 @@ pub struct ProfileSweepReport {
     pub stale_count: usize,
     /// Reads that found a conversation with no turns.
     pub empty_count: usize,
+    /// Why the outcome is not `ok` (`specs/Encrypted-Chat-History-Database.md`
+    /// §6.5 "Reasons"); `null` for `ok`.
+    pub reason: Option<SweepReason>,
+    /// The limit of a `browser-unreachable` or `timed-out` sweep, when known.
+    pub timeout_secs: Option<u64>,
+    /// The sweep's account, `id:<provider account id>`
+    /// (`specs/Chat-History-Sync-State.md` §4.1), `null` when the sweep
+    /// obtained none; `accountEmail` is its label.
+    pub account_key: Option<String>,
 }
 
 impl ProfileSweepReport {
@@ -504,6 +559,9 @@ impl ProfileSweepReport {
             new_count: 0,
             stale_count: 0,
             empty_count: 0,
+            reason: outcome.implied_reason(),
+            timeout_secs: None,
+            account_key: None,
         }
     }
 
@@ -522,21 +580,58 @@ impl ProfileSweepReport {
         );
         // An `error` line names its reason first: a throttled sweep whose
         // window could not be recorded keeps its `retryNotBefore`, but the
-        // failed write is what the line must show.
-        if let (SweepOutcome::Error, Some(error)) = (self.outcome, &self.error) {
+        // failed write (`store-error`) is what the line must show. The reason
+        // stands in place of the error's text (§6.5 "Reasons"), which stays in
+        // `error` of the JSON report.
+        if let SweepOutcome::Error = self.outcome {
             line.push_str(" - ");
-            line.push_str(error.lines().next().unwrap_or("failed"));
+            line.push_str(&self.reason_label());
         } else if let Some(retry_not_before) = &self.retry_not_before {
             line.push_str(" - throttled; retry after ");
             line.push_str(retry_not_before);
         } else if let Some(staleness) = &self.staleness {
             line.push_str(" - ");
             line.push_str(&staleness.summary());
-        } else if let Some(error) = &self.error {
+        } else if self.error.is_some() {
             line.push_str(" - ");
-            line.push_str(error.lines().next().unwrap_or("failed"));
+            line.push_str(&self.reason_label());
         }
         line
+    }
+
+    /// The reason as the text line names it, with its limit when known.
+    fn reason_label(&self) -> String {
+        let reason = self.reason.or_else(|| self.outcome.implied_reason());
+        let mut label = reason.map_or("failed", SweepReason::as_str).to_string();
+        if let Some(secs) = self.timeout_secs {
+            label.push_str(&format!(" ({secs}s limit)"));
+        }
+        label
+    }
+}
+
+/// Record how a sweep that ran ended, for `ah chat-history status`
+/// (`specs/Chat-History-Sync-State.md` §7.1): its reason, limit, the first
+/// line of its error, and the account key it obtained (§4.1.1, the report's
+/// `accountKey`). These columns report and do not gate, so a failed write is a warning on stderr and the
+/// sweep's outcome stays as it is.
+#[allow(clippy::disallowed_methods)]
+async fn record_sweep_report(store: &EncryptedChatHistoryStore, report: &ProfileSweepReport) {
+    let record = BackfillOutcomeRecord {
+        outcome_at: Utc::now(),
+        reason: report.reason,
+        timeout_secs: report.timeout_secs,
+        error: report.error.clone(),
+        account_key: report.account_key.clone(),
+    };
+    if let Err(err) = store
+        .record_backfill_sweep_report(&report.provider, &report.profile_name, &record)
+        .await
+    {
+        eprintln!(
+            "[chat-history] Warning: provider={} profile={}: the sweep's outcome could not be recorded for `ah chat-history status`: {err:#}",
+            report.provider, report.profile_name
+        );
     }
 }
 
@@ -586,9 +681,22 @@ impl ChatHistoryArgs {
                 }
                 execute_backfill(args, config).await
             }
+            // SDS8: inside a session these are the `llm-chat-history` view of
+            // `ah history`, read through the daemon with the session's token
+            // (`crate::history_cmd::chat_history_view`); outside one they
+            // read the store directly, as before.
             ChatHistoryCommands::List(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                let view = crate::history_cmd::ChatHistoryView::List {
+                    kind: args.kind.clone(),
+                    service: args.service.clone(),
+                    browser_profile: args.browser_profile.clone(),
+                    limit: args.limit,
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
                 }
                 direct_read("list")?;
                 execute_list(args, mask).await
@@ -597,12 +705,28 @@ impl ChatHistoryArgs {
                 if global_json {
                     args.json = true;
                 }
+                let view = crate::history_cmd::ChatHistoryView::Search {
+                    query: args.query.clone(),
+                    kind: args.kind.clone(),
+                    service: args.service.clone(),
+                    browser_profile: args.browser_profile.clone(),
+                    limit: args.limit,
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
+                }
                 direct_read("search")?;
                 execute_search(args, mask).await
             }
             ChatHistoryCommands::Show(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                let view = crate::history_cmd::ChatHistoryView::Show {
+                    session_id: args.session_id.clone(),
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
                 }
                 direct_read("show")?;
                 execute_show(args, mask).await
@@ -616,6 +740,14 @@ impl ChatHistoryArgs {
             ChatHistoryCommands::Export(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                // SDS8: a session reads the history only through the daemon,
+                // within its grant; a bulk export is not such a read.
+                if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
+                    anyhow::bail!(
+                        "`ah chat-history export` reads the whole store and is not available \
+                         inside an agent session; use `ah history search` and `ah history show`"
+                    );
                 }
                 direct_read("export")?;
                 crate::chat_history_bundle_cmd::execute_export(args, config).await
@@ -780,34 +912,34 @@ fn ensure_no_skipped_profile_dirs(skipped: &[SkippedProfileDir]) -> Result<()> {
     )
 }
 
-/// Read the configured account email for `(profile_path, provider)` from
-/// `<profile_path>/metadata.json`, if present.
-fn read_profile_metadata_email(profile_path: &Path, provider: &str) -> Option<String> {
+/// The account email `<profile_path>/metadata.json` records for `provider`
+/// (`providerEmails.<provider>`), if any: the profile's label only, for the
+/// backfill's progress lines and the reports of sweeps that never asked the
+/// provider (`specs/Chat-History-Sync-State.md` §4.1.1). It is never an
+/// account key, and no account is resolved from it.
+///
+/// The provider-independent top-level `email` is never read: it is the first
+/// email any provider's sweep resolved for the profile, so reading it would
+/// attribute one provider's account to another
+/// (`specs/Chat-History-Sync-State.md` §4.1.1).
+pub(crate) fn read_profile_metadata_email(profile_path: &Path, provider: &str) -> Option<String> {
     let meta_path = profile_path.join("metadata.json");
     let raw = std::fs::read_to_string(meta_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if let Some(prov_email) = val
-        .get("providerEmails")
+    val.get("providerEmails")
         .and_then(|m| m.get(provider))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return Some(prov_email.to_string());
-    }
-    if let Some(email) = val
-        .get("email")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(email.to_string());
-    }
-    None
+        .map(str::to_string)
 }
 
-/// Write back a discovered `account_email` for `provider` into `<profile_path>/metadata.json`
-/// so future runs and profile inspections retain the account mapping.
+/// Record the email `provider` reported for the profile as
+/// `providerEmails.<provider>` in `<profile_path>/metadata.json`.
+///
+/// Only an email the provider reported (the session, or the login label for
+/// Gemini and Grok) is recorded, never one a sweep fell back to, and the
+/// top-level `email` is no longer written (§4.1.1).
 pub(crate) fn persist_profile_metadata_email(profile_path: &Path, provider: &str, email: &str) {
     let email = email.trim();
     if email.is_empty() {
@@ -820,12 +952,6 @@ pub(crate) fn persist_profile_metadata_email(profile_path: &Path, provider: &str
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    if !obj.contains_key("email") {
-        obj.insert(
-            "email".to_string(),
-            serde_json::Value::String(email.to_string()),
-        );
-    }
     let prov_map = obj
         .entry("providerEmails".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -838,6 +964,71 @@ pub(crate) fn persist_profile_metadata_email(profile_path: &Path, provider: &str
     if let Ok(serialized) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(&meta_path, format!("{serialized}\n"));
     }
+}
+
+/// The backfill providers whose sign-in cookies live under `host` (a cookie's
+/// domain, with or without the leading dot), as `profile_has_provider_cookies`
+/// and `ah browser-profiles` scope them.
+pub(crate) fn providers_of_cookie_host(host: &str) -> Vec<&'static str> {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    let under = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let mut providers = Vec::new();
+    for (provider, domains) in [
+        ("chatgpt", &["chatgpt.com", "openai.com"][..]),
+        ("claude", &["claude.ai"][..]),
+        ("gemini", &["google.com"][..]),
+        ("grok", &["grok.com", "x.com", "twitter.com"][..]),
+    ] {
+        if domains.iter().any(|d| under(d)) {
+            providers.push(provider);
+        }
+    }
+    providers
+}
+
+/// Forget the account emails recorded for `providers` in
+/// `<profile_dir>/metadata.json`, after a command replaced those providers'
+/// session (`ah desktop login-session`, `ah browser-profiles import-cookies`
+/// and `copy-cookies`; `specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a
+/// session clears its email"). Removes `providerEmails.<provider>` for each,
+/// and the top-level `email` too, since an older binary would read it; the
+/// next sweep records what the provider reports. Other fields are kept as
+/// they are.
+///
+/// Returns the providers whose recorded email was removed. A missing or
+/// unparsable `metadata.json` holds no email to clear and is left alone; a
+/// failed write is returned as an error for the caller to warn about.
+pub(crate) fn clear_recorded_provider_emails(
+    profile_dir: &Path,
+    providers: &[&str],
+) -> Result<Vec<String>> {
+    let meta_path = profile_dir.join("metadata.json");
+    let Some(mut obj) = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return Ok(Vec::new());
+    };
+    if providers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cleared = Vec::new();
+    if let Some(map) = obj.get_mut("providerEmails").and_then(|m| m.as_object_mut()) {
+        for provider in providers {
+            if map.remove(*provider).is_some() {
+                cleared.push((*provider).to_string());
+            }
+        }
+    }
+    let removed_top_level = obj.remove("email").is_some();
+    if cleared.is_empty() && !removed_top_level {
+        return Ok(cleared);
+    }
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+    std::fs::write(&meta_path, format!("{serialized}\n"))
+        .with_context(|| format!("write {}", meta_path.display()))?;
+    Ok(cleared)
 }
 
 /// Fast check whether a Chromium/Electron profile directory contains cookies for
@@ -890,9 +1081,6 @@ pub(crate) const TIMESTAMP_SOURCE_KEY: &str = "timestamp_source";
 enum TimestampSource {
     /// Reported by the provider (conversation or per-turn times).
     Provider,
-    /// Synthesized from the provider sidebar's recency order; the relative
-    /// order is right but the absolute times are not.
-    SidebarRank,
     /// The provider reported nothing; the times already stored were kept.
     Existing,
     /// Nothing known at all; the time of the backfill run.
@@ -903,7 +1091,6 @@ impl TimestampSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Provider => "provider",
-            Self::SidebarRank => "sidebar_rank",
             Self::Existing => "existing",
             Self::BackfillTime => "backfill_time",
         }
@@ -929,11 +1116,9 @@ impl SessionTimes {
 ///
 /// The provider's own times win: the conversation-level times from the
 /// listing/detail API, widened by any per-turn times (the earliest turn bounds
-/// creation, the latest bounds last activity). Approximate sidebar-rank times
-/// are used only for a conversation that has no row yet, because a stored row
-/// may already hold real times from an earlier sync. With no time at all the
-/// stored row's times are kept, and only a brand-new row falls back to the
-/// time of the backfill run.
+/// creation, the latest bounds last activity). With no time at all the stored
+/// row's times are kept, and only a brand-new row falls back to the time of
+/// the backfill run.
 pub(crate) fn resolve_session_times(
     extracted: &cloud_coding::BackfillExtractedThread,
     existing: Option<&DecryptedChatSession>,
@@ -948,11 +1133,6 @@ pub(crate) fn resolve_session_times(
     let earliest = thread_created.into_iter().chain(turn_times.iter().copied()).min();
     let latest = thread_updated.into_iter().chain(turn_times.iter().copied()).max();
 
-    let approximate = extracted
-        .timestamp_source
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(TimestampSource::SidebarRank.as_str()));
-
     let existing_times = existing.and_then(|s| {
         Some((
             parse_chat_timestamp(&s.created_at)?,
@@ -961,14 +1141,7 @@ pub(crate) fn resolve_session_times(
     });
 
     let (created, updated, source) = match (earliest.or(latest), latest.or(earliest)) {
-        (Some(created), Some(updated)) if !approximate || existing_times.is_none() => {
-            let source = if approximate {
-                TimestampSource::SidebarRank
-            } else {
-                TimestampSource::Provider
-            };
-            (created, updated, source)
-        }
+        (Some(created), Some(updated)) => (created, updated, TimestampSource::Provider),
         _ => match existing_times {
             Some((created, updated)) => (created, updated, TimestampSource::Existing),
             None => (backfill_time, backfill_time, TimestampSource::BackfillTime),
@@ -1146,12 +1319,15 @@ pub async fn execute_backfill(
             // Fast pre-check when sweeping multiple profiles/services: if the profile
             // directory has no cookies for this provider at all, skip spawning Electron.
             if is_multi_sweep && !profile_has_provider_cookies(profile_path, &provider) {
-                reports.push(ProfileSweepReport::not_started(
+                let report = ProfileSweepReport::not_started(
                     &provider,
                     profile_name,
                     metadata_email,
                     SweepOutcome::NoCookies,
-                ));
+                );
+                // A `no-cookies` sweep records its outcome too (§7.1).
+                record_sweep_report(&store, &report).await;
+                reports.push(report);
                 continue;
             }
 
@@ -1163,10 +1339,18 @@ pub async fn execute_backfill(
             // falls back to "nothing recorded", which would skip an open
             // window: without `--ignore-throttle` the sweep is `error` and
             // not started; with it the sweep runs, and the unread state is
-            // never overwritten with a guess (see where it is recorded).
-            let previous_state = match store.get_backfill_sweep_state(&provider, profile_name).await
-            {
-                Ok(state) => Some(state),
+            // never overwritten with a guess (see where it is recorded). The
+            // profile's `last_account_key` is read with it: its account's
+            // window is checked too (spec §4.2 "Throttle state").
+            let previous = match store.get_backfill_sweep_state(&provider, profile_name).await {
+                Ok(state) => store
+                    .backfill_last_account_key(&provider, profile_name)
+                    .await
+                    .map(|key| (state, key)),
+                Err(err) => Err(err),
+            };
+            let (previous_state, last_account_key) = match previous {
+                Ok((state, key)) => (Some(state), key),
                 Err(err) => {
                     let reason = format!("Failed to read the backfill sweep state: {err:#}");
                     if !args.ignore_throttle {
@@ -1179,6 +1363,8 @@ pub async fn execute_backfill(
                         report.error = Some(format!(
                             "{reason} (its throttle window cannot be checked; --ignore-throttle sweeps anyway)"
                         ));
+                        report.reason = Some(SweepReason::StoreError);
+                        record_sweep_report(&store, &report).await;
                         reports.push(report);
                         continue;
                     }
@@ -1187,7 +1373,7 @@ pub async fn execute_backfill(
                     eprintln!(
                         "[chat-history] Warning: provider={provider} profile={profile_name}: {reason}; sweeping anyway (--ignore-throttle)"
                     );
-                    None
+                    (None, None)
                 }
             };
             let open_window = match &previous_state {
@@ -1230,7 +1416,7 @@ pub async fn execute_backfill(
                 provider: &provider,
                 profile_name,
                 profile_path,
-                metadata_email: metadata_email.as_deref(),
+                last_account_key: last_account_key.as_deref(),
                 request_spacing_ms,
                 timeout: std::time::Duration::from_secs(args.timeout),
                 limit: usize::try_from(args.limit).unwrap_or(usize::MAX),
@@ -1262,6 +1448,7 @@ pub async fn execute_backfill(
                 report.deferred_count =
                     usize::try_from(sweep.recorded_deferred).unwrap_or(usize::MAX);
                 report.retry_not_before = Some(until);
+                report.account_key = sweep.account_key.clone();
                 reports.push(report);
                 continue;
             }
@@ -1322,9 +1509,10 @@ pub async fn execute_backfill(
             // previous state could not be read (`--ignore-throttle` only),
             // that window is unknown, so such a sweep records nothing rather
             // than erase it; the other outcomes do not depend on it. The
-            // window is written for the account (shared by its profiles) and,
-            // for older binaries, for the profile (spec §4.2). A sweep whose
-            // account is unknown or changed records nothing (§4.1).
+            // window is written for the account (shared by its profiles) and
+            // for the profile, whose own window the next sweep checks before
+            // it starts (spec §4.2). A sweep without a valid account id, or
+            // whose account changed, records nothing but its outcome (§4.1.1).
             let write_nothing = sweep.stop.as_ref().is_some_and(|s| s.write_nothing);
             let throttled_until = match outcome {
                 SweepOutcome::Error | SweepOutcome::NotAuthenticated => {
@@ -1374,22 +1562,30 @@ pub async fn execute_backfill(
                 Some(stop) => (Some(stop.message.clone()), stop.code),
                 None => (sweep.listing_error.clone(), None),
             };
+            // The reason: the stop's, else the one the outcome implies
+            // (§6.5 "Reasons").
+            let (mut reason, mut timeout_secs) = match &sweep.stop {
+                Some(stop) => (Some(stop.reason), stop.timeout_secs),
+                None => (outcome.implied_reason(), None),
+            };
             // The sweep is still reported as it ended (its counts, the
             // `retryNotBefore` the host gave, a signed-out profile's
             // staleness); only its outcome becomes `error`, with a reason
             // that keeps the outcome it would have had visible.
             let outcome = match unrecorded_state {
                 Some(cause) => {
-                    let reason = unrecorded_state_error(outcome, error.as_deref(), &cause);
+                    let message = unrecorded_state_error(outcome, error.as_deref(), &cause);
                     if !args.json {
-                        eprintln!("[chat-history]   -> error: {reason}");
+                        eprintln!("[chat-history]   -> error: {message}");
                     }
-                    error = Some(reason);
+                    error = Some(message);
+                    reason = Some(SweepReason::StoreError);
+                    timeout_secs = None;
                     SweepOutcome::Error
                 }
                 None => outcome,
             };
-            reports.push(ProfileSweepReport {
+            let report = ProfileSweepReport {
                 provider,
                 profile_name: profile_name.clone(),
                 account_email: sweep.account_email,
@@ -1414,7 +1610,14 @@ pub async fn execute_backfill(
                 new_count: sweep.new_count,
                 stale_count: sweep.stale_count,
                 empty_count: sweep.empty_count,
-            });
+                reason,
+                timeout_secs,
+                account_key: sweep.account_key,
+            };
+            // After the window rules above, by its own statement, also for a
+            // sweep without an account id or whose account changed (§7.1).
+            record_sweep_report(&store, &report).await;
+            reports.push(report);
         }
     }
 
@@ -1737,51 +1940,40 @@ async fn execute_show(args: ChatHistoryShowArgs, mask: bool) -> Result<()> {
     Ok(())
 }
 
-/// How the text status names each block's account context: `default`, or
-/// `account <n>` (ChatGPT) / `workspace <n>` (Claude organizations), numbered
-/// per account, never the context id itself (as §6.6 logs them).
-fn sync_context_labels(blocks: &[ah_local_db::chat_history::SyncStatusBlock]) -> Vec<String> {
-    let mut numbered: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for block in blocks {
-        if let Some(context) = block.account_context.as_deref().filter(|c| *c != "default") {
-            let entry =
-                numbered.entry((block.provider.clone(), block.account.clone())).or_default();
-            if !entry.iter().any(|c| c == context) {
-                entry.push(context.to_string());
-            }
+/// Read each recorded profile's `metadata.json` on this device (read-only,
+/// best effort: a profile whose file is missing or unreadable has no labels).
+fn read_status_metadata(
+    profiles: &[ah_local_db::chat_history::BackfillProfileStatus],
+) -> BTreeMap<String, crate::chat_history_status::ProfileMeta> {
+    let mut out = BTreeMap::new();
+    for name in profiles.iter().map(|p| p.profile_name.as_str()) {
+        if out.contains_key(name) || validate_profile_name(name).is_err() {
+            continue;
         }
+        let Ok(dir) = resolve_profile_dir(Some(name)) else {
+            continue;
+        };
+        let meta = std::fs::read_to_string(dir.join("metadata.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|value| crate::chat_history_status::ProfileMeta::from_json(&value))
+            .unwrap_or_default();
+        out.insert(name.to_string(), meta);
     }
-    blocks
-        .iter()
-        .map(|block| match block.account_context.as_deref() {
-            None => "(not listed)".to_string(),
-            Some("default") => "default".to_string(),
-            Some(context) => {
-                let n = numbered
-                    .get(&(block.provider.clone(), block.account.clone()))
-                    .and_then(|contexts| contexts.iter().position(|c| c == context))
-                    .map_or(0, |i| i + 1);
-                let kind = if block.provider == "claude" {
-                    "workspace"
-                } else {
-                    "account"
-                };
-                format!("{kind} {n}")
-            }
-        })
-        .collect()
+    out
 }
 
+/// Execute `ah chat-history status` (`specs/CLI/chat-history.md` § "ah
+/// chat-history status"): the default view, `--details`, and the JSON, whose
+/// HBR6 fields are computed as before and to which `summary`, `profiles`,
+/// `attention` and `conflictingAccounts` are added.
 #[allow(clippy::disallowed_methods)]
 async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
+    use crate::chat_history_status as status;
+
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
-
-    let all_sessions = store
-        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10_000)
-        .await?;
-    let cursors = store.list_backfill_cursors().await?;
     let fts_snapshot = store.load_fts_snapshot("latest").await.ok().flatten();
     let storage = store.storage_totals().await?;
     // Per (provider, account, context): what the store knows of every listed
@@ -1792,133 +1984,107 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
         report_open_maintenance(&store);
     }
 
-    let mut total_uncompressed = 0usize;
-    let mut total_compressed = 0usize;
-    let mut by_provider: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_account: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_profile: BTreeMap<String, usize> = BTreeMap::new();
-
-    for s in &all_sessions {
-        total_uncompressed += s.uncompressed_bytes;
-        total_compressed += s.compressed_bytes;
-        *by_provider.entry(s.provider.clone()).or_insert(0) += 1;
-        *by_profile.entry(s.profile_name.clone()).or_insert(0) += 1;
-        let acct_key = s
-            .account_email()
-            .map(String::from)
-            .unwrap_or_else(|| format!("profile:{}", s.profile_name));
-        *by_account.entry(acct_key).or_insert(0) += 1;
-    }
+    let profiles = store.list_backfill_profile_statuses().await?;
+    let data = status::StatusData {
+        now: Utc::now(),
+        chat_counts: store.chat_session_counts().await?,
+        coding_sessions: store.coding_session_count().await?,
+        metadata: read_status_metadata(&profiles),
+        profiles,
+        accounts: store.list_chat_accounts().await?,
+        account_sync: store.account_sync_summaries().await?,
+        throttles: store.list_account_throttles().await?,
+        conflicts: store.conflicting_account_conversations().await?,
+        this_device: gethostname::gethostname().to_string_lossy().trim().to_string(),
+        login_session_available: cfg!(target_os = "linux"),
+    };
+    let report = status::build_report(&data);
 
     if args.json {
+        // The HBR6 fields, unchanged: computed as before from the decrypted
+        // sessions, so existing readers see the same values.
+        let all_sessions = store
+            .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10_000)
+            .await?;
+        let mut total_uncompressed = 0usize;
+        let mut total_compressed = 0usize;
+        let mut by_provider: BTreeMap<String, usize> = BTreeMap::new();
+        // Per (provider, account key), with the label (CLI page § "JSON",
+        // HBR8); sessions without an account key (coding sessions, other
+        // providers) are counted under a null key.
+        let mut by_account: BTreeMap<(String, Option<String>), (Option<String>, usize)> =
+            BTreeMap::new();
+        let mut by_profile: BTreeMap<String, usize> = BTreeMap::new();
+        for s in &all_sessions {
+            total_uncompressed += s.uncompressed_bytes;
+            total_compressed += s.compressed_bytes;
+            *by_provider.entry(s.provider.clone()).or_insert(0) += 1;
+            *by_profile.entry(s.profile_name.clone()).or_insert(0) += 1;
+            let entry = by_account
+                .entry((s.provider.clone(), s.account_key.clone()))
+                .or_insert_with(|| {
+                    (
+                        s.account_key.as_ref().and(s.account_email().map(String::from)),
+                        0,
+                    )
+                });
+            entry.1 += 1;
+        }
         let out = serde_json::json!({
             "totalSessions": all_sessions.len(),
             "totalUncompressedBytes": total_uncompressed,
             "totalCompressedEncryptedBytes": total_compressed,
             "byProvider": by_provider,
             "byProfile": by_profile,
-            "byAccount": by_account,
+            "byAccount": by_account
+                .into_iter()
+                .map(|((provider, account_key), (account_email, sessions))| {
+                    serde_json::json!({
+                        "provider": provider,
+                        "accountKey": account_key,
+                        "accountEmail": account_email,
+                        "sessions": sessions,
+                    })
+                })
+                .collect::<Vec<_>>(),
             "ftsSnapshotDocuments": fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0),
             "ftsSnapshotCoveredUpTo": fts_snapshot.as_ref().map(|f| f.covered_up_to_updated_at.clone()),
-            "backfillCursors": cursors,
             "storageByProvider": storage,
             "syncState": sync_blocks,
             "mergedDuplicates": open_report.merged_duplicates,
             "conflictingAccountGroups": open_report.conflicting_account_groups,
+            "summary": report.summary,
+            "profiles": report.profiles,
+            "attention": report.attention,
+            "conflictingAccounts": report.conflicting_accounts,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    println!("Encrypted Chat History Status");
-    println!("  Total sessions:             {}", all_sessions.len());
-    println!("  Uncompressed payload bytes: {}", total_uncompressed);
-    println!("  Compressed+AEAD bytes:      {}", total_compressed);
-    println!(
-        "  FTS snapshot documents:     {}",
-        fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0)
-    );
-    println!("\nBy Provider:");
-    for (prov, count) in &by_provider {
-        println!("  {prov:<12} {count}");
-    }
-    println!("\nStorage by provider (bytes, uncompressed / stored):");
-    for t in &storage {
-        println!(
-            "  {:<12} payload {:>12} / {:>11}   raw source ({} of {}) {:>12} / {:>11}",
-            t.provider,
-            t.payload_uncompressed_bytes,
-            t.payload_compressed_bytes,
-            t.sessions_with_source,
-            t.sessions,
-            t.source_uncompressed_bytes,
-            t.source_compressed_bytes,
-        );
-    }
-    println!("\nBy Account / Profile:");
-    for (acct, count) in &by_account {
-        println!("  {acct:<42} {count}");
-    }
-    if !sync_blocks.is_empty() {
-        println!("\nSync state (by provider, account and account context):");
-        for (block, context) in sync_blocks.iter().zip(sync_context_labels(&sync_blocks)) {
-            let account = ah_local_db::chat_history::email_of_account_key(&block.account)
-                .unwrap_or("(account not yet known)");
-            let states = block
-                .by_state
-                .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(state, n)| format!("{state}={n}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!(
-                "  {:<8} {:<38} {:<12} listed={:<5} {}{}{}{}",
-                block.provider,
-                account,
-                context,
-                block.listed,
-                states,
-                if block.gone > 0 {
-                    format!(" gone={}", block.gone)
-                } else {
-                    String::new()
+    print!("{}", status::render_text(&report, &data));
+    if args.details {
+        println!();
+        print!(
+            "{}",
+            status::render_details(
+                &report,
+                &data,
+                &status::DetailData {
+                    storage: &storage,
+                    fts_documents: fts_snapshot.as_ref().map(|f| f.documents.len()),
+                    fts_covered_up_to: fts_snapshot
+                        .as_ref()
+                        .map(|f| f.covered_up_to_updated_at.as_str()),
+                    sync_blocks: &sync_blocks,
+                    merged_duplicates: &open_report.merged_duplicates,
                 },
-                block
-                    .last_complete_listing_at
-                    .as_deref()
-                    .map(|at| format!(" complete-listing={at}"))
-                    .unwrap_or_default(),
-                match block.listing_trusted {
-                    Some(false) => " (listing order untrusted)",
-                    _ => "",
-                }
-            );
-        }
-    }
-    if open_report.conflicting_account_groups > 0 {
-        println!(
-            "\nConversations stored under two or more account emails (not merged): {}",
-            open_report.conflicting_account_groups
+            )
         );
+    } else {
+        println!();
+        println!("Details: ah chat-history status --details");
     }
-    if !cursors.is_empty() {
-        println!("\nBackfill Cursors:");
-        for c in &cursors {
-            println!(
-                "  {:<8} {:<38} synced={:<4} complete={:<5} failures={} {}",
-                c.provider,
-                c.profile_name,
-                c.total_synced_conversations,
-                c.backfill_complete,
-                c.consecutive_failures,
-                c.last_error
-                    .as_deref()
-                    .map(|e| format!("err={}", e.lines().next().unwrap_or("")))
-                    .unwrap_or_default()
-            );
-        }
-    }
-
     Ok(())
 }
 
@@ -1943,6 +2109,7 @@ mod tests {
     /// unread conversations make it `partial`, rate-limited ones `throttled`
     /// (a 403 counts once a 429 was seen), and an ending failure wins.
     #[test]
+    #[serial_test::parallel(env)]
     fn final_sweep_outcome_from_failures() {
         assert_eq!(
             final_sweep_outcome(None, &[], OutcomeSignals::default()),
@@ -1988,6 +2155,7 @@ mod tests {
     /// `partial`; a throttle stop makes it `throttled` even with no failure
     /// (and its 403 counts as throttled), and `throttled` beats `partial`.
     #[test]
+    #[serial_test::parallel(env)]
     fn final_sweep_outcome_reports_degraded_and_stopped_sweeps() {
         let only = |signals| final_sweep_outcome(None, &[], signals);
         let scraped = OutcomeSignals {
@@ -2026,6 +2194,7 @@ mod tests {
     /// have had and the failed write first, then any error of its own, and
     /// its text line shows that reason rather than the throttle window.
     #[test]
+    #[serial_test::parallel(env)]
     fn unrecorded_state_error_keeps_the_original_outcome_visible() {
         assert_eq!(
             unrecorded_state_error(SweepOutcome::Throttled, None, "invented cause"),
@@ -2057,10 +2226,18 @@ mod tests {
             None,
             "invented cause",
         ));
+        report.reason = Some(SweepReason::StoreError);
+        // The text line names the reason in place of the error's text (§6.5
+        // "Reasons"), which the JSON report keeps in `error`.
         assert!(
-            report.text_line().ends_with(
-                " - throttled, but the throttle window could not be recorded: invented cause"
-            ),
+            report.text_line().ends_with(" - store-error"),
+            "{}",
+            report.text_line()
+        );
+        report.reason = Some(SweepReason::TimedOut);
+        report.timeout_secs = Some(30);
+        assert!(
+            report.text_line().ends_with(" - timed-out (30s limit)"),
             "{}",
             report.text_line()
         );
@@ -2069,6 +2246,7 @@ mod tests {
     /// A stop's window is its `Retry-After`, or 900 s without one, and only a
     /// window still in the future keeps a sweep from starting.
     #[test]
+    #[serial_test::parallel(env)]
     fn throttle_windows() {
         let at = DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
             .expect("valid time")
@@ -2116,14 +2294,12 @@ mod tests {
         created_at: Option<&str>,
         updated_at: Option<&str>,
         turn_times: &[Option<&str>],
-        timestamp_source: Option<&str>,
     ) -> BackfillExtractedThread {
         BackfillExtractedThread {
             id: "conv-1".to_string(),
             title: Some("A conversation".to_string()),
             created_at: created_at.map(str::to_string),
             updated_at: updated_at.map(str::to_string),
-            timestamp_source: timestamp_source.map(str::to_string),
             url: None,
             turns: turn_times
                 .iter()
@@ -2173,6 +2349,8 @@ mod tests {
                 turns: Vec::new(),
                 extra_metadata: BTreeMap::new(),
             },
+            account_key: None,
+            account_label: None,
         }
     }
 
@@ -2181,12 +2359,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_conversation_times_are_used_and_canonicalized() {
         let t = thread(
             Some("2025-06-01T10:00:00.123456Z"),
             Some("2025-06-02T08:30:00+02:00"),
             &[],
-            None,
         );
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.created_at, "2025-06-01T10:00:00.123Z");
@@ -2195,6 +2373,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn turn_times_widen_the_conversation_range() {
         // Only per-turn times (as sent under the `timestamp` key).
         let t = thread(
@@ -2205,7 +2384,6 @@ mod tests {
                 None,
                 Some("2025-03-04T09:00:00Z"),
             ],
-            None,
         );
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.created_at, "2025-03-01T09:00:00.000Z");
@@ -2217,7 +2395,6 @@ mod tests {
             Some("2025-03-02T00:00:00Z"),
             Some("2025-03-03T00:00:00Z"),
             &[Some("2025-03-01T00:00:00Z"), Some("2025-03-05T00:00:00Z")],
-            None,
         );
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.created_at, "2025-03-01T00:00:00.000Z");
@@ -2225,24 +2402,25 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_one_provider_time_fills_both_fields() {
-        let t = thread(None, Some("2025-05-05T05:05:05Z"), &[], None);
+        let t = thread(None, Some("2025-05-05T05:05:05Z"), &[]);
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.created_at, "2025-05-05T05:05:05.000Z");
         assert_eq!(times.updated_at, "2025-05-05T05:05:05.000Z");
 
-        let t = thread(Some("2025-05-05T05:05:05Z"), None, &[], None);
+        let t = thread(Some("2025-05-05T05:05:05Z"), None, &[]);
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.updated_at, "2025-05-05T05:05:05.000Z");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn inverted_provider_times_are_clamped() {
         let t = thread(
             Some("2025-05-06T00:00:00Z"),
             Some("2025-05-05T00:00:00Z"),
             &[],
-            None,
         );
         let times = resolve_session_times(&t, None, now());
         assert_eq!(times.created_at, "2025-05-05T00:00:00.000Z");
@@ -2250,8 +2428,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_times_keep_the_stored_row_and_new_rows_use_backfill_time() {
-        let t = thread(None, None, &[None], None);
+        let t = thread(None, None, &[None]);
         let stored = existing("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z");
         let times = resolve_session_times(&t, Some(&stored), now());
         assert_eq!(times.created_at, "2024-01-01T00:00:00.000Z");
@@ -2263,30 +2442,13 @@ mod tests {
         assert_eq!(times.source, TimestampSource::BackfillTime);
 
         // Unparseable provider strings count as missing.
-        let t = thread(Some("n/a"), Some(""), &[], None);
+        let t = thread(Some("n/a"), Some(""), &[]);
         let times = resolve_session_times(&t, Some(&stored), now());
         assert_eq!(times.source, TimestampSource::Existing);
     }
 
     #[test]
-    fn approximate_sidebar_times_never_overwrite_a_stored_row() {
-        let t = thread(
-            None,
-            Some("2026-10-16T11:59:00Z"),
-            &[],
-            Some("sidebar_rank"),
-        );
-        let stored = existing("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z");
-        let times = resolve_session_times(&t, Some(&stored), now());
-        assert_eq!(times.updated_at, "2024-02-01T00:00:00.000Z");
-        assert_eq!(times.source, TimestampSource::Existing);
-
-        let times = resolve_session_times(&t, None, now());
-        assert_eq!(times.updated_at, "2026-10-16T11:59:00.000Z");
-        assert_eq!(times.source, TimestampSource::SidebarRank);
-    }
-
-    #[test]
+    #[serial_test::parallel(env)]
     fn turn_timestamp_key_deserializes_and_reaches_chat_turns() {
         let raw = r#"{
             "id": "abc",
@@ -2310,6 +2472,7 @@ mod tests {
     /// The Electron side sends per-turn citations and models and the raw
     /// provider payload; all of them must reach what is stored.
     #[test]
+    #[serial_test::parallel(env)]
     fn citations_models_and_source_capture_deserialize() {
         let raw = r#"{
             "id": "conv-9",
@@ -2349,6 +2512,7 @@ mod tests {
     /// `--browser-profile all` sweeps every valid directory and names every
     /// other one with its reason; plain files are not profiles at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_profiles_dir_reports_every_invalid_directory() {
         let base = tempfile::tempdir().expect("tempdir");
         for dir in ["work", "default", "alice@example.test", "Bad Name", "-dash"] {
@@ -2405,6 +2569,7 @@ mod tests {
 
     /// A missing profiles dir is no profiles, not an error.
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_profiles_dir_without_base_dir_is_empty() {
         let base = tempfile::tempdir().expect("tempdir");
         let resolved = scan_profiles_dir(&base.path().join("absent")).expect("scan");

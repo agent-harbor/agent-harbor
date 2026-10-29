@@ -19,7 +19,9 @@
 //! slicing panic quotes the string it sliced, which here is session
 //! content), and its stderr goes nowhere. Tracing is off on the threads that
 //! read sessions, so a converter's log line cannot carry a record into a log
-//! file either.
+//! file either. A dying worker leaves no core dump and no Windows Error
+//! Reporting dump ([`super::crash_dumps`]); the parent reports how it died
+//! (`worker-exited:<class>`, see [`describe_exit`]).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ use ah_agents::session_pollution::{PollutionRoots, TestPollution};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::crash_dumps;
 use super::discovery::{AuditedSession, PlannedSession};
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome, audit_session, scan_session};
 use super::structure::{UNRECORDED_VERSION, identifier};
@@ -81,41 +84,16 @@ fn install_panic_reporter() {
             .unwrap_or_else(|| "<unknown>".to_string());
         // Nothing else can be done about a broken pipe here.
         let _ = emit(&WorkerMessage::Panic { location });
+        // The location is reported: on Windows, end the process here rather
+        // than let a `panic = "abort"` build fail fast into WER.
+        crash_dumps::end_panicked_worker();
     }));
-}
-
-/// Keep a dying worker from leaving a core dump. A worker's memory holds the
-/// sessions it reads, and a core dump would write them to disk
-/// (`systemd-coredump` keeps cores in `/var/lib/systemd/coredump`), which
-/// the audit must never do. A worker dying is an expected event here: it is
-/// how a panic ends in a `panic = "abort"` build.
-fn disable_core_dumps() {
-    #[cfg(unix)]
-    {
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `setrlimit` reads the struct we pass and changes only this
-        // process's limit. Failure leaves the default, which is no worse.
-        unsafe {
-            libc::setrlimit(libc::RLIMIT_CORE, &none);
-        }
-    }
-    // A core-dump pipe handler is not bound by RLIMIT_CORE on every kernel;
-    // a non-dumpable process is never dumped
-    // (https://man7.org/linux/man-pages/man2/pr_set_dumpable.2const.html).
-    #[cfg(target_os = "linux")]
-    // SAFETY: PR_SET_DUMPABLE takes plain integer arguments and affects only
-    // this process.
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
 }
 
 /// The worker's main loop: read jobs from stdin until it closes.
 pub(crate) fn run_worker(scratch_root: Option<PathBuf>) -> Result<()> {
-    disable_core_dumps();
+    // Before any job, so before any session is in memory.
+    crash_dumps::keep_crashes_from_dumping();
     // Tracing is already off on this thread (`run_on_thread`); converters
     // log as they parse, and their messages may quote records.
     install_panic_reporter();
@@ -136,6 +114,9 @@ pub(crate) fn run_worker(scratch_root: Option<PathBuf>) -> Result<()> {
             continue;
         }
         let job: AuditJob = serde_json::from_str(&line).context("parsing an audit job")?;
+        // Again, in case what the last job ran changed the error mode or the
+        // exception filter (a library may set its own).
+        crash_dumps::keep_crashes_from_dumping();
         let audit = audit_one(&job, &roots, scratch.path());
         emit(&WorkerMessage::Result(audit)).context("writing an audit result")?;
     }
@@ -215,6 +196,10 @@ struct Worker {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
+    /// The job object the worker runs in (Windows): dropped after the
+    /// worker has been waited for, and kills it if it has not exited.
+    #[cfg(windows)]
+    _job: Option<ah_sandbox_windows::job_object::JobObjectContainer>,
 }
 
 impl Worker {
@@ -229,6 +214,8 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("starting audit worker {}", command.program.display()))?;
+        #[cfg(windows)]
+        let job = crash_dumps::contain_worker(&child);
         let stdout = child.stdout.take().context("audit worker has no stdout")?;
         let stdin = child.stdin.take();
         let (sender, lines) = mpsc::channel();
@@ -247,6 +234,8 @@ impl Worker {
             child,
             stdin,
             lines,
+            #[cfg(windows)]
+            _job: job,
         })
     }
 
@@ -274,6 +263,8 @@ impl Worker {
     }
 }
 
+/// How a worker ended: `signal-<n>` (Unix), a class of
+/// [`crash_dumps::describe_windows_exit`] (Windows), or `code-<n>`.
 fn describe_exit(status: std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
@@ -281,6 +272,12 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
         if let Some(signal) = status.signal() {
             return format!("signal-{signal}");
         }
+    }
+    #[cfg(windows)]
+    if let Some(code) = status.code() {
+        // Windows exit codes are 32-bit unsigned; NTSTATUS values come out
+        // of `code()` negative.
+        return crash_dumps::describe_windows_exit(code as u32);
     }
     match status.code() {
         Some(code) => format!("code-{code}"),
@@ -399,6 +396,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn panic_locations_keep_only_the_last_two_components() {
         assert_eq!(
             short_location(
@@ -412,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn worker_messages_round_trip_as_tagged_json_lines() {
         let message = WorkerMessage::Panic {
             location: "a/b.rs:1".into(),

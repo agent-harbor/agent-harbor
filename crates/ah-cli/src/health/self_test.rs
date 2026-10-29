@@ -182,8 +182,14 @@ async fn test_binary_execution(binary: &str, args: &[&str]) -> SelfTestResult {
 
     let binary_path = binary_path.unwrap();
 
-    // Try to execute with timeout
-    let result = Command::new(&binary_path).args(args).output();
+    // Bounded: an installed binary (an agent's Node launcher, say) that never
+    // answers fails this check instead of hanging the whole self-test.
+    let mut command = Command::new(&binary_path);
+    command.args(args);
+    let result = ah_proc_contain::bounded_output::probe_output(
+        command,
+        crate::tool_probe::VERSION_PROBE_TIMEOUT,
+    );
 
     let duration = start.elapsed();
 
@@ -217,7 +223,7 @@ async fn test_binary_execution(binary: &str, args: &[&str]) -> SelfTestResult {
             }
         }
         Err(e) => {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+            let msg = if e.is_not_found() {
                 format!("{} not found in PATH", binary)
             } else {
                 format!("Failed to execute: {}", e)
@@ -235,9 +241,10 @@ async fn test_claude_code_acp() -> SelfTestResult {
     debug!("Testing claude-code-acp (requires Node.js)");
 
     // First check if Node.js is available
-    let node_check = Command::new("node").arg("--version").output();
-    let node_version = match node_check {
-        Ok(output) if output.status.success() => {
+    let mut node_probe = Command::new("node");
+    node_probe.arg("--version");
+    let node_version = match crate::tool_probe::probe_tool(node_probe) {
+        Some(output) if output.status.success() => {
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }
         _ => None,
@@ -260,7 +267,12 @@ async fn test_claude_code_acp() -> SelfTestResult {
     let claude_code_path = claude_code_path.unwrap();
 
     // Try to run it with --version
-    let result = Command::new(&claude_code_path).arg("--version").output();
+    let mut command = Command::new(&claude_code_path);
+    command.arg("--version");
+    let result = ah_proc_contain::bounded_output::probe_output(
+        command,
+        crate::tool_probe::VERSION_PROBE_TIMEOUT,
+    );
 
     let duration = start.elapsed();
 
@@ -306,8 +318,9 @@ async fn test_fuse_availability() -> SelfTestResult {
     match fusermount {
         Ok(path) => {
             // Try to get version
-            let version_output = Command::new(&path).arg("-V").output();
-            let version = version_output.ok().and_then(|o| {
+            let mut probe = Command::new(&path);
+            probe.arg("-V");
+            let version = crate::tool_probe::probe_tool(probe).and_then(|o| {
                 let out = String::from_utf8_lossy(&o.stdout);
                 let err = String::from_utf8_lossy(&o.stderr);
                 let combined = format!("{}{}", out, err);

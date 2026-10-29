@@ -1,0 +1,57 @@
+{
+  "description": "What JSON.stringify makes of closures a builder did not catch: a dropped required field and a null array element.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "s",
+      "steps": [
+        {
+          "kind": "condition",
+          "id": "c",
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c2",
+          "test": {
+            "op": "and",
+            "args": [
+              {
+                "op": "literal",
+                "value": true
+              },
+              null
+            ]
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "y",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "body.steps[0].test",
+        "node": "c"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].test.args[1]",
+        "node": "c2"
+      }
+    ]
+  }
+}

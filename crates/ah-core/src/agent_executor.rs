@@ -1305,6 +1305,7 @@ mod tests {
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
+    #[serial_test::parallel(env)]
     fn command_diagnostics_redact_credentials_without_changing_argument_shape() {
         let secret = "deployment-secret-that-must-never-be-logged";
         let args = vec![
@@ -1352,6 +1353,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn get_agent_command_preserves_openai_effort_suffixes() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -1425,21 +1427,25 @@ mod tests {
     /// exits. Successful executor completion must retire it and join both readers;
     /// aborting the async readers cannot cancel Windows' underlying blocking read.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_root_exit_retires_inherited_pipe_writers() -> Result<()> {
         check_agent_process_retirement("root-exit").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_cancellation_retires_writers_after_waiter_retry() -> Result<()> {
         check_agent_process_retirement("cancel-live").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_cancellation_during_output_drain_joins_readers() -> Result<()> {
         check_agent_process_retirement("cancel-drain").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_normal_exit_preserves_late_output() -> Result<()> {
         check_agent_process_retirement("late-output").await
     }
@@ -1642,6 +1648,7 @@ else:
     }
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn spawned_agent_failure_captures_stdout_and_stderr_tails() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1706,6 +1713,7 @@ else:
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn in_place_snapshot_launch_passes_prompt_instead_of_from_snapshot() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1753,6 +1761,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn acp_launch_passes_prompt_as_flag_before_bridge_command() {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{
@@ -1862,6 +1871,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_path_from_agent_env_uses_explicit_ah_home() {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let env = vec![(
@@ -1881,6 +1891,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_out_file_arg_updates_recording_command_path() {
         let mut args = vec![
             "ah".to_string(),
@@ -1900,6 +1911,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_includes_session_socket_once_for_native_agents() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1954,6 +1966,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_disables_inner_recorder_for_direct_launchers() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2015,6 +2028,7 @@ else:
     /// `get_agent_command` adds by default (i.e. the sandbox is *not* enabled),
     /// so `ah implement --no-sandbox` is honored end-to-end.
     #[test]
+    #[serial_test::serial(env)]
     fn launcher_agent_without_sandbox_profile_keeps_no_sandbox_flag() {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -2086,7 +2100,54 @@ else:
         );
     }
 
+    /// Muse campaign M4: with `ah muse` in place, `has_direct_launcher()` is
+    /// true for Muse, so a daemon/TUI launch runs `ah muse …` rather than the
+    /// generic `ah agent start --agent muse`.
     #[test]
+    #[serial_test::serial(env)]
+    fn muse_launcher_command_uses_direct_launcher_shape() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "muse",
+                "muse-invented-model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                Some("/tmp/task-manager.sock"),
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert_eq!(args.get(1).map(String::as_str), Some("muse"), "{args:?}");
+        assert!(
+            !args.windows(4).any(|w| w == ["agent", "start", "--agent", "muse"]),
+            "muse must use the direct launcher path, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "muse-invented-model"]),
+            "the muse launcher should receive the selected model, got args={args:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
     fn grok_launcher_command_uses_direct_launcher_shape() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2137,6 +2198,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn empty_model_omits_model_flag() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2177,6 +2239,7 @@ else:
     /// left out, so it neither counts as a prompt nor conflicts with a
     /// `--prompt-file` the caller appends.
     #[test]
+    #[serial_test::serial(env)]
     fn an_empty_prompt_is_not_a_direct_launcher_positional() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2222,6 +2285,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_disables_inner_recorder_for_grok_launcher() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2274,6 +2338,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recorded_command_passes_recorder_metadata_before_separator_from_launch_env() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2391,6 +2456,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_includes_session_socket_once_for_acp_agents() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2429,6 +2495,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn aborting_spawned_agent_handle_kills_grandchildren() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2508,6 +2575,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn aborting_output_drain_after_launcher_exit_kills_grandchildren() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2663,6 +2731,7 @@ else:
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_returns_canonical_for_valid_file() {
         let tmp = tempfile::NamedTempFile::new().expect("create tempfile");
         let path = tmp.path().to_path_buf();
@@ -2674,6 +2743,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_ah_from_current_exe_uses_target_sibling_binary() {
         use std::fs;
 
@@ -2701,6 +2771,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_ah_from_current_exe_returns_none_outside_deps_dir() {
         use std::fs;
 
@@ -2718,6 +2789,7 @@ else:
     /// replaces a binary while the process is running.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_handles_deleted_suffix_with_replacement() {
         use std::fs;
 
@@ -2743,6 +2815,7 @@ else:
     /// This allows the caller to fall back to PATH lookup.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_returns_raw_when_deleted_and_no_replacement() {
         let deleted_path = PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345 (deleted)");
         // Neither the deleted path nor the stripped path should exist
@@ -2756,6 +2829,7 @@ else:
     /// Test that `resolve_exe_path` returns an error for a non-existent path
     /// that does NOT have the " (deleted)" suffix — this is a genuine failure.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_errors_on_nonexistent_without_deleted_suffix() {
         let bad_path = PathBuf::from("/tmp/definitely-does-not-exist-73821");
         assert!(!bad_path.exists());
@@ -2767,6 +2841,7 @@ else:
 
     /// Verifies that an empty SandboxConfig produces no CLI arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_empty_config() {
         let config = SandboxConfig::default();
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
@@ -2775,6 +2850,7 @@ else:
 
     /// Verifies that `allow_network: Some(true)` produces `--allow-network`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_network() {
         let config = SandboxConfig {
             allow_network: Some(true),
@@ -2786,6 +2862,7 @@ else:
 
     /// Verifies that `allow_network: Some(false)` is preserved at the executor boundary.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_network_false() {
         let config = SandboxConfig {
             allow_network: Some(false),
@@ -2797,6 +2874,7 @@ else:
 
     /// Verifies that `containers: Some(true)` produces `--allow-containers`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_containers() {
         let config = SandboxConfig {
             containers: Some(true),
@@ -2808,6 +2886,7 @@ else:
 
     /// Verifies that `vm: Some(true)` produces the documented VM flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_vm() {
         let config = SandboxConfig {
             vm: Some(true),
@@ -2819,6 +2898,7 @@ else:
 
     /// Verifies that `allow_kvm: Some(false)` is preserved even when VM support is enabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_vm_respects_allow_kvm_false() {
         let config = SandboxConfig {
             vm: Some(true),
@@ -2831,6 +2911,7 @@ else:
 
     /// Verifies that `allow_kvm: Some(true)` without `vm` also enables VM workloads.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_kvm_standalone() {
         let config = SandboxConfig {
             allow_kvm: Some(true),
@@ -2842,6 +2923,7 @@ else:
 
     /// Verifies that runtime-only sandbox settings are not leaked to agent launch commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_omits_runtime_only_settings() {
         let config = SandboxConfig {
             debug: Some(false),
@@ -2871,6 +2953,7 @@ else:
 
     /// Verifies that a comprehensive config with all options produces correct CLI arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_comprehensive() {
         let config = SandboxConfig {
             mode: Some(SandboxMode::Static),
@@ -2895,6 +2978,7 @@ else:
             mmap_exec_allowlist: Vec::new(),
             allow_escape: None,
             sudo: None,
+            read_only_workspace: None,
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
 
@@ -2919,6 +3003,7 @@ else:
 
     /// Verifies that empty path lists produce no path-related arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_empty_paths() {
         let config = SandboxConfig {
             rw_paths: vec![],

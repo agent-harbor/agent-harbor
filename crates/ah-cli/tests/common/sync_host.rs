@@ -25,8 +25,23 @@
 //! (`fetch-default.json`, `__ID__` replaced by the id). The stand-in can also
 //! answer every read after the `n`-th with a throttle stop, or kill the CLI
 //! (`kill -9` of its parent) when the `n`-th read arrives, before answering
-//! it. Every request is appended to `requests.log` and every start to
+//! it, or hold every answer to a profile behind a gate file until the test
+//! removes it (for at most 120 s): a test can then act at a known point
+//! between a sweep's request and its answer, as the HBR7 test of two
+//! concurrent sweeps must. Every request is appended to `requests.log` and every start to
 //! `starts.log`, so the tests assert on what the CLI sent.
+//!
+//! **The account.** Every result of the real host carries the session's
+//! provider account id (`providerAccountId`, HBR8, spec §4.1.1, §5.7). The
+//! stand-in adds it to every answer that has none, from the id the test signed
+//! the profile in to ([`SyncHost::sign_in`] for every provider at once, from an
+//! email, or [`SyncHost::sign_in_id`]); a profile signed in to nothing gets
+//! answers without one. A replacement host (the `n`-th start) can report
+//! another account ([`SyncHost::sign_in_id_from_start`]), and a host can die
+//! at the `n`-th read ([`SyncHost::exit_at_fetch`]). The ids are invented and
+//! have their provider's shape ([`invented_account_id`]).
+//! How the real host obtains and checks the id is covered in real Chromium by
+//! the Electron tests of spec §9 tests 24 and 25.
 //!
 //! An unscripted listing page is answered with a JSON-RPC error (`-32603`),
 //! never with an empty page, so a sweep that asks for more than the test
@@ -34,7 +49,6 @@
 
 #![allow(dead_code)] // shared through `#[path]` by several test binaries
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -44,6 +58,25 @@ use serde_json::{Value, json};
 pub const SYNC_HOST_SCRIPT: &str = r#"#!/bin/sh
 dir="$(cd "$(dirname "$0")" && pwd)"
 printf 'start\n' >> "$dir/starts.log"
+# This start's number: a test can make a replacement host report another
+# account (`account-id-<provider>.<n>`).
+start_no="$(wc -l < "$dir/starts.log" | tr -d ' ')"
+# Print a JSON-RPC result, with the provider account id of the profile's
+# session added when the scripted answer carries none, as the real host adds
+# it to every result (specs/Chat-History-Sync-State.md §5.7).
+reply() {
+  body="$3"
+  acct=""
+  if [ -f "$adir/account-id-$2.$start_no" ]; then acct="$(cat "$adir/account-id-$2.$start_no")"
+  elif [ -f "$adir/account-id-$2" ]; then acct="$(cat "$adir/account-id-$2")"; fi
+  case "$body" in
+    *'"providerAccountId"'*) ;;
+    '{}') [ -z "$acct" ] || body="{\"providerAccountId\":\"$acct\"}" ;;
+    *) [ -z "$acct" ] || body="{\"providerAccountId\":\"$acct\",${body#\{}" ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$body"
+}
+if [ -f "$dir/no-ready" ]; then sleep 3600; exit 0; fi
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 while IFS= read -r request; do
   case "$request" in
@@ -56,7 +89,23 @@ while IFS= read -r request; do
   id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
   prof="$(printf '%s\n' "$request" | sed -n 's/.*"profilePath":"\([^"]*\)".*/\1/p')"
   prof="${prof##*/}"
+  pname="$(printf '%s\n' "$request" | sed -n 's/.*"provider":"\([a-z]*\)".*/\1/p')"
   adir="$dir/answers/$prof"
+  # A gate holds every answer of the profile until the test removes it,
+  # for at most 120 s, so a test that fails before opening it cannot leave
+  # the stand-in waiting.
+  gate_waits=0
+  while [ -f "$adir/gate" ] && [ "$gate_waits" -lt 1200 ]; do
+    sleep 0.1; gate_waits=$((gate_waits + 1))
+  done
+  # Per-profile failures: an exit, a request never answered, or a
+  # scripted JSON-RPC error object, for every request of the profile.
+  if [ -f "$adir/exit" ]; then exit 0; fi
+  if [ -f "$adir/hang" ]; then sleep 3600; exit 0; fi
+  if [ -f "$adir/error.json" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$(cat "$adir/error.json")"
+    continue
+  fi
   if [ "$kind" = list ]; then
     ctx="$(printf '%s\n' "$request" | sed -n 's/.*"context":"\([^"]*\)".*/\1/p')"
     case "$request" in *'"archived":true'*) arc=1 ;; *) arc=0 ;; esac
@@ -67,7 +116,7 @@ while IFS= read -r request; do
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"unscripted listing page %s"}}\n' "$id" "$key"
       continue
     fi
-    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(cat "$answer")"
+    reply "$id" "$pname" "$(cat "$answer")"
   else
     conv="$(printf '%s\n' "$request" | sed -n 's/.*"items":\[[^]]*"id":"\([^"]*\)".*/\1/p')"
     n="$(cat "$dir/fetch-count" 2>/dev/null || echo 0)"
@@ -75,6 +124,10 @@ while IFS= read -r request; do
     printf '%s\n' "$n" > "$dir/fetch-count"
     if [ -f "$dir/kill-at-fetch" ] && [ "$n" -eq "$(cat "$dir/kill-at-fetch")" ]; then
       kill -9 "$PPID"
+      exit 0
+    fi
+    # A host that dies at the n-th read, without answering it.
+    if [ -f "$dir/exit-at-fetch" ] && [ "$n" -eq "$(cat "$dir/exit-at-fetch")" ]; then
       exit 0
     fi
     if [ -f "$dir/throttle-after" ] && [ "$n" -gt "$(cat "$dir/throttle-after")" ]; then
@@ -88,7 +141,7 @@ while IFS= read -r request; do
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"unscripted read %s"}}\n' "$id" "$conv"
       continue
     fi
-    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(sed "s/__ID__/$conv/g" "$answer")"
+    reply "$id" "$pname" "$(sed "s/__ID__/$conv/g" "$answer")"
   fi
 done
 "#;
@@ -104,10 +157,8 @@ impl SyncHost {
         let dir = root.join("sync-host");
         std::fs::create_dir_all(dir.join("answers")).expect("mkdir host answers");
         let path = dir.join("host");
-        std::fs::write(&path, SYNC_HOST_SCRIPT).expect("write the stand-in host");
-        let mut perms = std::fs::metadata(&path).expect("host metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod the stand-in host");
+        ah_test_process_tree::write_executable(&path, SYNC_HOST_SCRIPT)
+            .expect("write the stand-in host");
         Self { dir, path }
     }
 
@@ -141,6 +192,54 @@ impl SyncHost {
     /// Answer the listing request named by `key` with a JSON-RPC error.
     pub fn fail_list(&self, profile: &str, key: &str) {
         let _ = std::fs::remove_file(self.profile_dir(profile).join(format!("list-{key}.json")));
+    }
+
+    /// Answer every request of `profile` with the JSON-RPC error `error`
+    /// (`{"code", "message", "data"?}`), as the real host does for a
+    /// signed-out page (`-32003`) or a browser that cannot start (`-32006`).
+    pub fn fail_profile(&self, profile: &str, error: &Value) {
+        std::fs::write(
+            self.profile_dir(profile).join("error.json"),
+            error.to_string(),
+        )
+        .expect("write an error answer");
+    }
+
+    /// Never answer a request of `profile` (a hung host).
+    pub fn hang_profile(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("hang"), "").expect("write the hang hook");
+    }
+
+    /// Exit when a request of `profile` arrives (a host that died).
+    pub fn exit_on_profile(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("exit"), "").expect("write the exit hook");
+    }
+
+    /// Start without ever reporting ready (`true`), or as usual (`false`).
+    pub fn never_ready(&self, on: bool) {
+        let path = self.dir.join("no-ready");
+        if on {
+            std::fs::write(path, "").expect("write the no-ready hook");
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Hold every answer to `profile` (the request is still logged) until
+    /// [`Self::open_gate`]: lets a test act between two sweeps' requests.
+    pub fn close_gate(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("gate"), "").expect("write the gate");
+    }
+
+    pub fn open_gate(&self, profile: &str) {
+        let _ = std::fs::remove_file(self.profile_dir(profile).join("gate"));
+    }
+
+    /// Remove the failure hooks of `profile`.
+    pub fn heal_profile(&self, profile: &str) {
+        for name in ["error.json", "hang", "exit"] {
+            let _ = std::fs::remove_file(self.profile_dir(profile).join(name));
+        }
     }
 
     /// Answer reads of `id` with `result`.
@@ -184,6 +283,52 @@ impl SyncHost {
         std::fs::write(self.dir.join("kill-at-fetch"), format!("{n}\n")).expect("write");
     }
 
+    /// Exit, without answering, when the `n`-th read of the next run arrives
+    /// (a host that died; the CLI starts a new one and sends the read again).
+    pub fn exit_at_fetch(&self, n: usize) {
+        std::fs::write(self.dir.join("exit-at-fetch"), format!("{n}\n")).expect("write");
+    }
+
+    /// Sign `profile` in to the account of `email` at every provider: each
+    /// answer for the profile carries [`invented_account_id`] of the
+    /// provider and the email.
+    pub fn sign_in(&self, profile: &str, email: &str) {
+        for provider in ["chatgpt", "claude", "gemini", "grok"] {
+            self.sign_in_id(profile, provider, &invented_account_id(provider, email));
+        }
+    }
+
+    /// Sign `profile` in to the account `id` of `provider`.
+    pub fn sign_in_id(&self, profile: &str, provider: &str, id: &str) {
+        std::fs::write(
+            self.profile_dir(profile).join(format!("account-id-{provider}")),
+            id,
+        )
+        .expect("write the account id");
+    }
+
+    /// Make the `start`-th start of the host (a replacement host) report the
+    /// account `id` of `provider` for `profile`.
+    pub fn sign_in_id_from_start(&self, profile: &str, provider: &str, start: usize, id: &str) {
+        std::fs::write(
+            self.profile_dir(profile).join(format!("account-id-{provider}.{start}")),
+            id,
+        )
+        .expect("write the replacement host's account id");
+    }
+
+    /// Answer `profile`'s requests with no account id (the stand-in's
+    /// default for a profile never signed in).
+    pub fn sign_out_ids(&self, profile: &str) {
+        let dir = self.profile_dir(profile);
+        for entry in std::fs::read_dir(&dir).expect("read answers") {
+            let path = entry.expect("answer entry").path();
+            if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("account-id-")) {
+                std::fs::remove_file(path).expect("remove an account id");
+            }
+        }
+    }
+
     /// Forget the request log, the read counter, and the throttle and kill hooks.
     pub fn new_run(&self) {
         for name in [
@@ -191,6 +336,7 @@ impl SyncHost {
             "fetch-count",
             "throttle-after",
             "kill-at-fetch",
+            "exit-at-fetch",
         ] {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
@@ -246,6 +392,42 @@ impl SyncHost {
             .lines()
             .count()
     }
+}
+
+/// An invented provider account id of `provider`'s shape
+/// (`specs/Chat-History-Sync-State.md` §4.1.2), derived from `seed` (an
+/// invented email), so one seed is one account at every provider and two
+/// seeds are two accounts: ChatGPT `user-` and 24 letters or digits, Claude
+/// and Grok a lowercase UUID, Gemini 21 digits.
+pub fn invented_account_id(provider: &str, seed: &str) -> String {
+    // FNV-1a over the seed, twice with different offsets: 32 hex digits.
+    let fnv = |offset: u64| {
+        seed.bytes().fold(offset, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    let hex = format!(
+        "{:016x}{:016x}",
+        fnv(0xcbf2_9ce4_8422_2325),
+        fnv(0x8422_2325_cbf2_9ce4)
+    );
+    match provider {
+        "chatgpt" => format!("user-{}", &hex[..24]),
+        "gemini" => hex.bytes().take(21).map(|b| char::from(b'0' + b % 10)).collect(),
+        _ => format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        ),
+    }
+}
+
+/// The account key of [`invented_account_id`] (spec §4.1: `id:<id>`).
+pub fn invented_account_key(provider: &str, seed: &str) -> String {
+    format!("id:{}", invented_account_id(provider, seed))
 }
 
 /// One conversation of a provider's index.
@@ -400,6 +582,7 @@ pub fn install_listing(
         page["accountEmail"] = json!(email);
         page["contexts"] = json!(contexts);
         host.answer_list(profile, "first", &page);
+        host.sign_in(profile, email);
     }
 }
 

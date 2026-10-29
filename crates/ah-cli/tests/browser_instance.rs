@@ -559,13 +559,11 @@ fn e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_instance_start_shell_env_var() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_instance_start_shell_env_var");
     env.create_profile("gemini-main", &["https://gemini.google.com".to_string()]);
     let shell_script = env._tmp.path().join("shell-script.sh");
     let doctor_json = env._tmp.path().join("doctor.json");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &shell_script,
         format!(
             "#!/bin/sh\nset -eu\necho \"env=$AH_BROWSER_INSTANCE\"\n\"$AH_BIN\" browser doctor --json > '{}'\n",
@@ -573,7 +571,6 @@ fn e2e_browser_instance_start_shell_env_var() {
         ),
     )
     .expect("shell script");
-    fs::set_permissions(&shell_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut cmd = env.command();
     cmd.args([
@@ -684,8 +681,6 @@ fn e2e_browser_doctor_passes_for_each_profile() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_doctor_reports_missing_built_app_for_bare_electron");
     env.create_profile("default", &["https://example.test".to_string()]);
     let checkout = env._tmp.path().join("checkout");
@@ -693,10 +688,8 @@ fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
     let fake_electron =
         checkout.join("node_modules").join("electron").join("dist").join("electron");
     fs::create_dir_all(fake_electron.parent().unwrap()).expect("fake electron parent");
-    fs::write(&fake_electron, "#!/bin/sh\nexit 99\n").expect("fake electron");
-    let mut perms = fs::metadata(&fake_electron).expect("fake electron metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
+    ah_test_process_tree::write_executable(&fake_electron, "#!/bin/sh\nexit 99\n")
+        .expect("fake electron");
 
     let mut command = env.command();
     command
@@ -739,8 +732,6 @@ fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_instance_attach_handoff() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_instance_attach_handoff");
     env.create_profile("primary", &["https://claude.ai".to_string()]);
     env.create_profile("secondary", &["https://chatgpt.com".to_string()]);
@@ -777,7 +768,7 @@ fn e2e_browser_instance_attach_handoff() {
 
     let shell_script = env._tmp.path().join("attach-shell.sh");
     let doctor_json = env._tmp.path().join("attach-doctor.json");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &shell_script,
         format!(
             "#!/bin/sh\nset -eu\n\"$AH_BIN\" browser instance attach \"$TARGET_INSTANCE\"\n\"$AH_BIN\" browser doctor --json > '{}'\n",
@@ -785,7 +776,6 @@ fn e2e_browser_instance_attach_handoff() {
         ),
     )
     .expect("attach script");
-    fs::set_permissions(&shell_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut cmd = Command::new("/bin/sh");
     cmd.arg(&shell_script)
@@ -985,20 +975,16 @@ fn e2e_browser_dom_accessibility_snapshot() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let env = TestEnv::new("e2e_browser_dom_silent_electron_returns_timeout_envelope");
     env.create_profile("default", &["https://example.test".to_string()]);
     let fake_electron = env._tmp.path().join("silent-electron");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &fake_electron,
         "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 60\n",
     )
     .expect("write fake electron");
-    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
 
     let started = Instant::now();
     let mut command = env.command();
@@ -1063,13 +1049,12 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_dom_missing_text_preserves_typed_timeout_error() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let env = TestEnv::new("e2e_browser_dom_missing_text_preserves_typed_timeout_error");
     env.create_profile("default", &["https://example.test".to_string()]);
     let fake_electron = env._tmp.path().join("typed-wait-electron");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &fake_electron,
         r#"#!/bin/sh
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
@@ -1111,9 +1096,6 @@ IFS= read -r _shutdown_request || true
 "#,
     )
     .expect("write typed wait Electron fixture");
-    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
 
     let args = [
         "browser",
@@ -1425,11 +1407,67 @@ fn e2e_usage_claude_adapter_returns_window() {
     );
     assert!(usage["window_seconds"].as_u64().unwrap() > 0);
     assert_eq!(usage["model_breakdown"][0]["model"], "session");
+    // AL9: one window per meter, never summed or merged. The top level is
+    // the first meter alone (12 of 45 over 5 hours), not the sum of all
+    // three meters over the longest window.
+    assert_eq!(limit, 45, "{usage}");
+    assert_eq!(usage["window_seconds"], 18_000, "{usage}");
+    assert_eq!(
+        usage["window_reset_at"], "2026-06-19T12:00:00.000Z",
+        "{usage}"
+    );
+    let windows = usage["windows"].as_array().expect("one window per meter");
+    let summary: Vec<(String, u64, u64, u64, String)> = windows
+        .iter()
+        .map(|window| {
+            (
+                window["scope"].as_str().expect("scope").to_string(),
+                window["messages_used"].as_u64().expect("used"),
+                window["messages_limit"].as_u64().expect("limit"),
+                window["window_seconds"].as_u64().expect("seconds"),
+                window["window_reset_at"].as_str().expect("reset").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "".to_string(),
+                12,
+                45,
+                18_000,
+                "2026-06-19T12:00:00.000Z".to_string()
+            ),
+            (
+                "".to_string(),
+                300,
+                1000,
+                604_800,
+                "2026-06-22T00:00:00.000Z".to_string()
+            ),
+            (
+                "opus".to_string(),
+                40,
+                200,
+                604_800,
+                "2026-06-22T00:00:00.000Z".to_string()
+            ),
+        ],
+        "{usage}"
+    );
 }
 
+/// Account Limits Dashboard AL12b (closes the 2026-10-21 Gemini quota
+/// issue): the browser usage runtime has no Gemini source. Its former one, a
+/// cookie-authenticated `GET /v1internal:retrieveUserQuota` against the
+/// Gemini origin, is not an API Google serves, and the daemon's
+/// `google_code_assist.retrieve_user_quota` collector makes the real call.
+/// `--service gemini` fails with the typed `USAGE_SOURCE_UNAVAILABLE` and
+/// the fixture origin never sees a request for the quota path.
 #[test]
-fn e2e_usage_gemini_adapter_returns_window() {
-    let env = TestEnv::new("e2e_usage_gemini_adapter_returns_window");
+fn e2e_usage_gemini_adapter_makes_no_quota_request() {
+    let env = TestEnv::new("e2e_usage_gemini_adapter_makes_no_quota_request");
     env.create_profile("default", &["https://gemini.google.com".to_string()]);
     let server = UsageFixtureServer::start(UsageFixtureMode::Normal);
     let script_path = env._tmp.path().join("gemini-adapter-test.ts");
@@ -1456,13 +1494,22 @@ fn e2e_usage_gemini_adapter_returns_window() {
         ],
         &[("AH_BROWSER_USAGE_BASE_URL", server.base_url.as_str())],
     );
-    env.assert_success("gemini usage", &output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "gemini usage fails with a typed error"
+    );
     let envelope = env.parse_json_stdout(&output);
-    let usage = &envelope["result"]["payload"];
-    assert_eq!(usage["provider"], "gemini");
-    assert_eq!(usage["messages_used"].as_u64().expect("messages_used"), 7);
-    assert!(usage["window_seconds"].as_u64().unwrap() > 0);
-    assert_eq!(usage["model_breakdown"][0]["model"], "gemini-2.5-pro");
+    assert_eq!(envelope["status"], "error", "envelope: {envelope}");
+    assert_eq!(
+        envelope["error"]["code"], "USAGE_SOURCE_UNAVAILABLE",
+        "envelope: {envelope}"
+    );
+    let requested = server.requested_paths();
+    assert!(
+        requested.iter().all(|path| !path.contains("retrieveUserQuota")),
+        "no request for the quota path: {requested:?}"
+    );
 }
 
 #[test]
@@ -1477,7 +1524,10 @@ fn e2e_usage_adapter_dom_drift_typed_error() {
     )
     .expect("usage script");
 
-    for service in ["claude", "gemini"] {
+    // Gemini has no browser usage source any more (AL12b): only Claude can
+    // drift here.
+    let service = "claude";
+    {
         let output = env.output_env(
             service,
             &[
@@ -1708,12 +1758,16 @@ enum UsageFixtureMode {
 
 struct UsageFixtureServer {
     base_url: String,
+    /// The path of every request received, in order.
+    requested: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl UsageFixtureServer {
     fn start(mode: UsageFixtureMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage fixture");
         let addr = listener.local_addr().expect("local addr");
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requested.clone();
         thread::spawn(move || {
             for stream in listener.incoming().take(16) {
                 let Ok(mut stream) = stream else {
@@ -1728,15 +1782,21 @@ impl UsageFixtureServer {
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
+                if let Ok(mut log) = log.lock() {
+                    log.push(path.to_string());
+                }
                 let (content_type, body) = match (path, mode) {
                     ("/settings/usage", UsageFixtureMode::Normal) => (
                         "text/html",
-                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page" data-tier="pro"><section data-testid="usage-meter" data-model="session" data-messages-used="12" data-messages-limit="45" data-window-seconds="18000" data-window-reset-at="2026-06-19T12:00:00Z">Current session 12 of 45 messages used in a 5 hour window.</section></main>"#,
+                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page" data-tier="pro"><section data-testid="usage-meter" data-model="session" data-messages-used="12" data-messages-limit="45" data-window-seconds="18000" data-window-reset-at="2026-06-19T12:00:00Z">Current session 12 of 45 messages used in a 5 hour window.</section><section data-testid="usage-meter" data-model="weekly" data-messages-used="300" data-messages-limit="1000" data-window-seconds="604800" data-window-reset-at="2026-06-22T00:00:00Z">Weekly limit 300 of 1000 messages used.</section><section data-testid="usage-meter" data-model="Opus weekly" data-messages-used="40" data-messages-limit="200" data-window-seconds="604800" data-window-reset-at="2026-06-22T00:00:00Z">Opus 40 of 200 messages used this week.</section></main>"#,
                     ),
                     ("/settings/usage", UsageFixtureMode::Drift) => (
                         "text/html",
                         r#"<!doctype html><title>Usage</title><main data-testid="usage-page">No usage meters here</main>"#,
                     ),
+                    // The retired Gemini browser source's shape (AL12b): kept so
+                    // that a runtime which fetched it again would get an
+                    // answer, and the request log would show it.
                     ("/v1internal:retrieveUserQuota", UsageFixtureMode::Normal) => (
                         "application/json",
                         r#"{"quota":{"messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z","tier":"ai-pro","model_breakdown":[{"model":"gemini-2.5-pro","messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z"}]}}"#,
@@ -1760,6 +1820,12 @@ impl UsageFixtureServer {
         });
         Self {
             base_url: format!("http://{addr}"),
+            requested,
         }
+    }
+
+    /// The paths requested so far.
+    fn requested_paths(&self) -> Vec<String> {
+        self.requested.lock().map(|paths| paths.clone()).unwrap_or_default()
     }
 }

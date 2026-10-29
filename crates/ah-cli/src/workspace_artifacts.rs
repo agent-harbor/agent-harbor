@@ -71,6 +71,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relocated_target_dir_is_searched_before_the_source_tree() {
         // Ordering is the point: a stale in-tree target/ must never win over the
         // relocated build, or the CLI injects an obsolete shim.
@@ -89,6 +90,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_requested_profile_is_represented() {
         let roots = profile_roots(&["release", "debug"]);
         for profile in ["release", "debug"] {
@@ -100,6 +102,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_duplicate_roots_when_target_dir_is_the_default() {
         // With CARGO_TARGET_DIR unset (or equal to the in-tree target), the
         // fallback must not duplicate the same directories.

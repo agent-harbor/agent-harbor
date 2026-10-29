@@ -3538,6 +3538,11 @@ impl ViewModel {
                                     return true;
                                 }
                                 settings_dialog.has_unsaved_changes = false;
+                                // Values a pin kept out of the file: keep the
+                                // dialog open on its notice naming each pin.
+                                if !settings_dialog.unsaved_pinned.is_empty() {
+                                    return true;
+                                }
                                 self.close_modal();
                             }
                         }

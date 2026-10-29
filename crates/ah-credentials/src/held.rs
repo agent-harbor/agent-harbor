@@ -2,24 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Held rotating logins: the proxy host's side of single-holder ownership
-//! (`specs/Remote-LLM-Proxy.md` § Planned Changes, "Single-holder ownership
-//! of rotating logins", decisions Q17-Q27).
+//! (`specs/Remote-LLM-Proxy-Held-Logins.md`, decisions Q17-Q27).
 //!
-//! A Codex ChatGPT login or a `grok login` OIDC login rotates its refresh
-//! token on every refresh, and the provider revokes the token family when a
-//! retired token is presented again (reuse detection,
+//! A Codex ChatGPT login, a `grok login` OIDC login, an Amp OAuth (WorkOS)
+//! login or Claude Code's claude.ai login (decision Q40) rotates its refresh
+//! token on every refresh, and the provider revokes the token family (or
+//! at least the retired token) when a retired token is presented again (reuse detection,
 //! [RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)).
 //! Such a login can be shared across a fleet only when exactly one holder
 //! refreshes it. On the device that holds it (its registry entry carries a
 //! [`HolderRecord`] naming this device) this module refreshes the login:
 //!
-//! - [`HeldLoginShape`] recognises the two login shapes holding is defined
+//! - [`HeldLoginShape`] recognises the login shapes holding is defined
 //!   for, says when one is due for a refresh (the agents' own refresh
 //!   windows) and merges a token answer into the stored login exactly as the
 //!   agent itself stores it.
 //! - [`RefreshEndpoints`] is the HTTP side: Codex's JSON refresh grant to
-//!   `https://auth.openai.com/oauth/token`, and Grok's form-encoded grant to
-//!   the `token_endpoint` of the issuer's OpenID discovery document. Each
+//!   `https://auth.openai.com/oauth/token`, Grok's form-encoded grant to
+//!   the `token_endpoint` of the issuer's OpenID discovery document,
+//!   Amp's form-encoded grant to WorkOS's
+//!   `{apiURL}/user_management/authenticate`, and Claude Code's JSON grant
+//!   (client id and scopes) to `https://platform.claude.com/v1/oauth/token`. Each
 //!   provider host can be redirected (`--route HOST=URL` of `serve-remote`)
 //!   to a simulated provider; nothing here is hard-wired to the internet.
 //! - [`refresh_held_login`] is one refresh under the cross-process
@@ -76,9 +79,12 @@ pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// The issuer of `grok login` OIDC logins.
 pub const GROK_ISSUER: &str = "https://auth.x.ai";
-/// The token endpoint hosts of the held login shapes. `serve-remote --route`
-/// may point them at a simulated provider.
-pub const HELD_LOGIN_AUTH_HOSTS: [&str; 2] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
+/// The token endpoint hosts of the logins the proxy refreshes: the held
+/// login shapes (Amp's WorkOS host among them), and Google's for agy logins
+/// ([`crate::google_login`]). `serve-remote --route` may point them at a
+/// simulated provider; one [`RefreshEndpoints`] carries those overrides for
+/// both.
+pub const HELD_LOGIN_AUTH_HOSTS: [&str; 5] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
 
 /// Codex refreshes when the access token's JWT `exp` is at most this far
 /// away (`CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`).
@@ -89,6 +95,14 @@ pub const CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 24 * 60 * 6
 /// Grok refreshes at `expires_at` minus this
 /// (`GROK_AUTH_EARLY_INVALIDATION_SECS`, default 300).
 pub const GROK_EARLY_INVALIDATION: Duration = Duration::from_secs(300);
+/// Amp's OAuth login is refreshed when its access token's JWT `exp` is at
+/// most this far away (as Codex's; WorkOS access tokens live minutes).
+pub const AMP_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Claude Code refreshes its claude.ai login when `expiresAt` is at most
+/// this far away (`CT(expiresAt)`: `now + 300000 >= expiresAt` in Claude
+/// Code 2.1.300; [`crate::claude::CLAUDE_OAUTH_REFRESH_BUFFER_SECS`]).
+pub const CLAUDE_REFRESH_WINDOW: Duration =
+    Duration::from_secs(crate::claude::CLAUDE_OAUTH_REFRESH_BUFFER_SECS as u64);
 /// A transient refresh failure is retried at most this often per account.
 pub const TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// The bound of one provider exchange (discovery plus token grant). It stays
@@ -160,6 +174,8 @@ pub fn access_expires_at(agent: AgentSoftware, payload: &Value) -> Option<DateTi
             .and_then(|entry| string_at(entry, &["expires_at"]))
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map(|at| at.with_timezone(&Utc)),
+        HeldLoginShape::AmpWorkos { .. } => string_at(payload, &["access_token"]).and_then(jwt_exp),
+        HeldLoginShape::ClaudeAiOauth { .. } => crate::claude::access_expires_at_of(payload),
     }
 }
 
@@ -170,6 +186,134 @@ pub fn is_held_by(account: &Account, this_device: Option<&str>) -> bool {
         (Some(holder), Some(device)) => holder.device == device,
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Login families (decision Q39)
+// ---------------------------------------------------------------------------
+
+/// The agents whose registry accounts may serve a session of `agent`, in
+/// precedence order: the agent itself, and for OpenCode also Codex and grok,
+/// whose held ChatGPT and `grok login` OIDC logins are provider-level login
+/// families (decision Q39, `specs/Remote-LLM-Proxy-Held-Logins.md`). OpenCode
+/// signs in to ChatGPT with the Codex CLI's OAuth client and to SuperGrok
+/// with the grok CLI's, so one held login of either serves both agents.
+/// Goose's `chatgpt_codex` and `xai_oauth` providers sign in with the same
+/// clients, so the families serve Goose too (decision Q57,
+/// `specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`).
+pub fn account_agents_serving(agent: AgentSoftware) -> Vec<AgentSoftware> {
+    if serves_held_families(agent) {
+        vec![agent, AgentSoftware::Codex, AgentSoftware::Grok]
+    } else {
+        vec![agent]
+    }
+}
+
+/// Whether sessions of `agent` are served by the held Codex ChatGPT and grok
+/// OIDC logins as well as by its own accounts: OpenCode (decision Q39) and
+/// Goose (decision Q57).
+pub fn serves_held_families(agent: AgentSoftware) -> bool {
+    matches!(agent, AgentSoftware::Opencode | AgentSoftware::Goose)
+}
+
+/// Whether `account` may serve a session of `agent`: an account of the
+/// agent itself, or, for OpenCode or Goose, a Codex or grok account with a
+/// holder record (a held login of a family, decisions Q39 and Q57). Whether
+/// the login can be presented now (held by this host, of a holdable shape)
+/// is decided when it is resolved, as for the family's own agent.
+pub fn account_serves_agent(account: &Account, agent: AgentSoftware) -> bool {
+    account.agent == agent
+        || (serves_held_families(agent)
+            && matches!(account.agent, AgentSoftware::Codex | AgentSoftware::Grok)
+            && account.holder.is_some())
+}
+
+/// The accounts among `accounts` that may serve a session of `agent`
+/// ([`account_serves_agent`]), in [`account_agents_serving`] order, each
+/// name once. A capture session names its account by name only, so where a
+/// family account has the name of an account earlier in that order (an
+/// OpenCode account and a Codex account both called `work`), the earlier one
+/// is the one the name means for `agent`, and the later one does not serve
+/// it.
+pub fn accounts_serving(accounts: &[Account], agent: AgentSoftware) -> Vec<Account> {
+    let mut serving: Vec<Account> = Vec::new();
+    for account_agent in account_agents_serving(agent) {
+        for account in accounts.iter().filter(|account| account.agent == account_agent) {
+            if account_serves_agent(account, agent)
+                && !serving.iter().any(|taken| taken.name == account.name)
+            {
+                serving.push(account.clone());
+            }
+        }
+    }
+    serving
+}
+
+/// An existing account among `accounts` that a new account `name` of
+/// `agent` (`held`: it will carry a holder record) would shadow or be
+/// shadowed by. A capture session names its account by name only, and
+/// [`accounts_serving`] keeps the first account of a name, so two accounts
+/// of one name that serve a session of the same agent (an OpenCode account
+/// `work-chatgpt` and a held Codex login `work-chatgpt` both serve OpenCode
+/// sessions) make one of them unreachable for that agent. An account of the
+/// same name and agent is not reported here (the registry refuses it
+/// anyway).
+pub fn family_name_conflict<'a>(
+    accounts: &'a [Account],
+    name: &str,
+    agent: AgentSoftware,
+    held: bool,
+) -> Option<&'a Account> {
+    let mut sessions = vec![agent];
+    if held && matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok) {
+        sessions.push(AgentSoftware::Opencode);
+        sessions.push(AgentSoftware::Goose);
+    }
+    accounts.iter().find(|existing| {
+        existing.name == name
+            && existing.agent != agent
+            && sessions.iter().any(|session| account_serves_agent(existing, *session))
+    })
+}
+
+/// Whether `payload`, a stored `agent` login whose account recorded
+/// `declared` as its kind, is a **single-holder login**: one that must never
+/// have more than one holder, because the provider rotates its refresh token
+/// on every refresh and revokes the family when a retired token is presented
+/// again (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+/// logins, decisions Q50 and Q59). Such a login is never sealed for every
+/// device of a vault; it moves only as a handover to the single custodian.
+///
+/// It is one of:
+///
+/// - a login shape holding is defined for ([`HeldLoginShape::of`]: Codex
+///   ChatGPT, `grok login` OIDC, Amp OAuth, Claude Code's claude.ai login);
+/// - an OpenCode payload with an OAuth entry whose refresh token may rotate
+///   ([`crate::opencode_login::has_rotating_oauth_entry`]): the ChatGPT and
+///   SuperGrok families stored under OpenCode (decision Q39, its `openai` /
+///   `xai` entries) and any other OAuth entry except the static Copilot
+///   token, all of which keep the refresh token under `refresh`; Goose's
+///   `tokens.json` (decision Q57) keeps it under `refresh_token` and is
+///   caught by the rule below;
+/// - any other login recorded `rotating-token` or `browser-session`, or
+///   carrying a refresh token of a provider whose refresh tokens rotate
+///   ([`crate::kind::CredentialKind::refresh_token_rotates`]).
+///
+/// A Google login (agy, Gemini CLI), an API key or a minted setup token is
+/// not: it is shareable.
+pub fn is_single_holder_login(
+    agent: AgentSoftware,
+    declared: Option<crate::kind::CredentialKind>,
+    payload: &Value,
+) -> bool {
+    use crate::kind::CredentialKind;
+    matches!(
+        declared,
+        Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
+    ) || HeldLoginShape::of(agent, payload).is_some()
+        || (agent == AgentSoftware::Opencode
+            && crate::opencode_login::has_rotating_oauth_entry(payload))
+        || CredentialKind::refresh_token_rotates(&agent, payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +333,30 @@ pub enum HeldLoginShape {
         /// The client id the login was issued to (the entry's
         /// `oidc_client_id`, else the key's suffix).
         client_id: String,
+    },
+    /// An Amp OAuth login (WorkOS User Management): `auth_mode` `workos`
+    /// with `access_token`, `refresh_token`, and the `client_id` and
+    /// `api_url` the server's `oauth-config` named at import
+    /// ([`crate::amp_login`]).
+    AmpWorkos {
+        /// The WorkOS client the login was issued to.
+        client_id: String,
+        /// The WorkOS API origin the refresh grant is sent to.
+        api_url: String,
+    },
+    /// Claude Code's claude.ai subscription login (`specs/Remote-LLM-Proxy-Coverage.md`
+    /// G2, decision Q40): a `claudeAiOauth` object with `accessToken`,
+    /// `refreshToken`, `expiresAt` (milliseconds) and `scopes`, as
+    /// `~/.claude/.credentials.json` (or the macOS Keychain item
+    /// `Claude Code-credentials`) holds it. Its refresh is a JSON grant with
+    /// Claude Code's client id and the login's scopes to
+    /// `https://platform.claude.com/v1/oauth/token`, whose answer carries a
+    /// new refresh token (single-use: refreshing invalidates the previous
+    /// one, `specs/Credentials-Management.md` § Claude Code).
+    ClaudeAiOauth {
+        /// The `scope` the refresh grant requests: the login's recorded
+        /// `scopes`, else Claude Code's default set.
+        scope: String,
     },
 }
 
@@ -247,6 +415,19 @@ impl HeldLoginShape {
                 }
                 found
             }
+            AgentSoftware::Amp => {
+                crate::amp_login::stored_workos_client(payload).map(|client| Self::AmpWorkos {
+                    client_id: client.client_id,
+                    api_url: client.api_url,
+                })
+            }
+            // A setup token (`CLAUDE_CODE_OAUTH_TOKEN`) or an API key has no
+            // refresh token and is served without custody.
+            AgentSoftware::Claude => {
+                string_at(payload, &["claudeAiOauth", "accessToken"])?;
+                string_at(payload, &["claudeAiOauth", "refreshToken"])?;
+                crate::claude::refresh_scope_of(payload).map(|scope| Self::ClaudeAiOauth { scope })
+            }
             _ => None,
         }
     }
@@ -256,6 +437,8 @@ impl HeldLoginShape {
         match self {
             Self::CodexChatgpt => "codex-chatgpt",
             Self::GrokOidc { .. } => "grok-oidc",
+            Self::AmpWorkos { .. } => "amp-workos",
+            Self::ClaudeAiOauth { .. } => "claude-ai-oauth",
         }
     }
 
@@ -266,14 +449,17 @@ impl HeldLoginShape {
             Self::GrokOidc { entry, .. } => {
                 payload.get(entry).and_then(|entry| string_at(entry, &["refresh_token"]))
             }
+            Self::AmpWorkos { .. } => string_at(payload, &["refresh_token"]),
+            Self::ClaudeAiOauth { .. } => string_at(payload, &["claudeAiOauth", "refreshToken"]),
         }
     }
 
     /// Whether the stored access token is inside the agent's own refresh
     /// window at `now` (Codex: the access token's JWT `exp` at most five
     /// minutes away, else `last_refresh` older than eight days; Grok:
-    /// `expires_at` minus 300 seconds has passed). A login whose expiry
-    /// cannot be read is due.
+    /// `expires_at` minus 300 seconds has passed; Amp: the access token's
+    /// JWT `exp` at most five minutes away; Claude: `expiresAt` at most five
+    /// minutes away). A login whose expiry cannot be read is due.
     pub fn refresh_due(&self, payload: &Value, now: DateTime<Utc>) -> bool {
         match self {
             Self::CodexChatgpt => {
@@ -295,13 +481,25 @@ impl HeldLoginShape {
                 .is_none_or(|expires| {
                     expires.with_timezone(&Utc) - chrono_duration(GROK_EARLY_INVALIDATION) <= now
                 }),
+            Self::AmpWorkos { .. } => string_at(payload, &["access_token"])
+                .and_then(jwt_exp)
+                .is_none_or(|exp| exp - chrono_duration(AMP_REFRESH_WINDOW) <= now),
+            Self::ClaudeAiOauth { .. } => crate::claude::access_expires_at_of(payload)
+                .is_none_or(|expires| expires - chrono_duration(CLAUDE_REFRESH_WINDOW) <= now),
         }
     }
 
     /// `payload` with the token answer merged in, as the agent itself stores
     /// it: Codex keeps every field the answer omits and sets `last_refresh`
     /// (`persist_tokens`); Grok stores `key`, `refresh_token` and
-    /// `expires_at` (from `expires_in`, counted from `received_at`).
+    /// `expires_at` (from `expires_in`, counted from `received_at`); Amp
+    /// stores the new `access_token` and `refresh_token` (WorkOS answers no
+    /// `expires_in`: the access token's JWT `exp` is its deadline); Claude
+    /// stores `accessToken`, `refreshToken` (kept when the answer omits it,
+    /// as Claude Code does), `expiresAt` in milliseconds from `expires_in`,
+    /// `scopes` from `scope`, and `refreshTokenExpiresAt` from
+    /// `refresh_token_expires_in` (dropped when a new refresh token comes
+    /// without one).
     pub fn merge(
         &self,
         payload: &Value,
@@ -351,6 +549,60 @@ impl HeldLoginShape {
                             "expires_at".to_string(),
                             Value::String(expires.to_rfc3339_opts(SecondsFormat::Millis, true)),
                         );
+                    }
+                }
+            }
+            Self::AmpWorkos { .. } => {
+                if let Some(object) = merged.as_object_mut() {
+                    for (field, value) in [
+                        ("access_token", &response.access_token),
+                        ("refresh_token", &response.refresh_token),
+                    ] {
+                        if let Some(value) = value {
+                            object.insert(field.to_string(), Value::String(value.clone()));
+                        }
+                    }
+                }
+            }
+            Self::ClaudeAiOauth { .. } => {
+                if let Some(oauth) = merged.get_mut("claudeAiOauth").and_then(Value::as_object_mut)
+                {
+                    if let Some(access) = &response.access_token {
+                        oauth.insert("accessToken".to_string(), Value::String(access.clone()));
+                    }
+                    if let Some(refresh) = &response.refresh_token {
+                        oauth.insert("refreshToken".to_string(), Value::String(refresh.clone()));
+                        if response.refresh_token_expires_in.is_none() {
+                            oauth.remove("refreshTokenExpiresAt");
+                        }
+                    }
+                    let after = |seconds: u64| {
+                        received_at
+                            + chrono::Duration::seconds(
+                                i64::try_from(seconds).unwrap_or(i64::MAX / 2_000_000),
+                            )
+                    };
+                    if let Some(seconds) = response.expires_in {
+                        oauth.remove("expires_at");
+                        oauth.insert(
+                            "expiresAt".to_string(),
+                            Value::from(after(seconds).timestamp_millis()),
+                        );
+                    }
+                    if let Some(seconds) = response.refresh_token_expires_in {
+                        oauth.insert(
+                            "refreshTokenExpiresAt".to_string(),
+                            Value::from(after(seconds).timestamp_millis()),
+                        );
+                    }
+                    if let Some(scope) = &response.scope {
+                        let scopes = crate::claude::parse_response_scope(scope);
+                        if !scopes.is_empty() {
+                            oauth.insert(
+                                "scopes".to_string(),
+                                Value::Array(scopes.into_iter().map(Value::String).collect()),
+                            );
+                        }
                     }
                 }
             }
@@ -406,6 +658,13 @@ pub struct TokenResponse {
     /// The access token's lifetime in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<u64>,
+    /// The granted scopes, space-separated (Claude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The new refresh token's lifetime in seconds (Claude, when the
+    /// provider bounds it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token_expires_in: Option<u64>,
 }
 
 impl std::fmt::Debug for TokenResponse {
@@ -421,6 +680,8 @@ impl std::fmt::Debug for TokenResponse {
                 &self.refresh_token.as_ref().map(|_| "<redacted>"),
             )
             .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .field("refresh_token_expires_in", &self.refresh_token_expires_in)
             .finish()
     }
 }
@@ -428,23 +689,28 @@ impl std::fmt::Debug for TokenResponse {
 impl TokenResponse {
     /// Parse a `2xx` answer body. `None` when it carries no access token
     /// (an unparseable answer is a transient failure, never a commit).
-    fn parse(body: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(body).ok()?;
         let text = |field: &str| string_at(&value, &[field]).map(str::to_string);
+        let seconds = |field: &str| {
+            value.get(field).and_then(|v| {
+                v.as_u64().or_else(|| v.as_str().and_then(|text| text.trim().parse().ok()))
+            })
+        };
         let response = Self {
             id_token: text("id_token"),
             access_token: text("access_token"),
             refresh_token: text("refresh_token"),
-            expires_in: value.get("expires_in").and_then(|v| {
-                v.as_u64().or_else(|| v.as_str().and_then(|text| text.trim().parse().ok()))
-            }),
+            expires_in: seconds("expires_in"),
+            scope: text("scope"),
+            refresh_token_expires_in: seconds("refresh_token_expires_in"),
         };
         response.access_token.is_some().then_some(response)
     }
 }
 
 /// The write-ahead refresh journal, `keys/<account>/.<agent>.refresh.json`
-/// (`specs/Remote-LLM-Proxy.md` § Refreshing a held login, "Write-ahead
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login, "Write-ahead
 /// journal"). `Debug` never shows a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -529,7 +795,7 @@ pub async fn remove_journal(config: &CredentialsConfig, account: &Account) -> cr
 // ---------------------------------------------------------------------------
 
 /// Why a held login cannot be served now
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins). The
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins). The
 /// messages name no token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldFailure {
@@ -622,7 +888,7 @@ impl HeldFailure {
 
 /// How a provider exchange failed.
 #[derive(Debug)]
-enum ExchangeError {
+pub(crate) enum ExchangeError {
     /// Known to precede delivery of the grant (name resolution, connect, TLS
     /// handshake, or a failed discovery before the grant was sent).
     BeforeDelivery(String),
@@ -707,10 +973,14 @@ impl RefreshEndpoints {
     /// public web PKI and, when given, `extra_root_ca_pem` (PEM; for
     /// simulated providers).
     pub fn new(extra_root_ca_pem: Option<&[u8]>) -> crate::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(PROVIDER_EXCHANGE_TIMEOUT);
+        // Tests set the outbound guard: a host they did not route to a
+        // simulator is refused before any credential leaves this host.
+        let mut builder = crate::outbound_guard::guard(
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(PROVIDER_EXCHANGE_TIMEOUT),
+        );
         if let Some(pem) = extra_root_ca_pem {
             for certificate in reqwest::Certificate::from_pem_bundle(pem)
                 .map_err(|_| crate::Error::Config("the extra root CA is not valid PEM".into()))?
@@ -800,28 +1070,81 @@ impl RefreshEndpoints {
                 })?;
                 self.resolve(endpoint)
             }
+            HeldLoginShape::AmpWorkos { api_url, .. } => self.resolve(&format!(
+                "{api_url}{}",
+                crate::amp_login::WORKOS_AUTHENTICATE_PATH
+            )),
+            HeldLoginShape::ClaudeAiOauth { .. } => {
+                self.resolve(crate::claude::CLAUDE_OAUTH_TOKEN_URL)
+            }
         }
     }
 
-    /// Send the refresh grant for `refresh_token` to `endpoint`.
-    async fn send_grant(
+    /// Send a form-encoded refresh grant (`form`) to `url` (its host's
+    /// override applied), classified like every other grant: a `2xx` answer
+    /// with an access token, or the [`ExchangeError`] of the failure. Used by
+    /// [`crate::google_login`], whose grant shape is agy's own.
+    pub(crate) async fn send_form_grant(
         &self,
-        shape: &HeldLoginShape,
-        endpoint: reqwest::Url,
-        refresh_token: &str,
+        url: &str,
+        form: &[(&str, &str)],
     ) -> Result<TokenResponse, ExchangeError> {
-        let request = match shape {
-            HeldLoginShape::CodexChatgpt => self.client.post(endpoint).json(&serde_json::json!({
-                "client_id": CODEX_CLIENT_ID,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            })),
-            HeldLoginShape::GrokOidc { client_id, .. } => self.client.post(endpoint).form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-                ("client_id", client_id.as_str()),
-            ]),
-        };
+        let endpoint = self.resolve(url)?;
+        let request = self.client.post(endpoint).timeout(self.exchange_timeout).form(form);
+        self.answer_of(request).await
+    }
+
+    /// `POST` `body` as JSON to `url` (its host's override applied) with
+    /// `bearer` as `Authorization: Bearer`, and return the JSON answer of a
+    /// `2xx`. Used by [`crate::cursor_login`] for Cursor's API-key exchange,
+    /// whose request shape is `cursor-agent`'s own. A `401` or `403` is
+    /// [`ExchangeError::Permanent`] (the key was refused); any other failure
+    /// is transient, as for a grant.
+    pub(crate) async fn post_bearer_json(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+    ) -> Result<Value, ExchangeError> {
+        let endpoint = self.resolve(url)?;
+        let response = self
+            .client
+            .post(endpoint)
+            .timeout(self.exchange_timeout)
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                let kind = error_kind(&error);
+                if before_delivery(&error) {
+                    ExchangeError::BeforeDelivery(format!("endpoint unreachable: {kind}"))
+                } else {
+                    ExchangeError::AfterSend(format!("request failed: {kind}"))
+                }
+            })?;
+        let status = response.status().as_u16();
+        let answer = response
+            .bytes()
+            .await
+            .map_err(|_| ExchangeError::AfterSend("answer was cut off".into()))?;
+        if matches!(status, 401 | 403) {
+            return Err(ExchangeError::Permanent(format!("http_{status}")));
+        }
+        if !(200..300).contains(&status) {
+            return Err(ExchangeError::AfterSend(format!(
+                "endpoint answered {status}"
+            )));
+        }
+        serde_json::from_slice(&answer)
+            .map_err(|_| ExchangeError::AfterSend("answer does not parse".into()))
+    }
+
+    /// Send `request` (a refresh grant) and classify the answer.
+    async fn answer_of(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<TokenResponse, ExchangeError> {
         let response = request.send().await.map_err(|error| {
             let kind = error_kind(&error);
             if before_delivery(&error) {
@@ -840,6 +1163,44 @@ impl RefreshEndpoints {
         }
         TokenResponse::parse(&body)
             .ok_or_else(|| ExchangeError::AfterSend("token answer does not parse".into()))
+    }
+
+    /// Send the refresh grant for `refresh_token` to `endpoint`.
+    async fn send_grant(
+        &self,
+        shape: &HeldLoginShape,
+        endpoint: reqwest::Url,
+        refresh_token: &str,
+    ) -> Result<TokenResponse, ExchangeError> {
+        let request = match shape {
+            HeldLoginShape::CodexChatgpt => self.client.post(endpoint).json(&serde_json::json!({
+                "client_id": CODEX_CLIENT_ID,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            })),
+            HeldLoginShape::GrokOidc { client_id, .. }
+            | HeldLoginShape::AmpWorkos { client_id, .. } => self.client.post(endpoint).form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", client_id.as_str()),
+            ]),
+            // Claude Code's own grant (2.1.300, `bee`): JSON with its client
+            // id and the login's scopes.
+            HeldLoginShape::ClaudeAiOauth { scope } => self
+                .client
+                .post(endpoint)
+                .header(
+                    reqwest::header::USER_AGENT,
+                    crate::claude::CLAUDE_OAUTH_USER_AGENT,
+                )
+                .json(&serde_json::json!({
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": crate::claude::CLAUDE_OAUTH_CLIENT_ID,
+                    "scope": scope,
+                })),
+        };
+        self.answer_of(request).await
     }
 }
 
@@ -913,7 +1274,7 @@ fn unavailable(reason: impl Into<String>) -> HeldFailure {
 
 /// Refresh `account`, a held login, if it is due (or `request.force`), under
 /// the cross-process credential-file lock and through the write-ahead
-/// journal (`specs/Remote-LLM-Proxy.md` § Refreshing a held login).
+/// journal (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login).
 ///
 /// In order, under the lock:
 ///

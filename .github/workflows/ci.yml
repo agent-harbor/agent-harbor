@@ -181,6 +181,12 @@ jobs:
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
+      - name: Verify release builds check release-ref ancestry
+        run: just test-release-channel-ancestry-contract
+
+      - name: Verify the migration promotion gate
+        run: just test-migration-promotion-gate-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:
@@ -468,8 +474,61 @@ jobs:
       #
       # 40, not 20: the guard needs 20 GiB free when a suite STARTS, and a
       # workspace build consumes tens of gibibytes while it runs.
+      #
+      # The incremental sweep alone cannot deliver that floor, and until this
+      # step started saying so, its failure to was invisible. Measured on the
+      # darwin leg of run 39466852231 (agent-harbor-001):
+      #
+      #   20:27:11  sweep: "28GiB free < 40GiB floor -- escalating"
+      #   20:27:15  reclaimed 4GiB over 239 paths -> 32GiB, floor NEVER met
+      #   20:28-44  Extras, SQLCipher, plugin-host, compilation: -13GiB
+      #   20:44:57  library-unit pre-flight: free=19GiB required=20GiB, exit 78
+      #
+      # The job spent 33 minutes and produced no test verdict, and because the
+      # floor was missed only in a log line swallowed by `|| true`, the leg
+      # read as "the darwin tests failed". It is the same shape as the `lint`
+      # timeout above: a required gate that never got to speak.
+      #
+      # `sweep-cargo-target` prunes ONLY `incremental/` -- deliberately, since
+      # staleness in `deps/` cannot be inferred from mtime -- and on a CI
+      # runner that is the small pool. `deps/` holds the bulk (a measured
+      # 239GB of a 289GB root) and only `sweep-cargo-deps` can reach it, via
+      # cargo-sweep's fingerprint graph rather than timestamps. Its default
+      # `--days 14` sits on the plateau its own header measures: the shortest
+      # window that still evicts nothing read in a fortnight.
+      #
+      # This step must not FAIL when the floor is still unmet. Between the
+      # suite's floor (20) and this one (40) a suite can still pass, so a hard
+      # failure here would turn a recoverable run red. It must not stay silent
+      # either -- that silence is the whole defect above.
       - name: Keep the Cargo target root above the suite's disk floor
-        run: just sweep-cargo-target --free-floor-gb=40 || true
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Capability/update contracts are public-library integration tests, not
       # --lib tests. Run the complete hermetic package on both required Unix
@@ -814,7 +873,7 @@ jobs:
   # isolation test ran in blocking CI on any OS. This job runs the isolation
   # invariants — process enumeration, signal/kill, same-port TCP+UDP,
   # filesystem default-deny (agent-harbor#589, #595) and no residue — through
-  # sandbox-core directly and through `ah agent sandbox`, and it is folded into
+  # sandbox-core directly and through `ah sandbox`, and it is folded into
   # the required `Rust tests` gate below.
   #
   # Runner: `[self-hosted, linux, x64, ephemeral]`. The suites need
@@ -878,6 +937,48 @@ jobs:
       # later steps, then fails with one line per missing capability.
       - name: Provide and check sandbox prerequisites
         run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      # Every suite below is cargo-heavy and is gated by the same per-suite
+      # resource guard as the `test` job (AH_TEST_MIN_FREE_DISK_GB=20), but this
+      # job never reclaimed anything, so the guard refused run 40825415863 here
+      # with "free=9GiB required=20GiB" -- exit 78, which reads as a sandbox
+      # test failure and is a full disk. The step above cannot catch it: it
+      # checks sandbox capabilities, not free space.
+      #
+      # Same program, same floor and same reasoning as "Keep the Cargo target
+      # root above the suite's disk floor" in the `test` job; that copy carries
+      # the measurements and the argument for `--free-floor-gb` over
+      # `--orphans`. Like it, this must warn rather than fail when the floor is
+      # still unmet: between the suite's floor (20) and this one (40) a suite
+      # can still pass, and silence is the defect it was written to fix.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Plugin Framework X10: `ah-plugin-host`'s namespace tests (foreign
       # /proc, RR4-1's `hidepid` /proc, and RR5-2's escapee hidden from the
@@ -1657,16 +1758,106 @@ jobs:
       # archive ships reprobuild's sources (`repro_interface_artifacts`);
       # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
       - name: Install the pinned repro CLI
+        id: repro-cli
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
           repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The pin above is INERT on a runner that already ships `repro`: the
+      # action documents `repro-version` as "ignored ... when a `repro` is
+      # already on PATH", and these runners are persistent, so the baked-in
+      # CLI wins and the comment's "setup-dev-env reuses the pinned release"
+      # does not hold. That is not cosmetic. Measured:
+      #
+      #   v0.2.3 (what this job pins)  -> EnvelopeVersion 20
+      #   0.2.17 (what the runner ran) -> EnvelopeVersion 29
+      #
+      # An interface fingerprint is hashed over a VERSION-GATED payload, so
+      # the same `claude-code` interface hashes f002b7ee under 20 and
+      # 31fbc6e0 under 29. Every fingerprint the llm-agent catalog publishes
+      # was computed under 20, which is why all three shards died in the step
+      # below on "interface mismatch: expected f002b7ee, active 31fbc6e0"
+      # after ~16 minutes -- over a pin that is CORRECT.
+      #
+      # So assert the thing the action exposes `install-source` for: it
+      # documents that output as "useful for asserting in CI that a given
+      # runner class is actually being served by a prebuilt binary". `path`
+      # means the pin did nothing. Failing here costs seconds and names the
+      # cause; failing below costs 16 minutes per shard and names a hash.
+      - name: The pinned repro CLI is the one that will run
+        shell: bash
+        env:
+          INSTALL_SOURCE: ${{ steps.repro-cli.outputs.install-source }}
+        run: |
+          set -euo pipefail
+          echo "install-source: ${INSTALL_SOURCE:-<unset>}"
+          repro --version 2>&1 | head -1 || true
+          if [ "${INSTALL_SOURCE:-}" = "path" ]; then
+            echo "::error::The repro-version pin was IGNORED: a repro CLI was already on this runner's PATH, so the CLI that runs is whatever the image carries, not v0.2.3. Interface fingerprints are hashed over a version-gated payload, so a newer CLI recomputes every fingerprint the llm-agent catalog publishes, and setup-dev-env then refuses a contribution whose pin is correct. Fix the runner image (drop the baked-in repro) or re-pin the catalog and the workspace revision together -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
+            exit 1
+          fi
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Diagnostic only. Reads; never fails the job.
+      #
+      # All three shards have been ending in the step above on a `claude-code`
+      # provisioning-contribution interface-fingerprint mismatch, and the pin
+      # it rejects is CORRECT: `f002b7ee` is what the catalog's own fingerprint
+      # tool prints, what the catalog's own test suite asserts, and what
+      # agent-harbor's real `repro.nim` computes under both reprobuild 0.2.6
+      # and the v0.2.3 pinned above. Writing the runner's `31fbc6e0` into the
+      # catalog would break the catalog and every non-Windows consumer, so the
+      # divergence is in what THIS runner computes. Eight hypotheses are
+      # eliminated with evidence in
+      # `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`,
+      # and every one reachable from a developer machine is now spent.
+      #
+      # One question is left: whether the fingerprint is computed differently
+      # here, or the comparison is handed a different interface. The
+      # extractor's own artifact distinguishes those and survives the failure --
+      # the error message names its path -- so read it rather than guess again.
+      # Without this step the next Windows run repeats the same opaque line and
+      # the next reader starts from nothing.
+      - name: Why the dev environment refused the contribution (diagnostic)
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          sib="$(dirname "$GITHUB_WORKSPACE")/reprobuild-llm-agent-packages"
+          echo "::group::sibling catalog ($sib)"
+          if [ -d "$sib/.git" ]; then
+            git -C "$sib" --no-pager log -1 --format='revision %H%n%ci %s' || true
+            echo "-- the fingerprint it publishes for claude-code --"
+            grep -n 'interfaceFingerprint' \
+              "$sib/packages/vendor/claude-code/repro.nim" || true
+          else
+            echo "absent: the sibling was never synced into this workspace"
+          fi
+          echo "::endgroup::"
+          echo "::group::repro"
+          repro --version 2>&1 | head -2 || true
+          echo "::endgroup::"
+          art=".repro/dev-env/default/project-interface.rbsz"
+          echo "::group::extractor artifact ($art)"
+          if [ -f "$art" ]; then
+            repro debug artifact "$art" --format=json >/tmp/iface.json 2>/tmp/iface.err || true
+            echo "bytes read: $(wc -c </tmp/iface.json 2>/dev/null || echo 0)"
+            sed -n '1,5p' /tmp/iface.err 2>/dev/null || true
+            echo "-- every 64-hex fingerprint in it, deduplicated --"
+            grep -oE '[0-9a-f]{64}' /tmp/iface.json 2>/dev/null | sort -u | head -40 || true
+            echo "-- claude-code mentions --"
+            grep -oE 'claude-code[^"]{0,120}' /tmp/iface.json 2>/dev/null | head -20 || true
+          else
+            echo "absent: the extractor failed before writing it"
+          fi
+          echo "::endgroup::"
+          echo "diagnostic complete"
 
       - name: Ensure sibling repos are junctioned to parent directory
         shell: pwsh
@@ -2196,8 +2387,10 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2243,8 +2436,10 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2288,8 +2483,10 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2324,8 +2521,10 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2362,8 +2561,10 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false

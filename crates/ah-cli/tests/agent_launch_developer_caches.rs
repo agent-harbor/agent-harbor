@@ -71,7 +71,7 @@ fn insulate(command: &mut Command) {
 /// probe and otherwise runs `body` with its output redirected to `observed`.
 fn fake_agent(dir: &Path, observed: &Path, body: &str) -> PathBuf {
     let script = dir.join("fake-claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -84,9 +84,6 @@ fn fake_agent(dir: &Path, observed: &Path, body: &str) -> PathBuf {
         ),
     )
     .expect("write the fake agent");
-    let mut permissions = std::fs::metadata(&script).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&script, permissions).expect("chmod");
     script
 }
 
@@ -258,8 +255,16 @@ fn an_unsandboxed_isolated_launch_keeps_the_developers_cache_dirs() {
 fn sandbox_available() -> Result<(), String> {
     let mut command = Command::new(ah_bin());
     insulate(&mut command);
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = command
         .args(["sandbox", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {

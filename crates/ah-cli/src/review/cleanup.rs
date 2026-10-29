@@ -1496,6 +1496,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_window_title_uses_run_directory_name() {
         assert_eq!(
             review_window_title(Path::new("/tmp/ah-review/run-123")),
@@ -1504,6 +1505,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_cleanup_ignores_already_deleted_review_branch() {
         let dir = tempfile::tempdir().expect("temp dir");
         let target = ReviewWorkspaceCleanupTarget {
@@ -1524,6 +1526,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_cleanup_deletes_temp_review_branch_for_zfs_provider() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("repo");
@@ -1565,6 +1568,7 @@ mod tests {
     /// The launch failure is injected deterministically by handing the
     /// cleanup a directory as its `ah` executable, which cannot be spawned.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn one_targets_cleanup_failure_does_not_strand_the_remaining_targets() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("repo");
@@ -1631,6 +1635,7 @@ mod tests {
     /// names each one, so an operator can see the full cleanup backlog in one
     /// pass instead of discovering it one reviewer at a time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn every_failing_target_is_reported_not_just_the_first() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("repo");
@@ -1771,6 +1776,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_removes_worktrees_and_branches_for_each_manifest() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1821,6 +1827,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_dry_run_does_not_touch_anything() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1853,6 +1860,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_sweeps_worktrees_without_manifest() {
         // Phase-2 coverage: a worktree on an `ah-review-*` branch exists, but
         // no manifest under `root` references it. The sweep must still remove
@@ -1891,6 +1899,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_phase1_failure_does_not_block_phase2() {
         // Manifest A has a worktree whose path is correct, but the manifest is
         // for a different (still-managed) worktree set; manifest B is broken
@@ -1949,6 +1958,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_skips_unrelated_branches() {
         // A worktree on a branch NOT prefixed with `ah-review-` must never be
         // touched, even if it lives under the review root.
@@ -2071,6 +2081,7 @@ mod tests {
     /// path cancels a live reviewer's session and waits for it to be terminal
     /// BEFORE it releases the workspace; a session already over is left alone.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_live_reviewer_session_is_stopped_before_its_workspace_is_released() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("repo");
@@ -2121,6 +2132,7 @@ mod tests {
     /// A session that does not stop within the wait is a refusal for that
     /// reviewer alone, naming the session and how to stop it by hand.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_that_will_not_stop_is_reported_after_a_bounded_wait() {
         let fake = FakeDaemon::with(&[("s-wedged", SessionStatus::Running)], false);
         let target = ReviewWorkspaceCleanupTarget {
@@ -2162,6 +2174,7 @@ mod tests {
     /// branch is released — not even a peer's with no session at all — and the
     /// error is the typed one the orphan sweep keys on.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_unconfirmed_session_keeps_every_workspace_of_the_run() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("repo");
@@ -2203,6 +2216,7 @@ mod tests {
     /// No daemon running means no live session: the release proceeds without
     /// asking anything. A daemon that does not know a session is not running it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn no_daemon_or_an_unknown_session_does_not_block_the_release() {
         let target = ReviewWorkspaceCleanupTarget {
             reviewer: "security".to_string(),
@@ -2239,6 +2253,7 @@ mod tests {
 
     /// A dry run reads the sessions but cancels nothing and refuses nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_dry_run_cancels_no_session() {
         let fake = FakeDaemon::with(&[("s-live", SessionStatus::Running)], true);
         let target = ReviewWorkspaceCleanupTarget {
@@ -2268,6 +2283,7 @@ mod tests {
     /// stopped is as good as live, so phase 2 — which force-removes every
     /// `ah-review-*` worktree it sees — must not run, and the sweep must fail.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_orphans_keeps_a_run_whose_reviewer_may_still_be_running() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -2301,6 +2317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_manifest_session_id_cannot_address_another_route() {
         assert_eq!(
             session_path("01J9-abc_d.e").expect("a session id"),

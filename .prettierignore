@@ -34,3 +34,7 @@ deploy/helm/*/templates/*.tpl
 /main.js
 /paths.js
 /read_asar_header.js
+
+# Checksummed evidence (each directory's SHA256SUMS covers its files byte
+# for byte); a reformat would break the checksums.
+specs/evidence/**

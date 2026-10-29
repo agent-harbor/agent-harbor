@@ -42,6 +42,9 @@
 //!   launcher's stop of what a session left behind) reached the command from
 //!   its sender as well.
 //!
+//! The rule is [`crate::walk::command_received_forwarded_signal`],
+//! which `ah agent start` follows too when it waits for an agent it spawned.
+//!
 //! One sent with `kill(2)` (`si_code == SI_USER`) is re-sent: it may have been
 //! addressed to this launcher's process group, but the kernel records nothing
 //! that tells that apart from one addressed to its PID — which is how its
@@ -52,6 +55,12 @@
 //!
 //! A signal this launcher inherited ignored (`nohup`: `SIGHUP`) stays
 //! ignored, for it and — through `fork` and `execve` — for the command.
+//!
+//! The first signal the launcher received while forwarding — passed on or
+//! not — is kept for it ([`termination_signal_received_while_forwarding`]):
+//! a launcher that reports how its session ended needs to know that it was
+//! told to stop, and the command's status alone does not say so (an agent
+//! that traps `SIGTERM` exits with a code of its own).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -65,6 +74,9 @@ const FORWARDED: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
 static TARGET: AtomicI32 = AtomicI32::new(0);
 /// A signal that arrived before the command's PID was known.
 static PENDING: AtomicI32 = AtomicI32::new(0);
+/// The first forwarded signal the launcher received since the latest
+/// [`Forwarding::install`]; `0` for none. Kept after the guard is dropped.
+static RECEIVED: AtomicI32 = AtomicI32::new(0);
 /// The launcher that installed the handlers.
 static LAUNCHER: AtomicI32 = AtomicI32::new(0);
 /// Whether that launcher leads its session (`getsid(0) == getpid()`), decided
@@ -85,6 +97,7 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
             libc::raise(signal);
             return;
         }
+        let _ = RECEIVED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
         let target = TARGET.load(Ordering::SeqCst);
         if target <= 0 {
             // Still launching: hand it to the command as soon as it exists.
@@ -125,20 +138,37 @@ fn command_received(
     own_group: i32,
     session_leader: bool,
 ) -> bool {
-    match info.si_code {
-        // A hangup reaches only the session leader: if that is this launcher,
-        // nobody else in its group was sent it.
-        libc::SI_KERNEL if is_terminal_hangup(signal, info) && session_leader => false,
-        libc::SI_KERNEL => command_group == own_group,
+    let si_value = if info.si_code == libc::SI_QUEUE {
         // SAFETY: a queued signal's `si_value` is set by its sender.
-        libc::SI_QUEUE => unsafe { info.si_value() }.sival_ptr as usize == crate::walk::TREE_SIGNAL,
-        _ => false,
-    }
+        unsafe { info.si_value() }.sival_ptr as usize
+    } else {
+        0
+    };
+    crate::walk::command_received_forwarded_signal(
+        signal,
+        info.si_code,
+        si_value,
+        command_group,
+        own_group,
+        session_leader,
+    )
 }
 
 /// Whether `signal`/`info` is the kernel's terminal hangup.
 fn is_terminal_hangup(signal: libc::c_int, info: &libc::siginfo_t) -> bool {
     signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL
+}
+
+/// The first `SIGHUP`, `SIGINT` or `SIGTERM` this process received while its
+/// latest [`Forwarding`] was installed, whether it was passed on to the
+/// command or the command had received it itself; `None` when none arrived.
+/// It is kept after the forwarding is removed, until the next one is
+/// installed, so a launcher asks once its command has been reaped.
+pub fn termination_signal_received_while_forwarding() -> Option<libc::c_int> {
+    match RECEIVED.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(signal),
+    }
 }
 
 /// Re-sends [`FORWARDED`] signals to the command while alive; restores the
@@ -154,6 +184,7 @@ impl Forwarding {
     pub fn install() -> std::io::Result<Self> {
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
+        RECEIVED.store(0, Ordering::SeqCst);
         LAUNCHER.store(std::process::id() as i32, Ordering::SeqCst);
         // SAFETY: plain syscalls with no arguments that can fail here.
         SESSION_LEADER.store(
@@ -335,6 +366,36 @@ mod tests {
         }
     }
 
+    /// Gives `signal` its default disposition for the guard's life, then
+    /// restores the inherited one. The forwarding leaves an ignored signal
+    /// ignored (see `an_ignored_signal_stays_ignored`), and a test process can
+    /// inherit SIGINT ignored (a non-interactive shell's `cmd &`) or SIGHUP
+    /// ignored (`nohup`); a test of forwarding that signal sets the
+    /// precondition it relies on. Only under `serial(process_state)`.
+    struct DefaultDisposition(libc::c_int, libc::sigaction);
+
+    impl DefaultDisposition {
+        fn set(signal: libc::c_int) -> Self {
+            // SAFETY: an all-zero sigaction is valid; plain syscalls on this
+            // test's own process.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, &action, &mut previous), 0);
+                Self(signal, previous)
+            }
+        }
+    }
+
+    impl Drop for DefaultDisposition {
+        fn drop(&mut self) {
+            // SAFETY: restoring what sigaction returned.
+            unsafe { libc::sigaction(self.0, &self.1, std::ptr::null_mut()) };
+        }
+    }
+
     /// A child shell that appends a line per SIGTERM; in this process's
     /// group, or (with `own_group`) in one of its own.
     fn counter(path: &std::path::Path, own_group: bool) -> Owned {
@@ -364,7 +425,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_state)]
     fn only_a_signal_the_command_did_not_receive_itself_is_forwarded() {
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
         assert_eq!(
             std::mem::size_of::<Queued>(),
             std::mem::size_of::<libc::siginfo_t>()
@@ -419,11 +482,72 @@ mod tests {
         drop(forwarding);
     }
 
+    /// The first signal the launcher receives while forwarding is kept for it
+    /// — one the command received itself (and so was not passed on) as much
+    /// as one that was passed on — after the forwarding is removed, and
+    /// forgotten when the next forwarding is installed. A launcher that
+    /// settles its session's row reads `stopped` from it, because the
+    /// command's own status does not say it was told to stop.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn the_first_signal_received_while_forwarding_is_kept() {
+        let _sigint = DefaultDisposition::set(libc::SIGINT);
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("terms");
+        let command = counter(&count, false);
+        let forwarding = Forwarding::install().expect("install");
+        forwarding.target(command.0.id() as libc::pid_t);
+        assert_eq!(
+            termination_signal_received_while_forwarding(),
+            None,
+            "nothing received yet"
+        );
+
+        // The terminal's Ctrl-C: the command in this group had it too, so it
+        // is not passed on, but the launcher was still told to stop.
+        queue_to_self(libc::SIGINT, libc::SI_KERNEL, 0);
+        settle();
+        assert_eq!(
+            termination_signal_received_while_forwarding(),
+            Some(libc::SIGINT)
+        );
+        // SAFETY: plain syscall to this process; the handler is installed.
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        settle();
+        assert_eq!(received(&count), 1, "the kill(2) was passed on");
+        assert_eq!(
+            termination_signal_received_while_forwarding(),
+            Some(libc::SIGINT),
+            "the first one is kept"
+        );
+
+        drop(forwarding);
+        assert_eq!(
+            termination_signal_received_while_forwarding(),
+            Some(libc::SIGINT),
+            "kept once the forwarding is removed"
+        );
+        let next = Forwarding::install().expect("install again");
+        assert_eq!(
+            termination_signal_received_while_forwarding(),
+            None,
+            "a new forwarding starts with nothing received"
+        );
+        drop(next);
+    }
+
     /// Through the real handler: a launcher that leads its session passes a
     /// terminal hangup on to a command in its own group, followed by the
     /// SIGCONT the kernel pairs it with.
     #[test]
+    #[serial_test::serial(process_state)]
     fn a_session_leader_forwards_a_hangup_and_its_sigcont() {
+        let _sighup = DefaultDisposition::set(libc::SIGHUP);
         let dir = tempfile::tempdir().expect("temp dir");
         let log = dir.path().join("signals");
         let ready = log.with_extension("ready");
@@ -479,6 +603,7 @@ mod tests {
     /// Ctrl-C and Ctrl-\ reach the whole foreground group and are not
     /// forwarded again, session leader or not.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_hangup_to_a_session_leading_launcher_is_forwarded() {
         let group = 4242;
         assert!(
@@ -516,6 +641,7 @@ mod tests {
     /// A launcher started under `nohup` keeps ignoring SIGHUP while it
     /// forwards the others.
     #[test]
+    #[serial_test::serial(process_state)]
     fn an_ignored_signal_stays_ignored() {
         // SAFETY: plain syscalls on this test's own process.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
@@ -547,7 +673,9 @@ mod tests {
     /// `128 + N`. This is what lets `ah agent start` wait for its
     /// request-capture wrapper in the agent's place.
     #[test]
+    #[serial_test::serial(process_state)]
     fn a_stand_in_passes_a_stop_on_and_reports_the_commands_code() {
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
         let dir = tempfile::tempdir().expect("temp dir");
         let ready = dir.path().join("ready");
         let mut command = std::process::Command::new("sh");

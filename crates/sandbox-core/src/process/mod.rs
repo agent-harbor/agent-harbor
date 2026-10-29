@@ -80,6 +80,7 @@ pub mod workload_observation;
 /// delaying the reported outcome.
 const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub use forward_signals::termination_signal_received_while_forwarding;
 pub use pinned::PinnedDirectory;
 pub use supervised::{SandboxOutput, SandboxedChild};
 
@@ -175,6 +176,14 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// Destinations the workload may reach at these TCP ports only (see
+    /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
+    /// default) narrows nothing.
+    egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// The directory of the Agent Harbor daemon this launch belongs to (see
+    /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
+    /// from this process's environment.
+    agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
 }
@@ -189,6 +198,10 @@ struct PreparedLaunch {
     /// Compiled cBPF instructions of the syscall filter to install.
     #[serde(with = "sock_filter_serde")]
     syscall_filter: Option<Vec<nix::libc::sock_filter>>,
+    /// Agent Harbor's configuration and step-up factor files, which the
+    /// workload must not change (see [`ProcessManager::protect_agent_harbor_config`]).
+    /// Empty for a launch without the full sandbox mount tree.
+    protected_config: ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -624,6 +637,33 @@ fn build_host_loopback_nft_ruleset(ports: &[u16]) -> String {
     format!(
         "table inet ah_host_loopback {{\n  chain output {{\n    type filter hook output priority -10; policy accept;\n    ip daddr {SLIRP_HOST_ADDR} tcp dport {{ {ports} }} accept\n    ip daddr {SLIRP_HOST_ADDR} drop\n  }}\n}}\n"
     )
+}
+
+/// The nftables ruleset that narrows each address of `allowed` to the TCP
+/// ports listed with it: any other packet to that address (another port,
+/// UDP, ICMP) is dropped. Like [`build_host_loopback_nft_ruleset`], an
+/// `output` base chain of its own: it admits nothing by itself (its policy is
+/// `accept`, so the egress allowlist's chain still decides whether the
+/// address is reachable at all), it only removes the other ports of an
+/// address that chain admits whole.
+fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut ports: BTreeMap<std::net::IpAddr, BTreeSet<u16>> = BTreeMap::new();
+    for address in allowed {
+        ports.entry(address.ip()).or_default().insert(address.port());
+    }
+    let mut rules = String::from(
+        "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n",
+    );
+    for (ip, ports) in ports {
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        rules.push_str(&format!(
+            "    {family} daddr {ip} tcp dport {{ {ports} }} accept\n    {family} daddr {ip} drop\n"
+        ));
+    }
+    rules.push_str("  }\n}\n");
+    rules
 }
 
 /// Build the nftables ruleset that enforces a per-host egress allowlist inside
@@ -1271,6 +1311,35 @@ impl ProcessManager {
         self
     }
 
+    /// Let the workload reach each of these addresses at the TCP ports listed
+    /// with it, and at no other port. The egress allowlist admits an address
+    /// whole ([`ProcessConfig::egress_allowlist_ips`]); this narrows an
+    /// address it admits to one service, so admitting, say, a remote LLM
+    /// proxy does not open every other service of the machine it runs on.
+    /// It admits nothing by itself. Only meaningful with
+    /// [`ProcessConfig::allow_internet`]; installing the narrowing firewall
+    /// fails the launch closed.
+    pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
+        self.launch_options.egress_port_restrictions = allowed;
+        self
+    }
+
+    /// Name the directory of the Agent Harbor daemon this launch belongs to:
+    /// the one holding its database and its step-up factor file, whose
+    /// sensitive entries the sandbox hides and whose factor file it protects
+    /// (see [`Self::protect_agent_harbor_config`]).
+    ///
+    /// Without it the directory is resolved from this process's environment
+    /// as the daemon resolves it (`AH_DAEMON_DB_PATH`, `AH_HOME`, the data
+    /// directory). A launcher whose environment no longer says which daemon it
+    /// talks to must name it: `ah agent start` removes `AH_HOME` and
+    /// `AH_DAEMON_DB_PATH` from its own environment before it launches, and a
+    /// sandbox job's launcher runs with the REST caller's environment.
+    pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.agent_harbor_daemon_dir = dir;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1304,6 +1373,22 @@ impl ProcessManager {
     pub fn with_launcher_lifecycle(mut self) -> Self {
         self.launch_options.die_with_parent = true;
         self.launch_options.forward_termination_signals = true;
+        self
+    }
+
+    /// Only the death half of [`Self::with_launcher_lifecycle`]: the setup
+    /// helper and the PID-namespace init get `PR_SET_PDEATHSIG(SIGKILL)`, so
+    /// the death of this process (even by `SIGKILL`) kills the init, and the
+    /// kernel then kills every process in the namespace — including ones that
+    /// left the init's session or process group. Termination signals are not
+    /// forwarded; the caller handles its own.
+    ///
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits
+    /// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>);
+    /// the launch forks and then waits on the same thread, which therefore
+    /// lives exactly as long as the sandbox does.
+    pub fn dying_with_parent(mut self) -> Self {
+        self.launch_options.die_with_parent = true;
         self
     }
 
@@ -1587,6 +1672,23 @@ impl ProcessManager {
             }
         }
 
+        // SDS7 review: the user's Agent Harbor configuration and the step-up
+        // factor file of the launch's daemon are sealed in every posture of
+        // the full sandbox tree. A path-preserving branch view is not a
+        // sandbox (see [`MountNamespaceScope`]) and seals nothing.
+        if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+            && self.mount_namespace_scope == MountNamespaceScope::Sandbox
+        {
+            let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
+            if let Some(dir) = daemon_dir.filter(|dir| !dir.is_absolute()) {
+                return Err(Error::Config(format!(
+                    "the Agent Harbor daemon directory must be absolute, got {}",
+                    dir.display()
+                )));
+            }
+            prepared.protected_config = fs_policy::host_protected_config(daemon_dir);
+        }
+
         Ok(prepared)
     }
 
@@ -1639,6 +1741,15 @@ impl ProcessManager {
         }
 
         let prepared = self.prepare_launch()?;
+        // Create the protected paths that do not exist yet, as the caller,
+        // before forking: the sandbox can only protect an existing path, and
+        // a missing configuration directory or factor file is precisely what
+        // the workload would create. Fail closed.
+        prepared.protected_config.ensure_exist().map_err(|e| {
+            Error::Execution(format!(
+                "cannot protect Agent Harbor's configuration from the sandbox: {e}"
+            ))
+        })?;
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -2442,7 +2553,7 @@ impl ProcessManager {
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
         // the vault (`Sensitive-Data-Sources.md` § "Session availability").
-        self.hide_agent_harbor_state(child_env, &mounted_overlays)?;
+        self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -2705,6 +2816,11 @@ impl ProcessManager {
         // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays)?;
+        // The one exception: Agent Harbor's configuration is sealed after
+        // everything else, so that no writable area re-opened above (a
+        // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
+        // it mounts is read-only, or a bind that copies the sealed flags.
+        self.protect_agent_harbor_config(&prepared.protected_config)?;
 
         Ok(())
     }
@@ -2860,13 +2976,45 @@ impl ProcessManager {
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,
+        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<()> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host,
+            StatePlatform, agent_harbor_sensitive_paths_on_host, entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
-        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        // The state of the daemon this launch belongs to, as the launcher
+        // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
+        // workload's environment may not name that daemon, because
+        // `ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` before
+        // it launches.
+        if let Some(daemon_dir) =
+            protected.daemon_step_up_factors.as_deref().and_then(std::path::Path::parent)
+        {
+            for entry in entries_of_state_root(daemon_dir) {
+                if !paths.contains(&entry) {
+                    paths.push(entry);
+                }
+            }
+        }
+        // SDS7: the directory data sources this session is not granted are
+        // hidden the same way and with the same failure rule
+        // (`sandbox_fs::FilesystemConfig::hidden_paths`).
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for hidden in &fs.hidden_paths {
+                let hidden = std::path::PathBuf::from(hidden);
+                if !hidden.is_absolute() {
+                    return Err(Error::Execution(format!(
+                        "refusing to hide the relative path {}",
+                        hidden.display()
+                    )));
+                }
+                if !paths.contains(&hidden) {
+                    paths.push(hidden);
+                }
+            }
+        }
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
@@ -3630,6 +3778,20 @@ impl ProcessManager {
         self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
     }
 
+    /// Narrow each address of [`ProcessManager::with_egress_port_restrictions`]
+    /// to its ports. Nothing to do when none are named.
+    fn setup_egress_port_restriction_firewall(&self) -> Result<()> {
+        let allowed = &self.launch_options.egress_port_restrictions;
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        info!(
+            ?allowed,
+            "Narrowing admitted egress addresses to their allowed ports"
+        );
+        self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
+    }
+
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
     fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
@@ -3920,20 +4082,45 @@ impl ProcessManager {
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
-        let child = StdCommand::new("slirp4netns")
+        let mut command = StdCommand::new("slirp4netns");
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                error!("Failed to spawn slirp4netns: {}", e);
-                Error::Execution(format!(
-                    "Failed to spawn slirp4netns for internet access: {}. \
+            .stderr(Stdio::piped());
+        if self.launch_options.die_with_parent {
+            // slirp4netns is this launcher's child, not the namespace's, so the
+            // init's death does not end it, and only `reap` stops it on the
+            // normal path. A launcher that is killed would leave it running
+            // (found by `agent_start_owner_death_linux`): it dies with the
+            // launcher like the rest of the sandbox. The forking thread is the
+            // one that waits for the sandbox, so it lives as long as needed.
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `getpid` is async-signal-safe.
+            let parent = unsafe { nix::libc::getpid() };
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL, 0, 0, 0)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent {
+                        nix::libc::raise(nix::libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(|e| {
+            error!("Failed to spawn slirp4netns: {}", e);
+            Error::Execution(format!(
+                "Failed to spawn slirp4netns for internet access: {}. \
                      Make sure slirp4netns is installed (e.g., 'apt install slirp4netns')",
-                    e
-                ))
-            })?;
+                e
+            ))
+        })?;
 
         info!("slirp4netns started with PID {}", child.id());
         Ok(child)
@@ -4158,6 +4345,7 @@ mod tests {
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));
@@ -4588,5 +4776,27 @@ mod network_preflight_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ip"), "not executable").unwrap();
         assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
+    }
+}
+
+/// Decision Q93 of `specs/Remote-LLM-Proxy.md`: an address admitted for one
+/// service is narrowed to that service's ports, per address, in a chain of
+/// its own that admits nothing else.
+#[cfg(test)]
+mod egress_port_restriction_tests {
+    use super::build_egress_port_restriction_nft_ruleset;
+
+    #[test]
+    fn each_address_is_narrowed_to_its_own_ports() {
+        let ruleset = build_egress_port_restriction_nft_ruleset(&[
+            "192.0.2.10:18443".parse().expect("addr"),
+            "[2001:db8::10]:443".parse().expect("addr"),
+            "192.0.2.10:18444".parse().expect("addr"),
+            "198.51.100.7:443".parse().expect("addr"),
+        ]);
+        assert_eq!(
+            ruleset,
+            "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n    ip daddr 192.0.2.10 tcp dport { 18443, 18444 } accept\n    ip daddr 192.0.2.10 drop\n    ip daddr 198.51.100.7 tcp dport { 443 } accept\n    ip daddr 198.51.100.7 drop\n    ip6 daddr 2001:db8::10 tcp dport { 443 } accept\n    ip6 daddr 2001:db8::10 drop\n  }\n}\n"
+        );
     }
 }

@@ -114,8 +114,17 @@ export interface PageFetchBatch {
   outOfTime?: boolean;
   /** ChatGPT only: the signed-in account's email from the session endpoint. */
   sessionEmail?: string;
-  /** ChatGPT only: the signed-in user's id (`user.id`) from the session endpoint. */
+  /**
+   * ChatGPT only: the signed-in user's id (`user.id`) from the session
+   * endpoint, read also when the session JSON carries an `error` (a token
+   * refresh failure still names its account, `specs/Chat-History-Sync-State.md`
+   * §4.1.2). The caller validates its shape.
+   */
   sessionUserId?: string;
+  /** ChatGPT only: the session endpoint answered with JSON. */
+  sessionAnswered?: boolean;
+  /** ChatGPT only: that JSON has a `user` object (a signed-out session has none). */
+  sessionHasUser?: boolean;
 }
 
 /** The error of a ChatGPT request not sent because no bearer token could be read. */
@@ -158,7 +167,7 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
     const cacheKey = '__ahBackfillChatGptSession';
     const holder = window as unknown as Record<
       string,
-      { token?: string; email?: string; userId?: string; at: number } | undefined
+      { token?: string; email?: string; userId?: string; hasUser: boolean; at: number } | undefined
     >;
     let session = holder[cacheKey];
     if (!session || Date.now() - session.at > 5 * 60_000) {
@@ -176,12 +185,14 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
           if ((resp.headers.get('content-type') ?? '').includes('json')) {
             const body = (await resp.json()) as {
               accessToken?: string;
-              user?: { email?: string; id?: string };
-            };
+              user?: { email?: string; id?: string } | null;
+            } | null;
+            const user = body?.user && typeof body.user === 'object' ? body.user : undefined;
             session = {
-              token: body.accessToken,
-              email: body.user?.email,
-              userId: typeof body.user?.id === 'string' ? body.user.id : undefined,
+              token: body?.accessToken,
+              email: user?.email,
+              userId: typeof user?.id === 'string' ? user.id : undefined,
+              hasUser: user !== undefined,
               at: Date.now(),
             };
           }
@@ -193,6 +204,8 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
     }
     out.sessionEmail = session?.email;
     out.sessionUserId = session?.userId;
+    out.sessionAnswered = session !== undefined;
+    out.sessionHasUser = session?.hasUser;
     if (!session?.token) {
       // Never send a ChatGPT request without the token: it would be answered
       // for a signed-out visitor and could look like a missing conversation.

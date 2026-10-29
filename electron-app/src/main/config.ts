@@ -144,6 +144,27 @@ export interface DaemonConfig {
 }
 
 /**
+ * Desktop-app behaviour that is not about the `ah webui` subprocess
+ * (Agent-Harbor-GUI.md § Configuration Options, the `gui` section).
+ */
+export interface GuiConfig {
+  /**
+   * Show a native notification when a pinned account becomes available
+   * again or one of its windows crosses 90 % (Account-Limits-Dashboard AL21).
+   * Off by default.
+   * @default false
+   */
+  accountLimitsNotifications: boolean;
+
+  /**
+   * The accounts the operator pinned, by dashboard account id
+   * (`<agent>:<name>`, e.g. `claude:work-a`). Only these are notified about.
+   * @default []
+   */
+  pinnedAccounts: string[];
+}
+
+/**
  * Complete application configuration schema.
  * This extends as new configuration sections are added.
  */
@@ -152,6 +173,7 @@ export interface AppConfig {
   shortcuts: ShortcutsConfig;
   cliSymlink: CliSymlinkConfig;
   daemon: DaemonConfig;
+  gui: GuiConfig;
   // Window state is managed separately in index.ts for historical reasons,
   // but could be moved here in the future.
 }
@@ -196,6 +218,12 @@ export const DEFAULT_DAEMON_CONFIG: DaemonConfig = {
   lastCheckTime: undefined,
 };
 
+/** Default `gui` section: account limits notifications off, nothing pinned. */
+export const DEFAULT_GUI_CONFIG: GuiConfig = {
+  accountLimitsNotifications: false,
+  pinnedAccounts: [],
+};
+
 /**
  * Default keyboard shortcut configuration values.
  *
@@ -236,6 +264,7 @@ function getStore(): Store<AppConfig> {
         shortcuts: DEFAULT_SHORTCUTS_CONFIG,
         cliSymlink: DEFAULT_CLI_SYMLINK_CONFIG,
         daemon: DEFAULT_DAEMON_CONFIG,
+        gui: DEFAULT_GUI_CONFIG,
       },
     });
   }
@@ -533,6 +562,49 @@ export function setDaemonConfig(config: Partial<DaemonConfig>): void {
     ...currentConfig,
     ...config,
   });
+}
+
+// ============================================================================
+// GUI Configuration API
+// ============================================================================
+
+/**
+ * Get the `gui` section with defaults applied. A value of the wrong type (a
+ * hand-edited config file) reads as its default, so a typo can never turn
+ * notifications on.
+ */
+export function getGuiConfig(): GuiConfig {
+  const store = getStore();
+  const stored = (store.get('gui') ?? {}) as Partial<Record<keyof GuiConfig, unknown>>;
+  const pinned = stored.pinnedAccounts;
+  return {
+    accountLimitsNotifications:
+      typeof stored.accountLimitsNotifications === 'boolean'
+        ? stored.accountLimitsNotifications
+        : DEFAULT_GUI_CONFIG.accountLimitsNotifications,
+    pinnedAccounts: Array.isArray(pinned)
+      ? pinned.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : [...DEFAULT_GUI_CONFIG.pinnedAccounts],
+  };
+}
+
+/**
+ * Update the `gui` section (merged into the current values).
+ *
+ * @param config - Partial configuration object with values to update
+ */
+export function setGuiConfig(config: Partial<GuiConfig>): void {
+  const store = getStore();
+  store.set('gui', { ...getGuiConfig(), ...config });
+}
+
+/**
+ * Call `listener` when this process changes the `gui` section (an edit of
+ * the config file while the app runs is read at the next start). Returns the
+ * unsubscribe function.
+ */
+export function onGuiConfigChange(listener: () => void): () => void {
+  return getStore().onDidChange('gui', () => listener());
 }
 
 // ============================================================================

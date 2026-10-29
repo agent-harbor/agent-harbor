@@ -239,7 +239,7 @@ fn disk_usage(path: &Path, seen: &Mutex<HashSet<(u64, u64)>>, measure: Measure) 
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
-    let mut total = if first_link(&meta, seen) {
+    let mut total = if first_link(path, &meta, seen) {
         measure(&meta)
     } else {
         0
@@ -255,15 +255,67 @@ fn disk_usage(path: &Path, seen: &Mutex<HashSet<(u64, u64)>>, measure: Measure) 
 /// Whether this is the first time the walk meets this file (a file with
 /// several hard links is met once per link).
 #[cfg(unix)]
-fn first_link(meta: &std::fs::Metadata, seen: &Mutex<HashSet<(u64, u64)>>) -> bool {
+fn first_link(_path: &Path, meta: &std::fs::Metadata, seen: &Mutex<HashSet<(u64, u64)>>) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.is_dir()
         || meta.nlink() <= 1
         || seen.lock().expect("seen").insert((meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-fn first_link(_meta: &std::fs::Metadata, _seen: &Mutex<HashSet<(u64, u64)>>) -> bool {
+/// [`first_link`] on Windows, where `std` exposes neither a file's link
+/// count nor its identity on stable Rust (`MetadataExt::file_index` is
+/// unstable), so they are read from the file itself: the volume serial
+/// number and file index identify a file on its volume, as the device and
+/// inode numbers do on Unix
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information>).
+/// Cargo hard-links `deps/` artifacts into the profile directory on Windows
+/// too; without this every such artifact was counted once per link. A file
+/// that cannot be opened counts, as an unreadable one does elsewhere.
+#[cfg(windows)]
+fn first_link(path: &Path, meta: &std::fs::Metadata, seen: &Mutex<HashSet<(u64, u64)>>) -> bool {
+    if !meta.is_file() {
+        return true;
+    }
+    match windows_file_identity(path) {
+        Some((links, identity)) if links > 1 => seen.lock().expect("seen").insert(identity),
+        _ => true,
+    }
+}
+
+/// The link count of the file at `path` (not following a final symbolic
+/// link) and its `(volume serial number, file index)` identity.
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Option<(u32, (u64, u64))> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+
+    // No access rights are needed to query the identity, and sharing every
+    // access keeps a file another process holds open measurable.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // SAFETY: `info` is plain data that the call fills in, and the handle is
+    // valid for the call: `file` owns it until the end of this function.
+    let info = unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        (GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0).then_some(info)
+    }?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((
+        info.nNumberOfLinks,
+        (u64::from(info.dwVolumeSerialNumber), index),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn first_link(_path: &Path, _meta: &std::fs::Metadata, _seen: &Mutex<HashSet<(u64, u64)>>) -> bool {
     true
 }
 
@@ -391,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reports_managed_home_caches_largest_first_and_suggests_only_dot_cache() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -431,10 +484,12 @@ mod tests {
         );
 
         let text = render(&report);
+        // Joined a component at a time, so the expected text has the
+        // platform's separators throughout, as the report's paths do.
         assert!(
             text.contains(&format!(
                 "rm -rf '{}'",
-                claude.join(".cache/ah/cargo-target").display()
+                claude.join(".cache").join("ah").join("cargo-target").display()
             )),
             "{text}"
         );
@@ -453,10 +508,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_allow_listed_build_caches_are_suggested_for_removal() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
-        let cache = agents.join("claude/.cache");
+        // Joined a component at a time where it reaches the expected text,
+        // so the platform's separators are used throughout, as the report's.
+        let cache = agents.join("claude").join(".cache");
         write_noise(&cache.join("ah/cargo-target/aaaa/big"), 1 << 20);
         write_noise(&cache.join("ah/cargo-home/registry/x"), 32 << 10);
         // Agent Harbor's own state, and a tool cache nobody vouched for.
@@ -477,7 +535,10 @@ mod tests {
             .collect();
         assert_eq!(
             suggested,
-            vec![format!("'{}'", cache.join("ah/cargo-target").display())],
+            vec![format!(
+                "'{}'",
+                cache.join("ah").join("cargo-target").display()
+            )],
             "{text}"
         );
         assert!(
@@ -493,6 +554,7 @@ mod tests {
     /// measured as a leaf, as it is when it cannot be listed) is never
     /// suggested: removing it would take Agent Harbor's state with it.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_ancestor_of_a_build_cache_is_never_suggested() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -511,12 +573,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn suggested_paths_are_quoted_as_one_shell_word() {
         assert_eq!(shell_quote("/a/b"), "'/a/b'");
         assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hard_links_are_counted_once() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -529,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_agents_root_is_an_empty_report() {
         let root = tempfile::tempdir().expect("tempdir");
         let report = inventory(&root.path().join("agents"), 5).expect("inventory");

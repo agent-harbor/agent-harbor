@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+ah-proc-contain = { workspace = true, features = ["tokio"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }

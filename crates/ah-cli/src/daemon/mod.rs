@@ -35,11 +35,19 @@ pub use ah_server::pidfile::{
 };
 
 pub mod account_limits_import;
+pub mod account_limits_scheduler;
+pub mod account_limits_sync;
 pub mod activate;
+#[cfg(unix)]
+pub mod agent_screen_collector;
+pub mod browser_page_collector;
 pub mod footprint;
+pub(crate) mod handover;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
+pub mod server_pool;
+pub(crate) mod shutdown;
 pub mod status;
 pub mod upgrade;
 pub mod vault_sync_startup;
@@ -327,6 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn payload_version_for_executable_changes_with_binary_metadata() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let executable = dir.path().join("ah-test-bin");
@@ -357,8 +366,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn payload_version_for_executable_changes_with_runtime_helper_resolution() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("create tempdir");

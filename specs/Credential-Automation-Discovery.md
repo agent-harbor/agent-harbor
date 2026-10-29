@@ -160,9 +160,11 @@ D5 (email one-time-link forwarding) findings live in
 
 - **Claude Code and Cursor** refresh-token rotation / reuse-detection are undocumented; confirm
   empirically against the dedicated live accounts (does a second-machine use invalidate the first?).
-- **Grok CLI identity**: AH targets xAI's official OAuth `grok` CLI (`auth.x.ai`,
-  `$GROK_HOME/auth.json`), _not_ the API-key-only community `@vibe-kit/grok-cli`; confirm the
-  installed binary in the live matrix.
+- **Grok CLI identity** (resolved from source in M2; the installed binary is still a live
+  check): AH targets xAI's official OAuth `grok` CLI (Grok Build, `xai-org/grok-build`;
+  `auth.x.ai`, `$GROK_HOME/auth.json`, schema in [3rd-Party-Agents/Grok-Build.md](3rd-Party-Agents/Grok-Build.md)),
+  _not_ the API-key-only community `@vibe-kit/grok-cli`. Confirm `grok --version` and
+  `grok login --help` on the operator's machine in the live matrix.
 - **opencode** vendored clone is the older Go implementation; re-survey against current TS opencode
   before committing an adapter.
 - **Codex reset-token mechanics** remain D6 (separate spike).

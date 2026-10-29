@@ -98,6 +98,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -316,10 +317,11 @@ fn add_grok(
 }
 
 /// `ah credentials add grok` runs `grok login` and stores its OAuth login,
-/// which carries a refresh token. On a vault-enrolled device `add` seals it,
-/// which is the specified opt-in into sync, so it must record the account as
-/// `rotating-token` and print the concurrent-use warning
-/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+/// which carries a refresh token. It must record the account as
+/// `rotating-token` and print the concurrent-use warning, and on a
+/// vault-enrolled device it must not seal it: a rotating login is never sealed
+/// for every device (decision Q59 of `specs/Remote-LLM-Proxy.md`; before Q59
+/// `add` sealed it, the opt-in into sync).
 #[cfg(unix)]
 #[test]
 fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
@@ -339,14 +341,21 @@ fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
 
     assert_eq!(report["action"], "added");
     assert_eq!(report["credential_kind"], "rotating-token");
-    assert_eq!(
-        report["vault_object"],
-        ah_vault::object_id("grok-login", "grok").as_str(),
-        "add seals the login on a vault-enrolled device"
+    assert!(
+        report["vault_object"].is_null(),
+        "add never seals a rotating login, even on a vault-enrolled device: {report}"
     );
     assert!(
-        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}")),
-        "a sealed rotating add must print rotating_credential_warning"
+        ah_vault::Vault::open(home.path().join("credentials"))
+            .read_sealed_object(&ah_vault::object_id("grok-login", "grok"))
+            .expect("read")
+            .is_none(),
+        "nothing was sealed for the rotating login"
+    );
+    assert!(
+        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}"))
+            && stderr.contains("Stored on this device only"),
+        "a rotating add must print rotating_credential_warning and that it stays local"
     );
     assert_eq!(
         account.credential_kind,
@@ -1934,8 +1943,11 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         }))?,
     )?;
 
+    // The daemon database the readings are recorded in (AL9), named
+    // explicitly so an inherited `AH_DAEMON_DB_PATH` cannot redirect it.
+    let daemon_db = home.path().join("daemon.sqlite");
     let mut refresh = ah_bin();
-    refresh.env("AH_HOME", home.path()).args([
+    refresh.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
         "credentials",
         "refresh-usage",
         "claude-main",
@@ -1975,12 +1987,39 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
             Some("claude-work-profile"),
             "usage refresh should not discard the profile binding"
         );
+        assert_eq!(
+            refreshed.telemetry.rate_limits, None,
+            "usage readings go to the account limits store, not accounts.toml"
+        );
+        assert_eq!(refreshed.telemetry.plan_tier.as_deref(), Some("pro"));
+
+        // One observation of the reading's one 5-hour window, from the page.
+        let database = ah_local_db::Database::open_sqlite_path(
+            &daemon_db,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("daemon database");
+        let rows = ah_local_db::AccountLimitStore::new(database.pool())
+            .latest_windows(ah_local_db::DEFAULT_TENANT_ID, Some("claude:claude-main"))
+            .await
+            .expect("windows");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let window = &rows[0].values;
+        assert_eq!(window.window_kind, ah_account_limits::WindowKind::Rolling5h);
+        assert_eq!(window.source, ah_account_limits::LimitSource::BrowserPage);
+        assert_eq!(window.used, Some(12.0));
+        assert_eq!(window.limit_value, Some(45.0));
+        database.close().await;
     });
 
     let mut verify = ah_bin();
-    verify
-        .env("AH_HOME", home.path())
-        .args(["credentials", "verify", "claude-main", "--json"]);
+    verify.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
+        "credentials",
+        "verify",
+        "claude-main",
+        "--json",
+    ]);
     let verify_output = verify.output()?;
     let mut verify_log = Vec::new();
     verify_log.extend_from_slice(&verify_output.stdout);

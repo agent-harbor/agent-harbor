@@ -503,7 +503,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn default_is_disarmed_no_preamble() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let s = SudoSettings::resolve(None, &SudoFlags::default());
@@ -512,7 +514,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn flag_allow_dynamic_arms() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let flags = SudoFlags {
@@ -525,7 +529,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn flag_allowlist_arms_and_preamble_lists_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let flags = SudoFlags {
@@ -541,7 +547,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn dynamic_only_preamble_has_no_allowlist_line() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let s = SudoSettings::resolve(
@@ -557,7 +565,9 @@ mod tests {
 
     // CLI flag overrides env overrides config file (the M3 precedence test).
     #[test]
+    #[serial_test::serial(env)]
     fn test_config_precedence_for_sudo_keys() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
 
@@ -615,7 +625,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_prompt_preamble_emitted_when_armed() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         // Armed → preamble present.
@@ -634,7 +646,9 @@ mod tests {
 
     // Neither vertical armed → the broker is not started (strict no-op default).
     #[test]
+    #[serial_test::serial(env)]
     fn arm_neither_vertical_is_none() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
@@ -646,7 +660,9 @@ mod tests {
     // a sudo credential, exports `AH_SUDO_SOCKET` but NOT the sudo session marker,
     // and does not shadow `sudo` on PATH.
     #[test]
+    #[serial_test::serial(env)]
     fn arm_domain_only_serves_on_one_socket_without_sudo() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
@@ -698,6 +714,7 @@ mod tests {
     // request with the same `AllowPersist{Session}` verdict a human posts at the
     // EG1 surface — driving the REAL `PendingRegistry::resolve` seam, not a bypass.
     #[test]
+    #[serial_test::parallel(env)]
     fn headless_auto_approver_resolves_pending_domain_request() {
         use ah_sudo_broker::PeerIdentity;
         use std::sync::atomic::AtomicBool;
@@ -751,7 +768,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn auto_approve_domains_gate_defaults_off() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(AUTO_APPROVE_DOMAINS_ENV);
         assert!(

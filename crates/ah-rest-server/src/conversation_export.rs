@@ -444,6 +444,7 @@ mod tests {
             },
             sandbox: None,
             llm_provider: None,
+            allowed_tools: None,
             status: SessionStatus::Completed,
             created_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 0, 0).unwrap(),
             updated_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 5, 0).unwrap(),
@@ -463,10 +464,12 @@ mod tests {
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),
                 logs: "/api/v1/sessions/session-m5-html/logs".to_string(),
             },
+            priority: Default::default(),
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_assistant_logs_survive_conversation_export() {
         let log = std::env::temp_dir().join(format!(
             "native-conversation-export-{}.log",
@@ -494,6 +497,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_export_html_snapshot() {
         let events = vec![
             SessionEvent::user_input(
@@ -607,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn file_names_are_sanitized() {
         assert_eq!(
             export_filename("abc/def:ghi", "html"),

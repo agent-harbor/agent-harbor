@@ -486,12 +486,14 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 5\t1\t1\t1\t2\t2\t230\t230\t60\t25\t91.0\tBar";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tesseract_tsv_word_count() {
         let words = parse_tesseract_tsv(SAMPLE_TSV);
         assert_eq!(words.len(), 4);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tesseract_tsv_fields() {
         let words = parse_tesseract_tsv(SAMPLE_TSV);
         let hello = &words[0];
@@ -502,12 +504,14 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tesseract_tsv_skips_negative_conf() {
         let words = parse_tesseract_tsv(SAMPLE_TSV);
         assert!(words.iter().all(|w| w.confidence >= 0.0));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tesseract_tsv_empty() {
         let words = parse_tesseract_tsv(
             "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
@@ -516,6 +520,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tesseract_tsv_malformed() {
         let words = parse_tesseract_tsv("this\tis\tnot\tvalid");
         assert!(words.is_empty());
@@ -524,6 +529,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     // -- words_to_full_text tests -------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_words_to_full_text() {
         let words = parse_tesseract_tsv(SAMPLE_TSV);
         let text = words_to_full_text(&words);
@@ -531,12 +537,14 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_words_to_full_text_empty() {
         let text = words_to_full_text(&[]);
         assert!(text.is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_words_to_full_text_single_word() {
         let words = vec![OcrWord {
             text: "Single".into(),
@@ -552,6 +560,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     // -- ffmpeg_crop_args tests ---------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ffmpeg_crop_args_valid() {
         let args = ffmpeg_crop_args(
             std::path::Path::new("/tmp/input.png"),
@@ -565,6 +574,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ffmpeg_crop_args_invalid_region() {
         assert!(
             ffmpeg_crop_args(
@@ -577,6 +587,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ffmpeg_crop_args_non_positive() {
         assert!(
             ffmpeg_crop_args(
@@ -591,6 +602,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     // -- VisualFallback tests -----------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_tree_sufficient() {
         let fb = VisualFallback::new();
         let result = fb.run_with(Some("Hello World"), || Ok("OCR text".into()));
@@ -602,6 +614,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_tree_insufficient_falls_to_ocr() {
         let fb = VisualFallback {
             min_tree_chars: 20,
@@ -619,6 +632,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_tree_none_falls_to_ocr() {
         let fb = VisualFallback::new();
         let result = fb.run_with(None, || Ok("fallback text".into()));
@@ -629,6 +643,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_tree_empty_falls_to_ocr() {
         let fb = VisualFallback::new();
         let result = fb.run_with(Some(""), || Ok("ocr result".into()));
@@ -637,6 +652,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_ocr_fails() {
         let fb = VisualFallback::new();
         let result = fb.run_with(None, || Err(anyhow::anyhow!("tesseract not found")));
@@ -648,6 +664,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_ocr_empty() {
         let fb = VisualFallback::new();
         let result = fb.run_with(None, || Ok("  ".into()));
@@ -658,6 +675,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fallback_trace_order_tree_then_ocr() {
         let fb = VisualFallback::new();
         let result = fb.run_with(None, || Ok("text".into()));

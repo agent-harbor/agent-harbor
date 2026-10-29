@@ -52,6 +52,32 @@ impl Default for ToolProfiles {
     }
 }
 
+/// The data a generated `python3 -c` command operates on, handed to it as
+/// base64 command-line arguments (`sys.argv[1..]`) rather than embedded in
+/// its code (see `ToolProfiles::python_command` for why the code may hold no
+/// quote).
+#[derive(Debug, Default)]
+struct PythonArgs {
+    /// The base64 of each value, in `sys.argv` order from `sys.argv[1]`.
+    encoded: Vec<String>,
+}
+
+impl PythonArgs {
+    /// A Python expression evaluating to `value`'s raw UTF-8 bytes.
+    fn bytes(&mut self, value: &str) -> String {
+        use base64::Engine;
+        self.encoded
+            .push(base64::engine::general_purpose::STANDARD.encode(value.as_bytes()));
+        format!("base64.b64decode(sys.argv[{}])", self.encoded.len())
+    }
+
+    /// Like [`Self::bytes`] but decoded to a Python `str` (`decode()` is
+    /// UTF-8).
+    fn text(&mut self, value: &str) -> String {
+        format!("{}.decode()", self.bytes(value))
+    }
+}
+
 impl ToolProfiles {
     /// Create tool profiles with all supported agent mappings
     pub fn new() -> Self {
@@ -182,6 +208,13 @@ impl ToolProfiles {
         if agent == AgentSoftware::AntiGravity {
             if let Some(call) =
                 self.map_antigravity_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
+        if agent == AgentSoftware::Muse {
+            if let Some(call) =
+                Self::map_muse_tool_call(scenario_event_type, scenario_args, scenario_call_id)
             {
                 return Some(call);
             }
@@ -1286,6 +1319,108 @@ impl ToolProfiles {
         }
     }
 
+    /// Map a scenario tool event onto Muse Code's native tools.
+    ///
+    /// Muse 1.4.8 declares every tool inside one Responses `namespace` tool
+    /// named `muse` (`agent-requests/muse/1.4.8/tools.json`). The call emitted
+    /// here carries the bare child name (`read_file`, `bash`, …); the Responses
+    /// handler adds `namespace: "muse"` from the request's declaration
+    /// (`apply_openai_responses_tool_namespaces`). Verified against the real
+    /// binary in M2 (specs/3rd-Party-Agents/Muse.md, "Provider wire shape"):
+    /// the bare name, the bare name with `namespace: "muse"` and the dotted
+    /// `muse.<name>` all dispatch, while `muse__<name>` is an unknown tool.
+    ///
+    /// Argument names follow the declared schemas. Relative paths stay
+    /// relative: Muse resolves them from its Active Workspace Root, so no
+    /// workspace-root rewriting is needed (unlike Grok or AntiGravity).
+    fn map_muse_tool_call(
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let string = |value: &str| serde_yaml::Value::String(value.to_string());
+        let (name, args) = match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                (
+                    "read_file",
+                    HashMap::from([("path".to_string(), string(path))]),
+                )
+            }
+            "writeFile" | "write_file" | "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                (
+                    "write_file",
+                    HashMap::from([
+                        ("path".to_string(), string(path)),
+                        ("content".to_string(), string(content)),
+                    ]),
+                )
+            }
+            // Muse's edit tool names its strings `find` / `replace`.
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let find =
+                    Self::first_string_arg(scenario_args, &["old_string", "old_str", "find"])?;
+                let replace =
+                    Self::first_string_arg(scenario_args, &["new_string", "new_str", "replace"])?;
+                (
+                    "edit_file",
+                    HashMap::from([
+                        ("path".to_string(), string(path)),
+                        ("find".to_string(), string(find)),
+                        ("replace".to_string(), string(replace)),
+                    ]),
+                )
+            }
+            // `bash` requires a `description` alongside the command.
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run the command");
+                (
+                    "bash",
+                    HashMap::from([
+                        ("command".to_string(), string(command)),
+                        ("description".to_string(), string(description)),
+                    ]),
+                )
+            }
+            // Muse's content search takes `paths` and `glob` as arrays.
+            "grep" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern"])?;
+                let mut args = HashMap::from([("pattern".to_string(), string(pattern))]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path"]) {
+                    args.insert(
+                        "paths".to_string(),
+                        serde_yaml::Value::Sequence(vec![string(path)]),
+                    );
+                }
+                if let Some(include) = Self::first_string_arg(scenario_args, &["include"]) {
+                    args.insert(
+                        "glob".to_string(),
+                        serde_yaml::Value::Sequence(vec![string(include)]),
+                    );
+                }
+                ("search", args)
+            }
+            // Muse's genuine question tool, declared by `exec
+            // --user-input-auto-resolve` and by `serve` with
+            // `userInputDialogs: true`; the scenario supplies its `questions`
+            // verbatim (the M8 question automation builds them).
+            "request_user_input" => ("request_user_input", scenario_args.clone()),
+            // No native directory-listing tool exists (`search` reads file
+            // contents only); a scenario lists a directory with `runCmd`.
+            _ => return None,
+        };
+        Some(super::ToolCall {
+            id: Self::tool_call_id(scenario_call_id),
+            name: name.to_string(),
+            args,
+        })
+    }
+
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
         self.resolve_workspace_relative_path(path)
     }
@@ -1504,34 +1639,32 @@ impl ToolProfiles {
         keys.iter().find_map(|key| args.get(*key)?.as_str())
     }
 
-    /// A Python expression evaluating to `value`'s raw UTF-8 bytes.
-    ///
-    /// The bytes are embedded as a base64 literal, so the expression contains
-    /// only `[A-Za-z0-9+/=]` plus `base64.b64decode("...")` — never a quote,
-    /// backslash, or newline. That is what keeps the surrounding
-    /// `python3 -c '<code>'` invocation safe to single-quote in *every* shell.
-    /// Codex runs its shell tool through PowerShell on Windows, where the
-    /// POSIX `'\''` quote-escaping sequence is a syntax error; encoding the
-    /// embedded data means the generated command never needs quote escaping at
-    /// all, so one `python3 -c '<code>'` form works under `sh`, `bash`, and
-    /// PowerShell alike.
-    fn python_bytes_expr(value: &str) -> String {
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
-        format!("base64.b64decode(\"{encoded}\")")
-    }
-
-    /// Like [`Self::python_bytes_expr`] but decoded to a Python `str`.
-    fn python_text_expr(value: &str) -> String {
-        format!("{}.decode(\"utf-8\")", Self::python_bytes_expr(value))
-    }
-
     fn shell_single_quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
 
-    fn python_command(code: String) -> String {
-        format!("python3 -c {}", Self::shell_single_quote(&code))
+    /// `python3 -c '<code>' '<arg>'...`: `code` reads its data from `args`
+    /// ([`PythonArgs`]), so `code` holds no string literal and no quote of any
+    /// kind, and each argument is base64 (`[A-Za-z0-9+/=]`).
+    ///
+    /// Codex runs its shell tool through Windows PowerShell 5.1 on Windows,
+    /// which passes an argument to a native program without escaping the
+    /// double quotes inside it, so the program's command-line parser drops
+    /// them: a `base64.b64decode("…")` literal in the code reached Python as
+    /// `base64.b64decode(…)`, a syntax error, and no file effect ran
+    /// (<https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_parsing#passing-arguments-that-contain-quote-characters>).
+    /// The POSIX `'\''` quote-escaping sequence is a syntax error there too.
+    /// Without any quote inside the single-quoted words, the one form is
+    /// valid, and means the same, under `sh`, `bash` and PowerShell alike.
+    fn python_command(code: String, args: PythonArgs) -> String {
+        debug_assert!(
+            !code.contains(['"', '\'']),
+            "the generated Python code must hold no quote: {code}"
+        );
+        std::iter::once(format!("python3 -c {}", Self::shell_single_quote(&code)))
+            .chain(args.encoded.iter().map(|arg| Self::shell_single_quote(arg)))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn python_replace_file_command(
@@ -1540,9 +1673,11 @@ impl ToolProfiles {
         new_string: &str,
         replace_all: bool,
     ) -> String {
-        let path = Self::python_text_expr(path);
-        let old_string = Self::python_text_expr(old_string);
-        let new_string = Self::python_text_expr(new_string);
+        let mut args = PythonArgs::default();
+        let path = args.text(path);
+        let old_string = args.text(old_string);
+        let new_string = args.text(new_string);
+        let not_found = args.text("old_string not found in ");
         let count = if replace_all { "-1" } else { "1" };
 
         // Read and write the file as raw UTF-8 bytes. `Path.read_text` /
@@ -1550,51 +1685,63 @@ impl ToolProfiles {
         // newline translation (`\r\n` <-> `\n`) — that silently rewrites every
         // line ending and breaks the scenario's exact-content assertions. Byte
         // I/O reproduces the scenario content verbatim on every platform.
-        Self::python_command(format!(
-            r#"import base64
+        Self::python_command(
+            format!(
+                r#"import base64, sys
 from pathlib import Path
 
 path = Path({path})
 old = {old_string}
 new = {new_string}
-text = path.read_bytes().decode("utf-8")
+text = path.read_bytes().decode()
 if old not in text:
-    raise SystemExit("old_string not found in " + str(path))
-path.write_bytes(text.replace(old, new, {count}).encode("utf-8"))
+    raise SystemExit({not_found} + str(path))
+path.write_bytes(text.replace(old, new, {count}).encode())
 "#
-        ))
+            ),
+            args,
+        )
     }
 
     fn python_write_file_command(path: &str, content: &str) -> String {
-        let path = Self::python_text_expr(path);
-        let content = Self::python_bytes_expr(content);
+        let mut args = PythonArgs::default();
+        let path = args.text(path);
+        let content = args.bytes(content);
 
         // Write raw UTF-8 bytes rather than `Path.write_text`: text mode on
         // Windows translates `\n` to `\r\n`, so `write_text` would corrupt the
         // line endings and fail the scenario's byte-exact content check.
-        Self::python_command(format!(
-            r#"import base64
+        Self::python_command(
+            format!(
+                r#"import base64, sys
 from pathlib import Path
 
 path = Path({path})
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_bytes({content})
 "#
-        ))
+            ),
+            args,
+        )
     }
 
     fn file_exists_command(path: &str) -> String {
-        let path = Self::python_text_expr(path);
+        let mut args = PythonArgs::default();
+        let path = args.text(path);
+        let missing = args.text("expected edited file does not exist: ");
 
-        Self::python_command(format!(
-            r#"import base64
+        Self::python_command(
+            format!(
+                r#"import base64, sys
 from pathlib import Path
 
 path = Path({path})
 if not path.exists():
-    raise SystemExit("expected edited file does not exist: " + str(path))
+    raise SystemExit({missing} + str(path))
 "#
-        ))
+            ),
+            args,
+        )
     }
 
     /// Substitute template variables with scenario args
@@ -2195,6 +2342,52 @@ if not path.exists():
         self.initialize_qwen_tools();
         self.initialize_opencode_tools();
         self.initialize_antigravity_tools();
+        self.initialize_muse_tools();
+    }
+
+    /// Muse Code's tool names: the children of its `muse` namespace tool.
+    ///
+    /// The main-agent set is the union of what 1.4.8 declares under
+    /// `exec`, `exec --user-input-auto-resolve` and `serve` (spec
+    /// "Provider wire shape", `agent-requests/muse/1.4.8/tools.json`).
+    /// `submit_reminder_decision` is the only tool a reminder child
+    /// (`x-tbh-agent-role: reminder:*`) declares; the scenario player answers
+    /// those requests itself (`super::muse_reminder_decision_args`).
+    fn initialize_muse_tools(&mut self) {
+        let muse_tools = [
+            "workflow",
+            "read_file",
+            "search",
+            "write_file",
+            "edit_file",
+            "read_memory",
+            "add_memory",
+            "edit_memory",
+            "work_stop",
+            "work_list",
+            "web_fetch",
+            "web_search",
+            "bash",
+            "bash_input",
+            "monitor",
+            "cron_create",
+            "cron_delete",
+            "cron_list",
+            "get_goal",
+            "create_goal",
+            "update_goal",
+            "report_progress",
+            "request_user_input",
+            "read_skill",
+            "work_status",
+            "snooze_reminder",
+            "write_todos",
+            "submit_reminder_decision",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        self.valid_tools.insert(AgentSoftware::Muse, muse_tools);
     }
 
     /// Initialize Grok Build CLI tool mappings.
@@ -4309,6 +4502,26 @@ impl ToolProfiles {
 mod tests {
     use super::*;
 
+    /// The code and the decoded base64 arguments of a generated
+    /// `python3 -c '<code>' '<arg>'...` command (`ToolProfiles::python_command`).
+    fn python_code_and_args(cmd: &str) -> (String, Vec<String>) {
+        use base64::Engine as _;
+        assert!(cmd.starts_with("python3 -c '"), "{cmd}");
+        // Every word after `-c` is single-quoted and holds no single quote,
+        // so the quoted words are the odd pieces between quotes.
+        let words: Vec<&str> = cmd.split('\'').skip(1).step_by(2).collect();
+        let args = words[1..]
+            .iter()
+            .map(|arg| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(arg)
+                    .expect("every argument is base64");
+                String::from_utf8(bytes).expect("UTF-8")
+            })
+            .collect();
+        (words[0].to_string(), args)
+    }
+
     fn string_arg(value: &str) -> serde_yaml::Value {
         serde_yaml::Value::String(value.to_string())
     }
@@ -4699,13 +4912,19 @@ mod tests {
             "Codex commands run under PowerShell, which rejects POSIX quote \
              escaping; the embedded data must be base64-encoded instead: {cmd}"
         );
-        // The target path is base64-embedded so the command body never needs
-        // shell quote escaping; verify it via the same encoding helper.
-        let expected_path = ToolProfiles::python_text_expr("hello.py");
+        // The target path travels as the first base64 argument, so the code
+        // holds no quote that Windows PowerShell 5.1 would strip on its way
+        // to `python3` (`ToolProfiles::python_command`).
+        let (code, args) = python_code_and_args(cmd);
         assert!(
-            cmd.contains(&format!("path = Path({expected_path})")),
-            "editFile command should target hello.py: {cmd}"
+            !code.contains(['"', '\'']),
+            "the Python code must hold no quote, or PowerShell 5.1 strips it: {code}"
         );
+        assert!(
+            code.contains("path = Path(base64.b64decode(sys.argv[1]).decode())"),
+            "{code}"
+        );
+        assert_eq!(args.first().map(String::as_str), Some("hello.py"), "{cmd}");
         assert!(cmd.contains("text.replace(old, new, 1)"));
         assert!(
             !edit.args.contains_key("file_path"),

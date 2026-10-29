@@ -78,6 +78,7 @@ impl Drop for TestLog {
 fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
+        priority: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -130,6 +131,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        allowed_tools: None,
     }
 }
 

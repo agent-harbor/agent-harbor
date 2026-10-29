@@ -2001,6 +2001,7 @@ mod tests {
 
     /// Verifies that linter reports missing #+TITLE error.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_title() {
         let result = lint_content("* Document\n");
         assert!(result.errors.iter().any(|e| e.message.contains("TITLE")));
@@ -2008,6 +2009,7 @@ mod tests {
 
     /// Verifies that linter reports error for inline #+PROPERTY usage.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_property_error() {
         let content = r#"#+TITLE: Test Status
 #+PROPERTY: next_steps Do something
@@ -2020,6 +2022,7 @@ mod tests {
 
     /// Verifies that linter reports missing "* Document" section.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_document_section() {
         let content = r#"#+TITLE: Test Status
 
@@ -2037,6 +2040,7 @@ mod tests {
 
     /// Verifies that linter accepts a valid minimal status file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_minimal_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2077,6 +2081,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_wiki_root_with_milestone_index() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -2110,6 +2115,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_wiki_root_with_milestone_groups() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -2141,6 +2147,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_split_milestone_detail_page() {
         let content = r#"#+TITLE: M8B: Persistent Storage
 
@@ -2183,6 +2190,7 @@ mod tests {
 
     /// Verifies that linter rejects non-ISO date formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_date_format() {
         let content = r#"#+TITLE: Test Status
 
@@ -2207,6 +2215,7 @@ mod tests {
 
     /// Verifies that linter rejects invalid milestone status values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_milestone_status() {
         let content = r#"#+TITLE: Test Status
 
@@ -2245,6 +2254,7 @@ mod tests {
     /// milestone back into `ah implement`'s default selection set. See
     /// `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_superseded_is_a_valid_milestone_status() {
         let content = r#"#+TITLE: Test Status
 
@@ -2282,6 +2292,7 @@ mod tests {
 
     /// Verifies that passing unit tests require file property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_passing_unit_test_requires_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2322,6 +2333,7 @@ mod tests {
 
     /// Verifies that passing command-style tests do not require file property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_passing_command_does_not_require_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2362,6 +2374,7 @@ mod tests {
     /// A command pointer is decided by the spec's closed runner vocabulary
     /// (form 1), never by "the name contains a space".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_detection() {
         // Runner command plus at least one argument.
         assert!(is_command_pointer("cargo build -p foo"));
@@ -2416,6 +2429,7 @@ mod tests {
     /// `git diff --check` appearing under two milestones must NOT be a
     /// duplicate; the same string appearing twice under ONE milestone must be.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_one_command_may_verify_two_milestones() {
         fn doc(second_milestone_entry: &str) -> String {
             format!(
@@ -2486,6 +2500,7 @@ mod tests {
 
     /// The TypeScript arm must find a title that exists...
     #[test]
+    #[serial_test::parallel(env)]
     fn test_js_title_extraction_covers_the_real_shapes() {
         let source = r#"
 import { describe, it, test } from 'vitest';
@@ -2523,6 +2538,7 @@ describe('the reviewer roster', () => {
     /// worse than no matcher, so both directions are asserted against the same
     /// file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_typescript_pointer_discriminates_present_from_absent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ts = dir.path().join("refinement.test.ts");
@@ -2556,6 +2572,7 @@ describe('the reviewer roster', () => {
 
     /// A `.tsx` pointer takes the TypeScript arm, not the Rust `fn name(` arm.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tsx_pointer_uses_the_typescript_arm() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tsx = dir.path().join("Card.test.tsx");
@@ -2568,6 +2585,7 @@ describe('the reviewer roster', () => {
     /// exact string "Justfile" routed it into the Rust arm, where every target
     /// failed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lowercase_justfile_takes_the_justfile_arm() {
         let dir = tempfile::tempdir().expect("tempdir");
         let jf = dir.path().join("justfile");
@@ -2580,6 +2598,7 @@ describe('the reviewer roster', () => {
     /// name. Searching the Justfile for `test-rust-single some_test:` can never
     /// match, so without truncation no parameterised recipe was pointable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_justfile_pointer_ignores_target_arguments() {
         let dir = tempfile::tempdir().expect("tempdir");
         let jf = dir.path().join("Justfile");
@@ -2600,6 +2619,7 @@ describe('the reviewer roster', () => {
     /// longer name that merely starts with the target, and must not accept a
     /// variable assignment (which `just <name>` cannot run).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_justfile_target_matcher_boundaries() {
         let content = concat!(
             "CARGO_FLAGS := \"-p ah-cli\"\n",
@@ -2623,6 +2643,7 @@ describe('the reviewer roster', () => {
     /// one exception is the spec's own: a `just <target>` pointer aimed at a
     /// Justfile still has its target verified.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_does_not_resolve_its_command_inside_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rs = dir.path().join("egress_allowlist_e2e.rs");
@@ -2662,6 +2683,7 @@ describe('the reviewer roster', () => {
     /// with "Test '...' not found", which made `file:` unusable on the one
     /// pointer form the spec says may repeat across milestones.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_with_file_passes_but_a_bad_path_still_fails() {
         let repo = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
@@ -2730,6 +2752,7 @@ describe('the reviewer roster', () => {
     /// Unit-level contract of [`strip_surrounding_quotes`]: exactly one matched
     /// pair comes off, and nothing else about the value is disturbed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_surrounding_quotes_removes_one_matched_pair_only() {
         // The case this exists for: a title containing a colon that the author
         // quoted out of YAML reflex.
@@ -2795,6 +2818,7 @@ describe('the reviewer roster', () => {
     /// and produced the doubled-quote diagnostic
     /// `No it()/test()/describe() title ''EG1: ...''`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_quoted_test_name_resolves_against_the_unquoted_title() {
         let repo = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
@@ -2874,6 +2898,7 @@ describe('the reviewer roster', () => {
 
     /// A `::`-qualified Rust pointer names the same function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rust_pointer_accepts_a_module_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rs = dir.path().join("spec.rs");
@@ -2885,6 +2910,7 @@ describe('the reviewer roster', () => {
     /// End-to-end through the linter: a spaced TypeScript title no longer buys
     /// an exemption from the spec-mandatory `file` property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_spaced_title_without_file_is_now_an_error() {
         let content = r#"#+TITLE: Test Status
 
@@ -2928,6 +2954,7 @@ describe('the reviewer roster', () => {
     /// A `file:` naming several comma-separated paths is rejected explicitly,
     /// rather than being joined into one nonsense path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_comma_joined_file_list_is_rejected() {
         let content = r#"#+TITLE: Test Status
 
@@ -2968,6 +2995,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that linter reports error for prohibited sections like Timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_prohibited_section() {
         let content = r#"#+TITLE: Test Status
 
@@ -2995,6 +3023,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that high-assurance verification fields are accepted without errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extended_verification_properties_valid() {
         let content = r#"#+TITLE: Test Status
 
@@ -3038,6 +3067,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that empty high-assurance verification fields produce descriptive errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extended_verification_properties_empty_rejected() {
         let content = r#"#+TITLE: Test Status
 
@@ -3170,6 +3200,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_status_token_outside_the_closed_vocabulary_is_refused() {
         for admitted in ["filed", "open", "in_progress"] {
             let content = ISSUE_SKELETON.replace(":status: open", &format!(":status: {admitted}"));
@@ -3219,6 +3250,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_qualifier_is_bounded_at_thirty_words_and_cannot_span_a_line() {
         let qualifier =
             |words: usize| (0..words).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ");
@@ -3275,6 +3307,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_suggested_direction_heading_carrying_the_template_parenthetical_is_a_violation() {
         let with_section = ISSUE_SKELETON.replace(
             "* Related",
@@ -3331,6 +3364,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recorded_must_parse_as_a_date_and_equal_the_filename_date() {
         // Premise: the skeleton's two copies agree.
         assert!(lint_issue_content(ISSUE_SKELETON).errors.is_empty());
@@ -3389,6 +3423,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_in_must_name_the_repository_whose_issues_directory_holds_the_file() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let outer = root.path().join("outer");
@@ -3416,9 +3451,11 @@ describe('the reviewer roster', () => {
         // Mis-filed: the named repository is reachable and has its own
         // `issues/`, and this file is not in it.
         let result = lint_at(&outer.join("issues"), ":observed_in: nested @ abc1234");
+        // The destination is a path, spelled with the platform's separator.
+        let destination = Path::new("nested").join("issues").display().to_string();
         assert!(
             result.warnings.iter().any(|w| {
-                w.message.contains("names 'nested'") && w.message.contains("nested/issues")
+                w.message.contains("names 'nested'") && w.message.contains(&destination)
             }),
             "a resolvable destination must be named, got {:?}",
             messages(&result),
@@ -3481,6 +3518,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_one_rule_with_a_live_backlog_warns_and_every_rule_at_zero_violations_fails() {
         // The premise every other cell rests on: the skeleton is clean.
         let clean = lint_issue_content(ISSUE_SKELETON);
@@ -3706,6 +3744,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_naming_and_structure_validation_reject_what_their_families_name() {
         // Premise: the skeleton under its conformant name is clean, so each
         // arm below is attributable to the one thing it changed.
@@ -3847,6 +3886,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_required_property_must_carry_a_value_and_extras_come_after_the_four() {
         for required in ["status", "recorded", "observed_in", "area"] {
             let emptied = match required {
@@ -3911,6 +3951,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_check_paths_is_opt_in_and_judges_only_the_path_shaped_area_entries() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let repo = root.path().join("repo");
@@ -3985,6 +4026,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not()
      {
         const MARKDOWN: &str = r#"# A command reports success while erroring

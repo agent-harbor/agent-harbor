@@ -23,6 +23,7 @@ default = [
   "goose",
   "grok-build",
   "amp",
+  "muse",
 ]
 # Feature gates for each agent backend
 claude = []
@@ -38,6 +39,7 @@ crush = []
 groq = []
 amp = []
 grok-build = []
+muse = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []
@@ -82,6 +84,9 @@ flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+# The Cursor CLI names a workspace's chats directory after the MD5 of its
+# path; `cursor_session::paths` verifies a recorded working directory by it.
+md-5 = "0.10"
 # Decodes the AntiGravity conversation database's protobuf metadata
 # (`agy_session::metadata`).
 prost = "0.14"
@@ -114,6 +119,9 @@ url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 which = "6.0"
+# Zed stores its agent threads zstd-compressed (`zed_session`,
+# `threads/threads.db` rows with `data_type = 'zstd'`).
+zstd = { workspace = true }
 
 # Additional dependencies for agent management
 [dependencies.agent-client-protocol]
@@ -191,6 +199,7 @@ tracing-subscriber = { workspace = true }
 # recorded command (the agent) from the commands it runs.
 [dependencies.ah-proc-contain]
 workspace = true
+features = ["tokio"]
 
 [dependencies.ah-proc-inspect]
 workspace = true

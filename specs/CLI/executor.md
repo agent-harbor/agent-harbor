@@ -167,6 +167,16 @@ Caused by:
       unmet: os.windows: no advertised feature with this name
 ```
 
+`ah agent start --server <NAME|URL> --executor <ID> --account <A>` delivers the
+account's credential to the named executor by **launcher projection**
+([Self-Hosted-Fleet.md §3.6.5](../Self-Hosted-Fleet.md#365-launcher-projection-to-a-remote-executor)):
+the client seals it for the executor's vault device and the server relays only
+ciphertext. It needs `--executor` (a credential cannot be sealed for a machine
+the server has not chosen), an executor that advertises the `vault.device`
+feature (enroll it with `ah credentials device enroll`), and a Claude
+setup-token account; anything else fails before a task exists, naming the
+remedy. The executor daemon's environment must supply `AH_VAULT_PASSPHRASE`.
+
 ### ah executor provision
 
 ```text

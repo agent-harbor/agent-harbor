@@ -435,6 +435,7 @@ mod tests {
     /// flood, and a legitimate request queued behind the flood must still be
     /// served once the idle connections ahead of it are dropped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn an_idle_connection_flood_is_capped_and_a_queued_request_is_still_served() {
         const LIMIT: usize = 4;
         const FLOOD: usize = LIMIT * 3;
@@ -504,6 +505,7 @@ mod tests {
     /// closed, so a peer still waiting in the accept queue is disconnected
     /// rather than left waiting for a slot that will never be granted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn dropping_a_saturated_endpoint_disconnects_queued_peers_promptly() {
         // Far longer than the test's bound, so only teardown can explain the
         // queued peer being released.
@@ -546,6 +548,7 @@ mod tests {
 
     /// A zero cap would accept nothing, ever; it is refused at bind time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_zero_connection_cap_is_refused() {
         let refused = LineEndpoint::bind(
             LineEndpointNames {

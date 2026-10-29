@@ -534,6 +534,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grid_table_basic() {
         let table = GridTable::new()
             .title("Test")
@@ -560,6 +561,7 @@ mod tests {
     /// wide; fitted, it truncates to the terminal (80 columns at most here,
     /// the fallback, unless the test runs in a wider terminal).
     #[test]
+    #[serial_test::parallel(env)]
     fn a_table_not_fitted_to_the_terminal_prints_every_cell_whole() {
         let wide = "w".repeat(400);
         let whole = GridTable::new()
@@ -579,6 +581,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_width_falls_back_for_zero_sized_terminal() {
         let detected = terminal_width_from_detection(Ok::<_, ()>((0, 0)));
         let timestamp = std::time::SystemTime::now()
@@ -607,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grid_table_with_separators() {
         let table =
             GridTable::new().headers(vec!["A", "B"]).row(vec!["1", "2"]).row(vec!["3", "4"]);
@@ -621,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_style_no_style() {
         let style = Style::default();
         let result = apply_style("test", &style);
@@ -628,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_style_with_color() {
         let style = Style::default().fg(Color::Green);
         let result = apply_style("test", &style);
@@ -637,6 +643,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_style_with_bold() {
         let style = Style::default().add_modifier(Modifier::BOLD);
         let result = apply_style("test", &style);
@@ -645,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_truncate_to_width() {
         assert_eq!(truncate_to_width("hello", 3), "hel");
         assert_eq!(truncate_to_width("hi", 10), "hi");
@@ -652,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_styled_cell() {
         let cell = StyledCell::new("test");
         assert_eq!(cell.content, "test");

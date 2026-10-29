@@ -10,11 +10,14 @@
 //! The `UiRoot` struct gets flattened into the main schema, while other structs
 //! like `RepoConfig` remain as nested sections.
 
+pub mod account_limits;
 pub mod ask;
 pub mod branch;
+pub mod breakage_reports;
 pub mod bundles;
 pub mod command_execution;
 pub mod credential_storage;
+pub mod custom_llm_providers;
 pub mod data_sources;
 pub mod duration;
 pub mod execution_profiles;
@@ -22,7 +25,9 @@ pub mod experimental;
 pub mod extensions;
 pub mod fleetctl;
 pub mod history;
+pub mod import;
 pub mod inbound_email;
+pub mod inbox;
 pub mod llm_policy;
 pub mod llm_provider;
 pub mod llm_proxy;
@@ -30,6 +35,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod network;
 pub mod org;
+pub mod plugin_host;
 pub mod policy_floor;
 pub mod project_materializers;
 pub mod rendezvous;
@@ -39,6 +45,7 @@ pub mod research;
 pub mod sandbox;
 pub mod sandbox_defaults;
 pub mod sandbox_profiles;
+pub mod screen_activity;
 pub mod secret_shielding;
 pub mod server;
 pub mod session_trust;

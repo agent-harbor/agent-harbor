@@ -64,6 +64,10 @@ members = [
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-bot-manager",
+  # Breakage report contract (Breakage-Ingestion-API.md, BI1): closed types,
+  # registry, validator and detectors shared by the clients and the platform
+  # ingest service. Pure by default; it must never depend on ah-credentials.
+  "crates/ah-breakage-report",
   "crates/ah-browser-detect",
   "crates/ah-cli",
   "crates/ah-client-api",
@@ -117,6 +121,8 @@ members = [
   "crates/ah-domain-types",
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
+  # Authenticated endpoints — per-session protocol-aware brokers (SDS10)
+  "crates/ah-endpoint-broker",
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
@@ -148,6 +154,8 @@ members = [
   "crates/ah-hang-diag-fixtures",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
+  # History adapters for communication tools (Sensitive Data Sources SDS9)
+  "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -158,6 +166,10 @@ members = [
   # distribution, and the downgrade-resistance chain that must complete before
   # any DEK or credential material is released.
   "crates/ah-iwa-executor",
+  # SDS13 proof of concept: per-OS app binding of sensitive-store read keys
+  # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
+  # broker and the Secret Service negative control.
+  "crates/ah-key-custody",
   "crates/ah-lib-loader",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
@@ -188,6 +200,7 @@ members = [
   # REAL durable-HA stores/reconciler/workers under deterministic faults for the
   # multi-node cell harness gate tests).
   "crates/ah-m8-faults-check",
+  "crates/ah-macos-keychain",
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
@@ -225,12 +238,21 @@ members = [
   # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
   # compositing/relay helpers (behind experimental.plugins).
   "crates/ah-plugin-protocol",
+  # SDS15: private headless desktops for capture code and its tests
+  # (isolation re-exec, private GuiAssert sessions, the fake operator desktop).
+  "crates/ah-private-desktop",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
+  # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
+  # spawn paths share.
+  "crates/ah-prompt-assembly",
+  # Custody of the LLM proxy CA private keys (RLP-AREQ3)
+  "crates/ah-proxy-ca-custody",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-build",
@@ -268,6 +290,12 @@ members = [
   "crates/ah-scheduled-tasks-runtime",
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
+  # Screen Activity Archive layer 1: change detection and pixel-only window
+  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-activity",
+  # SDS14: capture-cost benchmark of the three screen-activity pipelines
+  # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-capture-bench",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",
@@ -459,6 +487,7 @@ ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
 ah-background = { path = "./crates/ah-background" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
+ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
@@ -491,6 +520,7 @@ ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
+ah-endpoint-broker = { path = "./crates/ah-endpoint-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
@@ -511,6 +541,7 @@ ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
+ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
@@ -522,6 +553,7 @@ ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
+ah-macos-keychain = { path = "./crates/ah-macos-keychain" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
@@ -536,9 +568,12 @@ ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }
 ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
+ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
+ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
@@ -565,6 +600,7 @@ ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
+ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
@@ -712,6 +748,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+# The ECDSA primitive behind rcgen's and rustls's default provider; used
+# directly for executor SVID renewal's proof of possession.
+ring = "0.17"
 rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
@@ -899,6 +938,65 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # `open_with_flags`), then bump both patches and both lockfiles together.
 # `just check-workspace-dep-alignment` is the guard against drifting apart again.
 sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
+
+# openssl-src 300.6.1+3.6.3 + a Windows fix: drop the `$` from --openssldir.
+#
+# `ah-local-db`'s `libsqlite3-sys` dependency enables
+# `bundled-sqlcipher-vendored-openssl` on every non-macOS target (SDS2,
+# specs/Encrypted-Chat-History-Database.md), which pulls in `openssl-sys`
+# with its `vendored` feature, which builds OpenSSL from source via
+# `openssl-src`. On Windows, `openssl-src` passes
+# `--openssldir=SYS$MANAGER:[OPENSSL]` to OpenSSL's `Configure` — its own
+# documented "do not install anywhere" sentinel (inert on VMS, where that
+# path shape is real; meaningless everywhere else). OpenSSL's Windows
+# makefile generator bakes that value into a `-D"OPENSSLDIR=..."` compiler
+# flag applied to EVERY compiled source (crypto/, ssl/, providers/ and
+# apps/ alike — not just apps/, which the first version of this patch
+# wrongly assumed), escaping the literal `$` as `\$` for `nmake`. `nmake`
+# does not honor `\` as an escape before `$`: it still reads `$M` as a
+# reference to an undefined single-letter macro named `M`, which expands
+# to nothing, leaving the backslash behind and corrupting the value to
+# `SYS\ANAGER:[OPENSSL]`. That malformed string then fails `cl.exe` on the
+# very first object file, with `NMAKE : fatal error U1077`, blocking every
+# from-scratch Windows build of `ah-cli` (or anything depending on
+# `ah-local-db`) with a clean `CARGO_TARGET_DIR` — see
+# agent-harbor-pm issues/2026-10-22-vendored-openssl-windows-nmake-three-
+# layer-build-break.md. This is an OpenSSL/nmake interaction bug, not an
+# `openssl-src`-specific one; `openssl-src` just happens to be the thing
+# that chooses to pass a `$`-bearing sentinel on Windows.
+#
+# The fix: never pass nmake a sentinel containing `$`. The patched
+# `src/lib.rs` uses a real, `$`-free directory under the crate's own
+# install_dir instead — exactly as inert as the VMS sentinel, since nothing
+# in a `no-shared no-tests` vendored static build ever runs
+# `nmake install`. `no-apps` is kept too (harmless: this workspace only
+# ever links `libssl`/`libcrypto`, never the `openssl` CLI applet).
+#
+# Checked both the pinned release (300.6.1+3.6.3) and the latest one on
+# crates.io as of 2026-10-22 (400.0.2+4.0.3, OpenSSL 4.0.3) via docs.rs's
+# rendered source: neither passes `no-apps`, and both still use the
+# `$`-bearing sentinel unconditionally on Windows, so there is no upstream
+# version to bump to that already carries either half of this fix.
+# openssl-sys's own build script (`find_vendored.rs`) exposes no env var to
+# inject extra `Configure` arguments or override this value (only
+# `OPENSSL_CONFIG_DIR`, which `openssl-src` itself ignores on Windows — see
+# the `else` branch this patch's windows branch sits beside in `src/lib.rs`).
+# A `[patch.crates-io]` fork is therefore the narrowest available fix,
+# following the same pattern as `sqlx-core` above.
+#
+# `agent-harbor/openssl-src-no-apps-windows-patch` is seeded from the exact
+# crates.io-published tree for 300.6.1+3.6.3 (which `.cargo_vcs_info.json`
+# records as alexcrichton/openssl-src-rs@64c38cc48205400720199476aff8a780f98d167d,
+# "Update to openssl 3.6.3 (#284)"). Pinned by commit so `cargo`'s automatic
+# git-submodule fetch (the vendored `openssl/` tree) resolves
+# deterministically; see that repo's commit history for the upstream-vs-
+# patch diff (first commit tried `no-apps` alone, confirmed insufficient by
+# a real build still failing on `crypto/aes/aes_cfb.c`; second commit is the
+# one referenced below). The pinned commit on top of those also drops the
+# root `[workspace]` section, whose `testcrate` member the fork never
+# carried: Cargo ignores the dangling member of a git dependency, but
+# Nix's `importCargoLock` vendoring loads the workspace and fails on it.
+openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x

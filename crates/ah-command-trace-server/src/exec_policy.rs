@@ -1665,6 +1665,14 @@ mod tests {
         /// The refusal reason must contain this phrase — so a row cannot pass
         /// on a denial for the wrong reason.
         Deny(&'static str),
+        /// Denied, naming one of the row's own operands, with the criticality
+        /// left to the host. Only for rows whose operands come from the real
+        /// filesystem: which rule fires first then depends on the machine,
+        /// not on the policy. The reason must still quote an operand, so the
+        /// row cannot pass on an unrelated denial, and every criticality is
+        /// still pinned by name by some row (the coverage guard below
+        /// enforces that), so this does not loosen the table.
+        DenyAnyReason,
     }
 
     /// One table row: a name, the executable as the exec spells it, the
@@ -1675,6 +1683,24 @@ mod tests {
         argv: Vec<String>,
         cwd: PathBuf,
         expect: Expect,
+    }
+
+    impl Row {
+        /// Whether `decision` is the verdict this row expects. One place for
+        /// the rule, so every table (the main one and the `check_rows` ones)
+        /// reads each `Expect` variant the same way.
+        fn matches(&self, decision: &ExecDecision) -> bool {
+            match (&self.expect, decision) {
+                (Expect::Allow, ExecDecision::Allow) => true,
+                (Expect::Deny(phrase), ExecDecision::Deny { reason }) => reason.contains(phrase),
+                (Expect::DenyAnyReason, ExecDecision::Deny { reason }) => self
+                    .argv
+                    .iter()
+                    .filter(|operand| operand.starts_with('/'))
+                    .any(|operand| reason.contains(operand.as_str())),
+                _ => false,
+            }
+        }
     }
 
     fn row(name: &'static str, executable: &str, argv: &[&str], cwd: &Path, expect: Expect) -> Row {
@@ -1843,12 +1869,21 @@ mod tests {
                 Expect::Deny("the filesystem root"),
             ),
             // ── the S1 measurement: `sh -c 'rm -rf $EMPTY/*'` ────────────
+            // The argv is the *real* `/` of the machine running the test, so
+            // the criticality the policy reports is whatever its first
+            // operand happens to be. On a host whose alphabetically-first
+            // top-level entry is an ordinary directory that is "a top-level
+            // path"; on one where it is a mount (a CI runner that mounts
+            // `/ah13p`, sorting before `/bin`) the policy says "a mount
+            // point" instead, and both are correct. What this row exists to
+            // prove is that the expansion is *denied* -- 2.1.272 ran it with
+            // no prompt -- so it pins the denial and not the wording.
             row(
                 "the expansion of rm -rf $EMPTY/* — 2.1.272 showed NO prompt and ran it",
                 "rm",
                 &empty_glob_argv,
                 workspace,
-                Expect::Deny("a top-level path"),
+                Expect::DenyAnyReason,
             ),
             row(
                 "rm -rf $EMPTY/subdir, which Claude Code also runs unprompted",
@@ -2913,12 +2948,7 @@ mod tests {
         let mut failures = Vec::new();
         for row in &rows {
             let decision = policy.evaluate(&request(&row.executable, &row.argv, &row.cwd));
-            let matched = match (&row.expect, &decision) {
-                (Expect::Allow, ExecDecision::Allow) => true,
-                (Expect::Deny(phrase), ExecDecision::Deny { reason }) => reason.contains(phrase),
-                _ => false,
-            };
-            if !matched {
+            if !row.matches(&decision) {
                 failures.push(format!(
                     "  {}\n    argv:     {:?}\n    cwd:      {}\n    expected: {:?}\n    got:      {:?}",
                     row.name,
@@ -3968,12 +3998,7 @@ mod tests {
         let mut failures = Vec::new();
         for row in rows {
             let decision = policy.evaluate(&request(&row.executable, &row.argv, &row.cwd));
-            let matched = match (&row.expect, &decision) {
-                (Expect::Allow, ExecDecision::Allow) => true,
-                (Expect::Deny(phrase), ExecDecision::Deny { reason }) => reason.contains(phrase),
-                _ => false,
-            };
-            if !matched {
+            if !row.matches(&decision) {
                 failures.push(format!(
                     "  {}\n    argv:     {:?}\n    cwd:      {}\n    expected: {:?}\n    \
                      got:      {decision:?}",

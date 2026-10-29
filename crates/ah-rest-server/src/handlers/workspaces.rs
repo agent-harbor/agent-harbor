@@ -821,6 +821,7 @@ mod tests {
     /// a full commit id: anything else would let the request name a file or a
     /// revision the trust rule cannot pin.
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_source_and_revision_are_validated() {
         let full = "0123456789abcdef0123456789abcdef01234567";
         let accepted = [
@@ -880,6 +881,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_names_and_ids_are_validated() {
         assert!(validate_name("my-workspace").is_ok());
         for bad in ["", " padded", "line\nbreak"] {
@@ -891,6 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_workspace_inplace_returns_remote_handle() {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let payload = PrepareWorkspaceRequestPayload {
@@ -920,6 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_workspace_empty_token_is_noop() {
         let payload = CleanupWorkspaceRequestPayload {
             cleanup_token: String::new(),

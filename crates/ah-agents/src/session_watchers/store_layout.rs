@@ -24,7 +24,8 @@
 //! The layouts are documented in `docs/research/Claude-Session-File-Format.md`
 //! ("Files that are not transcripts"), `docs/research/Grok-Session-File-Format.md`
 //! ("Sessions without a transcript", "`session_search.sqlite`") and
-//! `specs/3rd-Party-Agents/Gemini-CLI.md` ("Session store layout").
+//! `specs/3rd-Party-Agents/Gemini-CLI.md` ("Session store layout"; the
+//! project marker, the prompt log and saved chats).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,30 @@ pub enum NonSessionStoreFile {
     /// the project's path. Gemini CLI writes it for every project directory
     /// it creates, whether or not a chat is ever saved under `chats/`.
     GeminiProjectRoot,
+    /// Gemini CLI's prompt log, `tmp/<project>/logs.json`: an array of
+    /// `{sessionId, messageId, type, message, timestamp}` entries, one per
+    /// prompt the user sent, across the project's sessions, for the prompt
+    /// history of the input box (`Logger` in
+    /// `packages/core/src/core/logger.ts`). Every prompt is also a `user`
+    /// message of its session file, which is the conversation.
+    GeminiPromptLog,
+    /// A Gemini CLI saved chat, `tmp/<project>/checkpoint-<tag>.json`, which
+    /// `/chat save <tag>` writes: a copy of the model history (`Content[]`)
+    /// of a conversation whose session file holds it, kept to be restored by
+    /// `/chat resume <tag>`, with no session identity of its own (`Logger`).
+    GeminiChatCheckpoint,
+    /// A VS Code Copilot Chat editing session's state,
+    /// `workspaceStorage/<window>/chatEditingSessions/<session>/state.json`
+    /// and its snapshots `…/contents/<hash>`: the files a chat session
+    /// edited, their snapshots and undo stops (`ChatEditingSession`). The
+    /// conversation is the chat session's own file
+    /// (`crate::copilot_chat_session::paths`).
+    CopilotChatEditingState,
+    /// A Windsurf channel's implicit trajectory, `implicit/<id>.pb`: the
+    /// steps of its Cascade conversations merged into the context the
+    /// language server keeps, most of them cleared. The conversations are
+    /// the `cascade/<id>.pb` files (`crate::windsurf_session`).
+    WindsurfImplicitTrajectory,
 }
 
 impl NonSessionStoreFile {
@@ -65,7 +90,11 @@ impl NonSessionStoreFile {
         match self {
             Self::ClaudeWorkflowJournal => AgentType::ClaudeCode,
             Self::GrokSearchIndex => AgentType::Grok,
-            Self::GeminiProjectRoot => AgentType::Gemini,
+            Self::GeminiProjectRoot | Self::GeminiPromptLog | Self::GeminiChatCheckpoint => {
+                AgentType::Gemini
+            }
+            Self::CopilotChatEditingState => AgentType::CopilotChat,
+            Self::WindsurfImplicitTrajectory => AgentType::Windsurf,
         }
     }
 
@@ -75,6 +104,10 @@ impl NonSessionStoreFile {
             Self::ClaudeWorkflowJournal => "workflow-journal",
             Self::GrokSearchIndex => "search-index",
             Self::GeminiProjectRoot => "project-root-marker",
+            Self::GeminiPromptLog => "prompt-log",
+            Self::GeminiChatCheckpoint => "chat-checkpoint",
+            Self::CopilotChatEditingState => "chat-editing-state",
+            Self::WindsurfImplicitTrajectory => "implicit-trajectory",
         }
     }
 }
@@ -89,6 +122,12 @@ fn ancestor_name(path: &Path, levels: usize) -> Option<&str> {
 /// is never opened.
 pub fn non_session_store_file(path: &Path) -> Option<NonSessionStoreFile> {
     let name = path.file_name()?.to_str()?;
+    if crate::copilot_chat_session::paths::is_editing_state_path(path) {
+        return Some(NonSessionStoreFile::CopilotChatEditingState);
+    }
+    if crate::windsurf_session::is_implicit_trajectory_path(path) {
+        return Some(NonSessionStoreFile::WindsurfImplicitTrajectory);
+    }
     match name {
         // `workflows/<workflow>/journal.jsonl`; the workflow directory's name
         // (`wf_<id>` on the fleet) is not relied on.
@@ -97,6 +136,15 @@ pub fn non_session_store_file(path: &Path) -> Option<NonSessionStoreFile> {
         }
         ".project_root" if ancestor_name(path, 2) == Some("tmp") => {
             Some(NonSessionStoreFile::GeminiProjectRoot)
+        }
+        "logs.json" if ancestor_name(path, 2) == Some("tmp") => {
+            Some(NonSessionStoreFile::GeminiPromptLog)
+        }
+        _ if ancestor_name(path, 2) == Some("tmp")
+            && name.starts_with("checkpoint-")
+            && name.ends_with(".json") =>
+        {
+            Some(NonSessionStoreFile::GeminiChatCheckpoint)
         }
         _ if ancestor_name(path, 1) == Some("sessions")
             && matches!(
@@ -227,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn non_session_files_are_recognized_by_name_and_place() {
         let cases = [
             (
@@ -255,6 +304,16 @@ mod tests {
                 Some(NonSessionStoreFile::GeminiProjectRoot),
             ),
             ("/h/.gemini/tmp/0b0e2f8e/chats/.project_root", None),
+            (
+                "/h/.gemini/tmp/0b0e2f8e/logs.json",
+                Some(NonSessionStoreFile::GeminiPromptLog),
+            ),
+            ("/h/.gemini/tmp/0b0e2f8e/chats/logs.json", None),
+            (
+                "/h/.gemini/tmp/0b0e2f8e/checkpoint-review.json",
+                Some(NonSessionStoreFile::GeminiChatCheckpoint),
+            ),
+            ("/h/.gemini/tmp/0b0e2f8e/chats/checkpoint-review.json", None),
             // Deeper below a workflow is not the journal's place.
             (
                 "/h/.claude/projects/-w/0b0e2f8e/subagents/workflows/wf_1/x/journal.jsonl",
@@ -287,6 +346,7 @@ mod tests {
     /// splits there as it splits `/` elsewhere.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn non_session_files_are_recognized_in_windows_paths() {
         let cases = [
             (
@@ -312,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_summary_needs_both_message_counts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("summary.json");
@@ -343,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_sessions_without_transcript_lists_summary_only_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("sessions");

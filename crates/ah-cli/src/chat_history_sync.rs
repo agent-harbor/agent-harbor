@@ -25,11 +25,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use ah_local_db::chat_history::{
-    BackfillSweepState, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatSurface,
-    CompleteListing, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, PageComparison,
-    SyncAccountState, SyncFailureKind, SyncQueueOptions, SyncReadFailure, SyncReadStored,
-    SyncReadWrite, UpsertChatSessionRequest, account_key_for_email, canonical_remote_time,
-    email_of_account_key, format_chat_timestamp, parse_chat_timestamp, sync_conversation_id,
+    AccountSighting, BackfillSweepState, ChatAeadCipher, ChatConversationPayload, ChatOrigin,
+    ChatSessionAccount, ChatSurface, CompleteListing, EncryptedChatHistoryStore, EnvelopeInput,
+    EnvelopePage, PageComparison, SweepReason, SyncAccountState, SyncFailureKind, SyncQueueOptions,
+    SyncReadFailure, SyncReadStored, SyncReadWrite, UpsertChatSessionRequest, account_key_for_id,
+    canonical_remote_time, format_chat_timestamp, is_valid_provider_account_id,
+    parse_chat_timestamp, sync_conversation_id,
 };
 use chrono::{DateTime, Utc};
 
@@ -40,6 +41,7 @@ use crate::chat_history_cmd::{
 use crate::cloud_coding::{
     self, BackfillFailure, BackfillHostSession, BackfillPacing, BackfillThrottleStop,
     EnvelopePageRequest, EnvelopePageResponse, FetchConversationsResponse, FetchItem,
+    HostFailureKind,
 };
 
 /// `δ`, the watermark margin (spec §5.2; a first guess, §10 question 7).
@@ -59,8 +61,10 @@ pub(crate) struct SweepSettings<'a> {
     pub(crate) provider: &'a str,
     pub(crate) profile_name: &'a str,
     pub(crate) profile_path: &'a Path,
-    /// The profile's recorded email for the provider (`metadata.json`).
-    pub(crate) metadata_email: Option<&'a str>,
+    /// The account of the profile's newest sweep that obtained an id
+    /// (`last_account_key`, spec §7.1), whose throttle window is checked
+    /// before the sweep starts (§4.2 "Throttle state").
+    pub(crate) last_account_key: Option<&'a str>,
     pub(crate) request_spacing_ms: u64,
     /// Per-request automation timeout.
     pub(crate) timeout: Duration,
@@ -78,59 +82,117 @@ pub(crate) struct SweepSettings<'a> {
     pub(crate) progress: bool,
 }
 
+/// Which request of a sweep a failure came from: the reason of an RPC
+/// `-32603` depends on it (a failed listing is `listing-failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostRequest {
+    Listing,
+    Read,
+}
+
+/// The reason of a failed host request, and the limit that elapsed when one
+/// did (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"). Decided
+/// from the JSON-RPC code the host answered with, or from the type of the
+/// RPC client's error, never from a message.
+pub(crate) fn reason_of_host_failure(
+    err: &anyhow::Error,
+    request: HostRequest,
+) -> (SweepReason, Option<u64>) {
+    if let Some(rpc) = cloud_coding::automation_rpc_error(err) {
+        return match rpc.code {
+            cloud_coding::RPC_AUTHENTICATION_FAILED => (SweepReason::SignedOut, None),
+            cloud_coding::RPC_ACCOUNT_ID_UNAVAILABLE => (SweepReason::AccountIdUnavailable, None),
+            cloud_coding::RPC_BROWSER_UNAVAILABLE => {
+                // `data.timeoutMs`, rounded up to whole seconds.
+                let limit = rpc
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("timeoutMs"))
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|ms| ms.div_ceil(1000));
+                (SweepReason::BrowserUnreachable, limit)
+            }
+            cloud_coding::RPC_INTERNAL_ERROR if request == HostRequest::Listing => {
+                (SweepReason::ListingFailed, None)
+            }
+            _ => (SweepReason::HostError, None),
+        };
+    }
+    match cloud_coding::host_transport_error(err) {
+        Some(transport) => match transport.kind {
+            HostFailureKind::CallTimeout => (SweepReason::TimedOut, transport.timeout_secs),
+            HostFailureKind::Start | HostFailureKind::NotReady | HostFailureKind::Exited => {
+                (SweepReason::BrowserUnreachable, transport.timeout_secs)
+            }
+        },
+        None => (SweepReason::HostError, None),
+    }
+}
+
 /// Why a sweep ended early.
 #[derive(Debug, Clone)]
 pub(crate) struct SweepStop {
     pub(crate) outcome: SweepOutcome,
+    /// Why (never `None`: a stop is never `ok`).
+    pub(crate) reason: SweepReason,
+    /// The limit of a `browser-unreachable` or `timed-out` stop, when known.
+    pub(crate) timeout_secs: Option<u64>,
     pub(crate) message: String,
     /// The JSON-RPC code the automation host answered with, if it did.
     pub(crate) code: Option<i32>,
-    /// Nothing about the account was recorded, and nothing may be (spec §4.1:
-    /// an unknown account, or an email change).
+    /// Nothing of the account may be recorded but the profile's outcome
+    /// (spec §4.1.1 and §7.1: no valid account id, or the account changed
+    /// during the sweep).
     pub(crate) write_nothing: bool,
 }
 
 impl SweepStop {
-    fn from_rpc(err: &anyhow::Error) -> Self {
-        let outcome = if cloud_coding::is_authentication_error(err) {
-            SweepOutcome::NotAuthenticated
-        } else {
-            SweepOutcome::Error
-        };
+    fn with_reason(reason: SweepReason, message: String) -> Self {
         Self {
-            outcome,
-            message: format!("{err:#}"),
-            code: cloud_coding::automation_rpc_error(err).map(|e| e.code),
-            write_nothing: false,
-        }
-    }
-
-    fn error(message: String) -> Self {
-        Self {
-            outcome: SweepOutcome::Error,
+            outcome: SweepOutcome::of_reason(Some(reason)),
+            reason,
+            timeout_secs: None,
             message,
             code: None,
             write_nothing: false,
         }
     }
 
-    fn identity(message: String) -> Self {
+    pub(crate) fn from_rpc(err: &anyhow::Error, request: HostRequest) -> Self {
+        let (reason, timeout_secs) = reason_of_host_failure(err, request);
+        Self {
+            timeout_secs,
+            code: cloud_coding::automation_rpc_error(err).map(|e| e.code),
+            write_nothing: reason == SweepReason::AccountIdUnavailable,
+            ..Self::with_reason(reason, format!("{err:#}"))
+        }
+    }
+
+    /// A stop about the account's identity (spec §4.1.1): nothing of the
+    /// result that caused it is recorded.
+    fn identity(reason: SweepReason, message: String) -> Self {
         Self {
             write_nothing: true,
-            ..Self::error(message)
+            ..Self::with_reason(reason, message)
         }
     }
 
     fn store(what: &str, err: &ah_local_db::ChatHistoryError) -> Self {
-        Self::error(format!("Failed to {what}: {err:#}"))
+        Self::with_reason(
+            SweepReason::StoreError,
+            format!("Failed to {what}: {err:#}"),
+        )
     }
 }
 
 /// Everything a sweep found and did, for its report and its recorded state.
 #[derive(Debug, Default)]
 pub(crate) struct SyncSweep {
+    /// The account's label (spec §4.1.3): the email the session reported,
+    /// else the one the store records for the account.
     pub(crate) account_email: Option<String>,
-    /// The account key, once the account is known.
+    /// The account key, `id:<provider account id>`, once the host reported a
+    /// valid id (spec §4.1.1); the profile's recorded `last_account_key`.
     pub(crate) account_key: Option<String>,
     /// Distinct conversations listed by this sweep.
     pub(crate) listed: BTreeSet<String>,
@@ -164,6 +226,9 @@ pub(crate) struct SyncSweep {
     pub(crate) account_window: Option<String>,
     /// For a sweep that did not run: the deferred count the account recorded.
     pub(crate) recorded_deferred: u64,
+    /// The account's `chat_accounts` row and label were recorded with this
+    /// sweep's first committed page (spec §4.1.3).
+    account_recorded: bool,
 }
 
 /// Run one sweep. Never fails: what went wrong is in [`SyncSweep::stop`].
@@ -171,10 +236,7 @@ pub(crate) async fn run_sweep(
     store: &EncryptedChatHistoryStore,
     settings: &SweepSettings<'_>,
 ) -> SyncSweep {
-    let mut sweep = SyncSweep {
-        account_email: settings.metadata_email.map(String::from),
-        ..SyncSweep::default()
-    };
+    let mut sweep = SyncSweep::default();
     let mut host = BackfillHostSession::new(settings.profile_path);
     if let Err(stop) = sweep_with_host(store, settings, &mut host, &mut sweep).await {
         sweep.stop = Some(stop);
@@ -188,6 +250,65 @@ fn open_window(state: &BackfillSweepState, now: DateTime<Utc>) -> Option<String>
     let until = state.throttled_until.as_deref()?;
     let parsed = DateTime::parse_from_rfc3339(until).ok()?.with_timezone(&Utc);
     (parsed > now).then(|| until.to_string())
+}
+
+/// The open throttle window of `(provider, account_key)`, if any, with the
+/// deferred count it recorded. A window that cannot be read is never taken
+/// to be closed.
+async fn account_window(
+    store: &EncryptedChatHistoryStore,
+    provider: &str,
+    account_key: &str,
+) -> Result<Option<(String, u64)>, SweepStop> {
+    let state = store
+        .get_account_throttle(provider, account_key)
+        .await
+        .map_err(|e| SweepStop::store("read the account's throttle window", &e))?;
+    Ok(open_window(&state, Utc::now()).map(|until| (until, state.deferred_count)))
+}
+
+/// The account id a result carries, checked (spec §4.1.1, §4.1.2): the host
+/// validated it, and the CLI checks the same per-provider shape again before
+/// anything is keyed by it (`is_valid_provider_account_id`), so no other
+/// value can become an account key. A result without a valid id is the
+/// sweep's end: `account-id-unavailable`, and nothing of it is recorded.
+fn result_account_id(provider: &str, reported: Option<&str>) -> Result<String, SweepStop> {
+    match reported.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) if is_valid_provider_account_id(provider, id) => Ok(id.to_string()),
+        Some(_) => Err(SweepStop::identity(
+            SweepReason::AccountIdUnavailable,
+            format!(
+                "the {provider} session reported an account id of another shape, so nothing was \
+                 recorded (Chat-History-Sync-State.md §4.1.2)"
+            ),
+        )),
+        None => Err(SweepStop::identity(
+            SweepReason::AccountIdUnavailable,
+            format!(
+                "the {provider} session reported no account id, so nothing was recorded \
+                 (Chat-History-Sync-State.md §4.1.1)"
+            ),
+        )),
+    }
+}
+
+/// Check that a later result names the account the sweep started with
+/// (spec §4.1.1 "The account must not change during a sweep"). One that names
+/// another is not recorded, and the sweep ends `account-changed`; what earlier
+/// results committed stays.
+fn same_account(provider: &str, sweep_id: &str, reported: Option<&str>) -> Result<(), SweepStop> {
+    let id = result_account_id(provider, reported)?;
+    if id == sweep_id {
+        return Ok(());
+    }
+    Err(SweepStop::identity(
+        SweepReason::AccountChanged,
+        format!(
+            "the signed-in {provider} account changed during the backfill (the host now reports \
+             another account id), so its result was not recorded; the next backfill of the \
+             profile records the new account"
+        ),
+    ))
 }
 
 fn pacing(settings: &SweepSettings<'_>, sweep: &SyncSweep) -> BackfillPacing {
@@ -246,88 +367,73 @@ async fn sweep_with_host(
     sweep: &mut SyncSweep,
 ) -> Result<(), SweepStop> {
     let provider = settings.provider;
-    let initial_key = settings
-        .metadata_email
-        .map(|email| account_key_for_email(Some(email)))
-        .filter(|key| !key.is_empty());
 
-    // The account's throttle window (§4.2 "Throttle state"): every profile of
-    // the account shares it. A window that cannot be read is never taken to
-    // be closed.
-    if let (Some(key), false) = (&initial_key, settings.ignore_throttle) {
-        let state = store
-            .get_account_throttle(provider, key)
-            .await
-            .map_err(|e| SweepStop::store("read the account's throttle window", &e))?;
-        if let Some(until) = open_window(&state, Utc::now()) {
-            sweep.account_key = Some(key.clone());
+    // The window of the profile's last account (§4.2 "Throttle state"):
+    // every profile of the account shares it. A profile signed in to another
+    // account since may wait for the old account's window.
+    if let (Some(key), false) = (settings.last_account_key, settings.ignore_throttle) {
+        if let Some((until, deferred)) = account_window(store, provider, key).await? {
+            sweep.account_key = Some(key.to_string());
             sweep.account_window = Some(until);
-            sweep.recorded_deferred = state.deferred_count;
+            sweep.recorded_deferred = deferred;
             return Ok(());
         }
     }
 
     // --- Envelope sync: the first page names the account and its contexts.
     let started = Utc::now();
-    let first = list_page(
+    let first = match list_page(
         host,
         settings,
         &EnvelopePageRequest::default(),
         pacing(settings, sweep),
     )
     .await
-    .map_err(|e| SweepStop::from_rpc(&e))?;
+    {
+        Ok(page) => page,
+        // The request for the id was throttled (§4.1.1): a throttle stop
+        // like any other. The sweep has no account, so only the profile's
+        // window is recorded.
+        Err(err) => match cloud_coding::throttled_account_id_request(&err) {
+            Some(stop) => {
+                note_throttle(sweep, stop);
+                return Ok(());
+            }
+            None => return Err(SweepStop::from_rpc(&err, HostRequest::Listing)),
+        },
+    };
+    // §4.1.1: no id, no sweep. Nothing of the result is recorded before the
+    // sweep has its id.
+    let account_id = result_account_id(provider, first.provider_account_id.as_deref())?;
+    let key = account_key_for_id(&account_id);
+    sweep.account_key = Some(key.clone());
     sweep.listing_source = Some(first.listing_source.clone().unwrap_or_else(|| "api".into()));
-    let email = first
+    let reported = first
         .account_email
         .as_deref()
         .map(str::trim)
         .filter(|e| !e.is_empty())
-        .map(String::from)
-        .or_else(|| settings.metadata_email.map(String::from));
-    sweep.account_email = email.clone();
-    let Some(email) = email else {
-        return Err(SweepStop::identity(
-            "account identity unknown: neither the provider session nor the profile's \
-             recorded email names the signed-in account, so nothing was read or recorded"
-                .to_string(),
-        ));
+        .map(str::to_lowercase);
+    sweep.account_email = match &reported {
+        Some(email) => Some(email.clone()),
+        // The label the store records for the account, if any (§4.1.3).
+        None => store
+            .get_chat_account(provider, &key)
+            .await
+            .map_err(|e| SweepStop::store("read the account", &e))?
+            .and_then(|a| a.email),
     };
-    let key = account_key_for_email(Some(&email));
-    let provider_user_id = first
-        .provider_user_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(String::from);
-    if let Some(user_id) = &provider_user_id {
-        let keys = store
-            .sync_accounts_with_user_id(provider, user_id)
-            .await
-            .map_err(|e| SweepStop::store("read the recorded accounts", &e))?;
-        if let Some(old) = keys.iter().find(|k| **k != key) {
-            return Err(SweepStop::identity(format!(
-                "the account's email changed: this {provider} account was recorded as {}, and \
-                 the session now reports {}; nothing was recorded (re-keying the earlier \
-                 conversations is an operator decision, specs/Chat-History-Sync-State.md §10 \
-                 question 5)",
-                email_of_account_key(old).unwrap_or(old),
-                email.to_lowercase()
-            )));
-        }
-    }
-    sweep.account_key = Some(key.clone());
-    persist_profile_metadata_email(settings.profile_path, provider, &email);
-    if initial_key.as_deref() != Some(key.as_str()) && !settings.ignore_throttle {
-        let state = store
-            .get_account_throttle(provider, &key)
-            .await
-            .map_err(|e| SweepStop::store("read the account's throttle window", &e))?;
-        if let Some(until) = open_window(&state, Utc::now()) {
+    // The account's window, once the host has named the account (§4.2).
+    if settings.last_account_key != Some(key.as_str()) && !settings.ignore_throttle {
+        if let Some((until, deferred)) = account_window(store, provider, &key).await? {
             sweep.account_window = Some(until);
-            sweep.recorded_deferred = state.deferred_count;
+            sweep.recorded_deferred = deferred;
             return Ok(());
         }
+    }
+    // The profile's label for the provider (§4.1.1): only a reported email.
+    if let Some(reported) = &reported {
+        persist_profile_metadata_email(settings.profile_path, provider, reported);
     }
 
     let contexts: Vec<String> = first
@@ -338,9 +444,9 @@ async fn sweep_with_host(
     let page_listing = sweep.listing_source.as_deref() == Some("page");
     let account = Account {
         key: &key,
-        email: &email,
+        id: &account_id,
+        reported_email: reported.as_deref(),
         contexts: &contexts,
-        provider_user_id: provider_user_id.as_deref(),
     };
 
     let listing_finished = if WHOLE_LISTING_PROVIDERS.contains(&provider) || page_listing {
@@ -396,6 +502,9 @@ async fn sweep_with_host(
         // A throttle stop while listing: nothing more is sent (§6.6).
         return Ok(());
     }
+    // The label sealed into a read's payload: the email the session was
+    // captured under (§4.1.3).
+    let label = sweep.account_email.clone();
     let mut settled = 0usize;
     for item in queue.iter().take(settings.limit) {
         let fetch = FetchItem {
@@ -407,12 +516,35 @@ async fn sweep_with_host(
             Ok(answer) => answer,
             Err(err) => {
                 sweep.deferred_count = queue.len() - settled;
-                return Err(SweepStop::from_rpc(&err));
+                // A replacement host whose request for the id was throttled
+                // (§4.1.1): a throttle stop; the rest is deferred.
+                if let Some(stop) = cloud_coding::throttled_account_id_request(&err) {
+                    note_throttle(sweep, stop);
+                    break;
+                }
+                return Err(SweepStop::from_rpc(&err, HostRequest::Read));
             }
         };
+        // Every result carries the session's id; a replacement host signed
+        // in to another account is not recorded (§4.1.1).
+        if let Err(stop) =
+            same_account(provider, &account_id, answer.provider_account_id.as_deref())
+        {
+            sweep.deferred_count = queue.len() - settled;
+            return Err(stop);
+        }
         let read_at = Utc::now();
-        let outcome =
-            store_read(store, settings, &key, &email, item, &answer, read_at, sweep).await;
+        let outcome = store_read(
+            store,
+            settings,
+            &key,
+            label.as_deref(),
+            item,
+            &answer,
+            read_at,
+            sweep,
+        )
+        .await;
         if let Err(stop) = outcome {
             sweep.deferred_count = queue.len() - settled;
             return Err(stop);
@@ -446,10 +578,13 @@ async fn sweep_with_host(
 
 /// The account a sweep lists.
 struct Account<'a> {
+    /// `id:<provider account id>`.
     key: &'a str,
-    email: &'a str,
+    /// The provider account id the key was made of.
+    id: &'a str,
+    /// The email the session reported, for the account's label (§4.1.3).
+    reported_email: Option<&'a str>,
     contexts: &'a [String],
-    provider_user_id: Option<&'a str>,
 }
 
 impl Account<'_> {
@@ -496,12 +631,18 @@ async fn commit_page(
             provider: settings.provider,
             account_key: account.key,
             profile_name: settings.profile_name,
-            account_email: Some(account.email),
+            // The sweep's first page records the account and its label
+            // (§4.1.3), in the page's own transaction.
+            sighting: (!sweep.account_recorded).then_some(AccountSighting {
+                provider_account_id: account.id,
+                email: account.reported_email,
+            }),
             items: &items,
             listed_at: Utc::now(),
         })
         .await
         .map_err(|e| SweepStop::store("store a listing page", &e))?;
+    sweep.account_recorded = true;
     for item in &items {
         sweep.listed.insert(sync_conversation_id(settings.provider, &item.id));
     }
@@ -531,13 +672,7 @@ async fn whole_listing(
 ) -> Result<bool, SweepStop> {
     for context in account.contexts {
         store
-            .record_sync_listing_started(
-                settings.provider,
-                account.key,
-                context,
-                started,
-                account.provider_user_id,
-            )
+            .record_sync_listing_started(settings.provider, account.key, context, started)
             .await
             .map_err(|e| SweepStop::store("record the listing start", &e))?;
     }
@@ -621,13 +756,7 @@ async fn paged_listings(
                 ..SyncAccountState::default()
             });
         store
-            .record_sync_listing_started(
-                settings.provider,
-                account.key,
-                context,
-                context_started,
-                account.provider_user_id,
-            )
+            .record_sync_listing_started(settings.provider, account.key, context, context_started)
             .await
             .map_err(|e| SweepStop::store("record the listing start", &e))?;
         let full_due = settings.full_listing
@@ -733,10 +862,28 @@ async fn one_listing(
                     page_cursor: cursor.clone(),
                 };
                 match list_page(host, settings, &request, pacing(settings, sweep)).await {
-                    Ok(page) => page,
+                    // Every result carries the session's account id; a page
+                    // of another account is not recorded (§4.1.1).
+                    Ok(page) => {
+                        same_account(provider, account.id, page.provider_account_id.as_deref())?;
+                        page
+                    }
                     Err(err) => {
-                        if cloud_coding::is_authentication_error(&err) {
-                            return Err(SweepStop::from_rpc(&err));
+                        // A replacement host whose request for the id was
+                        // throttled is a throttle stop (§4.1.1).
+                        if let Some(stop) = cloud_coding::throttled_account_id_request(&err) {
+                            note_throttle(sweep, stop);
+                            return Ok(ListingEnd::Throttled);
+                        }
+                        // A signed-out page, or a replacement host that
+                        // cannot name the account, ends the sweep; any other
+                        // failure of a later page ends only the listing.
+                        let stop = SweepStop::from_rpc(&err, HostRequest::Listing);
+                        if matches!(
+                            stop.reason,
+                            SweepReason::SignedOut | SweepReason::AccountIdUnavailable
+                        ) {
+                            return Err(stop);
                         }
                         sweep.listing_error = Some(format!("{err:#}"));
                         return Ok(ListingEnd::Failed);
@@ -875,7 +1022,7 @@ async fn store_read(
     store: &EncryptedChatHistoryStore,
     settings: &SweepSettings<'_>,
     key: &str,
-    email: &str,
+    label: Option<&str>,
     item: &ah_local_db::chat_history::SyncQueueItem,
     answer: &FetchConversationsResponse,
     read_at: DateTime<Utc>,
@@ -901,10 +1048,13 @@ async fn store_read(
             sweep.empty_count += 1;
             continue;
         }
+        // A conversation with no linked session gets a new one, whose id
+        // carries the account (spec §6.4): `<provider>:<account_key>:<id>`.
+        // Ids already stored keep their form; nothing parses them.
         let session_id = item
             .session_id
             .clone()
-            .unwrap_or_else(|| format!("{provider}:{}:{}", settings.profile_name, thread.id));
+            .unwrap_or_else(|| format!("{provider}:{key}:{}", thread.id));
         let existing = match &item.session_id {
             Some(id) => store.get_session(id).await.ok().flatten(),
             None => None,
@@ -920,7 +1070,9 @@ async fn store_read(
             TIMESTAMP_SOURCE_KEY.to_string(),
             times.source_str().to_string(),
         );
-        extra_metadata.insert("account_email".to_string(), email.to_string());
+        if let Some(label) = label {
+            extra_metadata.insert("account_email".to_string(), label.to_string());
+        }
         // Some reads carry no title (Grok, Gemini); the listing's sealed
         // envelope has the one the provider shows.
         let read_title = thread.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -955,6 +1107,10 @@ async fn store_read(
             },
             cipher: ChatAeadCipher::Aes256Gcm,
             source: thread.source.clone(),
+            account: Some(ChatSessionAccount {
+                account_key: key.to_string(),
+                label: label.map(str::to_string),
+            }),
             created_at: times.created_at.clone(),
             updated_at: times.updated_at.clone(),
             payload: ChatConversationPayload {
@@ -979,7 +1135,10 @@ async fn store_read(
             )
             .await
             .map_err(|e| {
-                SweepStop::error(format!("Failed to store session {session_id}: {e:#}"))
+                SweepStop::with_reason(
+                    SweepReason::StoreError,
+                    format!("Failed to store session {session_id}: {e:#}"),
+                )
             })?;
         match stored {
             SyncReadStored::Written { .. } => {
@@ -1048,12 +1207,176 @@ async fn store_read(
 mod tests {
     use super::*;
 
+    fn rpc(code: i32, message: &str, data: Option<serde_json::Value>) -> anyhow::Error {
+        anyhow::Error::new(cloud_coding::AutomationRpcError {
+            code,
+            message: message.to_string(),
+            data,
+        })
+        .context("invented call context")
+    }
+
+    fn transport(kind: HostFailureKind, message: &str, secs: Option<u64>) -> anyhow::Error {
+        anyhow::Error::new(cloud_coding::HostTransportError {
+            kind,
+            message: message.to_string(),
+            timeout_secs: secs,
+        })
+    }
+
+    /// HBR7 (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"): the
+    /// reason comes from the code or the error's type; a message that names
+    /// another reason changes nothing.
     #[test]
+    #[serial_test::parallel(env)]
+    fn reasons_follow_codes_and_types_not_messages() {
+        use HostRequest::{Listing, Read};
+        let mimic = "Not authenticated: timed out; browser unavailable; AuthenticationFailed";
+        let cases = [
+            (
+                rpc(-32003, "invented signed-out page", None),
+                Listing,
+                SweepReason::SignedOut,
+                None,
+            ),
+            (
+                rpc(
+                    -32006,
+                    mimic,
+                    Some(serde_json::json!({"stage": "attach", "timeoutMs": 29_001})),
+                ),
+                Read,
+                SweepReason::BrowserUnreachable,
+                Some(30),
+            ),
+            (
+                rpc(-32603, mimic, None),
+                Listing,
+                SweepReason::ListingFailed,
+                None,
+            ),
+            (rpc(-32603, mimic, None), Read, SweepReason::HostError, None),
+            (
+                rpc(
+                    -32007,
+                    mimic,
+                    Some(serde_json::json!({"check": "grok-user-id-cookie-mismatch"})),
+                ),
+                Read,
+                SweepReason::AccountIdUnavailable,
+                None,
+            ),
+            (
+                rpc(-32001, mimic, None),
+                Listing,
+                SweepReason::HostError,
+                None,
+            ),
+            (
+                transport(HostFailureKind::NotReady, mimic, Some(120)),
+                Listing,
+                SweepReason::BrowserUnreachable,
+                Some(120),
+            ),
+            (
+                transport(HostFailureKind::Start, mimic, None),
+                Read,
+                SweepReason::BrowserUnreachable,
+                None,
+            ),
+            (
+                transport(HostFailureKind::Exited, mimic, None),
+                Read,
+                SweepReason::BrowserUnreachable,
+                None,
+            ),
+            (
+                transport(HostFailureKind::CallTimeout, "Not authenticated", Some(240)),
+                Listing,
+                SweepReason::TimedOut,
+                Some(240),
+            ),
+            (
+                anyhow::anyhow!("{mimic}"),
+                Listing,
+                SweepReason::HostError,
+                None,
+            ),
+        ];
+        for (err, request, reason, limit) in cases {
+            assert_eq!(
+                reason_of_host_failure(&err, request),
+                (reason, limit),
+                "{err:#}"
+            );
+            let stop = SweepStop::from_rpc(&err, request);
+            assert_eq!(stop.outcome, SweepOutcome::of_reason(Some(reason)));
+        }
+    }
+
+    /// Spec §4.1.1 "A throttled id request": only `-32007` with
+    /// `account-id-request-throttled` and a parsable `throttleStop` is a
+    /// throttle stop; every other `-32007` is `account-id-unavailable`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_throttled_account_id_request_is_a_throttle_stop() {
+        let stop = serde_json::json!({ "status": 429, "retryAfterSecs": 3600 });
+        let throttled = rpc(
+            -32007,
+            "AccountIdUnavailable",
+            Some(serde_json::json!({
+                "check": "account-id-request-throttled",
+                "provider": "grok",
+                "throttleStop": stop,
+            })),
+        );
+        assert_eq!(
+            cloud_coding::throttled_account_id_request(&throttled),
+            Some(BackfillThrottleStop {
+                status: 429,
+                retry_after_secs: Some(3600),
+            })
+        );
+        for other in [
+            // Another check of the same code.
+            rpc(
+                -32007,
+                "AccountIdUnavailable",
+                Some(serde_json::json!({ "check": "grok-user-id-missing", "throttleStop": stop })),
+            ),
+            // The check without its stop.
+            rpc(
+                -32007,
+                "AccountIdUnavailable",
+                Some(serde_json::json!({ "check": "account-id-request-throttled" })),
+            ),
+            // The data of another code.
+            rpc(
+                -32603,
+                "InternalError",
+                Some(serde_json::json!({
+                    "check": "account-id-request-throttled",
+                    "throttleStop": stop,
+                })),
+            ),
+            rpc(-32007, "AccountIdUnavailable", None),
+        ] {
+            assert_eq!(
+                cloud_coding::throttled_account_id_request(&other),
+                None,
+                "{other:#}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn watermark_margin_is_ten_minutes() {
         assert_eq!(WATERMARK_MARGIN.num_seconds(), 600);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn open_windows() {
         let now = Utc::now();
         let state = |until: Option<String>| BackfillSweepState {

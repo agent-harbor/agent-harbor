@@ -75,6 +75,7 @@ mod tests {
 
     /// Test that all submodules are accessible.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_module_exports() {
         // Test that types are accessible
         let _: detect::CgroupCapabilities = Default::default();
@@ -89,6 +90,7 @@ mod tests {
     /// Integration test that verifies the full container lifecycle.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_container_lifecycle_integration() {
@@ -159,6 +161,7 @@ mod tests {
     /// Test that child processes inherit cgroup membership.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_child_inherits_cgroup() {
@@ -216,6 +219,7 @@ mod tests {
     /// Test cgroup cleanup on drop.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_cgroup_cleanup_on_drop() {

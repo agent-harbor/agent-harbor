@@ -310,6 +310,7 @@ mod tests {
 
     /// Verifies request registration and completion with ID restoration.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_register_and_complete_request() {
         let tracker = PendingRequestTracker::new();
         let (tx, rx) = oneshot::channel();
@@ -340,6 +341,7 @@ mod tests {
 
     /// Verifies false returned for completing unknown request.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_complete_nonexistent_request() {
         let tracker = PendingRequestTracker::new();
         let fake_id = json!("nonexistent-uuid");
@@ -351,6 +353,7 @@ mod tests {
 
     /// Verifies request-to-session mapping registration and retrieval.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_request_to_session_mapping() {
         let tracker = PendingRequestTracker::new();
         let request_id = "req-123".to_string();
@@ -370,6 +373,7 @@ mod tests {
 
     /// Verifies Default trait creates a usable tracker.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_default_constructor() {
         let tracker = PendingRequestTracker::default();
         let (tx, _rx) = oneshot::channel();
@@ -379,6 +383,7 @@ mod tests {
 
     /// Verifies cloned tracker shares state with original.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_clone() {
         let tracker = PendingRequestTracker::new();
         let (tx, _rx) = oneshot::channel();

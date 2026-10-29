@@ -247,12 +247,23 @@ fn test_scope_display_names() {
 }
 
 /// Sets/removes environment variables for one test and restores them on
-/// drop. nextest runs every test in its own process, so tests using it cannot
-/// race each other.
-struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+/// drop, holding [`ENV_LOCK`] from before the first change until after the
+/// last restore. nextest runs every test in its own process, but a plain
+/// `cargo test` runs this binary's tests on threads of one process: without
+/// the lock, two guards' saves and restores could interleave and leave
+/// `AH_HOME` unset for the rest of the process, so that a later save resolved
+/// past the isolated home (`tests/support/user_config_home.rs`).
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Serializes every [`EnvGuard`] of this binary.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl EnvGuard {
     fn new(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved = vars.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
         for (key, value) in vars {
             match value {
@@ -260,13 +271,13 @@ impl EnvGuard {
                 None => std::env::remove_var(key),
             }
         }
-        Self(saved)
+        Self { saved, _lock: lock }
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for (key, value) in &self.0 {
+        for (key, value) in &self.saved {
             match value {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
@@ -286,10 +297,14 @@ fn test_config_path_resolution_user() {
 
     let temp = tempdir().expect("create temp dir");
     let xdg = temp.path().join("xdg");
+    let appdata = temp.path().join("appdata");
     let _env = EnvGuard::new(&[
         ("AH_HOME", None),
         ("AH_USER_CONFIG_LOCATION", Some(std::ffi::OsStr::new("xdg"))),
         ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+        // With `AH_HOME` unset, keep the Windows default inside the test's
+        // directory as well.
+        ("APPDATA", Some(appdata.as_os_str())),
     ]);
 
     let path = ConfigurationScope::User.config_path(None);
@@ -314,11 +329,13 @@ fn test_settings_dialog_user_scope_saves_to_resolved_path() {
     let temp = tempdir().expect("create temp dir");
     let resolved = temp.path().join("dotfiles").join("agent-harbor.toml");
     let home = temp.path().join("home");
+    let appdata = temp.path().join("appdata");
     let _env = EnvGuard::new(&[
         ("AH_HOME", None),
         ("AH_USER_CONFIG_LOCATION", Some(resolved.as_os_str())),
         ("HOME", Some(home.as_os_str())),
         ("XDG_CONFIG_HOME", Some(temp.path().join("xdg").as_os_str())),
+        ("APPDATA", Some(appdata.as_os_str())),
     ]);
     std::fs::create_dir_all(resolved.parent().unwrap()).expect("mkdir dotfiles");
     std::fs::write(
@@ -400,8 +417,249 @@ fn test_settings_dialog_save_removes_cleared_owned_keys() {
         "a foreign key next to it must survive (log: {log_hint})"
     );
     assert!(
-        doc.get("default-agents").and_then(|d| d.get("agents")).is_none(),
-        "clearing every default agent must remove the list (log: {log_hint})"
+        doc.get("default-agents").is_none(),
+        "clearing every default agent must remove `default-agents` entirely, \
+         not leave an empty `[default-agents]` table (log: {log_hint})"
+    );
+    assert_saved_layer_loads(&contents, &log_hint);
+}
+
+/// The saved file must load as a configuration layer: a key the schema
+/// rejects drops the whole layer (`specs/Configuration.md`, "A layer that
+/// does not load"), so one bad key from the dialog would make the next start
+/// ignore every setting in the file.
+fn assert_saved_layer_loads(contents: &str, log_hint: &str) -> config_core::loader::Layer {
+    match config_core::loader::parse_layer(contents, config_core::Scope::User) {
+        Ok(layer) => layer,
+        Err(faults) => {
+            panic!("the saved configuration does not load: {faults:?} (log: {log_hint})")
+        }
+    }
+}
+
+/// FSA2w: the dialog saves `default-agents` as the top-level array the
+/// loader reads (`specs/Configuration.md`: "`default-agents`: array" of
+/// `AgentChoice`), and replaces the `[default-agents] agents = [...]` table
+/// it used to write, which the schema rejects. Before the fix a save with an
+/// agent selected wrote that table, and clearing the agents later left an
+/// empty `[default-agents]` table, also rejected (both shapes were in a user
+/// file a test overwrote on eli-pc). The loader now reads those legacy
+/// shapes too, so the test checks the saved file's own shape as well as that
+/// it loads. The selection must also read back as the same `AgentChoice`
+/// list.
+#[test]
+fn test_settings_dialog_saves_default_agents_as_the_array_the_loader_reads() {
+    let (mut log, log_path) = common::create_test_log("save_default_agents_array");
+    let log_hint = log_path.display().to_string();
+
+    let temp = tempdir().expect("create temp dir");
+    let project_root = temp.path().to_path_buf();
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+    // A file in the shape the dialog used to write.
+    std::fs::write(
+        &config_path,
+        "[default-agents]\nagents = [{ software = \"codex\" }]\n",
+    )
+    .expect("seed config");
+
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 2,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+        tier: None,
+    };
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.active_agents.enabled_agents = vec![agent_choice.clone()];
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let contents = std::fs::read_to_string(&config_path).expect("read config");
+    writeln!(log, "Config after save:\n{contents}").expect("write log");
+    // The file itself holds the array: the loader also reads the legacy
+    // table (`config_core::loader::unwrap_legacy_default_agents_table`), so
+    // loading alone would not tell the two shapes apart.
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    assert!(
+        doc.get("default-agents").is_some_and(toml::Value::is_array),
+        "`default-agents` must be saved as a top-level array, not the legacy \
+         `[default-agents] agents = [...]` table (log: {log_hint})"
+    );
+    let layer = assert_saved_layer_loads(&contents, &log_hint);
+    let saved: Vec<AgentChoice> =
+        serde_json::from_value(layer.json.get("default-agents").cloned().unwrap_or_default())
+            .unwrap_or_else(|error| {
+                panic!("`default-agents` must be an AgentChoice array: {error} (log: {log_hint})")
+            });
+    assert_eq!(
+        saved,
+        vec![agent_choice],
+        "the selection must read back as saved (log: {log_hint})"
+    );
+
+    // Clearing the selection removes the key, and the file still loads.
+    state.active_agents.enabled_agents.clear();
+    state.save_to_scope(&settings).expect("second save_to_scope should succeed");
+    let contents = std::fs::read_to_string(&config_path).expect("read config");
+    writeln!(log, "Config after clearing:\n{contents}").expect("write log");
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    assert!(
+        doc.get("default-agents").is_none(),
+        "a cleared selection must remove `default-agents` from the file, not \
+         leave an empty `[default-agents]` table (log: {log_hint})"
+    );
+    let layer = assert_saved_layer_loads(&contents, &log_hint);
+    assert!(
+        layer.json.get("default-agents").is_none(),
+        "a cleared selection must leave no `default-agents` (log: {log_hint})"
+    );
+}
+
+/// FSA2w guard: a User-scope save made through the dashboard view model, as
+/// the fuzz and soak tests make with random keys, lands in this test
+/// process's own `AH_HOME` (`tests/support/user_config_home.rs`), never in
+/// the developer's real configuration. Before the fix nothing redirected it:
+/// on eli-pc such a save overwrote
+/// `%USERPROFILE%\.config\agent-harbor\config.toml`.
+#[test]
+fn test_user_scope_saves_from_the_view_model_stay_in_the_test_home() {
+    let (mut log, log_path) = common::create_test_log("user_scope_isolated");
+    let log_hint = log_path.display().to_string();
+
+    let resolved = ConfigurationScope::User.config_path(None);
+    writeln!(log, "User scope resolves to: {resolved:?}").expect("write log");
+    let home = common::user_config_home::isolated_ah_home();
+    writeln!(log, "isolated AH_HOME: {}", home.display()).expect("write log");
+    let expected = home.join("config.toml");
+    assert_eq!(
+        resolved.as_deref(),
+        Some(expected.as_path()),
+        "the User scope must resolve inside this process's AH_HOME (log: {log_hint})"
+    );
+
+    let mut vm = common::build_view_model();
+    vm.open_modal(ah_tui::view_model::ModalState::Settings);
+    assert_eq!(vm.modal_state, ah_tui::view_model::ModalState::Settings);
+    {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    }
+    assert_ne!(
+        vm.modal_state,
+        ah_tui::view_model::ModalState::Settings,
+        "Enter saves and closes the dialog (log: {log_hint})"
+    );
+    let contents = std::fs::read_to_string(&expected).unwrap_or_else(|error| {
+        panic!(
+            "the save must land at {}: {error} (log: {log_hint})",
+            expected.display()
+        )
+    });
+    writeln!(log, "Saved:\n{contents}").expect("write log");
+    assert_saved_layer_loads(&contents, &log_hint);
+}
+
+/// FSA2w guard: every ah-tui test binary that builds the dashboard view
+/// model or the Settings dialog, itself or through the shared `common` and
+/// `support` modules, and so can save to the User scope, compiles in
+/// `tests/support/user_config_home.rs` (through `common`, or a `#[path]`
+/// include of its own), as do the unit tests (`src/lib.rs`). A new test
+/// binary that does neither would save to the developer's real
+/// configuration whenever it runs without a temporary `AH_HOME`.
+#[test]
+fn test_every_test_binary_that_can_save_settings_has_its_own_ah_home() {
+    let (mut log, log_path) = common::create_test_log("user_config_home_coverage");
+    let log_hint = log_path.display().to_string();
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let lib = std::fs::read_to_string(crate_dir.join("src").join("lib.rs")).expect("read lib.rs");
+    assert!(
+        lib.contains("tests/support/user_config_home.rs"),
+        "src/lib.rs must include user_config_home.rs for the unit tests (log: {log_hint})"
+    );
+
+    // What builds a dashboard view model or a Settings dialog. The character
+    // before `ViewModel` keeps `AgentSessionViewModel::new` out.
+    let reaches_settings = regex::Regex::new(
+        r"(^|[^A-Za-z_])ViewModel::new|build_view_model|DashboardModel::new|SettingsDialogState::new|ModalState::Settings|dashboard_loop::",
+    )
+    .expect("regex");
+    let tests_dir = crate_dir.join("tests");
+    let includes = |shared: &str| {
+        regex::Regex::new(&format!(
+            r#"(?m)^\s*(pub\s+)?mod\s+{shared}\s*;|#\[path\s*=\s*"{shared}(\.rs|/mod\.rs)"\]"#
+        ))
+        .expect("regex")
+    };
+    let (includes_common, includes_support) = (includes("common"), includes("support"));
+    // `common` carries the module; anything else includes it by path.
+    let isolated = |source: &str| {
+        includes_common.is_match(source) || source.contains("support/user_config_home.rs")
+    };
+    let mut unisolated = Vec::new();
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&tests_dir).expect("read tests/") {
+        let path = entry.expect("tests/ entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        // The binary's own file, then the files of its module directory and
+        // of the shared modules it includes.
+        let own = std::fs::read_to_string(&path).expect("read test binary");
+        let mut stack = vec![path.with_extension("")];
+        if includes_common.is_match(&own) {
+            stack.push(tests_dir.join("common.rs"));
+        }
+        if includes_support.is_match(&own) {
+            stack.push(tests_dir.join("support"));
+        }
+        let mut sources = vec![own];
+        while let Some(dir) = stack.pop() {
+            if dir.is_file() {
+                sources.push(std::fs::read_to_string(&dir).expect("read shared module"));
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let file = entry.expect("module dir entry").path();
+                if file.is_dir() {
+                    stack.push(file);
+                } else if file.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                    sources.push(std::fs::read_to_string(&file).expect("read module"));
+                }
+            }
+        }
+        if !sources.iter().any(|source| reaches_settings.is_match(source)) {
+            continue;
+        }
+        checked += 1;
+        if !isolated(&sources[0]) {
+            unisolated.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
+    }
+    writeln!(log, "binaries that can reach Settings: {checked}").expect("write log");
+    writeln!(log, "without an AH_HOME of their own: {unisolated:?}").expect("write log");
+    assert!(
+        checked > 0,
+        "the scan found no test binary (log: {log_hint})"
+    );
+    assert!(
+        unisolated.is_empty(),
+        "these test binaries can save Settings to the User scope but do not include \
+         tests/support/user_config_home.rs: {unisolated:?}; add `mod common;`, or \
+         `#[path = \"support/user_config_home.rs\"] mod user_config_home;` at the top \
+         of each (log: {log_hint})"
     );
 }
 
@@ -2181,6 +2439,7 @@ record-sessions = true
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
+        unsaved_pinned: Vec::new(),
     };
 
     // Load from settings (which should trigger TOML loading from Project scope)
@@ -3480,4 +3739,65 @@ fn test_save_to_scope_writes_through_symlinked_config() {
         contents.contains("symlink-theme"),
         "the link target must be updated"
     );
+}
+
+/// Self-Hosted-Fleet M9: a Settings save at the Project and RepoUser scopes
+/// (not only User) is a format-preserving patch committed through the
+/// compare-and-swap writer. Comments and foreign keys survive, and an edit an
+/// editor makes inside the race window is kept and the dialog's keys
+/// re-applied on top of it.
+#[test]
+fn test_settings_dialog_save_keeps_comments_and_a_concurrent_edit() {
+    let (mut log, log_path) = common::create_test_log("save_keeps_comments_concurrent_edit");
+    let log_hint = log_path.display().to_string();
+    let settings = create_test_settings();
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    for scope in [ConfigurationScope::Project, ConfigurationScope::RepoUser] {
+        let config_path =
+            scope.config_path(Some(&project_root)).expect("config path should resolve");
+        std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+        std::fs::write(
+            &config_path,
+            "# project settings\ntop-level-foreign = \"keep-me\" # trailing\n\n\
+             [general]\n# my own key\ncustom-foreign = \"survives\"\n",
+        )
+        .expect("seed config");
+
+        let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+        state.config_scope = scope;
+        state.general.theme = "owned-theme".to_string();
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || state.save_to_scope(&settings),
+        )
+        .expect("save_to_scope should succeed");
+
+        let contents = std::fs::read_to_string(&config_path).expect("read saved config");
+        writeln!(log, "{scope:?}:\n{contents}").expect("write log");
+        for kept in [
+            "# project settings",
+            "top-level-foreign = \"keep-me\" # trailing",
+            "# my own key",
+            "custom-foreign = \"survives\"",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(
+                contents.contains(kept),
+                "{scope:?} save lost `{kept}` (log: {log_hint})"
+            );
+        }
+        let doc: toml::Value = contents.parse().expect("saved config parses");
+        assert_eq!(
+            doc.get("general").and_then(|g| g.get("theme")).and_then(|v| v.as_str()),
+            Some("owned-theme"),
+            "{scope:?}: the dialog's own key is written (log: {log_hint})"
+        );
+    }
 }

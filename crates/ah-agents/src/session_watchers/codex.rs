@@ -56,7 +56,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -69,6 +69,23 @@ use serde::Deserialize as _;
 /// fragment becomes; [`CodexSessionWatcher::carried_reason`] recognises it
 /// by this.
 const TURN_ABORTED_DESCRIPTION: &str = "Codex turn_aborted";
+
+/// How many bytes the watcher reads from a live rollout at a time. A record
+/// larger than this (Codex writes multi-megabyte `item_completed` command
+/// outputs) reaches the parser over many reads, which is why its framing must
+/// cost no more than the bytes it is given (see
+/// `IncrementalJsonlParser::parse_new_content`).
+const READ_CHUNK_BYTES: usize = 8192;
+
+/// How many bytes the watcher reads at a time from a rollout declared
+/// complete ([`SessionFileWatcher::prepare_complete_read`]). Every read is a
+/// seek and a read on tokio's blocking pool; at 8 KiB a 467 MB rollout took
+/// some 57,000 of each. Reading a synthetic rollout of that shape 1 MiB at a
+/// time cut the import audit's time for it by about 15% and its system time
+/// by half. A finished file has no writer to keep up with, so it is read in
+/// larger pieces; a live tail keeps [`READ_CHUNK_BYTES`], so that a short
+/// append still reaches the parser in one small read.
+const COMPLETE_READ_CHUNK_BYTES: usize = 1 << 20;
 
 /// Why a Codex rollout record deliberately projects to no event.
 ///
@@ -567,11 +584,13 @@ impl InjectedFragment {
     }
 }
 
-/// How a watch loop reads its file: where it starts, and the test-only
+/// How a watch loop reads its file: where it starts, how many bytes it reads
+/// at a time ([`CodexSessionWatcher::read_chunk_bytes`]), and the test-only
 /// pause before each read ([`CodexSessionWatcher::read_pause`]).
 #[derive(Debug, Clone, Copy)]
 struct WatchMode {
-    start_from_end: bool,
+    start: WatchStart,
+    read_chunk_bytes: usize,
     read_pause: Duration,
 }
 
@@ -599,6 +618,9 @@ pub struct CodexSessionWatcher {
     /// one-shot read does not depend on how fast the watcher runs (a starved
     /// watcher on a loaded host). Always zero outside those tests.
     read_pause: Duration,
+    /// Bytes per read: [`READ_CHUNK_BYTES`] for a live tail, and
+    /// [`COMPLETE_READ_CHUNK_BYTES`] once the source is declared complete.
+    read_chunk_bytes: usize,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -620,6 +642,7 @@ impl CodexSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             parse_failures: EntryParseFailures::new(),
             read_pause: Duration::ZERO,
+            read_chunk_bytes: READ_CHUNK_BYTES,
             shutdown_tx: None,
         }
     }
@@ -708,6 +731,80 @@ impl CodexSessionWatcher {
             }
             _ => None,
         }
+    }
+
+    /// Whether `record`, one parsed rollout line, is a record Codex writes
+    /// that carries no conversation: a `session_meta` header, a record that
+    /// projects to no event by design ([`Self::no_event_reason`], such as the
+    /// injected instructions and environment context of a session that never
+    /// got a prompt), or one carried raw by design ([`Self::carried_reason`]).
+    ///
+    /// A file whose records are all of these is an empty Codex session, not a
+    /// file of the wrong kind (`specs/Native-Session-Migration.md` R2): this
+    /// is Codex's pinned record vocabulary, listed in
+    /// `docs/research/Codex-Session-File-Format.md` under "Records that
+    /// convert to no event". A record of a type the reader does not know, or
+    /// one it rejects, is not one of them, and neither is a record of the
+    /// user's input that projects to no event ([`Self::carries_user_input`]).
+    pub fn is_non_conversational_record(record: &serde_json::Value) -> bool {
+        match Self::project_value(0, "", record) {
+            Ok(projected) if projected.events.is_empty() => {
+                projected.no_event_reason.is_some() && !Self::carries_user_input(record)
+            }
+            Ok(projected) => {
+                projected
+                    .events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::SessionHeader { .. }))
+                    || Self::carried_reason(record).is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `record`, one parsed rollout line, holds input the user gave:
+    /// an `event_msg/user_message` (the UI copy of a prompt), or a user
+    /// `message` (a `response_item` payload, or an older bare line) that is
+    /// not made only of context Codex injected ([`InjectedFragment`]).
+    ///
+    /// Such a record may project to no event: the UI copy converts from the
+    /// `response_item` Codex persists before it
+    /// (`record_user_prompt_and_emit_turn_item`), and an image-only prompt
+    /// has no text. A rollout with no conversation event that holds one has
+    /// therefore lost or could not convert a prompt (the event without its
+    /// response item, or a prompt of images only), and is never an empty
+    /// session (`specs/Native-Session-Migration.md` R2).
+    pub fn carries_user_input(record: &serde_json::Value) -> bool {
+        let str_at = |value: &serde_json::Value, pointer: &str| {
+            value.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_owned)
+        };
+        let message = match str_at(record, "/type").as_deref() {
+            Some("event_msg") => {
+                return str_at(record, "/payload/type").as_deref() == Some("user_message");
+            }
+            Some("response_item") => record.get("payload"),
+            Some("message") => Some(record),
+            _ => None,
+        };
+        message.is_some_and(|message| {
+            Self::is_user_message(message) && !Self::is_injected_context_only(message)
+        })
+    }
+
+    /// Whether every item of a message's `content` is a text item that is an
+    /// [`InjectedFragment`] or blank, and one at least is a fragment: the
+    /// message holds nothing the user typed or attached.
+    fn is_injected_context_only(payload: &serde_json::Value) -> bool {
+        let is_context =
+            |text: &str| text.trim().is_empty() || InjectedFragment::of(text).is_some();
+        let items_are_context = match payload.get("content") {
+            Some(serde_json::Value::String(text)) => is_context(text),
+            Some(serde_json::Value::Array(items)) => items.iter().all(|item| {
+                item.get("text").and_then(serde_json::Value::as_str).is_some_and(is_context)
+            }),
+            _ => false,
+        };
+        items_are_context && Self::has_injected_fragment(payload)
     }
 
     /// The `type` tags still read through [`CodexRolloutLine`]: the
@@ -1757,11 +1854,12 @@ impl CodexSessionWatcher {
         mode: WatchMode,
     ) {
         let WatchMode {
-            start_from_end,
+            start,
+            read_chunk_bytes,
             read_pause,
         } = mode;
         let mut parser = CodexSessionEventParser::new(0);
-        let mut buffer = vec![0u8; 8192];
+        let mut buffer = vec![0u8; read_chunk_bytes];
 
         // Wait for file to exist
         let mut file = loop {
@@ -1796,12 +1894,35 @@ impl CodexSessionWatcher {
             }
         };
 
-        // Seek to end if requested
-        if start_from_end {
-            if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
-                offset.store(pos, Ordering::Relaxed);
-                parser.reset(pos);
-                debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+        match start {
+            WatchStart::Beginning => {}
+            WatchStart::End => {
+                if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+                }
+            }
+            // Every byte before the offset is left unread; a failed seek ends
+            // the watch rather than reading from anywhere else.
+            WatchStart::Offset(start_offset) => {
+                match file.seek(SeekFrom::Start(start_offset)).await {
+                    Ok(pos) => {
+                        offset.store(pos, Ordering::Relaxed);
+                        parser.reset(pos);
+                        debug!("CodexSessionWatcher: Starting at offset {}", pos);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "CodexSessionWatcher: Error seeking to offset {} in {}: {}",
+                            start_offset,
+                            session_path.display(),
+                            e
+                        );
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
             }
         }
 
@@ -1932,6 +2053,18 @@ impl SessionFileWatcher for CodexSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1944,12 +2077,18 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
         let read_pause = self.read_pause;
+        let read_chunk_bytes = self.read_chunk_bytes;
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -1960,7 +2099,8 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 event_tx,
                 shutdown_rx,
                 WatchMode {
-                    start_from_end,
+                    start,
+                    read_chunk_bytes,
                     read_pause,
                 },
             )
@@ -1998,6 +2138,13 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    /// A complete rollout is read [`COMPLETE_READ_CHUNK_BYTES`] at a time.
+    /// Only the number of reads changes: the framing yields the same records
+    /// whatever the read boundaries are.
+    fn prepare_complete_read(&mut self) {
+        self.read_chunk_bytes = COMPLETE_READ_CHUNK_BYTES;
     }
 
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
@@ -2134,6 +2281,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_task_complete_is_preserved_for_turn_tracking() {
         let log =
             std::env::temp_dir().join(format!("codex-task-complete-{}.log", uuid::Uuid::new_v4()));
@@ -2153,6 +2301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/test.rollout.jsonl");
         let watcher = CodexSessionWatcher::new(path.clone());
@@ -2163,6 +2312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_session_meta() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_session_meta();
@@ -2186,6 +2336,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_flat_session_meta() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2219,6 +2370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_non_evidence_records_are_skipped() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
 
@@ -2241,6 +2393,7 @@ mod tests {
     /// `no_event_reason`) and one of a type the reader does not know name
     /// none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_turn_rollback_and_error_markers_name_their_reason() {
         let reason = |line: &str| {
             CodexSessionWatcher::carried_reason(&serde_json::from_str(line).expect("JSON"))
@@ -2289,6 +2442,7 @@ mod tests {
     /// keeps adding record types, and a refusal lost the record from the
     /// import); see `test_a_line_without_the_codex_envelope_is_still_refused`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_token_usage_record_is_nonsemantic_and_unknown_types_are_handed_on() -> Result<()> {
         const START_OFFSET: u64 = 317;
         const TOKEN_USAGE: &str = r#"{"timestamp":"2026-09-10T07:56:27.528Z","ordinal":12,"type":"token_usage_record","payload":{"thread_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","session_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","root_turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","response_id":"resp_0e82489334da7e69016aa262a7469887d2988e1609278126b1","usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"turn_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"thread_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554}}}"#;
@@ -2367,6 +2521,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("user", "Hello, Codex!");
@@ -2384,6 +2539,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("assistant", "I'll help you!");
@@ -2409,6 +2565,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_thinking_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_thinking_message("Let me think...");
@@ -2430,6 +2587,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_with_output_emits_both_events() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call("ls -la", "file1.txt\\nfile2.txt");
@@ -2482,6 +2640,7 @@ mod tests {
     /// parser numbers them by their place in the record, so a consumer that
     /// de-duplicates by offset and place keeps both (FSA2 round C2).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parser_numbers_the_events_of_one_record() {
         let mut parser = CodexSessionEventParser::new(0);
         let line = make_shell_call("ls", "files") + "\n";
@@ -2496,6 +2655,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_without_output_emits_only_tool_use() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call_no_output("ls -la");
@@ -2525,6 +2685,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_completed_shell_call_without_output_emits_tool_result() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_completed_shell_call_no_output("python3 -c 'pass'");
@@ -2574,6 +2735,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_failed_emits_error_tool_result() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call_failed("cat /nonexistent", "No such file or directory");
@@ -2614,6 +2776,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_function_call() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_function_call("Read", r#"{"path": "test.txt"}"#);
@@ -2637,6 +2800,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_user_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2667,6 +2831,7 @@ mod tests {
     /// state records around the real user prompt. Only the semantic
     /// user/assistant pair belongs in an AHR.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_response_item_semantic_sequence() -> Result<()> {
         let log = PersistentTestLog::new("current-response-item-semantic-sequence")?;
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
@@ -2826,6 +2991,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_function_call() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_response_item_function_call(
@@ -2854,6 +3020,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_function_call_output() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2898,6 +3065,7 @@ mod tests {
     /// items convert like their `response_item` counterparts, and state
     /// snapshots produce nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_legacy_pre_session_meta_rollout() -> Result<()> {
         let log = PersistentTestLog::new("legacy-pre-session-meta")?;
         let mut parser = CodexSessionEventParser::new(0);
@@ -3136,6 +3304,7 @@ mod tests {
     /// still refused (Native-Session-Migration.md R2), as are known types
     /// that do not deserialize.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_line_without_the_codex_envelope_is_still_refused() {
         for line in [
             r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
@@ -3173,6 +3342,7 @@ mod tests {
     /// no such variant. It must read, as no event (it carries one boolean and
     /// no conversation), and the records around it must still convert.
     #[test]
+    #[serial_test::parallel(env)]
     fn class1_inter_agent_communication_metadata_is_read() -> Result<()> {
         let log = PersistentTestLog::new("class1-inter-agent-metadata")?;
         let per_line = project_fixture(&log, INTER_AGENT_FIXTURE)?;
@@ -3237,6 +3407,7 @@ mod tests {
     /// rust-v0.153.3). Each prompt must yield exactly one `UserMessage`, from
     /// the response item; converting the event too would duplicate it.
     #[test]
+    #[serial_test::parallel(env)]
     fn class6_each_prompt_converts_once_in_every_version_shape() -> Result<()> {
         for (shape, fixture, prompts, skipped) in [
             (
@@ -3298,6 +3469,7 @@ mod tests {
     /// shape with the top-level `metadata` object, next to real prompts of
     /// the same shapes, which convert.
     #[test]
+    #[serial_test::parallel(env)]
     fn class7_only_context_and_empty_user_messages_yield_no_event() -> Result<()> {
         let log = PersistentTestLog::new("class7-context-and-empty")?;
         let per_line = project_fixture(&log, USER_CONTEXT_AND_EMPTY_FIXTURE)?;
@@ -3330,6 +3502,7 @@ mod tests {
     /// audit's reason comes from the same projection as the events, so the
     /// two cannot disagree.
     #[test]
+    #[serial_test::parallel(env)]
     fn injected_context_messages_report_their_no_event_reason() -> Result<()> {
         let log = PersistentTestLog::new("injected-context-reason")?;
         let message = |items: &[&str]| {
@@ -3380,6 +3553,7 @@ mod tests {
     /// labelled lines (`Current working directory: <path>`) before
     /// openai/codex#2272 switched to `<cwd>` tags; the cwd is read from both.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_labelled_environment_context_names_the_cwd() -> Result<()> {
         let log = PersistentTestLog::new("legacy-labelled-environment-context")?;
         let fixture =
@@ -3417,6 +3591,7 @@ mod tests {
     /// `session_meta` that names its cwd is never held, and one that does
     /// not takes it from the environment context, like a legacy header.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_header_without_cwd_is_held_only_until_conversation_or_end() -> Result<()> {
         let log = PersistentTestLog::new("held-header-edges")?;
         let header = r#"{"id":"0b0e2f8e-3333-4333-8333-00000000c0de","timestamp":"2025-07-01T10:00:00.000Z","instructions":null}"#;
@@ -3518,6 +3693,7 @@ mod tests {
     /// markers stays a prompt, and an environment context that is one item of
     /// such a message still names the cwd.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_user_instructions_are_not_user_prompts() -> Result<()> {
         let log = PersistentTestLog::new("injected-user-instructions")?;
         let current = |items: serde_json::Value| {
@@ -3600,6 +3776,7 @@ mod tests {
     /// typed (Codex never writes one, another writer might) keeps that text
     /// as its prompt.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_session_activity_is_not_a_user_prompt() -> Result<()> {
         let log = PersistentTestLog::new("injected-session-activity")?;
         let current = |items: serde_json::Value| {
@@ -3768,6 +3945,7 @@ mod tests {
     /// cwd, and one with no conversation still gets its header: the watcher
     /// releases a held header when it stops.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_one_shot_read_releases_the_legacy_header() -> Result<()> {
         let log = PersistentTestLog::new("one-shot-legacy-header")?;
         let temp = TempDir::new()?;
@@ -3806,6 +3984,7 @@ mod tests {
     /// live and completed rollouts. Pin transport details that a line-oriented
     /// test reader can otherwise silently implement differently.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_parser_preserves_stream_and_projection_contract() -> Result<()> {
         fn append_record(bytes: &mut Vec<u8>, record: &str, terminator: &[u8]) -> u64 {
             let offset = bytes.len() as u64;
@@ -4024,6 +4203,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4076,6 +4256,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4114,6 +4295,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4157,5 +4339,259 @@ mod tests {
         }
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// Write a synthetic Codex 0.157 rollout of the shape that timed out in
+    /// the FSA2m audit: tens of thousands of ordinary records around a few
+    /// `event_msg/item_completed` records of a `CommandExecution` whose
+    /// captured output makes each one a megabyte or more. Every string is
+    /// generated; nothing comes from a real session. Returns the file's
+    /// bytes, as the watcher would read them back.
+    fn write_rollout_with_huge_item_completed_records(
+        path: &std::path::Path,
+        ordinary_groups: usize,
+        huge_records: usize,
+        huge_output_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        use serde_json::json;
+        let mut bytes = Vec::new();
+        let mut push = |record: serde_json::Value| -> Result<()> {
+            serde_json::to_writer(&mut bytes, &record)?;
+            bytes.push(b'\n');
+            Ok(())
+        };
+        push(json!({
+            "timestamp": "2026-09-01T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "01a0e525-0000-7000-8000-000000000001",
+                "timestamp": "2026-09-01T00:00:00.000Z",
+                "cwd": "/workspace/synthetic",
+                "originator": "codex_cli_rs",
+                "cli_version": "0.157.1"
+            }
+        }))?;
+        // A filler output with a multi-byte character, so that read boundaries
+        // also fall inside code points.
+        let huge_output = "synthetic output line é\n".repeat(huge_output_bytes / 25 + 1);
+        let huge_every = (ordinary_groups / huge_records.max(1)).max(1);
+        for group in 0..ordinary_groups {
+            let call_id = format!("call_{group}");
+            push(json!({
+                "timestamp": "2026-09-01T00:00:01.000Z",
+                "type": "response_item",
+                "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Synthetic plan."}]}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:02.000Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "synthetic patch"}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:03.000Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call_output", "call_id": call_id, "output": "synthetic result"}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:04.000Z",
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": null, "rate_limits": null}
+            }))?;
+            let output = if group % huge_every == 0 && group / huge_every < huge_records {
+                huge_output.as_str()
+            } else {
+                "ok\n"
+            };
+            push(json!({
+                "timestamp": "2026-09-01T00:00:05.000Z",
+                "ordinal": group,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": "thread-synthetic",
+                    "turn_id": "turn-synthetic",
+                    "started_at_ms": 0,
+                    "completed_at_ms": 1,
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": format!("item_{group}"),
+                        "command": ["bash", "-lc", "synthetic"],
+                        "cwd": "/workspace/synthetic",
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": output,
+                        "formatted_output": output,
+                        "stdout": output,
+                        "stderr": ""
+                    }
+                }
+            }))?;
+        }
+        std::fs::write(path, &bytes)
+            .with_context(|| format!("write synthetic rollout {}", path.display()))?;
+        Ok(bytes)
+    }
+
+    /// What a comparison of two reads of one rollout looks at in an event:
+    /// where its record starts, which part of the record it is, and what it
+    /// projects to.
+    type EventShape = (u64, u32, String);
+
+    /// The [`EventShape`] of `event`.
+    fn event_shape(event: &SessionFileEvent) -> EventShape {
+        (
+            event.file_offset,
+            event.record_part,
+            format!("{:?}", event.entry_type),
+        )
+    }
+
+    /// [`event_shape`] of every event of every record a parser yielded, with
+    /// a record that failed to parse kept as its error.
+    fn summarize_parse_results(
+        results: &[SessionWatcherResult<Vec<SessionFileEvent>>],
+    ) -> Vec<Result<Vec<EventShape>, String>> {
+        results
+            .iter()
+            .map(|result| match result {
+                Ok(events) => Ok(events.iter().map(event_shape).collect()),
+                Err(error) => Err(error.to_string()),
+            })
+            .collect()
+    }
+
+    /// FSA2m: the one Codex rollout the audit timed out on (467 MB, Codex
+    /// 0.157.1) holds `item_completed` records of up to 2.4 MB. The watcher
+    /// reads [`READ_CHUNK_BYTES`] at a time, and the JSONL framing searched
+    /// the whole buffered partial record for its newline again on every
+    /// read, so one record of `L` bytes cost `L² / (2 × 8 KiB)` bytes of
+    /// scanning: 6.4 GB for that file, 13.7 times its size. The framing's
+    /// work must be bounded by the bytes it is given, whatever the records'
+    /// sizes; the chunked parse must also still equal a whole-buffer parse.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn huge_records_read_in_chunks_are_framed_in_linear_time() -> Result<()> {
+        let log = PersistentTestLog::new("huge-records-linear-framing")?;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("rollout-synthetic.jsonl");
+        let bytes = write_rollout_with_huge_item_completed_records(&path, 2_000, 4, 1 << 20)?;
+        // Read back from the file, as the watcher does.
+        let read_back = std::fs::read(&path)?;
+        anyhow::ensure!(
+            read_back == bytes,
+            "rollout read back differs; {}",
+            log.hint()
+        );
+
+        let mut chunked = CodexSessionEventParser::new(0);
+        let mut chunked_results = Vec::new();
+        for chunk in read_back.chunks(READ_CHUNK_BYTES) {
+            chunked_results.extend(chunked.parse_new_content(chunk));
+        }
+        let mut whole = CodexSessionEventParser::new(0);
+        let whole_results = whole.parse_new_content(&read_back);
+
+        let scanned = chunked.jsonl.newline_scan_bytes();
+        let input = read_back.len() as u64;
+        log.note(format!(
+            "input_bytes={input} newline_scan_bytes={scanned} ratio={:.2} \
+             records={} chunk={READ_CHUNK_BYTES}",
+            scanned as f64 / input as f64,
+            chunked_results.len()
+        ))?;
+        anyhow::ensure!(
+            scanned <= 2 * input,
+            "framing scanned {scanned} bytes for {input} bytes of input (more than twice); {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            chunked.offset() == input && !chunked.has_partial_record(),
+            "chunked parse did not consume the whole rollout; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            chunked_results.len() == 1 + 5 * 2_000
+                && summarize_parse_results(&chunked_results)
+                    == summarize_parse_results(&whole_results),
+            "chunked and whole-buffer parses differ ({} vs {} records); {}",
+            chunked_results.len(),
+            whole_results.len(),
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2m: a rollout declared complete is read
+    /// [`COMPLETE_READ_CHUNK_BYTES`] at a time, a live one
+    /// [`READ_CHUNK_BYTES`] at a time, and the larger reads change nothing
+    /// but their number. The one-shot read of a rollout with records larger
+    /// than a read (so that read boundaries fall inside records and inside
+    /// multi-byte characters) yields the same events as the live framing fed
+    /// 8 KiB at a time.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_complete_rollout_is_read_in_large_chunks_with_the_same_events() -> Result<()> {
+        let log = PersistentTestLog::new("complete-read-large-chunks")?;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("rollout-synthetic.jsonl");
+        let bytes = write_rollout_with_huge_item_completed_records(&path, 300, 3, 1 << 20)?;
+        anyhow::ensure!(
+            bytes.len() > 4 * COMPLETE_READ_CHUNK_BYTES,
+            "the rollout must span several complete-file reads; {}",
+            log.hint()
+        );
+
+        let mut watcher = CodexSessionWatcher::new(path.clone());
+        anyhow::ensure!(
+            watcher.read_chunk_bytes == READ_CHUNK_BYTES,
+            "a live watcher reads {} bytes at a time; {}",
+            watcher.read_chunk_bytes,
+            log.hint()
+        );
+        let events = timeout(
+            Duration::from_secs(120),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .context("one-shot read timed out")??;
+        anyhow::ensure!(
+            watcher.read_chunk_bytes == COMPLETE_READ_CHUNK_BYTES,
+            "a complete read reads {} bytes at a time; {}",
+            watcher.read_chunk_bytes,
+            log.hint()
+        );
+
+        let mut live = CodexSessionEventParser::new(0);
+        let mut expected = Vec::new();
+        for chunk in bytes.chunks(READ_CHUNK_BYTES) {
+            for parsed in live.parse_new_content(chunk) {
+                expected.extend(parsed.map_err(|error| anyhow::anyhow!("{error}"))?);
+            }
+        }
+        expected.extend(live.release_held_header());
+
+        let actual: Vec<_> = events.iter().map(event_shape).collect();
+        let expected: Vec<_> = expected.iter().map(event_shape).collect();
+        log.note(format!(
+            "input_bytes={} events={} expected={}",
+            bytes.len(),
+            actual.len(),
+            expected.len()
+        ))?;
+        anyhow::ensure!(
+            !actual.is_empty() && actual == expected,
+            "the complete read yielded {} events, the 8 KiB framing {}; {}",
+            actual.len(),
+            expected.len(),
+            log.hint()
+        );
+        anyhow::ensure!(
+            watcher.current_offset() == bytes.len() as u64,
+            "the complete read stopped at {} of {} bytes; {}",
+            watcher.current_offset(),
+            bytes.len(),
+            log.hint()
+        );
+        Ok(())
     }
 }

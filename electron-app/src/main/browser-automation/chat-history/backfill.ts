@@ -2,8 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Chat-history backfill: discover a signed-in account's conversations and
- * extract them as Markdown turns plus the provider's raw payload.
+ * Chat-history sync, the host side: list a signed-in account's
+ * conversations one page at a time and read them one at a time, as Markdown
+ * turns plus the provider's raw payload (`listConversationEnvelopes` and
+ * `fetchConversations`, `specs/Chat-History-Sync-State.md` §5, §5.7).
  *
  * Each provider is read through the JSON endpoints its own web app uses,
  * from inside the signed-in page (see `page-fetch.ts`). The raw response
@@ -11,23 +13,28 @@
  * per-provider normalizers (`chatgpt.ts`, `claude.ts`, `grok.ts`,
  * `gemini.ts`) turn them into Markdown turns with citations.
  *
- * Every request to the provider, listing pages included, goes through one
- * {@link PacedQueue} per call: one request at a time, spaced, retried with
- * backoff, and stopped as soon as the provider throttles the account. What
- * the stop leaves unread is returned as `deferred`, for a later run
- * (`specs/Encrypted-Chat-History-Database.md` §6.6).
+ * Every request to the provider, listing pages included, goes through the
+ * one {@link PacedQueue} of a host session: one request at a time, spaced,
+ * retried with backoff, and stopped as soon as the provider throttles the
+ * account. What the stop leaves unread is returned as `deferred`, for a
+ * later run (`specs/Encrypted-Chat-History-Database.md` §6.6).
+ *
+ * Before a host session answers its first request, it establishes the
+ * provider's account id ({@link SyncSession.ensureAccount}, §4.1.1, §4.1.2),
+ * and every result carries it as `providerAccountId`. A session that cannot
+ * establish a valid id answers every request with
+ * {@link AccountIdUnavailableError} (JSON-RPC `-32007`).
  *
  * A listing that fails or comes back empty is never reported as an empty
  * account on its own: the login is checked again ({@link settleListing}),
- * because a signed-out page lists nothing too. Only a listing endpoint that
+ * because a signed-out page lists nothing too. Only a first listing that
  * failed for a reason other than throttling, on a page confirmed signed in,
- * falls back to scraping the sidebar and the rendered conversations (without
- * a source capture); the result then says `listingSource: 'page'`.
- * Conversations whose reads fail are returned as `failures`, so the CLI can
- * report the sweep as `partial` or `throttled` instead of `ok`.
+ * falls back to the page's sidebar, and the session then reads the rendered
+ * conversations (without a source capture); its results say
+ * `listingSource: 'page'`.
  *
- * The RPC contract (`backfillThreads`) and the stored turn schema are
- * specified in `specs/Encrypted-Chat-History-Database.md`.
+ * The stored turn schema is specified in
+ * `specs/Encrypted-Chat-History-Database.md`.
  */
 
 import type { Frame, Page } from 'playwright';
@@ -37,10 +44,8 @@ import { GeminiAdapter } from '../adapters/gemini/index.js';
 import {
   assignExchangeTimesToTurns,
   exchangeTimesFromPages,
-  fetchGeminiConversationPages,
   fetchGeminiConversationPagesWithStatus,
 } from '../adapters/gemini/history-rpc.js';
-import { applySidebarRankTimes } from '../backfill-times.js';
 import { CHATGPT_SOURCE_SCHEMA, chatGptTimeToIso, parseChatGptConversation } from './chatgpt.js';
 import { CLAUDE_SOURCE_SCHEMA, parseClaudeConversation } from './claude.js';
 import { GEMINI_SOURCE_SCHEMA, parseGeminiConversationTurns } from './gemini.js';
@@ -59,26 +64,24 @@ import {
 
 export type { ThrottleStop } from './page-fetch.js';
 
-/** A turn in the `backfillThreads` response. */
+/** A turn of a {@link BackfillThread}. */
 export interface BackfillTurn extends NormalizedTurn {
   /** Position in the conversation, from 0. */
   index: number;
 }
 
-/** A conversation in the `backfillThreads` response. */
+/** A conversation `fetchConversations` read. */
 export interface BackfillThread {
   id: string;
   title: string;
   url: string;
   createdAt?: string;
   updatedAt?: string;
-  /** Set when the times are approximate (see `applySidebarRankTimes`). */
-  timestampSource?: 'sidebar_rank';
   model?: string;
   workspaceId?: string;
   /**
-   * `fetchConversations` only: the account context the read was sent under
-   * (a ChatGPT account id or `default`, a Claude organization uuid).
+   * The account context the read was sent under (a ChatGPT account id or
+   * `default`, a Claude organization uuid).
    */
   accountContext?: string;
   turns: BackfillTurn[];
@@ -88,7 +91,7 @@ export interface BackfillThread {
   source?: ChatSourceCapture;
 }
 
-/** A conversation found while listing, extracted or not. */
+/** A conversation found while listing. */
 export interface DiscoveredThread {
   id: string;
   title?: string;
@@ -98,51 +101,38 @@ export interface DiscoveredThread {
   workspaceId?: string;
 }
 
-/** A listed conversation that could not be read. */
-export interface BackfillFailure {
-  id: string;
-  /** HTTP status of the last attempt (0 when the request never completed). */
-  status: number;
-  error?: string;
-  /** ChatGPT only: the account context of the last read (an account id, or `default`). */
-  accountContext?: string;
-}
-
 /** Where the conversation list came from. */
 export type ListingSource = 'api' | 'page';
 
-export interface BackfillResult {
-  accountEmail?: string;
-  discovered: DiscoveredThread[];
-  threads: BackfillThread[];
-  /** Listed conversations (not skipped) whose reads failed. */
-  failures: BackfillFailure[];
-  /** How many of `failures` were refused by rate limiting (see {@link countThrottled}). */
-  throttledCount: number;
-  /** Listed conversations (not skipped) not attempted because the call stopped early. */
-  deferred: string[];
-  /** Set when the call stopped because the provider throttles the account. */
-  throttleStop?: ThrottleStop;
-  /** `page` when the endpoint listing failed and the page was scraped instead. */
-  listingSource: ListingSource;
-}
-
 /**
- * The profile turned out to be signed out after the listing (see
- * {@link settleListing}). The automation host reports it as JSON-RPC
- * `AuthenticationFailed` (-32003), like a failed login check before the
- * listing.
+ * The profile turned out to be signed out after the host's login check: a
+ * listing that failed or came back empty on a page the login check then
+ * found signed out (see {@link settleListing}), or a session with no account
+ * id on such a page, or a Claude bootstrap with no account
+ * ({@link SyncSession.ensureAccount}). The automation host reports it as
+ * JSON-RPC `AuthenticationFailed` (-32003), like a failed login check before
+ * the listing.
  */
 export class BackfillNotAuthenticatedError extends Error {
   readonly provider: string;
-  readonly listing: 'empty' | 'failed';
+  /** `not-listed`: found while establishing the account id, before any listing. */
+  readonly listing: 'empty' | 'failed' | 'not-listed';
   readonly loginStatus: LoginStatus['status'];
 
-  constructor(provider: string, listing: 'empty' | 'failed', loginStatus: LoginStatus['status']) {
+  constructor(
+    provider: string,
+    listing: 'empty' | 'failed' | 'not-listed',
+    loginStatus: LoginStatus['status'],
+    /** What showed the session signed out, when it was not the listing. */
+    reason?: string,
+  ) {
     super(
-      `Not authenticated with ${provider}: the conversation listing ${
-        listing === 'empty' ? 'came back empty' : 'failed'
-      } and the login check found a signed-out page (status=${loginStatus})`,
+      `Not authenticated with ${provider}: ${
+        reason ??
+        `the conversation listing ${
+          listing === 'empty' ? 'came back empty' : 'failed'
+        } and the login check found a signed-out page`
+      } (status=${loginStatus})`,
     );
     this.name = 'BackfillNotAuthenticatedError';
     this.provider = provider;
@@ -169,6 +159,105 @@ export class BackfillListingError extends Error {
   }
 }
 
+/**
+ * The JSON-RPC code of {@link AccountIdUnavailableError}: `-32007`
+ * (`AccountIdUnavailable`), the code after `-32006` in the automation
+ * host's `JsonRpcErrorCode` (`specs/Encrypted-Chat-History-Database.md`
+ * §6.5 "Reasons").
+ */
+export const ACCOUNT_ID_UNAVAILABLE_CODE = -32007;
+
+/**
+ * The name of the check of `specs/Chat-History-Sync-State.md` §4.1.2 that an
+ * account id failed: `data.check` of the `-32007` answer, which the CLI
+ * reports with the sweep's `account-id-unavailable` reason. The names are
+ * stable; a new check gets a new name.
+ *
+ * - `chatgpt-user-id-missing`: `/api/auth/session` gave no JSON, or its
+ *   `user` has no string `id`, on a page the login check does not find
+ *   signed out.
+ * - `chatgpt-user-id-shape`: `user.id` is not `user-` and 24 ASCII letters
+ *   or digits.
+ * - `claude-account-uuid-missing`: `/api/bootstrap` gave no JSON, or its
+ *   `account` has no string `uuid` (an `account` of null is signed out,
+ *   `-32003`).
+ * - `claude-account-uuid-shape`: `account.uuid` is not a UUID.
+ * - `gemini-snlm0e-missing`: `WIZ_global_data.SNlM0e` is absent (not a
+ *   signed-in page) on a page the login check does not find signed out.
+ * - `gemini-s06grb-missing`: `S06Grb` is absent or not a string.
+ * - `gemini-s06grb-shape`: `S06Grb` is not 16 to 25 decimal digits.
+ * - `gemini-id-confirmation-missing`: neither `W3Yyqf` nor `qDCSke` is
+ *   present.
+ * - `gemini-id-confirmation-mismatch`: a present `W3Yyqf` or `qDCSke`
+ *   differs from `S06Grb`.
+ * - `gemini-email-mismatch`: `oPEP7c` and the account control's label both
+ *   carry an email, and the two differ.
+ * - `grok-user-id-missing`: the paced `/api/auth/session` gave no JSON
+ *   `session.userId`, on a page the login check does not find signed out.
+ * - `grok-user-id-shape`: `session.userId` is not a UUID.
+ * - `grok-user-id-cookie-mismatch`: the page can read the `x-userid`
+ *   cookie, and it differs from `session.userId`.
+ * - `account-id-request-throttled`: the request that reads the id (Claude's
+ *   `/api/bootstrap`, Grok's `/api/auth/session`) was refused by the
+ *   provider's rate limit (a throttle stop of the paced queue). `data`
+ *   carries the `throttleStop`, and the CLI ends the sweep `throttled` with
+ *   that window, as for a throttle stop of any other request (§4.1.1).
+ * - `provider-has-no-account-id`: the provider has no account id rule, so
+ *   it cannot be synced (§4.1 "Adding a provider").
+ */
+export type AccountIdCheck =
+  | 'chatgpt-user-id-missing'
+  | 'chatgpt-user-id-shape'
+  | 'claude-account-uuid-missing'
+  | 'claude-account-uuid-shape'
+  | 'gemini-snlm0e-missing'
+  | 'gemini-s06grb-missing'
+  | 'gemini-s06grb-shape'
+  | 'gemini-id-confirmation-missing'
+  | 'gemini-id-confirmation-mismatch'
+  | 'gemini-email-mismatch'
+  | 'grok-user-id-missing'
+  | 'grok-user-id-shape'
+  | 'grok-user-id-cookie-mismatch'
+  | 'account-id-request-throttled'
+  | 'provider-has-no-account-id';
+
+/**
+ * The host session could not establish a valid provider account id
+ * (`specs/Chat-History-Sync-State.md` §4.1.1): the automation host answers
+ * the request with JSON-RPC {@link ACCOUNT_ID_UNAVAILABLE_CODE} and
+ * {@link data}, and the CLI ends the sweep `account-id-unavailable`
+ * without recording anything of it. The message never contains the
+ * rejected value, which may be another identity of the person.
+ */
+export class AccountIdUnavailableError extends Error {
+  readonly code = ACCOUNT_ID_UNAVAILABLE_CODE;
+  readonly provider: string;
+  readonly check: AccountIdCheck;
+  /** The throttle stop of an `account-id-request-throttled` check. */
+  readonly throttleStop?: ThrottleStop;
+
+  constructor(
+    provider: string,
+    check: AccountIdCheck,
+    detail: string,
+    throttleStop?: ThrottleStop,
+  ) {
+    super(`No valid ${provider} account id for this session (${check}): ${detail}`);
+    this.name = 'AccountIdUnavailableError';
+    this.provider = provider;
+    this.check = check;
+    this.throttleStop = throttleStop;
+  }
+
+  /** The JSON-RPC error `data`: `{check, provider}`, and `throttleStop` when throttled. */
+  get data(): { check: AccountIdCheck; provider: string; throttleStop?: ThrottleStop } {
+    return this.throttleStop === undefined
+      ? { check: this.check, provider: this.provider }
+      : { check: this.check, provider: this.provider, throttleStop: this.throttleStop };
+  }
+}
+
 /** How a provider's conversation listing ended. */
 export type ListingState =
   | { kind: 'listed' }
@@ -176,12 +265,6 @@ export type ListingState =
   | { kind: 'empty' }
   /** The listing got no answer, or threw. */
   | { kind: 'failed'; error: string };
-
-/** The {@link ListingState} for `count` conversations found. */
-export function listingState(count: number, answered: boolean, error: string): ListingState {
-  if (count > 0) return { kind: 'listed' };
-  return answered ? { kind: 'empty' } : { kind: 'failed', error };
-}
 
 /**
  * Decide what an empty or failed listing means, by checking the login again.
@@ -221,38 +304,14 @@ export async function settleListing(
   }
 }
 
-/**
- * Failures refused by rate limiting: every HTTP 429, and every 403 once the
- * sweep has seen a 429 (ChatGPT turns a throttled burst into 403s).
- * `saw429` covers a 429 that was retried successfully or came in an earlier
- * chunk.
- */
-export function countThrottled(failures: readonly BackfillFailure[], saw429 = false): number {
-  const seen = saw429 || failures.some(f => f.status === 429);
-  return failures.filter(f => f.status === 429 || (seen && f.status === 403)).length;
-}
-
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
-}
-
-/** The {@link BackfillFailure} of a target whose read returned no body. */
-function fetchFailure(id: string, result: PageFetchResult | undefined): BackfillFailure {
-  return {
-    id,
-    status: result?.status ?? 0,
-    error: result?.error ?? (result ? `HTTP ${result.status}` : 'not requested'),
-  };
 }
 
 export interface BackfillContext {
   frame: Frame;
   page: Page;
   adapter: ChatServiceAdapter;
-  /** Most conversations to extract. */
-  maxThreads: number;
-  /** Conversation ids already captured (skipped unless re-extraction is forced). */
-  skip: ReadonlySet<string>;
   /**
    * The provider's login check, re-run when a listing fails or comes back
    * empty ({@link settleListing}). The automation host polls the adapter's
@@ -263,7 +322,7 @@ export interface BackfillContext {
   log?: (line: string) => void;
   /** Least time between the starts of two requests (§6.6); {@link DEFAULT_REQUEST_SPACING_MS} when absent. */
   requestSpacingMs?: number;
-  /** A previous chunk of this sweep saw an HTTP 429, so a 403 stops the call. */
+  /** An earlier host session of this sweep saw an HTTP 429, so a 403 stops the session. */
   throttledEarlier?: boolean;
   /** `Date.now()` value no wait may cross, so the call returns before its RPC times out. */
   deadlineMs?: number;
@@ -295,8 +354,8 @@ export const DEFAULT_PACING: Omit<PacingConfig, 'spacingMs'> = {
 const DETAIL_BATCH = 12;
 
 /**
- * The request queue of one `backfillThreads` call: every request to the
- * provider goes through it, one at a time, in in-page batches of
+ * The request queue of one host session: every request to the provider
+ * goes through it, one at a time, in in-page batches of
  * {@link pageFetchTexts}. It carries the pacing state between those calls
  * and remembers why it stopped; once stopped it sends nothing more.
  */
@@ -309,8 +368,12 @@ export class PacedQueue {
   outOfTime = false;
   /** ChatGPT only: the email of the signed-in session. */
   sessionEmail?: string;
-  /** ChatGPT only: the signed-in user's id (`user.id` of the session endpoint). */
+  /** ChatGPT only: the signed-in user's id (`user.id` of the session endpoint), unvalidated. */
   sessionUserId?: string;
+  /** ChatGPT only: the session endpoint answered with JSON at least once. */
+  sessionAnswered = false;
+  /** ChatGPT only: the last JSON answer of the session endpoint had a `user`. */
+  sessionHasUser = false;
 
   constructor(private readonly ctx: BackfillContext) {
     this.state = { lastStartMs: 0, saw429: ctx.throttledEarlier === true };
@@ -326,7 +389,7 @@ export class PacedQueue {
     return this.throttleStop !== undefined || this.outOfTime;
   }
 
-  /** Whether this call saw an HTTP 429, or was told an earlier chunk did. */
+  /** Whether this session saw an HTTP 429, or was told an earlier host session did. */
   get saw429(): boolean {
     return this.state.saw429;
   }
@@ -342,6 +405,48 @@ export class PacedQueue {
     if (throttledEarlier) this.state = { ...this.state, saw429: true };
   }
 
+  /** One in-page {@link pageFetchTexts} call; carries its state and session fields over. */
+  private async runBatch(batch: PageFetchRequest[], chatgptAuth: boolean): Promise<PageFetchBatch> {
+    const answer: PageFetchBatch = await this.ctx.frame
+      .evaluate(pageFetchTexts, {
+        requests: batch,
+        pacing: this.pacing,
+        state: this.state,
+        deadlineMs: this.ctx.deadlineMs,
+        chatgptAuth,
+      })
+      .catch(
+        (e: unknown): PageFetchBatch => ({
+          // The page went away mid-call (a navigation, a crash): every
+          // request of the batch counts as attempted and failed.
+          results: batch.map(r => ({ key: r.key, status: 0, error: errorMessage(e) })),
+          state: { ...this.state, lastStartMs: Date.now() },
+        }),
+      );
+    this.state = answer.state;
+    this.sessionEmail = answer.sessionEmail ?? this.sessionEmail;
+    this.sessionUserId = answer.sessionUserId ?? this.sessionUserId;
+    if (answer.sessionAnswered) {
+      this.sessionAnswered = true;
+      this.sessionHasUser = answer.sessionHasUser === true;
+    }
+    if (answer.throttleStop) this.throttleStop = answer.throttleStop;
+    if (answer.outOfTime) this.outOfTime = true;
+    return answer;
+  }
+
+  /**
+   * ChatGPT: read `/api/auth/session` (paced, inside the page) and send
+   * nothing else, so the session's account id is known before any other
+   * request (`specs/Chat-History-Sync-State.md` §4.1.2). The page keeps a
+   * session with a token for the requests that follow, so this adds no
+   * request to a sweep whose session has a token.
+   */
+  async readChatGptSession(): Promise<void> {
+    if (this.stopped) return;
+    await this.runBatch([], true);
+  }
+
   /**
    * Send `requests` in order, logging progress under `label`. The map holds
    * a result for every request that was attempted; after a stop the rest
@@ -355,27 +460,7 @@ export class PacedQueue {
     const out = new Map<string, PageFetchResult>();
     for (let i = 0; i < requests.length && !this.stopped; i += DETAIL_BATCH) {
       const batch = requests.slice(i, i + DETAIL_BATCH);
-      const answer: PageFetchBatch = await this.ctx.frame
-        .evaluate(pageFetchTexts, {
-          requests: batch,
-          pacing: this.pacing,
-          state: this.state,
-          deadlineMs: this.ctx.deadlineMs,
-          chatgptAuth,
-        })
-        .catch(
-          (e: unknown): PageFetchBatch => ({
-            // The page went away mid-call (a navigation, a crash): every
-            // request of the batch counts as attempted and failed.
-            results: batch.map(r => ({ key: r.key, status: 0, error: errorMessage(e) })),
-            state: { ...this.state, lastStartMs: Date.now() },
-          }),
-        );
-      this.state = answer.state;
-      this.sessionEmail = answer.sessionEmail ?? this.sessionEmail;
-      this.sessionUserId = answer.sessionUserId ?? this.sessionUserId;
-      if (answer.throttleStop) this.throttleStop = answer.throttleStop;
-      if (answer.outOfTime) this.outOfTime = true;
+      const answer = await this.runBatch(batch, chatgptAuth);
       for (const r of answer.results) out.set(r.key, r);
       const failed = answer.results.filter(r => r.text === undefined);
       if (requests.length > 1) {
@@ -429,48 +514,6 @@ export class PacedQueue {
   }
 }
 
-/** Listed ids (not skipped) that `settled` does not cover, once the queue stopped. */
-function deferredIds(
-  ctx: BackfillContext,
-  queue: PacedQueue,
-  listed: Iterable<string>,
-  settled: ReadonlySet<string>,
-): string[] {
-  if (!queue.stopped) return [];
-  return [...listed].filter(id => !ctx.skip.has(id) && !settled.has(id));
-}
-
-/** Ids whose processing finished: a result, a thread, or a failure. */
-function settledIds(
-  results: Iterable<string>,
-  threads: Iterable<string>,
-  failures: readonly BackfillFailure[],
-): Set<string> {
-  return new Set([...results, ...threads, ...failures.map(f => f.id)]);
-}
-
-/** Assemble a {@link BackfillResult}, counting the throttled failures. */
-function backfillResult(
-  queue: PacedQueue,
-  accountEmail: string | undefined,
-  discovered: DiscoveredThread[],
-  threads: BackfillThread[],
-  failures: BackfillFailure[],
-  deferred: string[],
-  listingSource: ListingSource,
-): BackfillResult {
-  return {
-    accountEmail,
-    discovered,
-    threads,
-    failures,
-    throttledCount: countThrottled(failures, queue.saw429),
-    deferred,
-    throttleStop: queue.throttleStop,
-    listingSource,
-  };
-}
-
 function parseJson(text: string | undefined): unknown {
   if (text === undefined) return undefined;
   try {
@@ -509,111 +552,9 @@ export function markdownToTurns(md: string): NormalizedTurn[] {
   return turns;
 }
 
-/**
- * Page-scraping fallback: list from the sidebar and extract each opened
- * conversation, spaced like the endpoint reads. A conversation that fails to
- * open or extract is added to `failures`.
- */
-async function domFallback(
-  ctx: BackfillContext,
-  queue: PacedQueue,
-  discovered: Map<string, DiscoveredThread>,
-  extracted: Map<string, BackfillThread>,
-  failures: BackfillFailure[],
-  urlFor: (id: string) => string,
-): Promise<void> {
-  const listed = await ctx.adapter
-    .listThreads(ctx.frame, { limit: ctx.maxThreads })
-    .catch(() => []);
-  for (const item of listed) {
-    if (!discovered.has(item.id)) {
-      discovered.set(item.id, { id: item.id, title: item.title, url: item.url || urlFor(item.id) });
-    }
-  }
-  const targets = [...discovered.values()]
-    .filter(d => !ctx.skip.has(d.id) && !extracted.has(d.id))
-    .slice(0, Math.max(0, ctx.maxThreads - extracted.size));
-  for (const target of targets) {
-    if (!(await queue.space())) break;
-    try {
-      await ctx.adapter.openConversation(ctx.frame, target.id);
-      await ctx.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
-      const thread = finishThread(
-        {
-          id: target.id,
-          title: target.title || target.id,
-          url: target.url || urlFor(target.id),
-          updatedAt: target.updatedAt,
-          workspaceId: target.workspaceId,
-        },
-        markdownToTurns(await ctx.adapter.extractConversationMarkdown(ctx.frame)),
-      );
-      if (thread) extracted.set(target.id, thread);
-    } catch (e) {
-      failures.push({ id: target.id, status: 0, error: errorMessage(e) });
-    }
-  }
-}
-
-/**
- * Settle an endpoint listing before any conversation is read
- * (§6.5, and §6.6 "Page-scraped fallback is `partial`"):
- *
- * - something listed, or the listing was throttled: `api`, nothing more to
- *   do (a throttled listing is never followed by a scrape);
- * - the listing answered with no conversations: {@link settleListing};
- * - the listing failed: the login is checked again. A signed-out page is
- *   {@link BackfillNotAuthenticatedError}; only a page confirmed signed in is
- *   scraped ({@link domFallback}), giving `page`; anything else, or a scrape
- *   that finds nothing, is {@link BackfillListingError}.
- */
-async function settleEndpointListing(
-  ctx: BackfillContext,
-  queue: PacedQueue,
-  provider: string,
-  listing: { answered: boolean; error: string },
-  discovered: Map<string, DiscoveredThread>,
-  extracted: Map<string, BackfillThread>,
-  failures: BackfillFailure[],
-  urlFor: (id: string) => string,
-): Promise<ListingSource> {
-  if (discovered.size > 0 || queue.throttleStop) return 'api';
-  if (listing.answered) {
-    await settleListing(ctx, provider, { kind: 'empty' });
-    return 'api';
-  }
-  const error = queue.outOfTime
-    ? 'the listing did not finish within the call timeout'
-    : listing.error;
-  const login = await ctx.checkLogin().catch((): LoginStatus => ({ status: 'unknown' }));
-  ctx.log?.(`[backfill] ${provider} listing failed; login re-check: ${login.status} (${error})`);
-  if (login.status === 'not_authenticated') {
-    throw new BackfillNotAuthenticatedError(provider, 'failed', login.status);
-  }
-  if (login.status !== 'authenticated' || queue.outOfTime) {
-    throw new BackfillListingError(provider, error, login.status);
-  }
-  await domFallback(ctx, queue, discovered, extracted, failures, urlFor);
-  if (discovered.size === 0) {
-    throw new BackfillListingError(
-      provider,
-      `${error}; the page's sidebar listed nothing either`,
-      login.status,
-    );
-  }
-  ctx.log?.(`[backfill] ${provider}: listed ${discovered.size} conversations from the page`);
-  return 'page';
-}
-
 // ---------------------------------------------------------------------------
 // ChatGPT
 // ---------------------------------------------------------------------------
-
-/** A listed ChatGPT conversation and every account context that listed it, in listing order. */
-interface ChatGptListed extends DiscoveredThread {
-  /** Account ids; `undefined` is the header-less `default` context. */
-  contexts: (string | undefined)[];
-}
 
 /** The `accountContext` spelling of a context. */
 function chatGptContextName(context: string | undefined): string {
@@ -645,13 +586,7 @@ function chatGptTimeFromListing(val: unknown): string | undefined {
 async function resolveChatGptContexts(
   ctx: Pick<BackfillContext, 'frame'>,
   queue: PacedQueue,
-): Promise<{
-  noToken: boolean;
-  listings: (string | undefined)[];
-  /** A log label per context that names no account id. */
-  contextLabels: Map<string | undefined, string>;
-}> {
-  const contextLabels = new Map<string | undefined, string>();
+): Promise<{ noToken: boolean; listings: (string | undefined)[] }> {
   const cookieAccount = await ctx.frame
     .evaluate(() => {
       const raw = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/)?.[1];
@@ -664,7 +599,7 @@ async function resolveChatGptContexts(
     true,
   );
   if (check?.error === NO_SESSION_TOKEN) {
-    return { noToken: true, listings: [], contextLabels };
+    return { noToken: true, listings: [] };
   }
   const accounts = parseJson(check?.text) as
     | { accounts?: Record<string, { account?: { account_id?: string } } | undefined> }
@@ -673,246 +608,23 @@ async function resolveChatGptContexts(
     const id = entry?.account?.account_id || key;
     if (id && id !== 'default' && !contexts.includes(id)) contexts.push(id);
   }
-  const listings: (string | undefined)[] = contexts.length > 0 ? contexts : [undefined];
-  listings.forEach((context, i) =>
-    contextLabels.set(
-      context,
-      context === undefined
-        ? 'default'
-        : context === cookieAccount
-          ? 'cookie account'
-          : `account ${i + 1}`,
-    ),
-  );
-  return { noToken: false, listings, contextLabels };
-}
-
-/**
- * Every conversation of every account context (§6.6 "ChatGPT account
- * context"). ChatGPT scopes a conversation to the personal account or a
- * workspace, named by the `ChatGPT-Account-Id` header, and a read under
- * another context answers 404. So the listing names its contexts
- * explicitly: the `_account` cookie's account first, then every account of
- * `accounts/check`. The header-less listing runs only when none resolves;
- * listing it first claimed every id of the session's default context for
- * "no header", and a header-less read can resolve to a different account.
- */
-async function listChatGptConversations(
-  ctx: BackfillContext,
-  queue: PacedQueue,
-): Promise<{
-  answered: boolean;
-  error: string;
-  listed: Map<string, ChatGptListed>;
-  /** A log label per context that names no account id. */
-  contextLabels: Map<string | undefined, string>;
-}> {
-  const listed = new Map<string, ChatGptListed>();
-  let answered = false;
-  let error = 'the conversations endpoint did not answer';
-
-  const resolved = await resolveChatGptContexts(ctx, queue);
-  const { listings, contextLabels } = resolved;
-  if (resolved.noToken) {
-    return {
-      answered,
-      error: 'no session token could be read from /api/auth/session',
-      listed,
-      contextLabels,
-    };
-  }
-
-  const counts = new Map<string | undefined, number>();
-  listing: for (const context of listings) {
-    for (const archived of [false, true]) {
-      for (let offset = 0; offset < 5000; ) {
-        const result = await queue.fetchOne(
-          {
-            key: 'conversations',
-            url: `/backend-api/conversations?offset=${offset}&limit=100&order=updated${archived ? '&is_archived=true' : ''}`,
-            headers: chatGptHeaders(context),
-          },
-          true,
-        );
-        if (result?.text === undefined) {
-          if (result) error = result.error ?? `HTTP ${result.status}`;
-          if (queue.stopped) break listing;
-          break;
-        }
-        answered = true;
-        const data = parseJson(result.text) as
-          | {
-              items?: Array<{
-                id?: string;
-                title?: string;
-                create_time?: unknown;
-                update_time?: unknown;
-              }>;
-              total?: number;
-            }
-          | undefined;
-        const items = Array.isArray(data?.items) ? data.items : [];
-        if (items.length === 0) break;
-        for (const item of items) {
-          if (!item?.id) continue;
-          counts.set(context, (counts.get(context) ?? 0) + 1);
-          const known = listed.get(item.id);
-          if (known) {
-            if (!known.contexts.includes(context)) known.contexts.push(context);
-            continue;
-          }
-          listed.set(item.id, {
-            id: item.id,
-            title: item.title?.trim() || undefined,
-            url: `https://chatgpt.com/c/${item.id}`,
-            createdAt: chatGptTimeFromListing(item.create_time),
-            updatedAt: chatGptTimeFromListing(item.update_time),
-            workspaceId: context,
-            contexts: [context],
-          });
-        }
-        offset += items.length;
-        if ((typeof data?.total === 'number' && offset >= data.total) || items.length < 100) break;
-      }
-    }
-  }
-  // Counts only, never ids (§6.6): enough to tell which context holds what.
-  for (const context of listings) {
-    ctx.log?.(
-      `[backfill] chatgpt context ${contextLabels.get(context)}: listed ${counts.get(context) ?? 0}`,
-    );
-  }
-  return { answered, error, listed, contextLabels };
-}
-
-export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillResult> {
-  const queue = new PacedQueue(ctx);
-  const listing = await listChatGptConversations(ctx, queue);
-  const discovered = new Map<string, DiscoveredThread>(
-    [...listing.listed.values()].map(({ contexts: _contexts, ...d }) => [d.id, d]),
-  );
-  const extracted = new Map<string, BackfillThread>();
-  const failures: BackfillFailure[] = [];
-  const listingSource = await settleEndpointListing(
-    ctx,
-    queue,
-    'chatgpt',
-    listing,
-    discovered,
-    extracted,
-    failures,
-    id => `https://chatgpt.com/c/${id}`,
-  );
-
-  const targets = [...listing.listed.values()]
-    .filter(d => !ctx.skip.has(d.id))
-    .slice(0, ctx.maxThreads);
-  const detailRequest = (t: ChatGptListed, context: string | undefined): PageFetchRequest => ({
-    key: t.id,
-    url: `/backend-api/conversation/${encodeURIComponent(t.id)}`,
-    headers: chatGptHeaders(context),
-  });
-  // Each read goes under the first context that listed the conversation.
-  const usedContext = new Map<string, string | undefined>(targets.map(t => [t.id, t.contexts[0]]));
-  const notFound = new Map<string | undefined, number>();
-  const countNotFound = (results: Map<string, PageFetchResult>) => {
-    for (const [id, r] of results) {
-      if (r.status === 404) {
-        const context = usedContext.get(id);
-        notFound.set(context, (notFound.get(context) ?? 0) + 1);
-      }
-    }
-  };
-  const fetched = await queue.fetch(
-    'chatgpt conversations',
-    targets.map(t => detailRequest(t, t.contexts[0])),
-    true,
-  );
-  countNotFound(fetched);
-  // A 404 is retried once under each other context that listed the same id.
-  let pending = targets.filter(t => fetched.get(t.id)?.status === 404);
-  for (let alt = 1; pending.length > 0 && !queue.stopped; alt++) {
-    const round = pending.filter(t => t.contexts.length > alt);
-    if (round.length === 0) break;
-    const retried = await queue.fetch(
-      'chatgpt conversations (other account context)',
-      round.map(t => detailRequest(t, t.contexts[alt])),
-      true,
-    );
-    // Only the reads that were sent change context: after a stop the rest
-    // keep the 404 of the context they were read under.
-    for (const t of round) if (retried.has(t.id)) usedContext.set(t.id, t.contexts[alt]);
-    countNotFound(retried);
-    for (const [id, r] of retried) fetched.set(id, r);
-    pending = round.filter(t => retried.get(t.id)?.status === 404);
-  }
-  if (notFound.size > 0) {
-    ctx.log?.(
-      `[backfill] chatgpt reads answered 404: ${[...notFound]
-        .map(([context, n]) => `${listing.contextLabels.get(context) ?? 'default'}=${n}`)
-        .join(', ')}`,
-    );
-  }
-
-  for (const target of targets) {
-    const result = fetched.get(target.id);
-    if (!result) continue;
-    const body = result.text;
-    if (body === undefined) {
-      failures.push({
-        ...fetchFailure(target.id, result),
-        accountContext: chatGptContextName(usedContext.get(target.id)),
-      });
-      continue;
-    }
-    const detail = parseJson(body) as Record<string, unknown> | undefined;
-    if (!body || !detail) continue;
-    const { turns, model } = parseChatGptConversation(detail);
-    const thread = finishThread(
-      {
-        id: target.id,
-        title:
-          (typeof detail.title === 'string' && detail.title.trim()) || target.title || target.id,
-        url: target.url || `https://chatgpt.com/c/${target.id}`,
-        createdAt: chatGptTimeToIso(detail.create_time) ?? target.createdAt,
-        updatedAt: chatGptTimeToIso(detail.update_time) ?? target.updatedAt,
-        model,
-        workspaceId: usedContext.get(target.id),
-        source: capture('chatgpt', CHATGPT_SOURCE_SCHEMA, body),
-      },
-      turns,
-    );
-    if (thread) extracted.set(target.id, thread);
-  }
-  return backfillResult(
-    queue,
-    queue.sessionEmail,
-    [...discovered.values()],
-    [...extracted.values()],
-    failures,
-    deferredIds(
-      ctx,
-      queue,
-      discovered.keys(),
-      settledIds(fetched.keys(), extracted.keys(), failures),
-    ),
-    listingSource,
-  );
+  return { noToken: false, listings: contexts.length > 0 ? contexts : [undefined] };
 }
 
 // ---------------------------------------------------------------------------
 // Claude
 // ---------------------------------------------------------------------------
 
-/** The account email and every conversation of every organization. */
+/**
+ * Every conversation of every organization. The account (`/api/bootstrap`,
+ * the first request of a Claude listing) is read before, when the host
+ * session establishes its account id ({@link SyncSession.ensureAccount}).
+ */
 async function listClaudeConversations(queue: PacedQueue): Promise<{
-  email?: string;
   /** The organizations endpoint returned a list (possibly empty). */
   answered: boolean;
   error: string;
   discovered: Array<DiscoveredThread & { model?: string }>;
-  /** The signed-in account's `account.uuid`, when bootstrap gave one. */
-  userId?: string;
   /** Organization uuids, in the order listed. */
   orgs: string[];
   /** Every organization's `chat_conversations` request answered with a list. */
@@ -921,11 +633,6 @@ async function listClaudeConversations(queue: PacedQueue): Promise<{
   const discovered: Array<DiscoveredThread & { model?: string }> = [];
   const seen = new Set<string>();
   let error = 'the organizations endpoint did not answer';
-  const boot = parseJson(
-    (await queue.fetchOne({ key: 'bootstrap', url: '/api/bootstrap' }))?.text,
-  ) as { account?: { email_address?: string; uuid?: string } } | undefined;
-  const email = boot?.account?.email_address;
-  const userId = typeof boot?.account?.uuid === 'string' ? boot.account.uuid : undefined;
   const orgIds: string[] = [];
   let allOrgsAnswered = true;
   const orgsResult = await queue.fetchOne({ key: 'organizations', url: '/api/organizations' });
@@ -968,397 +675,42 @@ async function listClaudeConversations(queue: PacedQueue): Promise<{
     }
   }
   return {
-    email,
     answered,
     error,
     discovered,
-    userId,
     orgs: orgIds,
     allOrgsAnswered: answered && allOrgsAnswered,
   };
-}
-
-export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResult> {
-  const queue = new PacedQueue(ctx);
-  const listing = await listClaudeConversations(queue);
-  const discovered = new Map<string, DiscoveredThread>(listing.discovered.map(d => [d.id, d]));
-  const extracted = new Map<string, BackfillThread>();
-  const failures: BackfillFailure[] = [];
-  const listingSource = await settleEndpointListing(
-    ctx,
-    queue,
-    'claude',
-    listing,
-    discovered,
-    extracted,
-    failures,
-    id => `https://claude.ai/chat/${id}`,
-  );
-  const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
-  const base = (t: DiscoveredThread) =>
-    `/api/organizations/${encodeURIComponent(t.workspaceId ?? '')}/chat_conversations/${encodeURIComponent(t.id)}`;
-  const fetched = await queue.fetch(
-    'claude conversations',
-    targets.map(t => ({
-      key: t.id,
-      url: `${base(t)}?tree=True&rendering_mode=messages&render_all_tools=true`,
-    })),
-  );
-  // Some conversation kinds reject the rendering options; retry those plainly.
-  const retry = targets.filter(t => {
-    const r = fetched.get(t.id);
-    return r !== undefined && r.text === undefined;
-  });
-  if (retry.length > 0 && !queue.stopped) {
-    const plain = await queue.fetch(
-      'claude conversations (plain)',
-      retry.map(t => ({ key: t.id, url: base(t) })),
-    );
-    for (const [key, result] of plain) if (result.text !== undefined) fetched.set(key, result);
-  }
-  for (const target of targets) {
-    const result = fetched.get(target.id);
-    if (!result) continue;
-    const body = result.text;
-    if (body === undefined) {
-      failures.push(fetchFailure(target.id, result));
-      continue;
-    }
-    const detail = parseJson(body) as Record<string, unknown> | undefined;
-    if (!body || !detail) continue;
-    const { turns, model } = parseClaudeConversation(detail);
-    const listed = listing.discovered.find(d => d.id === target.id);
-    const thread = finishThread(
-      {
-        id: target.id,
-        title: (typeof detail.name === 'string' && detail.name.trim()) || target.title || target.id,
-        url: target.url || `https://claude.ai/chat/${target.id}`,
-        createdAt: (detail.created_at as string | undefined) || target.createdAt,
-        updatedAt: (detail.updated_at as string | undefined) || target.updatedAt,
-        model: model ?? listed?.model,
-        workspaceId: target.workspaceId,
-        source: capture('claude', CLAUDE_SOURCE_SCHEMA, body),
-      },
-      turns,
-    );
-    if (thread) extracted.set(target.id, thread);
-  }
-  return backfillResult(
-    queue,
-    listing.email,
-    [...discovered.values()],
-    [...extracted.values()],
-    failures,
-    deferredIds(
-      ctx,
-      queue,
-      discovered.keys(),
-      settledIds(fetched.keys(), extracted.keys(), failures),
-    ),
-    listingSource,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Grok
-// ---------------------------------------------------------------------------
-
-/** Every conversation of the account, and whether the endpoint answered. */
-async function listGrokConversations(
-  queue: PacedQueue,
-  maxItems: number,
-): Promise<{ answered: boolean; error: string; discovered: DiscoveredThread[] }> {
-  const discovered: DiscoveredThread[] = [];
-  const seen = new Set<string>();
-  let answered = false;
-  let error = 'the conversations endpoint did not answer';
-  let pageToken: string | undefined;
-  for (let page = 0; page < 25 && discovered.length < maxItems; page++) {
-    const result = await queue.fetchOne({
-      key: 'conversations',
-      url: pageToken
-        ? `/rest/app-chat/conversations?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
-        : '/rest/app-chat/conversations?pageSize=100',
-    });
-    if (result?.text === undefined) {
-      if (result) error = result.error ?? `HTTP ${result.status}`;
-      break;
-    }
-    answered = true;
-    const data = parseJson(result.text) as
-      | { conversations?: Array<Record<string, string | undefined>>; nextPageToken?: string }
-      | undefined;
-    const list = Array.isArray(data?.conversations) ? data.conversations : [];
-    if (list.length === 0) break;
-    for (const c of list) {
-      const id = c?.conversationId || c?.id;
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      discovered.push({
-        id,
-        title: (c.title || '').trim() || undefined,
-        url: `https://grok.com/chat/${id}`,
-        createdAt: c.createTime,
-        updatedAt: c.modifyTime,
-      });
-    }
-    if (!data?.nextPageToken) break;
-    pageToken = data.nextPageToken;
-  }
-  return { answered, error, discovered };
-}
-
-export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult> {
-  const queue = new PacedQueue(ctx);
-  const listing = await listGrokConversations(queue, ctx.maxThreads);
-  const discovered = new Map(listing.discovered.map(d => [d.id, d]));
-  const extracted = new Map<string, BackfillThread>();
-  const failures: BackfillFailure[] = [];
-  const listingSource = await settleEndpointListing(
-    ctx,
-    queue,
-    'grok',
-    listing,
-    discovered,
-    extracted,
-    failures,
-    id => `https://grok.com/chat/${id}`,
-  );
-  const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
-  const path = (id: string) => `/rest/app-chat/conversations/${encodeURIComponent(id)}`;
-  const nodes = await queue.fetch(
-    'grok response trees',
-    targets.map(t => ({ key: t.id, url: `${path(t.id)}/response-node?includeThreads=true` })),
-  );
-  // Conversations whose reads finished (failed, read, or with nothing to load).
-  const settled = new Set<string>();
-  const loadable = targets.filter(t => nodes.get(t.id)?.text !== undefined);
-  for (const t of targets) {
-    const node = nodes.get(t.id);
-    if (node && node.text === undefined) {
-      failures.push(fetchFailure(t.id, node));
-      settled.add(t.id);
-    }
-  }
-  const responseRequests = loadable.flatMap(t => {
-    const node = parseJson(nodes.get(t.id)?.text) as
-      | { responseNodes?: Array<{ responseId?: string }> }
-      | undefined;
-    const responseIds = (node?.responseNodes ?? []).map(n => n.responseId).filter(Boolean);
-    if (responseIds.length === 0) settled.add(t.id);
-    return responseIds.length
-      ? [
-          {
-            key: t.id,
-            url: `${path(t.id)}/load-responses`,
-            method: 'POST' as const,
-            jsonBody: JSON.stringify({ responseIds }),
-          },
-        ]
-      : [];
-  });
-  const responses = await queue.fetch('grok responses', responseRequests);
-  for (const target of loadable) {
-    const nodeBody = nodes.get(target.id)?.text;
-    const responsesResult = responses.get(target.id);
-    if (responsesResult) settled.add(target.id);
-    const responsesBody = responsesResult?.text;
-    const node = parseJson(nodeBody);
-    const loaded = parseJson(responsesBody);
-    if (responsesResult && responsesBody === undefined) {
-      failures.push(fetchFailure(target.id, responsesResult));
-    }
-    if (!nodeBody || !responsesBody || node === undefined || loaded === undefined) continue;
-    const { turns, model } = parseGrokConversation(loaded, node);
-    const thread = finishThread(
-      {
-        id: target.id,
-        title: target.title || target.id,
-        url: target.url || `https://grok.com/chat/${target.id}`,
-        createdAt: target.createdAt,
-        updatedAt: target.updatedAt,
-        model,
-        // Both bodies verbatim, wrapped in one JSON object.
-        source: capture(
-          'grok',
-          GROK_SOURCE_SCHEMA,
-          `{"responseNode":${nodeBody},"loadResponses":${responsesBody}}`,
-        ),
-      },
-      turns,
-    );
-    if (thread) extracted.set(target.id, thread);
-  }
-  for (const id of extracted.keys()) settled.add(id);
-  return backfillResult(
-    queue,
-    undefined,
-    [...discovered.values()],
-    [...extracted.values()],
-    failures,
-    deferredIds(ctx, queue, discovered.keys(), settled),
-    listingSource,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Gemini (and any other provider, through the page)
-// ---------------------------------------------------------------------------
-
-/**
- * Gemini: list through the sidebar and `MaZiqc` (the adapter merges both),
- * read each conversation through `hNvQHb`, and fall back to the rendered page
- * when the RPC yields nothing. Other providers use the page path only.
- *
- * Conversations start at least the spacing apart (§6.6); the RPCs are not
- * retried through the queue, because a conversation the RPC cannot read is
- * read from the rendered page instead.
- *
- * A listing that throws or returns nothing is settled by
- * {@link settleListing}: a signed-out Gemini page has an empty sidebar and
- * may even answer `MaZiqc` with no rows, so an empty listing is an empty
- * account only after the login check confirms a signed-in page.
- */
-export async function backfillThroughPage(
-  ctx: BackfillContext,
-  provider: string,
-): Promise<BackfillResult> {
-  const queue = new PacedQueue(ctx);
-  // A holder rather than a `let`: TypeScript does not see assignments made
-  // inside the callback and would narrow a `let` to `undefined` here.
-  const listingFailure: { error?: string } = {};
-  const listed = await ctx.adapter
-    .listThreads(ctx.frame, { limit: ctx.maxThreads })
-    .catch((e: unknown): ChatSummary[] => {
-      listingFailure.error = errorMessage(e);
-      return [];
-    });
-  if (listed.length === 0) {
-    await settleListing(
-      ctx,
-      provider,
-      listingFailure.error === undefined
-        ? { kind: 'empty' }
-        : { kind: 'failed', error: listingFailure.error },
-    );
-  }
-  const failures: BackfillFailure[] = [];
-  const discovered: DiscoveredThread[] = listed.map(t => ({
-    id: t.id,
-    title: t.title,
-    url: t.url,
-    updatedAt: t.updatedAt ? t.updatedAt.toISOString() : undefined,
-  }));
-  // With no provider times at all, keep the sidebar's recency order (newest
-  // first) as approximate times one second apart below the sync time, flagged
-  // so the store never lets them overwrite real times.
-  const approximateTimes = applySidebarRankTimes(discovered, new Date());
-  const isGemini = provider === 'gemini';
-  const targets = discovered.filter(t => !ctx.skip.has(t.id)).slice(0, ctx.maxThreads);
-  const threads: BackfillThread[] = [];
-  const settled = new Set<string>();
-
-  for (const [i, target] of targets.entries()) {
-    if (!(await queue.space())) break;
-    settled.add(target.id);
-    try {
-      let turns: NormalizedTurn[] = [];
-      let model: string | undefined;
-      let source: ChatSourceCapture | undefined;
-      let exchangeTimes: (Date | undefined)[] = [];
-      if (isGemini) {
-        const pages = await fetchGeminiConversationPages(ctx.frame, target.id).catch(() => []);
-        exchangeTimes = exchangeTimesFromPages(pages);
-        const parsed = parseGeminiConversationTurns(pages);
-        if (parsed.turns.length > 0) {
-          ({ turns, model } = parsed);
-          source = capture(
-            'gemini',
-            GEMINI_SOURCE_SCHEMA,
-            JSON.stringify({ rpc: 'hNvQHb', pages }),
-          );
-        }
-      }
-      if (turns.length === 0) {
-        await ctx.adapter.openConversation(ctx.frame, target.id);
-        if (!isGemini) {
-          await ctx.page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => undefined);
-        }
-        turns =
-          ctx.adapter instanceof GeminiAdapter
-            ? await ctx.adapter.extractConversationTurns(ctx.frame)
-            : markdownToTurns(await ctx.adapter.extractConversationMarkdown(ctx.frame));
-        // Page-scraped Gemini turns get the RPC's exchange times when the
-        // shapes line up (one user prompt and one reply per exchange).
-        assignExchangeTimesToTurns(
-          turns.map(t => t.role),
-          exchangeTimes,
-        )?.forEach((ts, k) => {
-          if (ts) turns[k].timestamp = ts;
-        });
-      }
-      if (turns.length === 0) continue;
-
-      let title = target.title;
-      if (!title) {
-        const pageTitle = await ctx.frame.title().catch(() => '');
-        title =
-          pageTitle.replace(/\s*[|\-–]\s*(ChatGPT|Gemini|Claude|Grok).*$/i, '').trim() || undefined;
-      }
-      // The oldest exchange is the creation time; the newest may be newer
-      // than the listing's last-activity time.
-      const known = exchangeTimes.filter((d): d is Date => d !== undefined);
-      let createdAt: string | undefined;
-      let updatedAt = target.updatedAt;
-      if (known.length > 0) {
-        createdAt = new Date(Math.min(...known.map(d => d.getTime()))).toISOString();
-        const newest = new Date(Math.max(...known.map(d => d.getTime()))).toISOString();
-        if (approximateTimes || !updatedAt || newest > updatedAt) updatedAt = newest;
-      }
-      const thread = finishThread(
-        {
-          id: target.id,
-          title: title || target.id,
-          url: target.url || ctx.frame.url(),
-          createdAt,
-          updatedAt,
-          timestampSource: approximateTimes && !createdAt ? 'sidebar_rank' : undefined,
-          model,
-          source,
-        },
-        turns,
-      );
-      if (thread) threads.push(thread);
-    } catch (e) {
-      // Continue with the next conversation; the CLI reports the sweep as partial.
-      failures.push({ id: target.id, status: 0, error: errorMessage(e) });
-    }
-    if ((i + 1) % 10 === 0 || i + 1 === targets.length) {
-      ctx.log?.(`[backfill] ${provider} conversations: ${i + 1}/${targets.length}`);
-    }
-  }
-  return backfillResult(
-    queue,
-    undefined,
-    discovered,
-    threads,
-    failures,
-    deferredIds(
-      ctx,
-      queue,
-      discovered.map(d => d.id),
-      settled,
-    ),
-    // Gemini lists through its own RPC (merged with the sidebar); any other
-    // provider on this path lists from the page only.
-    isGemini ? 'api' : 'page',
-  );
 }
 
 // ---------------------------------------------------------------------------
 // Per-conversation sync: `listConversationEnvelopes` and `fetchConversations`
 // (`specs/Chat-History-Sync-State.md` §5, §5.7)
 // ---------------------------------------------------------------------------
+
+/**
+ * The account fields of every successful `listConversationEnvelopes` and
+ * `fetchConversations` result (§4.1.1, §5.7).
+ */
+export interface SessionAccountFields {
+  /**
+   * The provider's stable account id of §4.1.2 (ChatGPT `user.id`, Claude
+   * `account.uuid` lowercased, Gemini `WIZ_global_data.S06Grb`, Grok
+   * `session.userId` lowercased), established once per host session.
+   */
+  providerAccountId: string;
+  /** The email label the session reported (§4.1.3), lowercased; absent when none. */
+  accountEmail?: string;
+}
+
+/** The account a host session established ({@link SyncSession.ensureAccount}). */
+interface SessionAccount {
+  id: string;
+  email?: string;
+}
+
+/** A listing page before the session's account fields are added. */
+type ListedPage = Omit<EnvelopePage, keyof SessionAccountFields>;
 
 /** One conversation of a listing page, as the CLI stores its envelope (§4.2). */
 export interface EnvelopeItem {
@@ -1379,10 +731,7 @@ export interface EnvelopeItem {
 }
 
 /** One `listConversationEnvelopes` answer: one page of one listing (§5.7). */
-export interface EnvelopePage {
-  accountEmail?: string;
-  /** ChatGPT `user.id`, Claude `account.uuid` (§4.1). */
-  providerUserId?: string;
+export interface EnvelopePage extends SessionAccountFields {
   /** The ordered account contexts to list; only on the first call of a sweep. */
   contexts?: string[];
   items: EnvelopeItem[];
@@ -1437,7 +786,7 @@ export interface FetchItem {
 }
 
 /** One `fetchConversations` answer (§5.7). */
-export interface FetchResult {
+export interface FetchResult extends SessionAccountFields {
   threads: BackfillThread[];
   /** Reads that succeeded with zero turns. */
   empty: Array<{ id: string; accountContext?: string }>;
@@ -1474,16 +823,31 @@ export class SyncSession {
   readonly queue: PacedQueue;
   /** `page` once a first listing fell back to the sidebar; reads then go through the page. */
   listingSource: ListingSource = 'api';
-  /** Login-check email (Gemini, Grok), set by the host. */
+  /** The email of the host's login check, set by the host; Grok's label when the session has none. */
   loginEmail?: string;
   /** Pages of the current Grok listing. */
   private grokPages = 0;
+  /** The account, or why it could not be established; settled once per session. */
+  private account?: Promise<SessionAccount>;
 
   constructor(
     readonly ctx: BackfillContext,
     readonly provider: string,
   ) {
     this.queue = new PacedQueue(ctx);
+  }
+
+  /**
+   * The session's account id and email label (§4.1.1, §4.1.2), established
+   * by the first request of the session, whichever it is (a replacement host
+   * may be asked to read before it lists), before anything else is sent for
+   * it. Later requests reuse the answer, a failure included: a session whose
+   * id failed its check answers every request with the same
+   * {@link AccountIdUnavailableError} and sends nothing more for the id.
+   */
+  ensureAccount(): Promise<SessionAccount> {
+    this.account ??= establishAccount(this);
+    return this.account;
   }
 
   /** Start one request: its own time budget, and the CLI's `throttledEarlier`. */
@@ -1499,13 +863,316 @@ export class SyncSession {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The account id of a host session (`specs/Chat-History-Sync-State.md`
+// §4.1.1, §4.1.2)
+// ---------------------------------------------------------------------------
+
+/** ChatGPT's `user.id`: `user-` and 24 ASCII letters or digits. */
+const CHATGPT_USER_ID = /^user-[A-Za-z0-9]{24}$/;
+/** A UUID, as Claude's `account.uuid` and Grok's `session.userId` are (compared lowercased). */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Gemini's `S06Grb`: 16 to 25 decimal digits (21 observed, a Google account id). */
+const GEMINI_ACCOUNT_ID = /^[0-9]{16,25}$/;
+/** An email address, loosely: something@domain.tld with no spaces. */
+const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+/** `value` as an email label (§4.1.3): trimmed and lowercased, or absent when it is not one. */
+function emailLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const email = value.trim().toLowerCase();
+  return EMAIL.test(email) ? email : undefined;
+}
+
+/** The value of a JSON object's `key`, when `value` is an object. */
+function field(value: unknown, key: string): unknown {
+  return value !== null && typeof value === 'object'
+    ? (value as Record<string, unknown>)[key]
+    : undefined;
+}
+
+/**
+ * The session gave no id at all. When the request for it was refused by the
+ * provider's rate limit, that is a throttle stop like any other: `-32007`
+ * with `account-id-request-throttled` and the stop, and nothing more is sent
+ * (not even the login re-check). Otherwise a signed-out session gives none
+ * either, so the login is checked again, as for an empty listing
+ * ({@link settleListing}): a signed-out page answers `-32003`, anything else
+ * `-32007` with `check`.
+ */
+async function missingAccountId(
+  s: SyncSession,
+  check: AccountIdCheck,
+  detail: string,
+): Promise<never> {
+  const throttleStop = s.queue.throttleStop;
+  if (throttleStop) {
+    s.ctx.log?.(`[sync] ${s.provider} account id request throttled (HTTP ${throttleStop.status})`);
+    throw new AccountIdUnavailableError(
+      s.provider,
+      'account-id-request-throttled',
+      `${detail}; the provider refused the request by rate limiting (HTTP ${throttleStop.status})`,
+      throttleStop,
+    );
+  }
+  const login = await s.ctx.checkLogin().catch((): LoginStatus => ({ status: 'unknown' }));
+  s.ctx.log?.(
+    `[sync] ${s.provider} account id missing (${check}); login re-check: ${login.status}`,
+  );
+  if (login.status === 'not_authenticated') {
+    throw new BackfillNotAuthenticatedError(
+      s.provider,
+      'not-listed',
+      login.status,
+      `${detail}, and the login check found a signed-out page`,
+    );
+  }
+  throw new AccountIdUnavailableError(s.provider, check, detail);
+}
+
+/**
+ * ChatGPT: `user.id` of `/api/auth/session`, the request the host sends for
+ * the bearer token anyway (the page keeps the session, so the listing that
+ * follows sends no second one). Read also when the JSON carries an `error`.
+ * Never the workspace (`account.id`, the token's `chatgpt_account_id`), the
+ * token's `sub` or `accounts/check`'s `account_user_id`: none is read here.
+ */
+async function chatGptAccount(s: SyncSession): Promise<SessionAccount> {
+  const q = s.queue;
+  await q.readChatGptSession();
+  const id = q.sessionAnswered && q.sessionHasUser ? q.sessionUserId : undefined;
+  if (id === undefined) {
+    return missingAccountId(
+      s,
+      'chatgpt-user-id-missing',
+      !q.sessionAnswered
+        ? '/api/auth/session gave no JSON answer'
+        : q.sessionHasUser
+          ? 'the user of /api/auth/session has no id'
+          : '/api/auth/session has no user',
+    );
+  }
+  if (!CHATGPT_USER_ID.test(id)) {
+    throw new AccountIdUnavailableError(
+      'chatgpt',
+      'chatgpt-user-id-shape',
+      'user.id of /api/auth/session is not `user-` and 24 letters or digits',
+    );
+  }
+  return { id, email: emailLabel(q.sessionEmail) };
+}
+
+/**
+ * Claude: `account.uuid` of `/api/bootstrap`, the first request of a Claude
+ * listing, sent once per session. A bootstrap whose `account` is null is a
+ * signed-out session (-32003), not a missing id. Never an organization uuid.
+ */
+async function claudeAccount(s: SyncSession): Promise<SessionAccount> {
+  const result = await s.queue.fetchOne({ key: 'bootstrap', url: '/api/bootstrap' });
+  const account = field(parseJson(result?.text), 'account');
+  if (account === null) {
+    throw new BackfillNotAuthenticatedError(
+      'claude',
+      'not-listed',
+      'not_authenticated',
+      '/api/bootstrap reports no signed-in account',
+    );
+  }
+  const uuid = field(account, 'uuid');
+  if (typeof uuid !== 'string' || uuid === '') {
+    return missingAccountId(
+      s,
+      'claude-account-uuid-missing',
+      result?.text === undefined
+        ? `/api/bootstrap did not answer (${result ? listingError(result, 'no body') : 'not sent'})`
+        : 'the account of /api/bootstrap has no uuid',
+    );
+  }
+  const id = uuid.toLowerCase();
+  if (!UUID.test(id)) {
+    throw new AccountIdUnavailableError(
+      'claude',
+      'claude-account-uuid-shape',
+      'account.uuid of /api/bootstrap is not a UUID',
+    );
+  }
+  return { id, email: emailLabel(field(account, 'email_address')) };
+}
+
+/** What the Gemini page's `WIZ_global_data` and account control hold. */
+interface GeminiPageAccount {
+  signedIn: boolean;
+  id: unknown;
+  /** The present values of `W3Yyqf` and `qDCSke`. */
+  confirmations: unknown[];
+  oPEP7c: unknown;
+  /** The email in the account control's label. */
+  controlEmail?: string;
+}
+
+/**
+ * Gemini: `WIZ_global_data.S06Grb` of the page the listing RPCs are sent
+ * from, read after the host's login check (its last navigation) and before
+ * the first `MaZiqc`. No request is sent for it. Google obfuscates these key
+ * names, so the value is trusted only when every check of §4.1.2 holds.
+ */
+async function geminiAccount(s: SyncSession): Promise<SessionAccount> {
+  const page: GeminiPageAccount | undefined = await s.ctx.frame
+    .evaluate((): GeminiPageAccount => {
+      const wiz =
+        (window as unknown as { WIZ_global_data?: Record<string, unknown> }).WIZ_global_data ?? {};
+      const present = (v: unknown) => v !== undefined && v !== null && v !== '';
+      // The account control's tag has changed across UI revisions
+      // (<button>, then <a>), so match the label on any element.
+      const emailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+      let controlEmail: string | undefined;
+      for (const el of Array.from(
+        document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
+      )) {
+        const m = (el.getAttribute('data-email') || el.getAttribute('aria-label') || '').match(
+          emailRe,
+        );
+        if (m) {
+          controlEmail = m[0];
+          break;
+        }
+      }
+      return {
+        signedIn: present(wiz.SNlM0e),
+        id: wiz.S06Grb,
+        confirmations: [wiz.W3Yyqf, wiz.qDCSke].filter(present),
+        oPEP7c: wiz.oPEP7c,
+        controlEmail,
+      };
+    })
+    .catch(() => undefined);
+  if (!page?.signedIn) {
+    return missingAccountId(
+      s,
+      'gemini-snlm0e-missing',
+      page ? 'WIZ_global_data has no SNlM0e' : 'WIZ_global_data could not be read',
+    );
+  }
+  const id = page.id;
+  if (typeof id !== 'string' || id === '') {
+    return missingAccountId(s, 'gemini-s06grb-missing', 'WIZ_global_data has no S06Grb');
+  }
+  if (!GEMINI_ACCOUNT_ID.test(id)) {
+    throw new AccountIdUnavailableError(
+      'gemini',
+      'gemini-s06grb-shape',
+      'S06Grb is not 16 to 25 digits',
+    );
+  }
+  if (page.confirmations.length === 0) {
+    throw new AccountIdUnavailableError(
+      'gemini',
+      'gemini-id-confirmation-missing',
+      'neither W3Yyqf nor qDCSke is present to confirm S06Grb',
+    );
+  }
+  if (page.confirmations.some(v => v !== id)) {
+    throw new AccountIdUnavailableError(
+      'gemini',
+      'gemini-id-confirmation-mismatch',
+      'W3Yyqf or qDCSke differs from S06Grb',
+    );
+  }
+  const wizEmail = emailLabel(page.oPEP7c);
+  const controlEmail = emailLabel(page.controlEmail);
+  if (wizEmail && controlEmail && wizEmail !== controlEmail) {
+    throw new AccountIdUnavailableError(
+      'gemini',
+      'gemini-email-mismatch',
+      "oPEP7c and the account control's label name different emails",
+    );
+  }
+  return { id, email: wizEmail ?? controlEmail };
+}
+
+/**
+ * Grok: `session.userId` of one `GET /api/auth/session` through the paced
+ * queue, the request the web app itself sends on load and the one request
+ * the account id adds to a Grok session. Checked against the `x-userid`
+ * cookie when the page can read it. Never `sessionId` or the linked X
+ * account (`xUserId`, `xUsername`).
+ */
+async function grokAccount(s: SyncSession): Promise<SessionAccount> {
+  const result = await s.queue.fetchOne({ key: 'auth-session', url: '/api/auth/session' });
+  const session = field(parseJson(result?.text), 'session');
+  const userId = field(session, 'userId');
+  if (typeof userId !== 'string' || userId === '') {
+    return missingAccountId(
+      s,
+      'grok-user-id-missing',
+      !result
+        ? 'the session request was not sent (the session stopped)'
+        : result.text === undefined
+          ? `/api/auth/session did not answer (${listingError(result, 'no body')})`
+          : 'the session of /api/auth/session has no userId',
+    );
+  }
+  const id = userId.toLowerCase();
+  if (!UUID.test(id)) {
+    throw new AccountIdUnavailableError(
+      'grok',
+      'grok-user-id-shape',
+      'session.userId of /api/auth/session is not a UUID',
+    );
+  }
+  const cookie = await s.ctx.frame
+    .evaluate(() => {
+      const raw = document.cookie
+        .split(';')
+        .map(c => c.trim())
+        .find(c => c.startsWith('x-userid='));
+      if (raw === undefined) return undefined;
+      try {
+        return decodeURIComponent(raw.slice('x-userid='.length));
+      } catch {
+        return raw.slice('x-userid='.length);
+      }
+    })
+    .catch(() => undefined);
+  if (cookie && cookie.trim().toLowerCase() !== id) {
+    throw new AccountIdUnavailableError(
+      'grok',
+      'grok-user-id-cookie-mismatch',
+      'session.userId differs from the x-userid cookie',
+    );
+  }
+  return { id, email: emailLabel(field(session, 'email')) ?? s.loginEmail };
+}
+
+/** The provider's account id rule (§4.1.2); see {@link SyncSession.ensureAccount}. */
+function establishAccount(s: SyncSession): Promise<SessionAccount> {
+  switch (s.provider) {
+    case 'chatgpt':
+      return chatGptAccount(s);
+    case 'claude':
+      return claudeAccount(s);
+    case 'gemini':
+      return geminiAccount(s);
+    case 'grok':
+      return grokAccount(s);
+    default:
+      return Promise.reject(
+        new AccountIdUnavailableError(
+          s.provider,
+          'provider-has-no-account-id',
+          'the provider has no account id rule, so it cannot be synced',
+        ),
+      );
+  }
+}
+
 /** The ChatGPT header context of a context name (`default` sends no header). */
 function chatGptHeaderContext(name: string | undefined): string | undefined {
   return name === undefined || name === 'default' ? undefined : name;
 }
 
 /** A page that says only that the session is throttle-stopped. */
-function throttledPage(s: SyncSession, contexts?: string[]): EnvelopePage {
+function throttledPage(s: SyncSession, contexts?: string[]): ListedPage {
   return {
     contexts,
     items: [],
@@ -1521,7 +1188,7 @@ function throttledPage(s: SyncSession, contexts?: string[]): EnvelopePage {
  * page is {@link BackfillNotAuthenticatedError}; only a page confirmed signed
  * in is listed from its sidebar, which puts the session in page mode.
  */
-async function settleFirstListingFailure(s: SyncSession, error: string): Promise<EnvelopePage> {
+async function settleFirstListingFailure(s: SyncSession, error: string): Promise<ListedPage> {
   const provider = s.provider;
   if (s.queue.outOfTime) {
     throw new BackfillListingError(
@@ -1570,10 +1237,7 @@ function listingError(result: PageFetchResult | undefined, fallback: string): st
   return result.error ?? (result.text === undefined ? `HTTP ${result.status}` : fallback);
 }
 
-async function chatGptEnvelopePage(
-  s: SyncSession,
-  req: EnvelopePageRequest,
-): Promise<EnvelopePage> {
+async function chatGptEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promise<ListedPage> {
   const first = req.context === undefined;
   let contexts: string[] | undefined;
   let context = chatGptHeaderContext(req.context);
@@ -1598,11 +1262,6 @@ async function chatGptEnvelopePage(
     },
     true,
   );
-  const identity = {
-    accountEmail: s.queue.sessionEmail,
-    providerUserId: s.queue.sessionUserId,
-    contexts,
-  };
   const data = parseJson(result?.text) as
     | {
         items?: Array<{
@@ -1615,20 +1274,14 @@ async function chatGptEnvelopePage(
       }
     | undefined;
   if (!result || result.text === undefined || !data || !Array.isArray(data.items)) {
-    if (s.queue.throttleStop) return { ...throttledPage(s), ...identity };
+    if (s.queue.throttleStop) return { ...throttledPage(s), contexts };
     const error = listingError(
       result,
       'the conversations endpoint answered with an unreadable body',
     );
     // Only a sweep's first request may fall back to the page; a later page
     // that fails ends the listing as an error (the CLI keeps what it stored).
-    if (first) {
-      return {
-        ...(await settleFirstListingFailure(s, error)),
-        accountEmail: identity.accountEmail,
-        providerUserId: identity.providerUserId,
-      };
-    }
+    if (first) return settleFirstListingFailure(s, error);
     throw new BackfillListingError('chatgpt', error, 'unknown');
   }
   const items: EnvelopeItem[] = [];
@@ -1656,7 +1309,7 @@ async function chatGptEnvelopePage(
   // item (§5.3: a page that does not hold it shows the listing shifted).
   const nextOffset = Math.max(offset + data.items.length - 1, offset + 1);
   return {
-    ...identity,
+    contexts,
     items,
     nextPageCursor: !end && nextOffset < CHATGPT_OFFSET_CAP ? String(nextOffset) : undefined,
     end,
@@ -1665,7 +1318,7 @@ async function chatGptEnvelopePage(
   };
 }
 
-async function claudeEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
+async function claudeEnvelopePage(s: SyncSession): Promise<ListedPage> {
   const listing = await listClaudeConversations(s.queue);
   const items: EnvelopeItem[] = listing.discovered.map(d => ({
     id: d.id,
@@ -1676,28 +1329,22 @@ async function claudeEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
     archived: false,
     accountContext: d.workspaceId ?? 'default',
   }));
-  const identity = {
-    accountEmail: listing.email,
-    providerUserId: listing.userId,
-    contexts: listing.orgs,
-  };
+  const contexts = listing.orgs;
   if (s.queue.throttleStop) {
     return {
-      ...identity,
+      contexts,
       items,
       end: false,
       listingSource: 'api',
       throttleStop: s.queue.throttleStop,
     };
   }
-  if (!listing.answered) {
-    return { ...(await settleFirstListingFailure(s, listing.error)), accountEmail: listing.email };
-  }
+  if (!listing.answered) return settleFirstListingFailure(s, listing.error);
   if (items.length === 0 && listing.allOrgsAnswered) {
     await settleListing(s.ctx, 'claude', { kind: 'empty' });
   }
   return {
-    ...identity,
+    contexts,
     items,
     end: listing.allOrgsAnswered,
     total: items.length,
@@ -1705,7 +1352,7 @@ async function claudeEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
   };
 }
 
-async function grokEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promise<EnvelopePage> {
+async function grokEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promise<ListedPage> {
   const first = req.pageCursor === undefined;
   const contexts = req.context === undefined ? ['default'] : undefined;
   const page = s.countGrokPage(first);
@@ -1720,13 +1367,13 @@ async function grokEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promi
     | { conversations?: Array<Record<string, string | undefined>>; nextPageToken?: string }
     | undefined;
   if (!result || result.text === undefined || !data || typeof data !== 'object') {
-    if (s.queue.throttleStop) return { ...throttledPage(s, contexts), accountEmail: s.loginEmail };
+    if (s.queue.throttleStop) return throttledPage(s, contexts);
     const error = listingError(
       result,
       'the conversations endpoint answered with an unreadable body',
     );
     if (first && req.context === undefined) {
-      return { ...(await settleFirstListingFailure(s, error)), accountEmail: s.loginEmail };
+      return settleFirstListingFailure(s, error);
     }
     throw new BackfillListingError('grok', error, 'unknown');
   }
@@ -1749,7 +1396,6 @@ async function grokEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promi
     typeof data.nextPageToken === 'string' && data.nextPageToken ? data.nextPageToken : undefined;
   const end = !token || list.length === 0;
   return {
-    accountEmail: s.loginEmail,
     contexts,
     items,
     nextPageCursor: !end && page < GROK_PAGE_CAP ? token : undefined,
@@ -1758,7 +1404,7 @@ async function grokEnvelopePage(s: SyncSession, req: EnvelopePageRequest): Promi
   };
 }
 
-async function geminiEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
+async function geminiEnvelopePage(s: SyncSession): Promise<ListedPage> {
   const adapter = s.ctx.adapter;
   const failure: { error?: string } = {};
   const listed =
@@ -1781,7 +1427,6 @@ async function geminiEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
     );
   }
   return {
-    accountEmail: s.loginEmail,
     contexts: ['default'],
     items: threads.map(t => ({
       id: t.id,
@@ -1800,13 +1445,24 @@ async function geminiEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
 }
 
 /**
- * Answer one `listConversationEnvelopes` request: one page of one listing.
- * The CLI decides the early stop; nothing here knows the stored state.
+ * Answer one `listConversationEnvelopes` request: one page of one listing,
+ * with the session's account fields (§5.7). The CLI decides the early stop;
+ * nothing here knows the stored state.
  */
 export async function listEnvelopePage(
   s: SyncSession,
   req: EnvelopePageRequest,
 ): Promise<EnvelopePage> {
+  // The id first: a session whose id fails its check lists nothing (§4.1.1).
+  const account = await s.ensureAccount();
+  return {
+    ...(await listedPage(s, req)),
+    providerAccountId: account.id,
+    accountEmail: account.email,
+  };
+}
+
+async function listedPage(s: SyncSession, req: EnvelopePageRequest): Promise<ListedPage> {
   if (s.queue.throttleStop) {
     return throttledPage(s, req.context === undefined ? [] : undefined);
   }
@@ -2140,7 +1796,11 @@ export async function fetchConversationReads(
   s: SyncSession,
   items: readonly FetchItem[],
 ): Promise<FetchResult> {
+  // The id first: a session whose id fails its check reads nothing (§4.1.1).
+  const account = await s.ensureAccount();
   const out: FetchResult = {
+    providerAccountId: account.id,
+    accountEmail: account.email,
     threads: [],
     empty: [],
     failures: [],

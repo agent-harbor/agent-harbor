@@ -39,46 +39,71 @@ pub fn discover_paths(repo_root: Option<&Path>) -> Paths {
 
 /// The directory name a repository's configuration layers live in.
 ///
-/// One spelling in one place: [`discover_paths`] joins it twice and
-/// [`discover_repo_root`] tests for it, and three literals is how they end up
-/// disagreeing about what a repository root looks like.
+/// One spelling in one place: [`discover_paths`] joins it twice, and two
+/// literals is how they end up disagreeing about where a repository's layers
+/// are.
 pub const REPO_CONFIG_DIR: &str = ".agents";
 
-/// Walk **up** from `start` to the nearest ancestor holding a `.agents` directory.
+/// The entries that make a directory a version-control root.
 ///
-/// # Why this exists (TPWI M17 residual 2)
+/// The same list, tested the same way (`exists()`: a linked worktree's or a
+/// submodule's `.git` is a *file*), as `ah_repo::VcsRepo::find_repo_root`, which
+/// is how `ah task` finds the repository whose layers it loads. config-core
+/// cannot depend on `ah-repo`, so `ah-cli`'s tests pin the two walks to the same
+/// answer.
+pub const VCS_ROOT_MARKERS: [&str; 5] = [".git", ".hg", ".bzr", ".fslckout", "_FOSSIL_"];
+
+/// The repository a command run in `start` reads and writes repository
+/// configuration for: the **nearest version-control root** at or above
+/// `start` (`specs/Configuration.md` §"Repository discovery").
 ///
-/// [`discover_paths`] reads `<repo>/.agents/config.toml` at the path it is handed and
-/// does no discovery of its own. That is correct for a library, and it made
-/// `ah config --explain-security` — the one audit surface an operator would point at a
-/// freshly cloned repository — report **nothing** from that repository unless `--repo`
-/// was passed. M17's *launch gate* already resolved the root itself, because a gate
-/// that can be bypassed by omitting a flag is not a gate; the report was left alone
-/// because changing global `--repo` resolution ripples through every `ah config`
-/// subcommand. M18 surfaces credential-storage policy to an operator, so the report is
-/// this milestone's to make honest by default.
+/// # One rule for every consumer
 ///
-/// The walk lives **here**, next to `discover_paths`, rather than in the CLI, because
-/// the gate and the report must agree about which repository they are talking about and
-/// two independent walks is how they stop agreeing.
+/// The repository layers are `<root>/.agents/config.toml` and
+/// `<root>/.agents/config.user.toml`. Which `<root>` is meant must be one answer
+/// for every surface that loads or writes them — `ah task`, `ah agent start` and
+/// its policy-floor gate, `ah config --explain-security`, and every `ah config`
+/// subcommand — or a value is written where the runtime never reads it, and a
+/// pin refuses a write that `ah config explain` cannot show. `ah task` has always
+/// used the VCS root (`ah_repo::VcsRepo`), and the spec defines repository
+/// detection as the walk to a VCS root, so that is the rule.
+///
+/// It replaced a walk to the nearest ancestor holding an `.agents` directory
+/// (TPWI M18). That walk did not stop at the repository: in a repository with no
+/// `.agents` of its own nested under a directory that had one, it chose the outer
+/// directory, so `ah config set --scope repo` wrote a file `ah task` never read.
+/// And a repository with no `.agents` yet had no repository scope at all.
+///
+/// # Matching `VcsRepo`
+///
+/// `start` is canonicalized first (with `dunce`, so a Windows path keeps its
+/// ordinary form), exactly as `VcsRepo::find_repo_root` does, so a working
+/// directory reached through a symlink resolves to the same root. A `start`
+/// that is a file walks from its directory.
 ///
 /// # `None` rather than a fallback
 ///
-/// Returning `Some(start)` when nothing is found would make "outside any repository"
-/// indistinguishable from "at a repository root with no config" — and distinguishing
-/// exactly those two is the required positive control for the report: run outside a
-/// repository, and the security-critical keys must read `(no scope set it)` rather than
-/// a scope the tool invented.
+/// Returning `Some(start)` when nothing is found would make "outside any
+/// repository" indistinguishable from "at a repository root with no
+/// configuration" — and distinguishing exactly those two is what
+/// `ah config --explain-security` reports. A `start` that cannot be
+/// canonicalized (it does not exist) is outside any repository.
 ///
-/// The walk is bounded by the filesystem root, so it terminates on any path, and it
-/// touches only directory metadata, so it is cheap enough to run on every invocation.
+/// The walk is bounded by the filesystem root, so it terminates on any path,
+/// and it touches only metadata, so it is cheap enough to run on every
+/// invocation.
 pub fn discover_repo_root(start: &Path) -> Option<PathBuf> {
-    let mut candidate: &Path = start;
+    let mut candidate = dunce::canonicalize(start).ok()?;
+    if candidate.is_file() {
+        candidate.pop();
+    }
     loop {
-        if candidate.join(REPO_CONFIG_DIR).is_dir() {
-            return Some(candidate.to_path_buf());
+        if VCS_ROOT_MARKERS.iter().any(|marker| candidate.join(marker).exists()) {
+            return Some(candidate);
         }
-        candidate = candidate.parent()?;
+        if !candidate.pop() {
+            return None;
+        }
     }
 }
 
@@ -405,113 +430,153 @@ pub fn platform_user_config_path() -> PathBuf {
 }
 
 #[cfg(test)]
-mod m18_discovery_tests {
-    //! TPWI **M18**, discharging M17 residual 2.
-    //!
-    //! The walk lives here so the gate and the report share one implementation, and it is
-    //! tested here so the rows that mutate it have a catcher that costs seconds rather
-    //! than an `ah-cli` rebuild.
+mod discovery_tests {
+    //! The repository-discovery rule ([`discover_repo_root`]): the nearest
+    //! version-control root. The walk lives here so every consumer shares one
+    //! implementation, and it is tested here so the rows that mutate it have a
+    //! catcher that costs seconds rather than an `ah-cli` rebuild.
 
     use super::*;
 
-    /// A repository root with a nested working directory inside it.
-    fn repo_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let repo = root.path().join("project");
-        let nested = repo.join("crates").join("thing").join("src");
-        std::fs::create_dir_all(&nested).expect("mkdir nested");
-        std::fs::create_dir_all(repo.join(REPO_CONFIG_DIR)).expect("mkdir .agents");
-        (root, repo, nested)
+    /// A canonical temporary directory, so expected roots compare equal to the
+    /// canonicalized answers.
+    fn temp_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(dir.path()).expect("canonicalize tempdir");
+        (dir, root)
     }
 
-    /// THE residual: the walk goes **up**. A starting directory several levels below the
-    /// root must resolve to the root.
+    /// A repository (a `.git` directory) with a nested working directory.
+    fn repo_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, root) = temp_root();
+        let repo = root.join("project");
+        let nested = repo.join("crates").join("thing").join("src");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        (dir, repo, nested)
+    }
+
+    /// The precondition for every "outside a repository" assertion: nothing
+    /// at or above `start` is a VCS root, or the assertion would pass or fail
+    /// for an unrelated reason.
+    fn assert_outside_any_repository(start: &Path) {
+        let mut ancestor = Some(start);
+        while let Some(dir) = ancestor {
+            for marker in VCS_ROOT_MARKERS {
+                assert!(
+                    !dir.join(marker).exists(),
+                    "{} carries {marker}, so this fixture is not outside a repository",
+                    dir.display()
+                );
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    /// The walk goes **up**: a starting directory several levels below the
+    /// root resolves to the root, and so does the root itself.
     #[test]
-    fn discovery_walks_up_to_the_nearest_agents_directory() {
-        let (_root, repo, nested) = repo_tree();
+    fn discovery_walks_up_to_the_nearest_vcs_root() {
+        let (_dir, repo, nested) = repo_tree();
         assert_eq!(discover_repo_root(&nested).as_deref(), Some(repo.as_path()));
-        // ... and from the root itself, which is the case the pre-residual code handled.
         assert_eq!(discover_repo_root(&repo).as_deref(), Some(repo.as_path()));
     }
 
-    /// THE POSITIVE CONTROL, one variable changed: no `.agents` anywhere above, and the
-    /// answer is `None` rather than the starting directory.
-    ///
-    /// This is the half the report needs: `Some(start)` would make "outside any
-    /// repository" indistinguishable from "at a root with no config", and distinguishing
-    /// exactly those two is what the named test asserts.
+    /// Every marker `VcsRepo` recognizes makes a root, as a directory or as a
+    /// file (a linked worktree's or a submodule's `.git` is a file).
     #[test]
-    fn discovery_answers_none_outside_any_repository() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let nested = root.path().join("a").join("b").join("c");
-        std::fs::create_dir_all(&nested).expect("mkdir");
-        // The precondition: nothing above the temporary directory carries `.agents`
-        // either, or this test would pass for an unrelated reason.
-        let mut ancestor: Option<&Path> = Some(nested.as_path());
-        while let Some(dir) = ancestor {
-            assert!(
-                !dir.join(REPO_CONFIG_DIR).is_dir(),
-                "{} carries a .agents directory, so this fixture is not outside a repository",
-                dir.display()
-            );
-            ancestor = dir.parent();
+    fn every_vcs_marker_makes_a_root_as_a_directory_or_a_file() {
+        for marker in VCS_ROOT_MARKERS {
+            for as_file in [false, true] {
+                let (_dir, root) = temp_root();
+                let repo = root.join("r");
+                let start = repo.join("a").join("b");
+                std::fs::create_dir_all(&start).expect("mkdir");
+                if as_file {
+                    std::fs::write(repo.join(marker), b"gitdir: elsewhere\n").expect("write");
+                } else {
+                    std::fs::create_dir_all(repo.join(marker)).expect("mkdir marker");
+                }
+                assert_eq!(
+                    discover_repo_root(&start).as_deref(),
+                    Some(repo.as_path()),
+                    "{marker} (as a {}) must make a root",
+                    if as_file { "file" } else { "directory" }
+                );
+            }
         }
+    }
+
+    /// THE POSITIVE CONTROL: no VCS root anywhere above, and the answer is
+    /// `None` rather than the starting directory — and an `.agents` directory
+    /// does not make a repository.
+    #[test]
+    fn discovery_answers_none_outside_any_repository_even_beside_an_agents_directory() {
+        let (_dir, root) = temp_root();
+        let nested = root.join("a").join("b").join("c");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(root.join("a").join(REPO_CONFIG_DIR)).expect("mkdir .agents");
+        assert_outside_any_repository(&nested);
         assert_eq!(discover_repo_root(&nested), None);
     }
 
-    /// The nearest ancestor wins, not the outermost. A nested repository inside a
-    /// workspace must resolve to itself.
+    /// THE DEFECT: a repository with no `.agents` of its own, nested under a
+    /// directory that has one, is its own root. The old walk to the nearest
+    /// `.agents` chose the outer directory, so `ah config set --scope repo`
+    /// wrote a file `ah task` (which loads the VCS root's layers) never read.
+    /// And of two nested repositories the nearest wins.
     #[test]
-    fn discovery_stops_at_the_nearest_ancestor() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let outer = root.path().join("workspace");
-        let inner = outer.join("member");
+    fn a_nested_repository_without_agents_is_its_own_root() {
+        let (_dir, root) = temp_root();
+        let outer = root.join("outer");
+        let inner = outer.join("inner");
         let start = inner.join("src");
         std::fs::create_dir_all(&start).expect("mkdir");
         std::fs::create_dir_all(outer.join(REPO_CONFIG_DIR)).expect("mkdir outer .agents");
-        std::fs::create_dir_all(inner.join(REPO_CONFIG_DIR)).expect("mkdir inner .agents");
+        std::fs::create_dir_all(inner.join(".git")).expect("mkdir inner .git");
         assert_eq!(discover_repo_root(&start).as_deref(), Some(inner.as_path()));
+        std::fs::create_dir_all(outer.join(".git")).expect("mkdir outer .git");
+        assert_eq!(discover_repo_root(&start).as_deref(), Some(inner.as_path()));
+        assert_eq!(discover_repo_root(&outer).as_deref(), Some(outer.as_path()));
     }
 
-    /// A **file** named `.agents` is not a repository root.
-    ///
-    /// The degrade this pins is `is_dir()` -> `exists()`. Without the fixture, that
-    /// mutation is invisible — and its consequence is that any directory containing a file
-    /// called `.agents` becomes a configuration root, so `<repo>/.agents/config.toml`
-    /// resolves inside a *file* and the layer silently reads as absent.
+    /// A start that is a file walks from its directory; a start that does not
+    /// exist is outside any repository.
     #[test]
-    fn a_file_named_agents_is_not_a_repository_root() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let fake = root.path().join("not-a-repo");
-        let start = fake.join("src");
-        std::fs::create_dir_all(&start).expect("mkdir");
-        std::fs::write(fake.join(REPO_CONFIG_DIR), b"not a directory").expect("write");
-        assert!(
-            fake.join(REPO_CONFIG_DIR).exists(),
-            "the fixture must make `exists()` answer true, or it cannot distinguish the two"
-        );
-        assert_eq!(discover_repo_root(&start), None);
-        // The positive control, one variable changed: replace the file with a directory
-        // and the same starting point resolves.
-        std::fs::remove_file(fake.join(REPO_CONFIG_DIR)).expect("rm");
-        std::fs::create_dir_all(fake.join(REPO_CONFIG_DIR)).expect("mkdir");
-        assert_eq!(discover_repo_root(&start).as_deref(), Some(fake.as_path()));
+    fn a_file_start_walks_from_its_directory_and_a_missing_start_is_none() {
+        let (_dir, repo, nested) = repo_tree();
+        let file = nested.join("lib.rs");
+        std::fs::write(&file, b"").expect("write");
+        assert_eq!(discover_repo_root(&file).as_deref(), Some(repo.as_path()));
+        assert_eq!(discover_repo_root(&nested.join("missing")), None);
+    }
+
+    /// A working directory reached through a symlink resolves to the root of
+    /// the directory it points into, as `VcsRepo`'s canonicalizing walk does.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_start_resolves_to_the_repository_it_points_into() {
+        let (_dir, repo, nested) = repo_tree();
+        let elsewhere = repo.parent().expect("parent").join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        let link = elsewhere.join("link");
+        std::os::unix::fs::symlink(&nested, &link).expect("symlink");
+        assert_eq!(discover_repo_root(&link).as_deref(), Some(repo.as_path()));
     }
 
     /// The walk terminates on the filesystem root rather than looping.
     #[test]
     fn discovery_terminates_at_the_filesystem_root() {
-        // `/` either carries `.agents` (it does not, on any sane host) or the walk ends.
-        // Either way this must return, which is the property under test.
+        // `/` either is a VCS root (it is not, on any sane host) or the walk
+        // ends. Either way this must return, which is the property under test.
         let _ = discover_repo_root(Path::new("/"));
     }
 
-    /// `discover_paths` joins the same constant the walk tests for, so the root the walk
-    /// finds is the root whose layers get read. Two literals is how those two stop
-    /// agreeing.
+    /// `discover_paths` joins the repository configuration directory under the
+    /// root the walk finds, so the root found is the root whose layers get read.
     #[test]
     fn discovered_paths_are_under_the_discovered_root() {
-        let (_root, repo, nested) = repo_tree();
+        let (_dir, repo, nested) = repo_tree();
         let found = discover_repo_root(&nested).expect("found");
         let paths = discover_paths(Some(&found));
         assert_eq!(
@@ -564,7 +629,13 @@ mod user_config_location_tests {
     }
 
     /// A temp tree with a system file carrying `value` as
-    /// `user-config-location`, and HOME/XDG_CONFIG_HOME pointed inside it.
+    /// `user-config-location`, and every variable the per-platform default
+    /// reads (`HOME`, `XDG_CONFIG_HOME`, and `APPDATA` for Windows) pointed
+    /// inside it. Without `APPDATA`, the Windows default was the developer's
+    /// real `%APPDATA%\agent-harbor\config.toml`, which
+    /// `test_stranded_platform_user_config_detection` then overwrote with
+    /// `ui = "tui"` (FSA2w, eli-pc). The fixture asserts that the default is
+    /// inside the tree, so a test can never write to the real one.
     fn location_fixture(value: Option<&str>) -> (tempfile::TempDir, PathBuf, EnvGuard) {
         let dir = tempfile::tempdir().expect("tempdir");
         let system = dir.path().join("etc").join("config.toml");
@@ -579,7 +650,14 @@ mod user_config_location_tests {
             ("AH_USER_CONFIG_LOCATION", None),
             ("HOME", Some(home.as_os_str())),
             ("XDG_CONFIG_HOME", Some(dir.path().join("xdg").as_os_str())),
+            ("APPDATA", Some(dir.path().join("appdata").as_os_str())),
         ]);
+        let platform = platform_user_config_path();
+        assert!(
+            platform.starts_with(dir.path()),
+            "the per-platform user file {} is outside the test's directory",
+            platform.display()
+        );
         (dir, system, guard)
     }
 

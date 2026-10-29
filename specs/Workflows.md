@@ -452,7 +452,14 @@ compatible. Reusable definitions can be bound to external triggers. See
 
 ## Planned Changes: Prompt Programs for Extensions
 
-☐ Reuse this contract for the `program` form of an Extension's
+✓ Implemented (Enabled-Practices EP2) by `ah_workflows::prompt_program`, which
+starts the program by the same per-platform rule as a task workflow script
+(`ah_workflows::script`), with a 30-second deadline and a 1 MiB output limit.
+The program leads a process group of its own; at the deadline the whole group
+is killed, and the deadline also bounds the wait for its output, so a process
+it backgrounds cannot hold assembly open or outlive it.
+
+Reuse this contract for the `program` form of an Extension's
 `[[prompt_fragments]]` ([Extensions](Extensions.md#prompt_fragments)), which
 produces prompt-fragment text rather than workflow output. It differs from a
 task workflow command in three ways. It is resolved through the ah-lib overlay

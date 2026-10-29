@@ -152,6 +152,28 @@ impl WindowKind {
     }
 }
 
+/// The scope of an account's **banked-reset** row (spec § Window kinds and
+/// scopes, "Banked resets"; milestone AL27): a `credits` window whose
+/// `limit_value` is the number of rate-limit resets the provider holds for
+/// the account (Codex's `rate_limit_reset_credits.available_count`), in
+/// [`RESET_CREDITS_UNIT`]. It is a balance, not a limit: its status is always
+/// `ok`, it has no reset and no length, and no availability, held-window or
+/// selection rule reads it. A `credits` kind with its own scope, rather than
+/// a new kind, so that a database, a server or a client that predates AL27
+/// stores, synchronizes and serves the row unchanged (the `window_kind`
+/// `CHECK` of migration `20261021000100_account_limits` and every client's
+/// kind list stay as they are).
+pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
+
+/// The unit of the banked-reset row ([`RESET_CREDITS_SCOPE`]).
+pub const RESET_CREDITS_UNIT: &str = "resets";
+
+/// Whether a window of `kind` and `scope` is the banked-reset row
+/// ([`RESET_CREDITS_SCOPE`]).
+pub fn is_reset_credits_window(kind: WindowKind, scope: &str) -> bool {
+    kind == WindowKind::Credits && scope == RESET_CREDITS_SCOPE
+}
+
 stored_enum! {
     /// Whoever enforces a limit (spec § Terminology, "Limit provider").
     LimitProvider, "limit_provider" {
@@ -367,6 +389,17 @@ stored_enum! {
         Cursor => "cursor",
         /// OpenRouter.
         OpenRouter => "openrouter",
+        /// Amp's own API (`ampcode.com`): the Amp account's key or login.
+        Amp => "amp",
+        /// DeepSeek's API (`api.deepseek.com`): a DeepSeek API key. Like the
+        /// two below it has no `ProviderKind` (the proxy presents none of
+        /// them); only the collectors' own reading of an OpenCode payload
+        /// gives it (`account_ref_for` in `ah-credentials`; milestone AL20).
+        DeepSeek => "deepseek",
+        /// The Kimi platform's API (`api.moonshot.ai`): a Kimi API key.
+        Moonshot => "moonshot",
+        /// Z.ai's API (`api.z.ai`): a Z.ai (GLM Coding Plan) API key.
+        Zai => "zai",
     }
 }
 
@@ -432,6 +465,34 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
                 family: F::OpenRouter,
                 ..
             }) => LimitProvider::OpenRouter,
+            // OpenCode's GitHub Copilot login (a GitHub OAuth token sent to
+            // Copilot's API; `opencode_provider_key_info` in
+            // `ah_credentials::provider_headers` reads it from the
+            // `github-copilot` entry only): Copilot's limits (milestone
+            // AL14). OpenCode only: a GitHub credential of any other agent
+            // fronting several providers is not known to be a Copilot login
+            // (it may be a repository token), and resolving it to
+            // `github-copilot` would send it to `/copilot_internal/user`.
+            Some(CredentialShape {
+                family: F::GitHub, ..
+            }) if agent == AgentSoftware::Opencode => LimitProvider::GithubCopilot,
+            // OpenCode's DeepSeek, Kimi and Z.ai provider keys (milestone
+            // AL20; `auth.json` `deepseek`, `moonshotai`, `zai-coding-plan`
+            // or `zai`, read for the collectors only). OpenCode only, as for
+            // Copilot: nothing gives another agent's credential these
+            // families.
+            Some(CredentialShape {
+                family: F::DeepSeek,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::DeepSeek,
+            Some(CredentialShape {
+                family: F::Moonshot,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Moonshot,
+            Some(CredentialShape {
+                family: F::Zai,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Zai,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -446,7 +507,10 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
             }) => LimitProvider::GoogleApi,
             _ => LimitProvider::Unknown,
         },
+        // Muse's limit provider (Meta) is not modelled until its credentials
+        // land (Muse campaign M10).
         AgentSoftware::Amp
+        | AgentSoftware::Muse
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
@@ -788,7 +852,38 @@ mod tests {
             limit_provider_for(A::Opencode, Some(api_key(F::OpenRouter))),
             LimitProvider::OpenRouter
         );
+        assert_eq!(
+            limit_provider_for(A::Opencode, Some(api_key(F::GitHub))),
+            LimitProvider::GithubCopilot
+        );
+        // Only OpenCode's GitHub credential is a Copilot login (AL14 review).
+        for auth in [api_key(F::GitHub), oauth(F::GitHub)] {
+            assert_eq!(
+                limit_provider_for(A::Goose, Some(auth)),
+                LimitProvider::Unknown
+            );
+        }
         assert_eq!(limit_provider_for(A::Goose, None), LimitProvider::Unknown);
+        // Milestone AL20: OpenCode's DeepSeek, Kimi and Z.ai keys; the same
+        // families of another agent, or not as an API key, name no provider.
+        for (family, provider) in [
+            (F::DeepSeek, LimitProvider::DeepSeek),
+            (F::Moonshot, LimitProvider::Moonshot),
+            (F::Zai, LimitProvider::Zai),
+        ] {
+            assert_eq!(
+                limit_provider_for(A::Opencode, Some(api_key(family))),
+                provider
+            );
+            assert_eq!(
+                limit_provider_for(A::Opencode, Some(oauth(family))),
+                LimitProvider::Unknown
+            );
+            assert_eq!(
+                limit_provider_for(A::Goose, Some(api_key(family))),
+                LimitProvider::Unknown
+            );
+        }
         assert_eq!(limit_provider_for(A::Amp, None), LimitProvider::Unknown);
         assert_eq!(
             limit_provider_for(A::CloudJules, None),

@@ -386,6 +386,7 @@ mod tests {
 
     /// Test matching by exact ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_by_exact_id() {
         let timeline = create_test_timeline();
 
@@ -418,6 +419,7 @@ mod tests {
 
     /// Test matching by file path signature.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_by_file_path() {
         let timeline = create_test_timeline();
 
@@ -451,6 +453,7 @@ mod tests {
 
     /// Test matching by command prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_by_command_prefix() {
         let timeline = create_test_timeline();
 
@@ -484,6 +487,7 @@ mod tests {
 
     /// Test no match for different tools.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_no_match_different_tools() {
         let timeline = create_test_timeline();
 
@@ -505,6 +509,7 @@ mod tests {
 
     /// Test matching by args hash.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_by_args_hash() {
         let mut timeline = ExpectedEventTimeline::new("test".to_string());
 
@@ -547,6 +552,7 @@ mod tests {
 
     /// Test that non-tool events don't match.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_non_tool_events_no_match() {
         let timeline = create_test_timeline();
 
@@ -567,6 +573,7 @@ mod tests {
 
     /// Test batch matching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_batch_match() {
         let timeline = create_test_timeline();
 
@@ -613,6 +620,7 @@ mod tests {
 
     /// Test finding unmatched expected events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_unmatched_expected() {
         let timeline = create_test_timeline(); // 3 events
 
@@ -639,6 +647,7 @@ mod tests {
 
     /// Test signatures_match function directly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_signatures_match_function() {
         // File path signature
         let file_sig = ToolArgsSignature::FilePath(std::path::PathBuf::from("test.rs"));
@@ -674,6 +683,7 @@ mod tests {
 
     /// Test MatchType display.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_type_display() {
         assert_eq!(format!("{}", MatchType::ExactId), "exact_id");
         assert_eq!(format!("{}", MatchType::FilePath), "file_path");
@@ -684,6 +694,7 @@ mod tests {
 
     /// Test tool name only matching (lowest confidence).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_match_by_tool_name_only() {
         let mut timeline = ExpectedEventTimeline::new("test".to_string());
 

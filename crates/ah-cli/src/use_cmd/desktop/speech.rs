@@ -1563,6 +1563,7 @@ mod tests {
     /// `(10, 7)`: the 12.6 and 10.15 cases fail with
     /// `left: Provider, right: Notification`.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_provider_path_is_selected_only_from_macos_13_0_up() {
         let auto =
             |version: &str| resolve_macos_speech_backend(Some("auto"), Some(version)).unwrap();
@@ -1590,6 +1591,7 @@ mod tests {
     /// `auto` that could not be overridden would make the fallback
     /// unmeasurable on every image this repository can reach.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_explicit_backend_overrides_the_version_rule_in_both_directions() {
         assert_eq!(
             resolve_macos_speech_backend(Some("notification"), Some("26.5")).unwrap(),
@@ -1613,6 +1615,7 @@ mod tests {
     /// degrading to announcements-only, which would present as "the screen
     /// reader went quiet" with nothing in the output to say why.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_version_keeps_the_provider_path() {
         for version in [None, Some(""), Some("tahoe"), Some("x.y")] {
             assert_eq!(
@@ -1641,6 +1644,7 @@ mod tests {
     /// exists. The M2.g1 tests are `pending`, so this unit test is the only
     /// thing standing between that regression and a shipped platform.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn speech_log_path_appends_the_suffix_instead_of_replacing_the_extension() {
         // The Linux default socket. `with_extension("log")` yields
@@ -1698,6 +1702,7 @@ mod tests {
     /// key and therefore would *not* fail at run time, it would just move the
     /// cursor somewhere else — fails with `left: 262144, right: 786432`.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn every_macos_navigation_combo_is_voiceovers_own_and_the_substrate_can_press_it() {
         use super::super::macos_substrate::{
@@ -1735,6 +1740,7 @@ mod tests {
     /// The spellings themselves, pinned on every platform so Linux CI catches a
     /// change to the macOS table too.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_macos_navigation_table_is_vo_arrows_and_vo_a() {
         assert_eq!(
             voiceover_navigation_combo(&NavigationDirection::Next),
@@ -1772,6 +1778,7 @@ mod tests {
     /// process is killed by signal and never reaches its own teardown, so this
     /// `pkill` is the only thing that turns it off.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn sr_stop_stops_voiceover_rather_than_hunting_for_orca() {
         assert_eq!(
@@ -1790,6 +1797,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn sr_stop_stops_orca_on_linux() {
         assert_eq!(SCREEN_READER_KILL_PATTERN, "orca");
@@ -1809,6 +1817,7 @@ mod tests {
     /// `left: "/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter",
     /// right: "pkill"`.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn the_capture_manager_stops_voiceover_by_signal_not_by_the_starter() {
         let argv = voiceover_teardown_argv();
@@ -1827,6 +1836,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn buffer_push_and_snapshot() {
         let buf = SpeechEventBuffer::new();
         assert!(buf.is_empty());
@@ -1845,6 +1855,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn buffer_last() {
         let buf = SpeechEventBuffer::new();
         assert!(buf.last().is_none());
@@ -1863,6 +1874,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn buffer_filter_by_kind() {
         let buf = SpeechEventBuffer::new();
         buf.push(SpeechEvent {
@@ -1894,6 +1906,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn buffer_contains_text_case_insensitive() {
         let buf = SpeechEventBuffer::new();
         buf.push(SpeechEvent {
@@ -1911,6 +1924,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn buffer_clear() {
         let buf = SpeechEventBuffer::new();
         buf.push(SpeechEvent {
@@ -1926,6 +1940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn concurrent_buffer_access() {
         use std::thread;
 

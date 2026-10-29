@@ -1,6 +1,6 @@
 # Muse Code — Integration Notes
 
-<!-- cspell:words fbcode musecode uuidv unqueue traceparent mitmdump svce -->
+<!-- cspell:words fbcode musecode uuidv unqueue traceparent mitmdump svce lstart -->
 
 > M0 research (2026-10-22) for
 > [Muse-Build-Integration.milestones.org](../../milestones/Muse-Build-Integration.milestones.org).
@@ -141,14 +141,57 @@ Muse has a hook system with a broad event vocabulary. The MSP schema's
   `hooks/post_tool_use.py` and `hooks/stop.py` and the binary recognises
   `CLAUDE_PLUGIN_ROOT`/`CLAUDE_PLUGIN_DATA` alongside `MUSE_PLUGIN_ROOT`/`MUSE_PLUGIN_DATA_DIR`,
   suggesting Claude-plugin compatibility [inferred].
-- Whether hooks can also be declared directly in `settings.json` (as in Claude
-  Code) is unknown [open, offline: settled in M5 with an invented plugin
-  bundle].
+- **Native plugin hooks** [verified offline, M5]: a bundle is a directory
+  with `.muse-plugin/plugin.json` (`schemaVersion: 1`, `name`, `version`,
+  `compat: {source: "native", manifestDir: ".muse-plugin"}`, and
+  `capabilities.hooks[]` entries of the shape
+  `{id, event: "PostToolUse", command: [argv…], timeoutMs}`); the manifest's
+  hook `event` uses PascalCase. `muse plugins validate` refuses a hook
+  `matcher` ("a Claude/Codex hook field; TBH plugin hooks key on `event`"),
+  so a plugin hook fires for every tool. `muse plugins install <dir> --scope user`
+  copies the bundle into
+  `$XDG_DATA_HOME/muse/plugins/cache/local/<id>/<sha256>/package` and records
+  it in `plugins/installed.json`; reinstalling a changed bundle replaces the
+  cached copy. A third-party plugin's hooks stay **inactive until approved**
+  ("third-party plugin: hooks require review before activation"):
+  `muse plugins approve <id>` records
+  `runtime_capabilities["plugin:<id>:hook:<hook-id>"]`
+  (`enabled`, `trusted_definition_hash`) in `settings.json`, keeping the
+  other keys.
+- **Hook environment and payload** [verified offline, M5]: a hook runs with a
+  scrubbed environment — `HOME`, `PATH`, `TERM`, `TMPDIR`, `MUSE_SESSION_ID`,
+  `MUSE_THREAD_ID`, and for plugins `MUSE_PLUGIN_ID`, `MUSE_PLUGIN_ROOT`,
+  `MUSE_PLUGIN_DATA_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`,
+  `PLUGIN_ROOT`, `PLUGIN_DATA` — so a hook cannot read a command from the
+  launch environment. Its stdin is a Claude-compatible JSON payload:
+  `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id` (the provider
+  call id), `tool_response`, `session_id`, `turn_id`, `cwd`, `transcript_path`
+  (null), `model`, `permission_mode`, `model_provider`. A failed tool call
+  does not fire `PostToolUse` (three scripted calls, one failing, gave two
+  runs; the schema's `postToolUseFailure` is the event for it [inferred]).
+  Hooks ran outside Muse's own sandbox (a hook wrote outside the workspace
+  with the sandbox on).
+- **Hooks in `settings.json`: yes (Q9 closed, M5)** [verified offline]:
+  Claude-style hooks in `$XDG_CONFIG_HOME/muse/settings.json`, for example
+  `{"hooks": {"PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "<shell command>"}]}]}}`,
+  run **without** an approval step, logged with the hook key
+  `<settings path>:post_tool_use:def-<hash>`; the same value passed for one
+  process as `-c 'hooks.PostToolUse=[…]'` runs too and writes nothing.
 
-For Agent Time Travel, a `postToolUse` hook that calls the AH snapshot command
-is the expected mechanism (as for Claude Code), shipped as an AH-owned plugin
-installed into the synthetic HOME. `preCompact`/`postCompact` also give the
-compaction observer (EP16) a hook signal in addition to MSP `compaction` items.
+For Agent Time Travel (M5, `crates/ah-agents/src/muse.rs`): a launch with a
+snapshot command in an AH-owned (isolated) home writes the **`ah-snapshot`
+plugin** (one `PostToolUse` hook, `sh hooks/post-tool-use.sh`, 30 s timeout;
+the script drains the payload and runs the snapshot command — recorder socket
+included — with its output discarded and its failure ignored) under
+`<home>/.ah/muse-plugins/ah-snapshot`, then installs and approves it with the
+binary's own `muse plugins install --scope user` and `muse plugins approve`.
+The command is written into the script because the hook environment is
+scrubbed. A launch in the caller's own home passes the same hook for that
+process only, as `-c 'hooks.PostToolUse=[…]'`, so nothing persists in the
+operator's Muse configuration. The hook fires after every successful tool
+call (plugin hooks have no matcher), as OpenCode's plugin does.
+`preCompact`/`postCompact` also give the compaction observer (EP16) a hook
+signal in addition to MSP `compaction` items (M7).
 
 ### How to skip the initial onboarding screens on first launch of the agent?
 
@@ -320,9 +363,17 @@ reconciliation`; `durability` ∈ `durable | ephemeral`; `recorded_at` is in
      `run.output.delta` (ephemeral), `run.terminal.completed` (`terminal`,
      `text`, `reason`), `session.name.changed`, `session.resumed`, `session.end`
      (`exit_reason`, `uptime_ms`).
-   - Tool-call, approval, question and compaction record types were not
-     produced offline (the `echo` provider issues no tool calls). They are
-     captured in M5 with the M2 LLM mock.
+   - Tool-call, approval and question records were captured in M5 with the
+     M2 LLM mock; compaction was not produced (M7). The full record
+     catalogue, the conversation mapping, tool-id correlation and the
+     fixtures are in
+     [docs/research/Muse-Session-File-Format.md](../../docs/research/Muse-Session-File-Format.md).
+     In the log every record is a session-stream projection: the
+     conversation is in `runtime.session` records of `payload.kind: "run"`
+     (`started` = the prompt, `assistant_message_committed`,
+     `assistant_tool_calls_committed` with the provider `call_id`,
+     `tool_result_batch_committed`), and the run/task stdout records of
+     `exec --json` are not logged.
 
 **Projection.** `muse trace inspect --session-log <session.jsonl> [--all-runs|--run-id …] --format json`
 renders the log offline, and `muse export --session <id|path> --out <file> [--redacted]`
@@ -366,8 +417,24 @@ login <server>` authorizes a streamable-HTTP entry with OAuth (`--headless`
   (`mcpServers.<name>`) or field, never the whole map"), while
   `-c 'mcpServers.<name>={"command":"…"}'` is accepted and starts the server
   (a server that exits at once fails the run as a required server). AH's `--mcp`
-  flags therefore map to one `-c mcpServers.<name>=…` per server; whether the
-  CLI form also takes the `transport` field is settled in M3.
+  flags therefore map to one `-c mcpServers.<name>=…` per server.
+- **Settings form of one server** [verified offline, M3, Q9]: the `-c` value
+  (and an `mcpServers` entry in `settings.json`) uses the _settings_ spelling,
+  which differs from the MSP wire form above. `transport` is `"stdio"` (the
+  default; needs `command`, refuses `url`) or `"streamable_http"` (needs
+  `url`); the MSP spelling `streamableHttp`, other spellings and a `type` key
+  refuse the run. There is no SSE transport. `env` (stdio) and `headers`
+  (HTTP) values are _secret leaves_: each must be exactly one `${VAR}` naming a
+  variable in Muse's environment, and a literal value refuses the run.
+- **AH mapping** (`crates/ah-agents/src/muse.rs`, `mcp_config_overrides`):
+  stdio/local servers become `{"transport":"stdio","command",…,"args",…}`,
+  HTTP servers `{"transport":"streamable_http","url",…}`; every `env`/`headers`
+  value is passed as a generated variable `AH_MUSE_MCP_<server>_<entry>`
+  (indices, so names cannot collide) and referenced as `${AH_MUSE_MCP_…}`; an
+  SSE server is refused with a configuration error rather than dropped, and a
+  server name outside `[A-Za-z0-9_-]` is refused (it would address another
+  dotted path). `mode` stays at its default, `required`, so a configured
+  server that fails to start fails the run visibly.
 
 ### Credentials
 
@@ -481,22 +548,50 @@ multi_executor: per-executor # until rotation behaviour is known
   under AH sandboxing.
 - `muse` binary is large (~350 MiB); the rolling version window must account
   for disk use on CI hosts.
+- `exec --json` writes `session.opened.observed` with
+  `"credential_backend":"file"` into `session.jsonl` when
+  `TBH_CREDENTIAL_BACKEND=file` is set [verified offline, M3]; AH's
+  isolation test checks it to prove the Keychain backend was not selected.
+- Muse 1.4.8 inspects a finished hook process with the first `ps` on
+  `PATH` (`ps -ww -o ppid=,lstart=,args= -p <pid>` is in the binary). With
+  nixpkgs' `procps` (`procps-1003.1-2008`, which Agent Harbor's dev shell
+  puts on `PATH`) first, every hook run is reported `timed_out` after its
+  full timeout although the hook finished and its command ran [verified,
+  M5: bisected to that one `PATH` directory]; a launch from that
+  environment stalls each tool call by the hook timeout. The hook test runs
+  Muse with that directory removed from `PATH`; production launches inherit
+  the caller's `PATH` (fixing the launch environment is an open M14
+  deliverable in
+  [Muse-Build-Integration.milestones.org](../../milestones/Muse-Build-Integration.milestones.org)).
+- A headless `exec` with an approval mode that asks (`untrusted`,
+  `on-request`) and no client waits indefinitely for an approval [verified,
+  M5]; Agent Harbor's `exec` launches pass `--approval-mode never`, and
+  approvals belong to the MSP host (M6).
+- The adapter's launch recipe (`crates/ah-agents/src/muse.rs`) also sets
+  `MUSE_DISABLE_APPROVAL_JUDGE=1`, because `serve` has no `--approval-judge`
+  flag; that the variable disables the judge is [inferred from strings] and
+  is checked against the LLM mock with MSP approvals in M6.
 
 ### Agent-Question Automation & Capability-Model Obligations
 
 Facts that feed `crates/ah-scenario-format/src/agent_question/*`:
 
-- **Genuine question tool**: `request_user_input` [verified: `muse exec
---help` says `--user-input-auto-resolve` "Offer[s] request_user_input"] and
-  `request_user_input_async` (the model is told "Prefer
-  `request_user_input_async` when offered") [inferred from strings]. The exact
-  declarations must come from a captured `agent-requests/muse/1.4.8/` fixture
-  (M1, captured offline from the real binary's request). Until then the
-  registry entry is "tracked, uncaptured".
+- **Genuine question tool**: `request_user_input` [verified offline, M1:
+  declared in `agent-requests/muse/1.4.8/tools.json`, inside the `muse`
+  namespace tool, under `exec --user-input-auto-resolve` and under `serve`
+  with `userInputDialogs: true`; absent otherwise — see
+  [§Provider wire shape](#provider-wire-shape-offline-capture-m1)].
+  `request_user_input_async` is a binary string (the model is told "Prefer
+  `request_user_input_async` when offered") but was not declared in any M1
+  launch, so the registry claims only `request_user_input` until a capture
+  shows the async variant.
 - **Question shape**: per question `id`, `header`, `question`, `options`
   (`label`, `description?`), `selection.mode single|multiple` with
-  `maxSelections`; free-text answers allowed [verified schema]. `max_questions`
-  and header/description limits: unknown (fixture).
+  `maxSelections`; free-text answers allowed [verified schema]. Limits from
+  the tool declaration [verified, M1]: 1–3 questions, 2–3 options, header ≤12
+  characters, question ≤500, option label ≤80, description ≤240, multi-select
+  bounds 1–3 (the tool declaration spells them `min_selections` /
+  `max_selections`), `auto_resolution_ms` 60000–240000.
 - **Transports (`surfaced_over`)**: MSP `userInput/request` (structured,
   preferred) and the native TUI (`/questions` — "Answer pending questions")
   [verified schema/strings]. Headless `exec` offers the tool only with
@@ -517,16 +612,16 @@ Facts that feed `crates/ah-scenario-format/src/agent_question/*`:
 
 How each template obligation is met (all in milestone M8 unless noted):
 
-| #   | Obligation                               | Muse plan                                                                                                                                                                                                                                           |
-| --- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `QuestionAgent` variant + `software_key` | `QuestionAgent::Muse` → `AgentSoftware::Muse` (variant added in M3)                                                                                                                                                                                 |
-| 2   | Version-aware capability descriptor      | `muse >=1.4.8`: tool `request_user_input` (plus `_async` if the fixture shows it), single/multiple choice + free text, `plan_mode_only: false`, `surfaced_over: [Msp, NativeTui]`, `request_permission_gate: false`; limits `TBD` until the fixture |
-| 3   | Captured request fixtures                | `agent-requests/muse/1.4.8/{tools.json,request.json}` from the M1 capture (redacted)                                                                                                                                                                |
-| 4   | Native-TUI recognizer verdict            | StructuredChoice once a golden exists; until then the cell is a tracked pending entry                                                                                                                                                               |
-| 5   | Golden screen                            | Captured from the real TUI against the scenario mock, at the `ADAPTIVE_SIZES` geometries                                                                                                                                                            |
-| 6   | Mode entry                               | `default` (no entry); `goal`: `SlashCommand("/goal <objective>")` in the TUI, MSP `goal/set` on the MSP transport. No `plan` mode row                                                                                                               |
-| 7   | Real-agent E2E matrix entry              | `matrix_native_tui.rs` cell (human path + Manager path); an MSP-path cell answering through `userInput/answer`                                                                                                                                      |
-| 8   | Capability-model upkeep                  | Version detection from `muse --version` + MSP `schema.fingerprint` (M12)                                                                                                                                                                            |
+| #   | Obligation                               | Muse plan                                                                                                                                                                                                                                                                                     |
+| --- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `QuestionAgent` variant + `software_key` | `QuestionAgent::Muse` → `AgentSoftware::Muse` (variant added in M3)                                                                                                                                                                                                                           |
+| 2   | Version-aware capability descriptor      | `muse >=1.4.8`: tool `request_user_input` (no `_async`: not declared in the M1 capture), single/multiple choice + free text, `plan_mode_only: false`, `surfaced_over: [Msp, NativeTui]`, `request_permission_gate: false`; limits from the M1 fixture (≤3 questions, 2–3 options, header ≤12) |
+| 3   | Captured request fixtures                | `agent-requests/muse/1.4.8/{tools.json,request.json,models.json}` — captured in M1 (normalized, invented prompt; redaction test `test_muse_agent_request_fixtures_are_redacted`)                                                                                                              |
+| 4   | Native-TUI recognizer verdict            | StructuredChoice once a golden exists; until then the cell is a tracked pending entry                                                                                                                                                                                                         |
+| 5   | Golden screen                            | Captured from the real TUI against the scenario mock, at the `ADAPTIVE_SIZES` geometries                                                                                                                                                                                                      |
+| 6   | Mode entry                               | `default` (no entry); `goal`: `SlashCommand("/goal <objective>")` in the TUI, MSP `goal/set` on the MSP transport. No `plan` mode row                                                                                                                                                         |
+| 7   | Real-agent E2E matrix entry              | `matrix_native_tui.rs` cell (human path + Manager path); an MSP-path cell answering through `userInput/answer`                                                                                                                                                                                |
+| 8   | Capability-model upkeep                  | Version detection from `muse --version` + MSP `schema.fingerprint` (M12)                                                                                                                                                                                                                      |
 
 ## Agent Harbor Integration Details
 
@@ -609,39 +704,192 @@ carry an extra top-level `emittedAtMs`. Exported with
 
 Hosts and paths found in the binary [inferred unless noted]:
 
-| Host / path                                                                                                                                            | Role                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `https://api.meta.ai/v1`                                                                                                                               | Default Meta provider base URL ("Override the Meta provider base URL" = `--base-url`).                                                                                                                                                                                                                                                                            |
-| `/v1/responses`, `/v1/responses/input_tokens`, `/v1/chat/completions`                                                                                  | Inference paths present in the binary; error strings (`response_incomplete_no_message_output`) suggest a Responses-style API. Which one the `meta` provider uses, and the request body, can be captured offline by pointing the real binary at a local server that serves a valid catalog (M1); the real response stream needs one live capture (M9, NEEDS-LIVE). |
-| `/muse-code/models`                                                                                                                                    | **[verified]** Model catalog, fetched with `GET` before the first turn: `--base-url http://127.0.0.1:P/v1` made Muse request `GET http://127.0.0.1:P/muse-code/models` (the `/v1` suffix is dropped). A missing or unparseable catalog aborts the run.                                                                                                            |
-| `/muse-code/config`, `/muse-code/search`, `/muse-code/feedback`, `/muse-code/browser_open`, `/muse-code/telemetry/traces`, `/muse-code/telemetry/logs` | Remote config, hosted search, feedback, and telemetry on the same origin.                                                                                                                                                                                                                                                                                         |
-| `/muse-code/channels/muse-stable`                                                                                                                      | Release channel (version + manifest). Not in the binary; used by packagers and AH's version window [verified by fetch].                                                                                                                                                                                                                                           |
-| `https://auth.meta.com`                                                                                                                                | Account login (must be forwarded untouched by MITM).                                                                                                                                                                                                                                                                                                              |
-| `https://accountscenter.meta.com/muse_code/`, `https://dev.meta.ai`                                                                                    | Plan/billing links and terms (UI links).                                                                                                                                                                                                                                                                                                                          |
+| Host / path                                                                                                                                            | Role                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `https://api.meta.ai/v1`                                                                                                                               | Default Meta provider base URL ("Override the Meta provider base URL" = `--base-url`).                                                                                                                                                                                                                                                                                                                                                      |
+| `/v1/responses`, `/v1/responses/input_tokens`, `/v1/chat/completions`                                                                                  | **[verified offline, M1]** The `meta` provider sends inference as `POST /v1/responses` (OpenAI Responses API, `stream: true`), under both `exec` and `serve`. `/v1/responses/input_tokens` and `/v1/chat/completions` were not requested in any M1 run. Request shape and the accepted response dialect: [§Provider wire shape](#provider-wire-shape-offline-capture-m1). The real response stream needs one live capture (M9, NEEDS-LIVE). |
+| `/muse-code/models`                                                                                                                                    | **[verified]** Model catalog, fetched with `GET` before the first turn: `--base-url http://127.0.0.1:P/v1` made Muse request `GET http://127.0.0.1:P/muse-code/models` (the `/v1` suffix is dropped). A missing or unparseable catalog aborts the run. Schema the binary accepts: [§Provider wire shape](#provider-wire-shape-offline-capture-m1).                                                                                          |
+| `/muse-code/config`, `/muse-code/search`, `/muse-code/feedback`, `/muse-code/browser_open`, `/muse-code/telemetry/traces`, `/muse-code/telemetry/logs` | Remote config, hosted search, feedback, and telemetry on the same origin.                                                                                                                                                                                                                                                                                                                                                                   |
+| `/muse-code/channels/muse-stable`                                                                                                                      | Release channel (version + manifest). Not in the binary; used by packagers and AH's version window [verified by fetch].                                                                                                                                                                                                                                                                                                                     |
+| `https://auth.meta.com`                                                                                                                                | Account login (must be forwarded untouched by MITM).                                                                                                                                                                                                                                                                                                                                                                                        |
+| `https://accountscenter.meta.com/muse_code/`, `https://dev.meta.ai`                                                                                    | Plan/billing links and terms (UI links).                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 Request headers seen on the catalog request [verified]: `authorization:
 Bearer …`, `x-client-id: tbh:exec`, `user-agent: muse-build/1.4.8
 (non-interactive; macos-aarch64; build <sha>)`; under `serve` they are
 `x-client-id: tbh:serve` and `user-agent: muse-build/1.4.8 (serve; …)`.
-Other header names in the binary: `x-tbh-session-id`,
-`x-meta-ai-gateway-session-id`, `x-tbh-agent-role`, `x-tbh-invocation-kind`,
-`traceparent` [inferred].
+Other header names in the binary: `x-tbh-invocation-kind` [inferred]; the
+inference request headers are [verified] in
+[§Provider wire shape](#provider-wire-shape-offline-capture-m1).
+
+### Provider wire shape (offline capture, M1)
+
+Everything in this section was [verified offline, M1] by pointing the real
+1.4.8 binary at the capture harness `scripts/muse_capture_server.py` with an
+invented `META_API_KEY` in a synthetic HOME. The catalog and response formats
+are what **the binary accepts**, derived from its parse errors, its catalog
+cache and its strings — not recordings of Meta's real responses (that is Q1b,
+M9). Fixtures: `agent-requests/muse/1.4.8/{models.json,request.json,tools.json}`.
+
+**Catalog (`GET /muse-code/models`).** An OpenAI-style model list whose rows
+carry Muse's own metadata under `metadata["muse-code"]`. Minimal accepted
+catalog (`models.json`):
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "muse-test",
+      "object": "model",
+      "created": 0,
+      "owned_by": "meta",
+      "metadata": { "muse-code": { "name": "Muse Test", "release_date": "2026-01-01" } }
+    }
+  ]
+}
+```
+
+- `data[]` is required; each row needs a string `id`. `object`, `created`,
+  `owned_by` and `metadata` are optional but type-checked (a wrong type makes
+  the whole catalog "malformed response data"). Other top-level and row keys
+  are ignored.
+- A row is **visible** only if `metadata["muse-code"]` is present (an object);
+  without it every row is hidden and `exec` fails with `model catalog has no
+visible models`. `metadata` itself is a free-form map.
+- `metadata["muse-code"]` fields (from the binary's `TbhMetadata`): `name`
+  (display label), `family`, `release_date`, `is_hidden`, `attachment`,
+  `reasoning`, `tool_call`, `modalities {input[], output[]}`,
+  `limit {context, output}`, `options {reasoningEffort, forceReasoning,
+include, temperature, top_p}`, `roles` (array of strings), `cost {input,
+output, cached, …}`, `variants`, `background_agent_model`. `name`,
+  `is_hidden`, `roles` and `options` are type-checked (a wrong type hides the
+  row); `release_date` is what makes a row eligible as the **default model**:
+  without it and without `--model`/`MUSE_MODEL`, `exec` fails with `no default
+model available`. `roles: ["default"]` alone does not make a row the default.
+- The binary normalizes the catalog into a cache at
+  `$XDG_DATA_HOME/muse/model-catalog/<hex(provider)>__p<hex(profile)>.json`
+  (`schema_version: 2`, `provider_id: "meta"`, `profile_id: "tbh"`,
+  `source: "provider_catalog"`, `rows[]` with `model_id`, `display_label`,
+  `visibility`, `is_default`, `context_limit`, …). Reading that file after a
+  run is how the field mapping above was established; a mock author can use it
+  the same way.
+
+**Inference request.** `POST /v1/responses` (relative to the base URL's
+origin plus `/v1`), `accept: text/event-stream`, `content-type:
+application/json`. Headers: `authorization: Bearer <key>`, `x-client-id:
+tbh:exec|tbh:serve`, `x-tbh-session-id` and `x-meta-ai-gateway-session-id`
+(both the Muse session id), `x-tbh-agent-role` (`main`, or
+`reminder:<name>` for reminder children such as `reminder:skill-reminder`),
+`traceparent`, and the `user-agent` above (under `serve` the MSP
+`clientInfo` is appended, e.g. `… ah_probe/0.0.1`). Body keys: `model`
+(catalog id), `instructions` (the ~46 KB system prompt), `input` (a
+`developer` message with workspace identity, permission mode, workflow and
+skill catalogs, then the `user` message), `tools`, `max_output_tokens`
+(128000 for a catalog row without `limit`), `store: false`, `reasoning
+{effort, summary: "auto"}` (`exec`; absent from the `serve` main request),
+`include: ["reasoning.encrypted_content"]`, `prompt_cache_key
+"tbh:main:<session-id>"`, `stream: true`. The developer message embeds the
+workspace root, the session log path and the shell-sandbox temp root
+(`$TMPDIR`), so a capture must run in a synthetic HOME with `TMPDIR` inside it.
+
+**Tools.** All tools are nested in **one `namespace` tool** named `muse`
+(`{"type": "namespace", "name": "muse", "description": "Muse Code tool set.",
+"tools": [...]}`), each child a `function` tool with `parameters` and
+usually `strict`. Under `exec --user-input-auto-resolve` (the committed
+`tools.json`) the 27 children are: `workflow`, `read_file`, `search`,
+`write_file`, `edit_file`, `read_memory`, `add_memory`, `edit_memory`,
+`work_stop`, `work_list`, `web_fetch`, `web_search`, `bash`, `bash_input`,
+`monitor`, `cron_create`, `cron_delete`, `cron_list`, `get_goal`,
+`create_goal`, `update_goal`, `report_progress`, `request_user_input`,
+`read_skill`, `work_status`, `snooze_reminder`, `write_todos`. Differences by
+mode:
+
+| Launch                                                    | `request_user_input` | `work_status` |
+| --------------------------------------------------------- | -------------------- | ------------- |
+| `exec` (no `--user-input-auto-resolve`)                   | absent               | present       |
+| `exec --user-input-auto-resolve`                          | present              | present       |
+| `serve`, `initialize.capabilities.userInputDialogs: true` | present              | absent        |
+| `serve`, `userInputDialogs: false`                        | absent               | absent        |
+
+`request_user_input_async` was **not declared in any of these launches**
+(main agent, untrusted workspace, no plugins); it exists only as a binary
+string.
+
+**`request_user_input` declaration** (verbatim in `tools.json`): `questions`
+array of 1–3 items, each `{id (≤64), header (≤12 chars, "10 or fewer ASCII"
+recommended), question (≤500), options (2–3 items of {label (≤80),
+description? (≤240), preview? {format: markdown|html, content (≤2000)} —
+single-select only}), selection? ({mode: "single"} | {mode: "multiple",
+min_selections, max_selections}, bounds 1–3)}`, plus optional
+`auto_resolution_ms` (60000–240000, per question). The description tells the
+model not to offer an "Other" option (clients add the escape answer) and to
+suffix the recommended option with "(Recommended)".
+
+**Response dialect accepted by the binary.** A standard OpenAI Responses
+stream (`text/event-stream`, `event:` + `data:` lines): `response.created`,
+`response.in_progress`, `response.output_item.added` (a `message` item),
+`response.content_part.added`, `response.output_text.delta`,
+`response.output_text.done`, `response.content_part.done`,
+`response.output_item.done`, `response.completed` (with `usage`
+`input_tokens`/`output_tokens`/`total_tokens` and the `*_details` objects).
+`muse exec --json` then ends with `run.terminal.completed` carrying the
+streamed text, and `serve` emits `turn/completed` with `terminal:
+"completed"`. The harness's `responses_sse` is the reference stream.
+Function-call items (`response.function_call_arguments.*`, binary structs
+`FunctionCallArgumentsDelta/Done`) dispatch when the call names the child tool
+**bare** (`bash`), bare with `namespace: "muse"` (what the existing Responses
+converter adds from the declaration), or dotted (`muse.bash`); `muse__bash`
+is an unknown tool. Muse replays earlier calls in history as `muse.<name>`
+[verified offline against 1.4.8 with a scratch harness, M2 probe]. A 400 with an OpenAI-style
+`{"error": {"message", "type"}}` body fails the run with `API error 400:
+<message> (<type>)`.
+
+**Extra model calls under `serve`.** `serve` has no `--disable-reminders`:
+one user turn produced the main request plus reminder-child requests
+(`x-tbh-agent-role: reminder:skill-reminder`, `reminder:goal-reminder`,
+`reminder:verify-reminder`), each retried while the mock's reply was not a
+valid reminder decision. The scenario mock answers them itself, without
+consuming a scripted step, so `serve` scenarios stay deterministic (M2,
+`muse_reminder_decision_args` in `crates/llm-api-proxy/src/scenario/mod.rs`).
+Each
+reminder child's request declares exactly one tool,
+`submit_reminder_decision`; the child settles after one call of it with
+`{"decision": "none"}`, and any other reply is retried [verified offline, M2
+probe].
+
+**No other traffic.** Neither `exec` nor `serve` requested `/muse-code/config`,
+`/muse-code/telemetry/*` or anything besides the catalog and `/v1/responses`,
+with or without `TBH_DISABLE_TELEMETRY=1`, and nothing reached a tripwire
+proxy set in `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` — which Muse does honour
+for its provider traffic [verified offline, M2 probe]. Muse **refuses to send
+its key to a non-loopback `--base-url`** over plain HTTP, so the scenario mock
+and the capture harness must listen on `127.0.0.1` [verified offline, M2
+probe].
+
+**Re-capturing.** `python3 scripts/muse_capture_server.py capture --catalog
+agent-requests/muse/<v>/models.json --out agent-requests/muse/<v>` runs one
+isolated `muse exec` (synthetic HOME/XDG/TMPDIR, invented `META_API_KEY`,
+`TBH_CREDENTIAL_BACKEND=file`, `TBH_DISABLE_TELEMETRY=1`, base URL on the
+harness) and rewrites `request.json`/`tools.json`; only the synthetic-HOME
+path, UUIDs and the session-log date are normalized. Two consecutive captures
+of 1.4.8 were byte-identical.
 
 Environment variables found in the binary [inferred unless noted]:
 
-| Variable                                                                                                                                                                                                                                                                                                                  | Meaning                                                                                                                                                                         |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`                                                                                                                                                                                                                                                              | **[verified]** config/data roots.                                                                                                                                               |
-| `META_API_KEY`                                                                                                                                                                                                                                                                                                            | **[verified help]** API key; beats the stored login.                                                                                                                            |
-| `TBH_CREDENTIAL_BACKEND`                                                                                                                                                                                                                                                                                                  | `file` / `keychain` (see Credentials).                                                                                                                                          |
-| `TBH_CA_CERTIFICATE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`                                                                                                                                                                                                                                                                     | Extra trust anchors; the TLS error text says "check TBH_CA_CERTIFICATE, SSL_CERT_FILE, SSL_CERT_DIR, ca_bundle, and the OS trust store".                                        |
-| `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lower-case), `NO_PROXY`                                                                                                                                                                                                                                                       | Outbound proxy; "a proxy and an mTLS identity are mutually exclusive". Endpoint transport settings also have `proxy`, `client_cert`, `client_key`, `ca_bundle`, `http_headers`. |
-| `TBH_AUTH_BASE_URL`, `TBH_MINT_BASE_URL`                                                                                                                                                                                                                                                                                  | Auth / token-mint base URLs (testing hooks for the login flow).                                                                                                                 |
-| `TBH_DISABLE_TELEMETRY`, `OTEL_EXPORTER_OTLP_ENDPOINT`                                                                                                                                                                                                                                                                    | Telemetry opt-out / OTLP export.                                                                                                                                                |
-| `CODEX_HOME`, `CLAUDE_CONFIG_DIR`                                                                                                                                                                                                                                                                                         | Where foreign personal context is imported from (`~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.md`, `~/.claude/skills`, `~/.codex/skills`) [verified strings].                     |
-| `MUSE_MODEL`, `MUSE_PROJECTS_HOME`, `MUSE_SESSIONS`, `MUSE_CUSTOM_HEADERS`, `MUSE_ENABLE_SESSION_MCP`, `MUSE_ENABLE_WEB_TOOLS`, `MUSE_WEB_SEARCH_MODE`, `MUSE_DISABLE_APPROVAL_JUDGE`, `MUSE_SKIP_PROMPT_HISTORY`, `MUSE_PERMISSION_PROFILE_FAIL_OPEN`, `MUSE_TRANSPORT_TRACE`, `MUSE_DAEMON_TMUX`, `MUSE_EXPERIMENTAL_*` | Behaviour switches (semantics unverified).                                                                                                                                      |
-| `MUSE_SESSION_ID`, `MUSE_THREAD_ID`, `MUSE_TOOL_USE_ID`, `MUSE_CURRENT_SESSION_LOG`, `MUSE_BIN`                                                                                                                                                                                                                           | Exported **to** child processes/hooks (useful for AH's command-trace correlation).                                                                                              |
-| `ANTHROPIC_API_KEY`/`_BASE_URL`, `OPENAI_API_KEY`/`_BASE_URL`, `OPENROUTER_API_KEY`/`_BASE_URL`                                                                                                                                                                                                                           | Present next to the provider settings; role unknown (not selectable via `--provider` in 1.4.8). AH must not pass them through.                                                  |
+| Variable                                                                                                                                                                                                                                                                                                                  | Meaning                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`                                                                                                                                                                                                                                                              | **[verified]** config/data roots.                                                                                                                                                                                                                                                                                                  |
+| `META_API_KEY`                                                                                                                                                                                                                                                                                                            | **[verified help]** API key; beats the stored login.                                                                                                                                                                                                                                                                               |
+| `TBH_CREDENTIAL_BACKEND`                                                                                                                                                                                                                                                                                                  | `file` / `keychain` (see Credentials).                                                                                                                                                                                                                                                                                             |
+| `TBH_CA_CERTIFICATE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`                                                                                                                                                                                                                                                                     | Extra trust anchors; the TLS error text says "check TBH_CA_CERTIFICATE, SSL_CERT_FILE, SSL_CERT_DIR, ca_bundle, and the OS trust store".                                                                                                                                                                                           |
+| `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lower-case), `NO_PROXY`                                                                                                                                                                                                                                                       | Outbound proxy; "a proxy and an mTLS identity are mutually exclusive". Endpoint transport settings also have `proxy`, `client_cert`, `client_key`, `ca_bundle`, `http_headers`.                                                                                                                                                    |
+| `TBH_AUTH_BASE_URL`, `TBH_MINT_BASE_URL`                                                                                                                                                                                                                                                                                  | Auth / token-mint base URLs (testing hooks for the login flow).                                                                                                                                                                                                                                                                    |
+| `TBH_DISABLE_TELEMETRY`, `OTEL_EXPORTER_OTLP_ENDPOINT`                                                                                                                                                                                                                                                                    | Telemetry opt-out / OTLP export.                                                                                                                                                                                                                                                                                                   |
+| `CODEX_HOME`, `CLAUDE_CONFIG_DIR`                                                                                                                                                                                                                                                                                         | Where foreign personal context is imported from (`~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.md`, `~/.claude/skills`, `~/.codex/skills`) [verified strings].                                                                                                                                                                        |
+| `MUSE_MODEL`, `MUSE_PROJECTS_HOME`, `MUSE_SESSIONS`, `MUSE_CUSTOM_HEADERS`, `MUSE_ENABLE_SESSION_MCP`, `MUSE_ENABLE_WEB_TOOLS`, `MUSE_WEB_SEARCH_MODE`, `MUSE_DISABLE_APPROVAL_JUDGE`, `MUSE_SKIP_PROMPT_HISTORY`, `MUSE_PERMISSION_PROFILE_FAIL_OPEN`, `MUSE_TRANSPORT_TRACE`, `MUSE_DAEMON_TMUX`, `MUSE_EXPERIMENTAL_*` | Behaviour switches (semantics unverified).                                                                                                                                                                                                                                                                                         |
+| `MUSE_SESSION_ID`, `MUSE_THREAD_ID`, `MUSE_TOOL_USE_ID`, `MUSE_CURRENT_SESSION_LOG`, `MUSE_BIN`                                                                                                                                                                                                                           | Exported **to** child processes/hooks (useful for AH's command-trace correlation).                                                                                                                                                                                                                                                 |
+| `ANTHROPIC_API_KEY`/`_BASE_URL`, `OPENAI_API_KEY`/`_BASE_URL`, `OPENROUTER_API_KEY`/`_BASE_URL`                                                                                                                                                                                                                           | Present next to the provider settings; **no effect in 1.4.8** (Q11: set to unreachable URLs and invented keys, neither `--provider echo` nor `meta` contacted or used them) [verified offline, M3]. AH strips them anyway (prefixes `ANTHROPIC_`, `OPENAI_`, `OPENROUTER_`), because tool subprocesses inherit Muse's environment. |
 
 ### Monitoring transport policy (MITM)
 
@@ -650,8 +898,9 @@ Environment variables found in the binary [inferred unless noted]:
   `SSL_CERT_FILE` **and** `TBH_CA_CERTIFICATE`, not the Node shim.
 - Capture routes: `api.meta.ai` (`/v1/*` inference and `/muse-code/models`).
   Forward-only: `auth.meta.com`, and `api.meta.ai/muse-code/telemetry/*`
-  (or block telemetry with `TBH_DISABLE_TELEMETRY=1`; the effect of that
-  variable is open, settled offline against the capture server in M9).
+  (or block telemetry with `TBH_DISABLE_TELEMETRY=1`; `exec` and `serve` sent
+  no telemetry with or without it in the M2 probe, so whether the variable
+  matters — e.g. for the TUI — is settled against the capture server in M9).
 - Explicit base-URL mode for the scenario mock: `--base-url http://127.0.0.1:<port>/v1`
   for the TUI and `exec`, `-c 'endpoint_transport.base_url="http://127.0.0.1:<port>/v1"'`
   for `serve` (and any mode) [verified offline]. No environment variable for
@@ -680,11 +929,29 @@ Environment variables found in the binary [inferred unless noted]:
   compaction and token usage need model output, so the scenario LLM mock
   serves Muse through `--base-url` (TUI, `exec`) or
   `-c endpoint_transport.base_url=…` (`serve`). It must implement
-  `GET /muse-code/models` and a response dialect the binary accepts for the
-  request shape captured offline in M1. The Muse binary itself is never
+  `GET /muse-code/models` and `POST /v1/responses` with the Responses stream
+  the binary accepts, both captured offline in M1
+  ([§Provider wire shape](#provider-wire-shape-offline-capture-m1));
+  `scripts/muse_capture_server.py` is the reference implementation of both. The Muse binary itself is never
   mocked. Byte-for-byte fidelity of the mock to Meta's real stream is not
   required for these tests; the MITM parser (M9) is tested against the live
   capture instead.
+- **Scenario mock for Muse (M2).** The test server
+  (`llm-api-proxy test-server --agent-type muse`) serves
+  `GET /muse-code/models` from the scenario's `acp.models` (the first entry
+  is the default; none declared serves `muse-test`), answers inference on the
+  shared `/v1/responses` route with the standard Responses converter, and
+  stubs `GET /muse-code/config` and
+  `POST /muse-code/telemetry/{traces,logs}` (never requested by 1.4.8 `exec`
+  or `serve`, so those stubs are unverified against the binary). Scenario
+  tool events map onto the `muse` namespace children (`map_muse_tool_call`):
+  `readFile` to `read_file`, `writeFile` to `write_file`, `editFile` to
+  `edit_file` (`find`, `replace`), `runCmd` to `bash` (`command`,
+  `description`), `grep` to `search` (`pattern`, `paths[]`, `glob[]`); Muse
+  has no directory-listing tool. Reminder children are answered with
+  `decision: "none"`. Tests: `test_muse_*` in
+  `crates/llm-api-proxy/tests/scenario_tests.rs`, scenario
+  `tests/scenarios/e2e/muse-simple-message.yaml`.
 - **Schema drift guard**: a test regenerates `muse schema generate-json-schema`
   for each installed version and compares the fingerprint and the method set
   that AH's MSP client uses against a vendored copy.
@@ -709,9 +976,35 @@ Environment variables found in the binary [inferred unless noted]:
 ### Catalog surfaces
 
 `AgentSoftware::Muse` (`cli_arg` `muse`, display name "Muse Code",
-`from_str_flexible` aliases `muse`, `muse-code`), `has_direct_launcher` true,
-`supports_acp` false, `supports_resume` true, `proxy_agent_type` `muse`,
-`supports_credentials` true once M10 lands. Health probe = `muse --version`
+`from_str_flexible` aliases `muse`, `muse-code`), `has_direct_launcher` true
+since `ah muse` exists (M4), `supports_acp` false, `supports_resume` true,
+`proxy_agent_type` `muse`, `supports_credentials` true once M10 lands.
+
+**Deviation (M3) — resolved by M4.** M3 kept `has_direct_launcher()` `false`
+for Muse until the `ah muse` subcommand existed, because the task executor
+and the REST server launch a direct-launcher agent as `ah <cli_arg>` and
+listing it earlier would have turned every Muse task into an
+unknown-command failure; `ah review --agent muse` was refused for the same
+reason, and REST launches kept the compatibility (argv) credential handoff.
+M4 shipped `ah muse`, so `has_direct_launcher()` is now `true`, `ah review
+--agent muse` launches reviewers through `ah muse`, and REST launches use
+the environment credential contract: the REST task executor releases the
+key as `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`, the same
+precedence `ah muse` applies: a configured key wins, a placeholder defers to
+the operator's exported key) and passes only the endpoint (`--llm-api`, which
+the launcher hands Muse as `--base-url`) in argv. A test asserts that every
+`has_direct_launcher()` agent is an `ah` subcommand. Launch paths still
+unsupported are refused with a clear error rather than reaching a half-wired
+adapter: `ah muse --acp` (no ACP endpoint; M13), `--cloud`, a seeded fork
+(`--resume-session-file`, M7) and a REST resume of a Muse session (no session
+writer until M5/M7). Still at the M3 stage:
+the upstream provider id
+(`AgentSoftware::upstream_provider_id`) is `None` (Meta is not modelled as a
+provider until M10, so a Muse account satisfies no provider restriction), the
+account-limit provider is `Unknown`, `api.meta.ai` / `auth.meta.com`
+(forward-only) are `HermeticTestOnly` connect-redirect hosts, the session
+forker treats Muse as stateless (no session writer until M5/M7), and
+`ah session feature` has no Muse question axis (M8). Health probe = `muse --version`
 plus a credential-presence check that never prints secrets (`META_API_KEY`
 set, or projected `auth.json` present). `ah agent models --agent muse` = MSP
 `model/list` (or the `/muse-code/models` catalog) — needs credentials, so the
@@ -722,21 +1015,21 @@ offline answer is "unavailable without credentials".
 Items marked NEEDS-LIVE need the operator's account or presence; the others
 can be settled by an implementing agent offline or with the LLM mock.
 
-| #   | Question                                                                                                                                                    | Kind                      | Milestone                                                         | Exact commands                                                                                                                                                                                           | Success criteria                                                                                                                               |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Q1a | `/muse-code/models` catalog schema; inference path and request body of the `meta` provider                                                                  | offline                   | M1                                                                | Real `muse exec --base-url http://127.0.0.1:<port>/v1 --user-input-auto-resolve …` with an invented `META_API_KEY` against a local capture server; iterate the catalog on the binary's parse errors      | Binary gets past catalog resolution and sends one inference request; path and body recorded                                                    |
-| Q1b | Real response stream (SSE event names, usage fields) and the real catalog body, for the MITM parser                                                         | NEEDS-LIVE                | M9 (fallback: M1, if Q1a cannot find an accepted catalog offline) | See the M9 NEEDS-LIVE block in the milestones file (operator, logged in, `mitmdump` + `HTTPS_PROXY`, `--no-foreign-personal-context`)                                                                    | Flow has the catalog response and one complete streamed inference response with usage; redacted fixtures committed                             |
-| Q2  | Declarations of `request_user_input[_async]` and the full tool list                                                                                         | offline                   | M1                                                                | Request bodies from Q1a, under `exec --user-input-auto-resolve` and under `serve` with `userInputDialogs: true`                                                                                          | `tools.json` lists the question tool(s) with schema; registry claim matches                                                                    |
-| Q3  | Does `TBH_CREDENTIAL_BACKEND=file` on macOS avoid the Keychain entirely (no read, no prompt)?                                                               | NEEDS-LIVE                | M10                                                               | Operator: `HOME=$(mktemp -d) TBH_CREDENTIAL_BACKEND=file muse exec --provider echo x` with Keychain Access open, then inspect `session.opened.observed.credential_backend`                               | Record says `file`; no Keychain prompt; `security find-generic-password` shows no new access                                                   |
-| Q4  | Device-login flow inside a managed home, token lifetime, refresh rotation                                                                                   | NEEDS-LIVE                | M10                                                               | Operator: `HOME=<ah-managed-home> XDG_CONFIG_HOME=<…>/.config TBH_CREDENTIAL_BACKEND=file muse login`; later run `muse exec` after expiry; compare `auth.json` refresh fields (hashes only) before/after | Login completes headlessly (code printed); refresh behaviour recorded in §Credentials and the Fault-Injection table                            |
-| Q5  | Keychain item service name (for optional import)                                                                                                            | NEEDS-LIVE                | M10                                                               | Operator: `security dump-keychain 2>/dev/null \| grep '"svce"' \| grep -i -E 'muse\|tbh\|meta'` (service attribute only; never `-d`, never the `acct` attribute)                                         | Service name recorded; no secret or account name printed                                                                                       |
-| Q6  | Does `TBH_DISABLE_TELEMETRY=1` stop `/muse-code/telemetry/*` traffic?                                                                                       | mock                      | M9                                                                | Run against the capture server with the variable set/unset                                                                                                                                               | No telemetry requests when set                                                                                                                 |
-| Q7  | TUI first-launch screens and the question dialog layout                                                                                                     | offline (mock LLM)        | M3, M8                                                            | `ah muse` in a PTY against the scenario mock                                                                                                                                                             | Golden screens captured; no blocking screen with the recipe above                                                                              |
-| Q8  | `/rewind` restores files or only conversation? Is a hand-trimmed `session.jsonl` accepted?                                                                  | mock                      | M7                                                                | Scenario with a file edit, then `/rewind`; separately truncate a copy of the log and `muse resume` it                                                                                                    | Behaviour documented; fork strategy confirmed                                                                                                  |
-| Q9  | MCP via `-c` (whole map refused, `mcpServers.<name>` accepted — verified in M0); remaining: `transport` field on the CLI form, and hooks in `settings.json` | offline                   | M3, M5                                                            | `muse exec --provider echo -c 'mcpServers.x={"transport":"stdio","command":"…"}' x`; `muse plugins validate <invented bundle>`                                                                           | Accepted shapes documented                                                                                                                     |
-| Q10 | Windows paths and credential backend                                                                                                                        | NEEDS-LIVE (Windows host) | M14                                                               | `muse.exe exec --provider echo x` in a synthetic `%USERPROFILE%`                                                                                                                                         | Paths recorded                                                                                                                                 |
-| Q11 | Role of `ANTHROPIC_*`/`OPENAI_*`/`OPENROUTER_*` variables                                                                                                   | offline                   | M3                                                                | Set each to an unreachable URL with `--provider echo`/`meta` against the mock                                                                                                                            | Documented; AH strips them                                                                                                                     |
-| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                          | mock                      | M10                                                               | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                   | Documented; if the key leaks into tool environments, AH supplies static keys with `--api-key-stdin` (exec) and records the TUI/serve behaviour |
+| #   | Question                                                                                                                                                                                                                      | Kind                      | Milestone                                               | Exact commands                                                                                                                                                                                                                | Success criteria                                                                                                                                                                                                                      |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q1a | `/muse-code/models` catalog schema; inference path and request body of the `meta` provider                                                                                                                                    | **closed (M1, offline)**  | M1                                                      | `python3 scripts/muse_capture_server.py capture --catalog agent-requests/muse/1.4.8/models.json --out <dir>` (real `muse exec --base-url …/v1 --user-input-auto-resolve` with an invented `META_API_KEY` in a synthetic HOME) | Met: the minimal catalog is accepted, one `POST /v1/responses` is sent and the canned Responses stream completes the run; see [§Provider wire shape](#provider-wire-shape-offline-capture-m1)                                         |
+| Q1b | Real response stream (SSE event names, usage fields) and the real catalog body, for the MITM parser                                                                                                                           | NEEDS-LIVE                | M9 (the M1 fallback was not needed: Q1a closed offline) | See the M9 NEEDS-LIVE block in the milestones file (operator, logged in, `mitmdump` + `HTTPS_PROXY`, `--no-foreign-personal-context`)                                                                                         | Flow has the catalog response and one complete streamed inference response with usage; redacted fixtures committed                                                                                                                    |
+| Q2  | Declarations of `request_user_input[_async]` and the full tool list                                                                                                                                                           | **closed (M1, offline)**  | M1                                                      | Request bodies from Q1a, under `exec --user-input-auto-resolve` and under `serve` with `userInputDialogs: true` (and both without)                                                                                            | Met: `tools.json` lists all 27 tools (one `muse` namespace) with `request_user_input` and its schema; `request_user_input_async` is not declared in 1.4.8 main-agent launches; the M8 registry entry claims `request_user_input` only |
+| Q3  | Does `TBH_CREDENTIAL_BACKEND=file` on macOS avoid the Keychain entirely (no read, no prompt)?                                                                                                                                 | NEEDS-LIVE                | M10                                                     | Operator: `HOME=$(mktemp -d) TBH_CREDENTIAL_BACKEND=file muse exec --provider echo x` with Keychain Access open, then inspect `session.opened.observed.credential_backend`                                                    | Record says `file`; no Keychain prompt; `security find-generic-password` shows no new access                                                                                                                                          |
+| Q4  | Device-login flow inside a managed home, token lifetime, refresh rotation                                                                                                                                                     | NEEDS-LIVE                | M10                                                     | Operator: `HOME=<ah-managed-home> XDG_CONFIG_HOME=<…>/.config TBH_CREDENTIAL_BACKEND=file muse login`; later run `muse exec` after expiry; compare `auth.json` refresh fields (hashes only) before/after                      | Login completes headlessly (code printed); refresh behaviour recorded in §Credentials and the Fault-Injection table                                                                                                                   |
+| Q5  | Keychain item service name (for optional import)                                                                                                                                                                              | NEEDS-LIVE                | M10                                                     | Operator: `security dump-keychain 2>/dev/null \| grep '"svce"' \| grep -i -E 'muse\|tbh\|meta'` (service attribute only; never `-d`, never the `acct` attribute)                                                              | Service name recorded; no secret or account name printed                                                                                                                                                                              |
+| Q6  | Does `TBH_DISABLE_TELEMETRY=1` stop `/muse-code/telemetry/*` traffic?                                                                                                                                                         | mock                      | M9                                                      | Run against the capture server with the variable set/unset                                                                                                                                                                    | No telemetry requests when set (M2 probe: no telemetry request from `exec` or `serve` either way; the TUI is still unchecked)                                                                                                         |
+| Q7  | TUI first-launch screens and the question dialog layout                                                                                                                                                                       | offline (mock LLM)        | M3, M8                                                  | `ah muse` in a PTY against the scenario mock                                                                                                                                                                                  | Golden screens captured; no blocking screen with the recipe above                                                                                                                                                                     |
+| Q8  | `/rewind` restores files or only conversation? Is a hand-trimmed `session.jsonl` accepted?                                                                                                                                    | mock                      | M7                                                      | Scenario with a file edit, then `/rewind`; separately truncate a copy of the log and `muse resume` it                                                                                                                         | Behaviour documented; fork strategy confirmed                                                                                                                                                                                         |
+| Q9  | MCP via `-c` (`mcpServers.<name>`, verified M0; `transport` M3); hooks in `settings.json`: **closed (M5)**: Claude-style `hooks` in `settings.json` and `-c 'hooks.<Event>=…'` both run ([§Hooks](#support-for-custom-hooks)) | **closed (M3, M5)**       | M3, M5                                                  | `muse exec … -c 'hooks.PostToolUse=[{"matcher":".*","hooks":[{"type":"command","command":"…"}]}]'` against the mock; `muse plugins validate <invented bundle>`                                                                | Accepted shapes documented                                                                                                                                                                                                            |
+| Q10 | Windows paths and credential backend                                                                                                                                                                                          | NEEDS-LIVE (Windows host) | M14                                                     | `muse.exe exec --provider echo x` in a synthetic `%USERPROFILE%`                                                                                                                                                              | Paths recorded                                                                                                                                                                                                                        |
+| Q11 | Role of `ANTHROPIC_*`/`OPENAI_*`/`OPENROUTER_*` variables                                                                                                                                                                     | **closed (M3, offline)**  | M3                                                      | Set each to an unreachable URL with `--provider echo`/`meta` against the mock                                                                                                                                                 | Met: no effect in 1.4.8 (see the environment table); AH strips them                                                                                                                                                                   |
+| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                                                                                            | mock                      | M10                                                     | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                                        | Documented; if the key leaks into tool environments, AH supplies static keys with `--api-key-stdin` (exec) and records the TUI/serve behaviour                                                                                        |
 
 ## Local run instructions
 

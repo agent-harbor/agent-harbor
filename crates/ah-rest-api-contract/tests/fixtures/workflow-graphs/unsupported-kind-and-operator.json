@@ -1,0 +1,46 @@
+{
+  "description": "A node kind and an operator outside schema version 1 (closure-shaped values are neither).",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "s",
+      "steps": [
+        {
+          "kind": "lambda",
+          "id": "l",
+          "fn": "() => true"
+        },
+        {
+          "kind": "condition",
+          "id": "c",
+          "test": {
+            "op": "call",
+            "fn": "x => x.ok"
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "e",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unsupported_node_kind",
+        "field": "body.steps[0].kind",
+        "node": "l"
+      },
+      {
+        "code": "unsupported_operator",
+        "field": "body.steps[1].test.op",
+        "node": "c"
+      }
+    ]
+  }
+}

@@ -283,6 +283,8 @@ fn create_owned_session_at(
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
+        priority: Default::default(),
+        allowed_tools: None,
     };
 
     let (tx, _) = broadcast::channel(128);

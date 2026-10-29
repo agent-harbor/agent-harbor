@@ -37,7 +37,7 @@
 //! The same answer serves a **handle** whose volume declines these classes
 //! — one the AgentHarborFS volume serves for a carve-out's or another host
 //! object on a redirected drive, whose WinFsp driver implements none of them
-//! ([`handle_class_by_name`], `nt_hooks::answer_declined_class_by_name`; § 1.2
+//! ([`handle_class_by_name`], `nt_hooks::answer_declined_class`; § 1.2
 //! "The same classes on a handle"): on the host a handle's reply and the
 //! query by name's are the same bytes.
 //!
@@ -47,14 +47,11 @@
 
 use agentharborfs_proto::messages::StatData;
 
-/// `FILE_INFORMATION_CLASS::FileStatInformation`.
-pub(crate) const FILE_STAT_INFORMATION: u32 = 68;
-/// `FILE_INFORMATION_CLASS::FileStatLxInformation`.
-pub(crate) const FILE_STAT_LX_INFORMATION: u32 = 70;
-/// `FILE_INFORMATION_CLASS::FileCaseSensitiveInformation`.
-pub(crate) const FILE_CASE_SENSITIVE_INFORMATION: u32 = 71;
-/// `FILE_INFORMATION_CLASS::FileStatBasicInformation`.
-pub(crate) const FILE_STAT_BASIC_INFORMATION: u32 = 77;
+/// The `FILE_INFORMATION_CLASS` values of the stat classes.
+pub(crate) use agentharborfs_proto::handle_query::{
+    FILE_CASE_SENSITIVE_INFORMATION, FILE_STAT_BASIC_INFORMATION, FILE_STAT_INFORMATION,
+    FILE_STAT_LX_INFORMATION,
+};
 
 /// The size of the reply of each class `NtQueryInformationByName` takes;
 /// `None` for any other class, which the host refuses
@@ -92,6 +89,54 @@ pub(crate) fn handle_class_by_name(class: u32) -> Option<(u32, usize)> {
         FILE_ID_INFORMATION => Some((FILE_STAT_BASIC_INFORMATION, FILE_ID_INFORMATION_SIZE)),
         _ => reply_size(class).map(|size| (class, size)),
     }
+}
+
+/// Fill `out` — the reply of the stat class `class`, exactly [`reply_size`]
+/// bytes — from `host_reply`, the host's reply to the same query of the
+/// object a handle is open on (the WinFsp adapter asks it of its own host
+/// handle on that object, `agentharborfs_proto::handle_query`), as
+/// [`fill_reply`] fills a query by name's from the host object behind the
+/// name: every field the host's, the attributes and reparse tag what the
+/// volume reports for the handle (`attributes`, `reparse_tag`), and no
+/// directory case-sensitive. The identity is the host object's, which is a
+/// passed-through object's own (§ 5.8 "File identity").
+pub(crate) fn fill_handle_reply(
+    class: u32,
+    host_reply: &[u8],
+    attributes: u32,
+    reparse_tag: u32,
+    out: &mut [u8],
+) {
+    let no_stat = StatData {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode: 0,
+        st_nlink: 0,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        st_size: 0,
+        st_blksize: 0,
+        st_blocks: 0,
+        st_atime: 0,
+        st_atime_nsec: 0,
+        st_mtime: 0,
+        st_mtime_nsec: 0,
+        st_ctime: 0,
+        st_ctime_nsec: 0,
+    };
+    fill_reply(
+        class,
+        &ByNameAnswer {
+            stat: &no_stat,
+            attributes,
+            reparse_tag,
+            file_index: 0,
+            host_reply,
+            host_reply_is_object: true,
+        },
+        out,
+    );
 }
 
 /// The reply of a handle query of `class` from `by_name`, the reply of the
@@ -393,6 +438,45 @@ mod tests {
         assert_eq!(&out[68..88], &host[68..88], "device and volume serial");
         assert_eq!(u64_at(&out, 88), 0x6000_0000_02bb_1ba5, "FileId128 low");
         assert_eq!(u64_at(&out, 96), 0, "FileId128 high: zero-extended");
+    }
+
+    /// A handle's reply is the host's about its object — identity, times,
+    /// sizes, links, the volume's fields — with the attributes and tag the
+    /// volume reports for the handle; no directory is case-sensitive.
+    #[test]
+    fn a_handle_reply_is_the_hosts_with_the_volumes_attributes() {
+        let host = host_basic();
+        let mut out = vec![0xCDu8; 104];
+        fill_handle_reply(FILE_STAT_BASIC_INFORMATION, &host, 0x20, 0, &mut out);
+        assert_eq!(&out[..56], &host[..56], "identity, times and sizes");
+        assert_eq!(u32_at(&out, 56), 0x20, "the volume's attributes");
+        assert_eq!(
+            &out[60..],
+            &host[60..],
+            "tag, links, device, serial, FileId128"
+        );
+
+        let mut lx = vec![0u8; 96];
+        put_u32(&mut lx, 64, 0);
+        put_u32(&mut lx, 72, LX_FILE_CASE_SENSITIVE_DIR | 0x1);
+        let mut out = vec![0xCDu8; 96];
+        fill_handle_reply(FILE_STAT_LX_INFORMATION, &lx, 0x10, 0, &mut out);
+        assert_eq!(u32_at(&out, 64), 0, "no link left: the host's");
+        assert_eq!(
+            u32_at(&out, 72),
+            0x1,
+            "case-sensitivity is not the session's"
+        );
+
+        let mut flags = [0xCDu8; 4];
+        fill_handle_reply(
+            FILE_CASE_SENSITIVE_INFORMATION,
+            &[1, 0, 0, 0],
+            0x10,
+            0,
+            &mut flags,
+        );
+        assert_eq!(flags, [0; 4]);
     }
 
     #[test]

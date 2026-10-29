@@ -255,6 +255,12 @@ impl AgentStartArgs {
     /// don't need to drag full CLI-arg fixtures across crate boundaries.
     pub fn default_for_vm_provisioning() -> Self {
         Self {
+            // M-S4: the posture default is unchanged (`dynamic`); the
+            // safety-prompt gate's sandbox condition is satisfiable only in
+            // the static one, which a launch has to ask for by name.
+            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            // The recorder exports it; a launch assembled here has none.
+            session_state_dir: None,
             agent: AgentSoftware::Claude,
             account: None,
             accounts_strategy: None,
@@ -267,6 +273,8 @@ impl AgentStartArgs {
             non_interactive: true,
             branch: None,
             role: None,
+            prompt_snapshot: None,
+            resolved_prompt: Default::default(),
             agent_ui_style: ah_domain_types::AgentUiStyle::Native,
             strict_output_spec: false,
             llm_api: None,
@@ -294,12 +302,15 @@ impl AgentStartArgs {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: false,
+            allowed_tools: None,
+            read_only_workspace: false,
             model: None,
             codex_model: None,
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
             grok_model: None,
+            muse_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: None,
@@ -317,11 +328,16 @@ impl AgentStartArgs {
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),
             role_without_extras: Vec::new(),
+            data_sources: Vec::new(),
+            data_sources_write: Vec::new(),
+            directory_exposure: Default::default(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             remote_llm_proxy: None,
             passthrough_args: Vec::new(),
             no_record: true,
@@ -332,6 +348,7 @@ impl AgentStartArgs {
             sudo_run_as: None,
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
+            priority: None,
         }
     }
 }
@@ -478,6 +495,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
         project_id,
         feature_set_hint: cfg.feature_set_hint.to_vec(),
         expires_at: None,
+        session: None,
     };
     let minted = cfg
         .token_issuer
@@ -799,6 +817,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
         };
         tracing::info!(
@@ -1009,6 +1028,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_launch_request_serializes_fs_snapshots() {
         let runtime_env = BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "ci".to_string())]);
         let request = VmSessionLaunchRestRequest {

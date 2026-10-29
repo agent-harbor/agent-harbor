@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Handover objects (`specs/Remote-LLM-Proxy.md` § How a login reaches the
+//! Handover objects (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the
 //! proxy host): a login sealed to one enrolled device, opened only there.
 //!
 //! Two devices of one vault are simulated as the other vault suites do: the

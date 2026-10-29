@@ -37,6 +37,41 @@
   either way. Before the fixtures were built, it failed earlier still, on
   =BinaryNotFound=.
 
+** Also on x86_64, deterministic, and it blocks the promotion gate
+
+   Reproduced on gpu-server-002 (x86_64, NixOS) at 4f5998cc606 on
+   2026-10-24, so this is not specific to the aarch64 linux-builder VM:
+
+   #+begin_example
+   $ cargo build -p ah-hang-diag-fixtures      # 16 fixture binaries
+   $ scripts/run-test-suite.sh cargo nextest run -p ah-command-trace-server \
+       -E 'test(=anti_halting::tests::test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process)'
+   hang_busyloop_cpu: confidence 0.5 is below the documented 0.9
+   FAIL [1.932s] 1 test run: 0 passed, 1 failed
+   #+end_example
+
+   The bundle shows the same shape this issue already records, with every
+   level agreeing at the L0 figure:
+
+   #+begin_example
+   "levels": [ L0 BusyLoop 0.5, L1 BusyLoop 0.5, L2 BusyLoop 0.5, L3 null ]
+   "diagnostic_level": "L2"
+   "evidence": "Process state: running with no syscall/wchan evidence -> possible CPU-bound loop"
+               "Linux L2: kernel stacks from /proc (no user-space frames without perf)"
+   #+end_example
+
+   Two things worth adding to the record:
+
+   - It failed in 1.9 s on an idle host (load under 1, 61 GiB free), so it is
+     deterministic rather than load-sensitive. An earlier reading of the CI
+     failure as host saturation was wrong.
+   - It is now a *blocking* defect, not only a red test: =Rust tests= is one
+     of the ten required contexts on =dev=, and it aggregates every shard, so
+     this single fixture keeps the =agents-to-dev-2026-10-14= promotion
+     (PR #658) from being mergeable. Deciding between the two resolutions in
+     "Expected" above is therefore on the promotion's path, not optional
+     polish.
+
 * Expected
 
   =specs/Agent-Anti-Halting.md= § "Required Test Fixtures" requires =BusyLoop= at

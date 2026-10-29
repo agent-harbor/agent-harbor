@@ -12,9 +12,13 @@
 //!
 //! - `enable` of an Extension that is neither installed nor built in;
 //! - a name the `[extensions]` section reserves (`default`, `trust`);
-//! - a key a more foundational layer **pins** — a pin masks the key out of
-//!   every layer above it, so a value written at the target scope could never
-//!   take effect — naming the pinning scope as `ah config --explain` does;
+//! - a key a more foundational layer **pins** — on the key itself, on its
+//!   `[extensions.<NAME>]` table or on `[extensions]` — since a pin masks the
+//!   key out of every layer above it, so a value written (or cleared) at the
+//!   target scope could never take effect. The refusal is the one every
+//!   configuration writer reports (`Provenance::refuse_pinned_write`,
+//!   `specs/Configuration.md` §"Admin-enforced values"), naming the key, the
+//!   target scope, the pinning scope and the pinned path;
 //! - a write that would make the final enablement-resolution step fail (two
 //!   providers of an exclusive slot, a provider missing a contract option, a
 //!   missing `depends_on` Extension, an effective `conflicts` Extension),
@@ -66,15 +70,6 @@ pub enum EnablementRefusal {
     NotInstalled(String),
     /// A name reserved by the `[extensions]` section, or not one key segment.
     InvalidName(String),
-    /// A more foundational layer pins the key.
-    Pinned {
-        /// `extensions.<name>.enabled`.
-        key: String,
-        /// The pinning layer, described with its location.
-        pinned_by: String,
-        /// The target layer, described with its location.
-        target: String,
-    },
     /// The write would make the final enablement-resolution step fail.
     WouldNotResolve(FinalStepFailures),
 }
@@ -88,15 +83,6 @@ impl std::fmt::Display for EnablementRefusal {
                  `ah extensions add {name} --from <path>` or `ah extensions install {name}`"
             ),
             EnablementRefusal::InvalidName(message) => f.write_str(message),
-            EnablementRefusal::Pinned {
-                key,
-                pinned_by,
-                target,
-            } => write!(
-                f,
-                "refusing to write {key} at the {target}: it is pinned by the {pinned_by}, so \
-                 no value at a scope above it can take effect (see `ah config {key} --explain`)"
-            ),
             EnablementRefusal::WouldNotResolve(failures) => write!(
                 f,
                 "refusing the write: Extension enablement would not resolve after it: \
@@ -198,19 +184,17 @@ impl EnablementArgs {
         let key = fragment::enabled_key(name);
         let describe = scope_describer(config);
 
-        // A pin set by a layer below the target masks the key out of the
-        // target, so the write could never take effect. A pin at the target is
-        // that layer's own and leaves its value writable.
-        if let Some(pinning) = config.provenance.pinned_by.get(&key).copied() {
-            if pinning < target_scope {
-                return Err(EnablementRefusal::Pinned {
-                    key,
-                    pinned_by: describe(pinning),
-                    target: describe(target_scope),
-                }
-                .into());
-            }
-        }
+        // A pin set by a layer below the target on the key, on a table
+        // containing it or on a key inside it masks the key out of the target,
+        // so the write (or the clear) could never take effect: refused by the
+        // rule every configuration writer shares, as a value-free
+        // `PinnedWrite`. A pin at or above the target leaves its value
+        // writable.
+        config.provenance.refuse_pinned_write(
+            if self.clear { "delete" } else { "set" },
+            &key,
+            target_scope,
+        )?;
 
         // The resolution after the write, computed in memory, against the one
         // before it: only a failure the write introduces refuses it.
@@ -260,21 +244,7 @@ impl EnablementArgs {
             }
             None => {
                 if path.exists() {
-                    let remove = |base: &str| -> Result<String> {
-                        let mut document = if base.trim().is_empty() {
-                            toml::Value::Table(Default::default())
-                        } else {
-                            base.parse::<toml::Value>().with_context(|| {
-                                format!("failed to parse config '{}'", path.display())
-                            })?
-                        };
-                        config_core::writer::remove_toml_dotted(&mut document, &key)?;
-                        prune_empty_extension_table(&mut document, name);
-                        toml::to_string_pretty(&document).with_context(|| {
-                            format!("failed to serialize config '{}'", path.display())
-                        })
-                    };
-                    config_core::writer::commit_patch_cas(&path, &remove, &options)
+                    clear_enabled_key(&path, &key, name, &options)
                         .with_context(|| format!("clear {key} in {}", path.display()))?;
                 }
             }
@@ -292,20 +262,43 @@ impl EnablementArgs {
     }
 }
 
+/// Remove `key` (`extensions.<name>.enabled`) from the file at `path` through
+/// the compare-and-swap writer, as a format-preserving patch: every comment and
+/// other key survive, and so does a concurrent edit of the file.
+fn clear_enabled_key(
+    path: &std::path::Path,
+    key: &str,
+    name: &str,
+    options: &config_core::writer::CasOptions,
+) -> Result<()> {
+    let edit = |document: &mut config_core::writer::toml_edit::Document| -> Result<()> {
+        config_core::writer::remove_dotted_item(document, key)?;
+        prune_empty_extension_table(document, name);
+        Ok(())
+    };
+    config_core::writer::edit_config_cas(path, &edit, options).map(|_| ())
+}
+
 /// Drop `[extensions.<name>]` when clearing its last key left it empty, and
 /// `[extensions]` when that left it empty too, so `--clear` restores the file's
 /// shape rather than leaving empty tables behind.
-fn prune_empty_extension_table(document: &mut toml::Value, name: &str) {
-    let Some(section) = document.get_mut("extensions").and_then(toml::Value::as_table_mut) else {
+fn prune_empty_extension_table(
+    document: &mut config_core::writer::toml_edit::Document,
+    name: &str,
+) {
+    let Some(section) = document.get_mut("extensions").and_then(|item| item.as_table_like_mut())
+    else {
         return;
     };
-    if section.get(name).and_then(toml::Value::as_table).is_some_and(|t| t.is_empty()) {
+    if section
+        .get(name)
+        .and_then(|item| item.as_table_like())
+        .is_some_and(|t| t.is_empty())
+    {
         section.remove(name);
     }
     if section.is_empty() {
-        if let Some(root) = document.as_table_mut() {
-            root.remove("extensions");
-        }
+        document.remove("extensions");
     }
 }
 
@@ -360,4 +353,61 @@ fn simulate_enabled_write(
         }
     }
     (merged, provenance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Self-Hosted-Fleet M9: `ah extensions disable --clear` commits a
+    /// format-preserving patch through the compare-and-swap writer. Comments and
+    /// unrelated keys survive, the emptied tables are pruned, and an edit made
+    /// in an editor inside the race window is kept.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_extensions_clear_keeps_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nui = \"tui\" # keep\n\n[extensions.alpha]\nenabled = true\n\n\
+             # beta stays\n[extensions.beta]\nenabled = false\n",
+        )
+        .unwrap();
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || {
+                clear_enabled_key(
+                    &path,
+                    "extensions.alpha.enabled",
+                    "alpha",
+                    &config_core::writer::CasOptions::default(),
+                )
+            },
+        )
+        .expect("clear");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# mine",
+            "ui = \"tui\" # keep",
+            "# beta stays",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+        }
+        assert!(
+            !text.contains("[extensions.alpha]"),
+            "the emptied table is pruned:\n{text}"
+        );
+        let parsed: toml::Value = text.parse().unwrap();
+        assert_eq!(
+            parsed["extensions"]["beta"]["enabled"].as_bool(),
+            Some(false)
+        );
+    }
 }

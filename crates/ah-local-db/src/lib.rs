@@ -12,8 +12,10 @@ pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
+pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
+pub mod chat_history_lock;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -25,6 +27,7 @@ pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
+pub mod direct_sessions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -36,9 +39,11 @@ pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod fork_sessions;
+pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
@@ -51,6 +56,7 @@ pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
+pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod resource_intents;
@@ -109,6 +115,12 @@ pub enum Error {
     /// write changed nothing; callers map it to a conflict, not a failure.
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    /// SDS7: the session's data-source governing set refuses the write (a
+    /// data-source read or an account binding outside a source's allowed
+    /// set; `disjoint-data-source-policy`). Nothing was written.
+    #[error("{0}")]
+    DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 }
 
 impl Error {
@@ -149,7 +161,8 @@ pub use delegated_agents::{
 /// rotation eligibility / revocation table.
 pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
+    SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
@@ -179,15 +192,27 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorStateRow, ImportReport, LatestChange, LatestWindowRow,
-    LimitObservationRow, RecordOutcome, WindowKey,
+    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
+    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
+    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
+    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
+    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
+/// Learned prompt-cache lifetime samples: the idle gap before a session-tied
+/// request on a `learned` cache surface and whether it read the cache, from
+/// which the cache-warmth estimate fits a surface's lifetime
+/// (specs/Inbox-Prioritization.md).
+pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+
+/// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
+pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
-    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -262,6 +287,7 @@ pub use config_fragments::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
+pub use direct_sessions::{DirectSessionRecord, DirectSessions};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -273,6 +299,10 @@ pub use execution_profiles::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use imported_sessions::{
+    IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
+    ImportedSessions, NativeFileState, NewImportedSession,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -460,8 +490,12 @@ pub use executor_gateways::{
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
-    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
-    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
+    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
@@ -685,6 +719,14 @@ pub use vm_lifecycle::{
     open_in_memory_cv14_only,
 };
 
+/// The server's index of recorded sessions under tenancy
+/// (`specs/Fleet-Session-Archive.md` §4, FSA5).
+pub use chat_history::session_index::{
+    IndexedTurnKind, MatchTier, SessionExcerptTurn, SessionExcerptWindow, SessionIndexAppend,
+    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument, SessionIndexEntry,
+    SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata, SessionIndexQuery,
+    SessionIndexSearch,
+};
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
 /// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
@@ -692,8 +734,8 @@ pub use chat_history::{
     AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
     ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
     ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
-    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
+    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
     EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
     INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
@@ -889,6 +931,8 @@ mod integration_tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();
 

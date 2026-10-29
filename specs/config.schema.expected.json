@@ -2,6 +2,47 @@
   "$schema": "https://json-schema.org/draft/2019-09/schema",
   "description": "The root configuration schema",
   "properties": {
+    "breakage-reports": {
+      "additionalProperties": false,
+      "description": "Minimal breakage reports section for schema generation (mirrors `ah_config_types::breakage_reports::BreakageReportsConfig`). Every key is security-critical: a repository scope may turn reporting off, never on, and its endpoint is ignored.",
+      "properties": {
+        "dry-run": {
+          "description": "Build, aggregate and log reports, but never send them (default false).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Send breakage reports to the Agent Harbor maintainers (default false). Set by `ah breakage-reports enable`, which also records consent; true without a consent receipt sends nothing.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "The ingest endpoint (the report route). Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subsystems": {
+          "description": "Subsystems allowed to report (default: every registered one); an untrusted scope may only remove entries.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "browser-automation": {
       "type": [
         "boolean",
@@ -29,10 +70,72 @@
     "data-sources": {
       "additionalProperties": {
         "additionalProperties": false,
-        "description": "Minimal data-source access section for schema generation (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).",
+        "description": "Minimal data-source section for schema generation (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).",
         "properties": {
+          "agent-access": {
+            "description": "`never` (default) or `granted`: whether a session may be granted the source.",
+            "enum": [
+              "never",
+              "granted"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allow-dynamic": {
+            "description": "Let a human approve an operation outside the allowlist (default `false`). Inspectable endpoints only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allowed-accounts": {
+            "description": "The LLM accounts the source's content may reach (`personal`, `claude:personal`, `custom:<id>`). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed-operations": {
+            "description": "Glob allowlist of the operations admitted without approval. Inspectable endpoints only.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed-providers": {
+            "description": "The LLM providers the source's content may reach (`anthropic`, `custom:<id>`, …). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "auth-header": {
+            "description": "For `http` and `grpc` endpoints: the header that carries the credential (default `authorization`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "The credential the broker presents upstream, as a reference (`vault:<name>`), never a value. Endpoints only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "human-access": {
-            "description": "`open` (default), `step-up` or `locked`.",
+            "description": "`open` (default), `step-up` or `locked`. Not for directories.",
             "enum": [
               "open",
               "step-up",
@@ -44,15 +147,37 @@
             ]
           },
           "masking": {
-            "description": "Mask secrets in content responses (default `true`).",
+            "description": "Mask secrets in content responses (default `true`). Not for directories.",
             "type": [
               "boolean",
               "null"
             ]
           },
+          "path": {
+            "description": "A directory source's path (`~` is the home directory). Directories only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "description": "An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`). Endpoints only, and only from the user's own layers.",
+            "enum": [
+              "postgres",
+              "mysql",
+              "redis",
+              "http",
+              "grpc",
+              "tls"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "read-budget": {
             "additionalProperties": false,
-            "description": "The per-principal read budget.",
+            "description": "The per-principal read budget. Not for directories.",
             "properties": {
               "bytes-per-hour": {
                 "anyOf": [
@@ -75,6 +200,15 @@
                 ],
                 "description": "Content bytes served per hour (`\"2MiB\"` or a bare integer)."
               },
+              "rows-per-hour": {
+                "description": "Result rows an agent session reads from a `postgres` endpoint per hour. Endpoints only.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "sessions-per-hour": {
                 "description": "Session transcripts fetched per hour.",
                 "format": "uint64",
@@ -96,6 +230,45 @@
             },
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "read-only": {
+            "description": "Refuse every operation that may write (default `true`). Inspectable endpoints only (not `tls`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "upstream": {
+            "description": "Where an endpoint's broker connects, never a credential. Endpoints only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-ca": {
+            "description": "An extra trust anchor (absolute path to a PEM file) for the upstream's certificate. Endpoints only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-tls": {
+            "description": "TLS on the broker's upstream connection. Endpoints only.",
+            "enum": [
+              "verify",
+              "disable"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writable": {
+            "description": "Whether a granted directory may be exposed read-write (default `false`). Directories only.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -198,6 +371,15 @@
             ]
           },
           "credential-refs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "data-sources": {
             "items": {
               "type": "string"
             },
@@ -561,6 +743,200 @@
         "null"
       ]
     },
+    "history-accounts": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "Minimal history account for schema generation (mirrors `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`). Defined only by layers that may widen (SDS9).",
+        "properties": {
+          "account": {
+            "description": "The provider's account id the credential must sign in as (an export or a local store: the account's name, required).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api-base": {
+            "description": "The API base URL (https://, or http:// to a loopback host).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "`vault:<name>`: the vault service credential the adapter signs in with; never a value.",
+            "pattern": "^vault:[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "The IMAP server's host name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailboxes": {
+            "description": "The IMAP mailboxes to read (default [\"INBOX\"]).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "max-pages": {
+            "description": "Pages one sync fetches at most (default 20).",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The export directory or file, or the local store.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platform": {
+            "description": "The adapter that reads the account.",
+            "enum": [
+              "slack",
+              "slack-export",
+              "discord-export",
+              "telegram-export",
+              "whatsapp-export",
+              "gmail",
+              "outlook",
+              "imap",
+              "github",
+              "gitlab",
+              "apple-messages"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The IMAP server's port (default 993).",
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repositories": {
+            "description": "The GitHub repositories (owner/name) or GitLab projects (group/name) to read.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "security": {
+            "description": "IMAP transport security (tls, the default, or none on loopback).",
+            "enum": [
+              "tls",
+              "none"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "self-names": {
+            "description": "The author names that are the user in an export.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "username": {
+            "description": "The IMAP login name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "import": {
+      "additionalProperties": false,
+      "description": "Minimal import section for schema generation (mirrors `ah_config_types::import::ImportConfig`).",
+      "properties": {
+        "concurrency": {
+          "description": "Sessions converted and uploaded at once, 1 to 16 (default 2).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "low-priority": {
+          "description": "Run at the idle IO priority and a lowered CPU priority (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max-upload-bytes-per-second": {
+          "description": "Upload rate limit in bytes per second (default 4194304; 0 is unlimited).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "server": {
+          "description": "The server to import into: a [servers.<name>] name or an http(s) URL (default: the default enrollment's server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload": {
+          "description": "Whether this host uploads its native sessions with `ah session import --upload` (default true; false uploads nothing).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "inbound-email": {
       "additionalProperties": false,
       "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",
@@ -724,15 +1100,62 @@
         "null"
       ]
     },
+    "llm-providers": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "Minimal custom LLM provider section for schema generation (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderConfig`).",
+        "properties": {
+          "api": {
+            "description": "The protocol it speaks.",
+            "enum": [
+              "openai-compatible",
+              "anthropic-compatible"
+            ],
+            "type": "string"
+          },
+          "base-url": {
+            "description": "The LLM API's base URL (`http://` or `https://`, no credentials, query or fragment).",
+            "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "api",
+          "base-url"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "llm-proxy": {
       "additionalProperties": false,
       "description": "Minimal remote LLM proxy section for schema generation (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).",
       "properties": {
+        "allow-plain-http": {
+          "description": "Allow requesting a device or service proxy token from a server whose URL is plain http:// to a non-loopback host (default false).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "ca-sha256": {
           "description": "Optional pin of the proxy CA certificate's fingerprint (hex SHA-256 of its DER encoding); it must agree with the fingerprint the server reports.",
           "pattern": "^[0-9A-Fa-f]{64}$",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "direct-agents": {
+          "description": "Agents (names as --agent takes them) that launch directly with the device's own login even when remote mode is on (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },
@@ -743,6 +1166,33 @@
             "string",
             "null"
           ]
+        },
+        "unserved-agents": {
+          "anyOf": [
+            {
+              "description": "`llm-proxy.unserved-agents` values (mirrors `ah_config_types::llm_proxy::UnservedAgents`).",
+              "oneOf": [
+                {
+                  "description": "The launch fails.",
+                  "enum": [
+                    "fail"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The launch falls back to a direct launch, announced on stderr.",
+                  "enum": [
+                    "direct"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a remote-mode launch does when the proxy has no account for the agent (remote_proxy_no_account): fail (default) or direct."
         },
         "url": {
           "description": "The remote LLM proxy's https:// origin (`llm-api-proxy serve-remote`). Setting it turns remote mode on for agent launches.",
@@ -761,6 +1211,169 @@
     "log-level": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "plugin-host": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "Trusted plugin-host policy (Plugin Framework X10): restart, crash-window, circuit, deadline, I/O and resource limits for every plugin child an owner supervises. Settable only from trusted scopes (system, user, database, environment, --config, flags); a repository's .agents/config.toml or .agents/config.user.toml may not set it. Every key is optional and takes its default.",
+      "properties": {
+        "abandon-grace-ms": {
+          "default": 5000,
+          "description": "How long a written request that its owner abandoned (deadline, owner cancellation or a dropped request future) may stay unanswered after the adapter's cancel notification. The abandoned request keeps its in-flight slot meanwhile (the child's declared concurrency is never exceeded); a child still sitting on it when the grace ends is killed as unresponsive.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "crash-window-ms": {
+          "default": 60000,
+          "description": "Sliding window in which crashes are counted toward `max-crashes`.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 100.0,
+          "type": "integer"
+        },
+        "deadline-misses-before-kill": {
+          "default": 3,
+          "description": "Consecutive deadline misses after which the child is treated as hung, killed and counted as a crash.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "handshake-timeout-ms": {
+          "default": 10000,
+          "description": "Bound on spawn-to-handshake-accepted.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "inbound-queue-capacity": {
+          "default": 1024,
+          "description": "Child-originated notifications/requests buffered for the owner; an owner that subscribed but stops draining trips only that child.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-crashes": {
+          "default": 5,
+          "description": "Crashes within `crash-window-ms` that open the circuit and emit the persistent crash-loop transition.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-in-flight": {
+          "default": 8,
+          "description": "Requests written to the child but not yet answered. The handshake may negotiate it lower, never higher.",
+          "format": "uint64",
+          "maximum": 4096.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-json-depth": {
+          "default": 64,
+          "description": "Maximum JSON array/object nesting of an inbound message.",
+          "format": "uint64",
+          "maximum": 128.0,
+          "minimum": 2.0,
+          "type": "integer"
+        },
+        "max-line-bytes": {
+          "default": 1048576,
+          "description": "Maximum NDJSON line in either direction.",
+          "format": "uint64",
+          "maximum": 67108864.0,
+          "minimum": 1024.0,
+          "type": "integer"
+        },
+        "memory-max-bytes": {
+          "default": 1073741824,
+          "description": "Memory ceiling for the child (Windows: Job committed memory for the whole tree; Linux: `RLIMIT_DATA` per process; macOS: not kernel-enforced).",
+          "format": "uint64",
+          "maximum": 68719476736.0,
+          "minimum": 16777216.0,
+          "type": "integer"
+        },
+        "queue-capacity": {
+          "default": 64,
+          "description": "Requests admitted per child (queued plus in flight); more fail fast.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "request-deadline-ms": {
+          "default": 30000,
+          "description": "Default and maximum per-request deadline (queueing included).",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "restart-budget": {
+          "default": 20,
+          "description": "Restarts allowed in one crash episode; exhaustion halts the child until an explicit reset.",
+          "format": "uint64",
+          "maximum": 10000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-initial-delay-ms": {
+          "default": 250,
+          "description": "First restart delay after a crash; doubles per consecutive restart.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "restart-jitter-percent": {
+          "default": 20,
+          "description": "Downward jitter applied to every delay, as a percentage of it.",
+          "format": "uint64",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-max-delay-ms": {
+          "default": 30000,
+          "description": "Cap on the exponential restart delay; also the open-circuit cool-down before a half-open probe child is started.",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "shutdown-grace-ms": {
+          "default": 2000,
+          "description": "Graceful shutdown window before the process tree is force-killed.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stable-recovery-ms": {
+          "default": 60000,
+          "description": "Continuous ready time that ends a crash episode and clears a persistent condition.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "stderr-max-bytes": {
+          "default": 65536,
+          "description": "Bytes of stderr tail retained per child (older bytes are counted and discarded; stderr is always drained so a child never blocks on it).",
+          "format": "uint64",
+          "maximum": 16777216.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": [
+        "object",
         "null"
       ]
     },
@@ -1171,6 +1784,53 @@
           }
         },
         "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "screen-activity": {
+      "additionalProperties": false,
+      "description": "Minimal screen activity section for schema generation (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).",
+      "properties": {
+        "exclusions": {
+          "additionalProperties": false,
+          "description": "What the capture building blocks never capture, beyond the exclusions that are always on (secure text fields, private browser windows, capture-protected surfaces).",
+          "properties": {
+            "deny-apps": {
+              "description": "Applications never captured: an application id, bundle id or application (X11 `WM_CLASS`) name, matched case-insensitively, `*` matching any run of characters.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deny-urls": {
+              "description": "Browser windows never captured, by URL: `host`, `host:port`, `host/path-prefix` or a full `scheme://host[:port][/path]`; a host covers its subdomains.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "paused": {
+          "description": "While true, no capture building block reads the screen (default false). A repository or workspace layer may pause capture, never resume it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
       },
       "type": [
         "object",

@@ -1528,6 +1528,7 @@ mod tests {
     /// nor makes the prefix ambiguous, and a missing table or an unmatched
     /// prefix leaves the id to `resolve_target`'s "no such session".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_prefix_expands_only_within_the_authenticated_organization() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -1597,6 +1598,7 @@ mod tests {
     /// Lowest layer for `test_monitor_emits_one_json_object_per_line`: a
     /// summary carrying newlines and quotes still occupies exactly one line.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn one_line_per_event_even_when_the_summary_is_hostile_to_framing() {
         let fixture = queue_fixture().await;
         let summaries = [
@@ -1636,6 +1638,7 @@ mod tests {
 
     /// Lowest layer for `test_monitor_since_resumes_without_gap_or_duplicate`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn since_returns_exactly_the_events_after_the_given_id() {
         let fixture = queue_fixture().await;
         for index in 1..=4 {
@@ -1695,6 +1698,7 @@ mod tests {
     /// keeps polling while the session is live and returns once it is not,
     /// and an event appended in the final pass is still delivered.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_stream_returns_once_the_session_has_ended() {
         let fixture = queue_fixture().await;
         fixture
@@ -1728,6 +1732,7 @@ mod tests {
     /// `--session` wins over the environment, and with neither the command
     /// refuses rather than guessing.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_session_comes_from_the_flag_or_the_environment() {
         let ambient = |value: &'static str| {
             move |name: &str| (name == ENV_SESSION_ID).then(|| value.to_string())
@@ -1770,6 +1775,7 @@ mod tests {
     /// beats `AH_SESSION_ID` — whose database is the default, never the bound
     /// one.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_database_travels_with_the_session_source() {
         use ah_agents::notification_capability::{
             BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
@@ -1869,6 +1875,7 @@ mod tests {
     /// which exists only on Unix, so the Windows test build did not compile.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[serial_test::parallel(env)]
     async fn the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
         use ah_notification_routing::{
@@ -2108,6 +2115,120 @@ mod tests {
         let _ = std::fs::remove_file(&log_path);
     }
 
+    /// Append the three `session.finished` events the unconfirmed-record
+    /// tests stream, as the session's spawned children would, and return
+    /// their ids in order.
+    async fn append_three_events(
+        store: &NotificationStore,
+        org: &str,
+        session: &str,
+    ) -> Vec<EventId> {
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new("session.finished").expect("kind"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let mut appended = Vec::new();
+        for summary in ["one", "two", "three"] {
+            appended.push(appender.append(org, session, event(summary)).await.expect("append").id);
+        }
+        appended
+    }
+
+    /// Stream `target` (kept live, so the monitor keeps asking) through a
+    /// monitor whose every delivery record is unconfirmed, stop it after
+    /// many polls as a killed monitor is, and assert that it wrote nothing.
+    async fn assert_an_unconfirmed_monitor_writes_nothing(
+        queue: &AgentEventQueue,
+        presence: &OwnReaderPresence,
+        target: &ResolvedAgentSession,
+    ) {
+        let records = ScriptedRecords::new(
+            &target.org_id,
+            &target.session_id,
+            &[SessionLifecycle::Live],
+        );
+        let mut out = Vec::new();
+        let streamed = tokio::time::timeout(
+            Duration::from_millis(500),
+            stream_events_with_presence(
+                queue,
+                &records,
+                target,
+                NO_EVENT_SEEN,
+                &mut out,
+                Duration::from_millis(1),
+                Some(presence),
+            ),
+        )
+        .await;
+        let written: Vec<u64> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("event")["id"]
+                    .as_u64()
+                    .expect("id")
+            })
+            .collect();
+        assert!(
+            written.is_empty(),
+            "the monitor wrote {written:?} without a confirmed record (stream: {streamed:?})"
+        );
+        assert!(
+            streamed.is_err(),
+            "a live stream whose records are not confirmed keeps asking: {streamed:?}"
+        );
+    }
+
+    /// The note's side of an unconfirmed monitor record: nothing recorded the
+    /// monitor's delivery, so the note's claim of the same events — judged
+    /// with the monitor's presence absent — wins, and it delivers each event
+    /// exactly once.
+    async fn assert_the_note_delivers_every_event(
+        path: &Path,
+        target: &ResolvedAgentSession,
+        appended: &[EventId],
+    ) {
+        use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+        use ah_notification_routing::{BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER};
+
+        let (org, session) = (target.org_id.as_str(), target.session_id.as_str());
+        let note = AgentEventQueue::new(
+            open_session_pool(path).await.expect("note pool"),
+            AdmissionAllowlist::new(),
+        );
+        let peek = note
+            .peek_for_reader_above(
+                org,
+                session,
+                PROXY_INJECT_READER,
+                &[MONITOR_DELIVERED_READER],
+                8,
+            )
+            .await
+            .expect("peek");
+        let noted: Vec<u64> = peek.events.iter().map(|event| event.id).collect();
+        assert_eq!(
+            noted, appended,
+            "the note sees every event the monitor did not write"
+        );
+        let through = *appended.last().expect("events were appended");
+        assert_eq!(
+            note.claim_unless_monitor_attached(
+                org,
+                session,
+                PROXY_INJECT_READER,
+                BatchClaim::of(&peek, through),
+                chrono::Utc::now(),
+            )
+            .await
+            .expect("claim"),
+            ClaimOutcome::Claimed
+        );
+    }
+
     /// The root cause the concurrency test above caught on a loaded Linux
     /// host, made deterministic: a session's own monitor whose delivery
     /// record is **not confirmed** — here its endpoint refuses every request,
@@ -2121,31 +2242,26 @@ mod tests {
     /// (the fallback that read the note's position on its own and wrote
     /// anyway: "the note and the monitor both delivered [1, 2, 3]").
     ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix. The same contract with no endpoint at all
+    /// runs on every platform in
+    /// `an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing`.
+    ///
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
+    #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_own_monitor_whose_delivery_record_is_not_confirmed_writes_nothing() {
-        use ah_domain_types::proxy_note::PROXY_INJECT_READER;
-        use ah_notification_routing::{
-            BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER, MonitorPresence,
-        };
+        use ah_notification_routing::MonitorPresence;
 
         const ORG: &str = "org-unconfirmed";
         const SESSION: &str = "ses-unconfirmed";
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("daemon.sqlite");
         let store = daemon_database(&path, ORG, SESSION).await;
-        let mut allowlist = AdmissionAllowlist::new();
-        allowlist.register(
-            EventKind::new("session.finished").expect("kind"),
-            AdmissionClass::SpawnedSessionProgress,
-        );
-        let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
-        let mut appended = Vec::new();
-        for summary in ["one", "two", "three"] {
-            appended.push(appender.append(ORG, SESSION, event(summary)).await.expect("append").id);
-        }
+        let appended = append_three_events(&store, ORG, SESSION).await;
         // An endpoint that answers every monitor request with a refusal: it
         // is scoped to an organization the session is not recorded in.
         let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(
@@ -2172,76 +2288,87 @@ mod tests {
             DeliveryRecord::Unconfirmed,
             "a refused record is not confirmed"
         );
-        // The session stays live, so the monitor keeps asking; it is stopped
-        // after many polls, as a killed monitor is.
-        let records = ScriptedRecords::new(ORG, SESSION, &[SessionLifecycle::Live]);
-        let mut out = Vec::new();
-        let streamed = tokio::time::timeout(
-            Duration::from_millis(500),
-            stream_events_with_presence(
-                &queue,
-                &records,
-                &target,
-                NO_EVENT_SEEN,
-                &mut out,
-                Duration::from_millis(1),
-                Some(&presence),
-            ),
-        )
-        .await;
-        let written: Vec<u64> = String::from_utf8(out)
-            .expect("utf8")
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).expect("event")["id"]
-                    .as_u64()
-                    .expect("id")
-            })
-            .collect();
-        assert!(
-            written.is_empty(),
-            "the monitor wrote {written:?} without a confirmed record (stream: {streamed:?})"
-        );
-        assert!(
-            streamed.is_err(),
-            "a live stream whose records are refused keeps asking: {streamed:?}"
-        );
-
-        // The note: nothing recorded the monitor's delivery, so its claim of
-        // the same events — judged with the monitor's presence absent — wins,
-        // and it delivers each event exactly once.
-        let note = AgentEventQueue::new(
-            open_session_pool(&path).await.expect("note pool"),
-            AdmissionAllowlist::new(),
-        );
-        let peek = note
-            .peek_for_reader_above(
-                ORG,
-                SESSION,
-                PROXY_INJECT_READER,
-                &[MONITOR_DELIVERED_READER],
-                8,
-            )
-            .await
-            .expect("peek");
-        let noted: Vec<u64> = peek.events.iter().map(|event| event.id).collect();
-        assert_eq!(
-            noted, appended,
-            "the note sees every event the monitor did not write"
-        );
-        assert_eq!(
-            note.claim_unless_monitor_attached(
-                ORG,
-                SESSION,
-                PROXY_INJECT_READER,
-                BatchClaim::of(&peek, appended[2]),
-                chrono::Utc::now(),
-            )
-            .await
-            .expect("claim"),
-            ClaimOutcome::Claimed
-        );
+        assert_an_unconfirmed_monitor_writes_nothing(&queue, &presence, &target).await;
+        assert_the_note_delivers_every_event(&path, &target, &appended).await;
         drop(endpoint);
+    }
+
+    /// The same contract for a monitor that records through the database
+    /// itself — the only way on a platform with no drain endpoint (Windows),
+    /// and the unsandboxed way everywhere: while another connection holds
+    /// the database's write lock past the monitor's busy timeout (the root
+    /// cause above, met directly), every delivery record fails without being
+    /// a read-only refusal, so it is [`DeliveryRecord::Unconfirmed`] and the
+    /// monitor writes nothing. Once the lock is released, the note delivers
+    /// every event exactly once.
+    ///
+    /// Fails if the monitor writes events after a record that failed on a
+    /// held lock, or if such a failure is taken for a database that refuses
+    /// every write ([`DeliveryRecord::Unrecordable`], which streams without a
+    /// record).
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing() {
+        use ah_notification_routing::MonitorPresence;
+        use sqlx::Connection as _;
+
+        const ORG: &str = "org-locked";
+        const SESSION: &str = "ses-locked";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = daemon_database(&path, ORG, SESSION).await;
+        let appended = append_three_events(&store, ORG, SESSION).await;
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        // The monitor's own writable pool, with a busy timeout short enough
+        // that every record gives up within the stream's bound. The database
+        // is in WAL mode (`NotificationStore`), so its reads go on under the
+        // held write lock and only the records fail.
+        let monitor_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(false)
+                    .busy_timeout(Duration::from_millis(20)),
+            )
+            .await
+            .expect("monitor pool");
+        let queue = AgentEventQueue::new(monitor_pool.clone(), AdmissionAllowlist::new());
+        let presence = OwnReaderPresence::new(MonitorPresence::new(monitor_pool), &target);
+
+        let mut holder = sqlx::sqlite::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false),
+        )
+        .await
+        .expect("lock holder connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .expect("take the write lock");
+        assert_eq!(
+            presence.record_delivery(appended[2]).await,
+            DeliveryRecord::Unconfirmed,
+            "a record that failed on a held lock is not confirmed"
+        );
+        assert_an_unconfirmed_monitor_writes_nothing(&queue, &presence, &target).await;
+        sqlx::query("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("release the write lock");
+        holder.close().await.expect("close the lock holder");
+
+        assert_the_note_delivers_every_event(&path, &target, &appended).await;
     }
 
     /// A session with three queued events, read by its own monitor through a
@@ -2266,22 +2393,7 @@ mod tests {
             let directory = tempfile::tempdir().expect("tempdir");
             let path = directory.path().join("daemon.sqlite");
             let store = daemon_database(&path, Self::ORG, Self::SESSION).await;
-            let mut allowlist = AdmissionAllowlist::new();
-            allowlist.register(
-                EventKind::new("session.finished").expect("kind"),
-                AdmissionClass::SpawnedSessionProgress,
-            );
-            let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
-            let mut appended = Vec::new();
-            for summary in ["one", "two", "three"] {
-                appended.push(
-                    appender
-                        .append(Self::ORG, Self::SESSION, event(summary))
-                        .await
-                        .expect("append")
-                        .id,
-                );
-            }
+            let appended = append_three_events(&store, Self::ORG, Self::SESSION).await;
             // Scoped to an organization the session is not recorded in, the
             // endpoint refuses every monitor request.
             let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(
@@ -2363,6 +2475,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_ended_sessions_monitor_gives_up_on_unconfirmed_events_naming_them() {
         let fixture = RefusedMonitorFixture::new().await;
         let grace = Duration::from_millis(150);
@@ -2408,6 +2521,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_run_of_unconfirmed_records_is_warned_about_once_per_interval() {
         let policy = UnconfirmedRecordPolicy {
             grace_after_end: Duration::from_secs(30),
@@ -2496,6 +2610,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed() {
         const TEST_PATH: &str = "agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed";
         const CHILD_ENV: &str = "AH_CLI_MONITOR_WARNING_TEST_ALONE";
@@ -2589,9 +2704,7 @@ mod tests {
 
     /// A daemon database as `ah-server` keeps it — the local schema (the
     /// `sessions` record a drain endpoint resolves) and the notification
-    /// store — holding `session` in `org`. Used only by the Unix-only
-    /// drain-endpoint tests.
-    #[cfg(unix)]
+    /// store — holding `session` in `org`.
     async fn daemon_database(path: &Path, org: &str, session: &str) -> NotificationStore {
         let url = format!("sqlite:{}", path.display());
         drop(
@@ -2648,6 +2761,7 @@ mod tests {
     /// which exists only on Unix, so the Windows test build did not compile.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
         use ah_notification_routing::{BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER};
@@ -2856,6 +2970,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_own_monitor_records_through_the_endpoint_handed_for_its_session() {
         use crate::notification_drain::{
             ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
@@ -2926,6 +3041,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_own_monitor_reads_through_the_endpoint_handed_for_its_session() {
         use crate::notification_drain::{
             ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
@@ -2994,6 +3110,7 @@ mod tests {
     /// metadata cannot be read for permission (Seatbelt's deny) is denied.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hidden_daemon_database_is_told_apart_from_a_missing_or_readable_one() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3026,6 +3143,7 @@ mod tests {
     /// names the endpoint its launch did not hand it, or the one nothing
     /// serves.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_monitor_refused_by_a_hidden_database_names_the_route_it_lacks() {
         let database = Path::new("/home/u/.local/share/agent-harbor/daemon.sqlite");
         let other = refusal_for_hidden_database(

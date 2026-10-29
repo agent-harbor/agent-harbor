@@ -697,6 +697,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         issued_at: now_unix - 1,
         expires_at: now_unix + 3_600,
         revoked_at: None,
+        session: None,
     };
     let svids = IssuedSvidStore::new(pool);
     svids.record_issued(&issued).await.expect("record issued SVID on Postgres");
@@ -784,6 +785,8 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert hosted session on Postgres");

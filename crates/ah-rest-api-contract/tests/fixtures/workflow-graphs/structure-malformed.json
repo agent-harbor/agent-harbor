@@ -1,0 +1,227 @@
+{
+  "description": "Missing, unknown and mistyped fields, ranges and discriminators.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "colour": "red",
+    "body": {
+      "kind": "sequence",
+      "id": "s",
+      "steps": [
+        {
+          "kind": "session",
+          "id": "a",
+          "role": "wizard",
+          "colour": "blue"
+        },
+        {
+          "kind": "repeatUntil",
+          "id": "r",
+          "maxIterations": "5",
+          "until": {
+            "op": "literal",
+            "value": true
+          },
+          "body": {
+            "kind": "sequence",
+            "id": "empty",
+            "steps": []
+          }
+        },
+        {
+          "kind": "parallel",
+          "id": "p",
+          "join": {
+            "mode": "quorum",
+            "count": 3
+          },
+          "branches": [
+            {
+              "kind": "extension",
+              "id": "x1",
+              "extension": "acme.x",
+              "version": "1"
+            },
+            {
+              "kind": "extension",
+              "id": "x2",
+              "extension": "acme.x",
+              "version": "1"
+            }
+          ]
+        },
+        {
+          "kind": "wait",
+          "id": "w0",
+          "until": {
+            "on": "deadline"
+          },
+          "timeoutSeconds": 0
+        },
+        {
+          "kind": "condition",
+          "id": "c",
+          "test": {
+            "op": "and",
+            "args": []
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "f",
+          "items": {
+            "op": "ref",
+            "path": "input..x"
+          },
+          "as": "item",
+          "itemKey": "",
+          "body": {
+            "kind": "extension",
+            "id": "x3",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "script",
+          "id": "sc",
+          "asset": 7
+        },
+        {
+          "kind": "wait",
+          "id": "w1",
+          "until": {
+            "on": "event",
+            "event": "bad event"
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "w2",
+          "until": {
+            "on": "teleport"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c2",
+          "test": {
+            "op": "literal",
+            "value": true,
+            "extra": 1
+          },
+          "whenFalse": {
+            "kind": "extension",
+            "id": "x4",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    },
+    "policies": {
+      "resources": {
+        "maxIterations": 0
+      },
+      "completion": {
+        "kind": "vibes"
+      }
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "colour"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].colour",
+        "node": "a"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].prompt",
+        "node": "a"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].role",
+        "node": "a"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].maxIterations",
+        "node": "r"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].body.steps",
+        "node": "empty"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[2].join.count",
+        "node": "p"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[3].timeoutSeconds",
+        "node": "w0"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[3].until.at",
+        "node": "w0"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[4].test.args",
+        "node": "c"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[4].whenTrue",
+        "node": "c"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[5].items.path",
+        "node": "f"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[5].itemKey",
+        "node": "f"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[6].asset",
+        "node": "sc"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[7].until.event",
+        "node": "w1"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[8].until.on",
+        "node": "w2"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[9].test.extra",
+        "node": "c2"
+      },
+      {
+        "code": "malformed",
+        "field": "policies.completion.kind"
+      },
+      {
+        "code": "malformed",
+        "field": "policies.resources.maxIterations"
+      }
+    ]
+  }
+}

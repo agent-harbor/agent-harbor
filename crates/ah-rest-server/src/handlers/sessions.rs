@@ -109,11 +109,17 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // the id, state, and request and always returns 410 Gone without acting on
     // a resource. An ordinary-session lookup must not replace that retirement
     // response with resource-dependent behavior.
+    // A direct session's registration (Self-Hosted-Fleet M20) addresses a
+    // session this server does not hold yet: creating it is the route's job.
+    // Its handler authorizes it itself — single-user servers only, and only
+    // the session's recorded origin may register it again
+    // (`handlers::direct_sessions`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
+            | "/api/v1/sessions/:id/direct"
     ) {
         return false;
     }
@@ -1231,6 +1237,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -1386,6 +1395,20 @@ fn event_label(event: &SessionEvent) -> String {
             let reason = String::from_utf8_lossy(&event.reason);
             format!("Account switched to {to} ({reason})")
         }
+        SessionEvent::PriorityChanged(event) => {
+            format!("Priority changed: {} -> {}", event.from, event.to)
+        }
+        SessionEvent::LlmTraffic(event) => format!(
+            "LLM traffic: {} {} chunk {}/{}",
+            String::from_utf8_lossy(&event.exchange_id),
+            String::from_utf8_lossy(&event.part),
+            event.chunk_index + 1,
+            event.chunk_count
+        ),
+        SessionEvent::LlmTrafficCapReached(event) => format!(
+            "LLM traffic capture stopped at its cap ({} of {} bytes)",
+            event.captured_bytes, event.max_bytes
+        ),
     }
 }
 
@@ -2693,6 +2716,8 @@ fn legacy_internal_session_from_summary(
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
+            priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -2720,7 +2745,9 @@ fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
     }
 }
 
-fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+/// An event timestamp as a time: legacy recordings carry seconds, current
+/// events milliseconds.
+pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
     let timestamp = i64::try_from(timestamp).ok()?;
     if timestamp < 10_000_000_000 {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
@@ -2816,8 +2843,24 @@ fn session_ids_from_event_maps(
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
-    let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let loaded_ahr = load_ahr_session_events(state, session_id);
+    load_session_events_from(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
+    .await
+}
+
+/// A session's events from both of its sources, the store's (SQL and cache)
+/// and its AHR recording, merged in time order: what every reader of a
+/// session's history sees.
+async fn load_session_events_from(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> LoadedSessionEvents {
+    let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id);
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
@@ -2827,16 +2870,26 @@ async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> Loa
     }
 }
 
+/// [`load_session_events_from`]'s events alone, for the cache-warmth
+/// tracker ([`crate::cache_warmth`]), which hydrates a session from them.
+pub(crate) async fn load_session_history(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Vec<SessionEvent> {
+    load_session_events_from(store, recordings_dir, session_id).await.events
+}
+
 #[derive(Debug, Clone, Default)]
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
         live_agent_record_out_file(session_id),
-        state.config.recordings_dir.as_deref(),
+        recordings_dir,
         session_id,
     ) else {
         return LoadedAhrEvents::default();
@@ -3731,6 +3784,8 @@ pub async fn create_session(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     };
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
@@ -3819,6 +3874,8 @@ pub async fn create_session(
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4019,6 +4076,15 @@ pub async fn list_sessions(
         )
         .await;
     }
+    // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives"), for the page being returned only.
+    state
+        .cache_warmth
+        .attach(&mut filtered_sessions, |session_id| {
+            let state = &state;
+            async move { load_session_events_with_ahr(state, &session_id).await.events }
+        })
+        .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4430,6 +4496,14 @@ pub async fn get_session(
         )
         .await;
     }
+    // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives").
+    internal_session.session.activity.cache_warmth = state
+        .cache_warmth
+        .session_warmth(&internal_session.session, || async {
+            load_session_events_with_ahr(&state, &session_id).await.events
+        })
+        .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -4712,6 +4786,35 @@ async fn resolve_hosted_branch_snapshot(
     Ok(snapshot)
 }
 
+/// A branch or fork of a session that runs under a tool allow-list
+/// (`Session::allowed_tools`) inherits the list; refuse it where the child
+/// could not run under it: a child agent whose launcher cannot enforce it, or
+/// a hosted branch, whose executor launch carries no list.
+pub(crate) fn refuse_branching_an_allow_listed_session(
+    parent: &Session,
+    child_agent: &AgentChoice,
+    hosted: bool,
+) -> ServerResult<()> {
+    if parent.allowed_tools.is_none() {
+        return Ok(());
+    }
+    if hosted {
+        return Err(ServerError::BadRequest(
+            "a session under a tool allow-list (allowedTools) cannot be branched onto an \
+             executor, whose launch does not carry the list"
+                .to_string(),
+        ));
+    }
+    if !child_agent.agent.software.supports_tool_allow_list() {
+        return Err(ServerError::BadRequest(format!(
+            "a session under a tool allow-list (allowedTools) cannot be branched to agent '{}', \
+             whose launcher cannot enforce it",
+            child_agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
 /// Branch a hosted session (`Hosted-Tenant-Isolation.md` §"Hosted session
 /// placement", "Branches"): the parent's executor forks the parent's workspace
 /// at the snapshot it holds, into a new workspace beside the parent's, with an
@@ -4869,6 +4972,13 @@ async fn create_hosted_session_branch(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A branch inherits its parent's priority at creation and is
+        // independent afterwards (`specs/Inbox-Prioritization.md`, Session
+        // Priority).
+        priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
@@ -5213,6 +5323,10 @@ async fn create_session_branch_from_request(
     .await?;
 
     if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted branch launches on an executor whose `ExecuteAgent` carries
+        // no tool allow-list (task creation refuses one for a hosted session):
+        // refused here, before anything is forked on the executor.
+        refuse_branching_an_allow_listed_session(&parent.session, &parent.session.agent, true)?;
         // A hosted branch runs on its parent's executor, forked there from the
         // parent's snapshot, which that executor holds.
         return create_hosted_session_branch(
@@ -5280,6 +5394,7 @@ async fn create_session_branch_from_request(
         .as_ref()
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    refuse_branching_an_allow_listed_session(&parent.session, &child_agent, false)?;
 
     // The parent's history is seeded for the agent the child runs, before the
     // branch is recorded: a branch whose history cannot be seeded is refused,
@@ -5390,6 +5505,12 @@ async fn create_session_branch_from_request(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A fork inherits its parent's priority at creation and is independent
+        // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
+        priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
 
     let mut child_events = vec![status_event];
@@ -6125,13 +6246,132 @@ pub async fn summarize_session(
     }))
 }
 
+/// Fail with `404` naming `session_id` unless it is a session of the
+/// request's tenant. Unlike [`require_tenant_session`] it loads none of the
+/// session's events.
+pub(crate) async fn require_tenant_session_row(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let found = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+        .is_some();
+    if found || legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+        Ok(())
+    } else {
+        Err(ServerError::SessionNotFound(session_id.to_string()))
+    }
+}
+
+/// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
+/// `events.ahr`, byte for byte, for a client that converts it itself (an AHR
+/// import, Fleet-Session-Archive.md §5). `404` names the session when it is
+/// not the tenant's, or when it has no recording.
+async fn download_session_recording_ahr(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Response> {
+    // The id becomes a path under the recordings directory, so an unsafe one
+    // is refused before anything derives a path from it, the tenant check's
+    // legacy-material probe included.
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
+    let bytes = match (
+        state.ahr_event_writers.as_ref(),
+        state.config.recordings_dir.as_ref(),
+    ) {
+        (Some(registry), _) => registry.read_session_file(session_id),
+        (None, Some(recordings_dir)) => {
+            let path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(anyhow::Error::new(error)),
+            }
+        }
+        (None, None) => {
+            return Err(ServerError::NotImplemented(
+                "recordings_dir not configured on this server".into(),
+            ));
+        }
+    }
+    .map_err(|error| {
+        ServerError::Internal(format!(
+            "failed to read the recording of session {session_id}: {error:#}"
+        ))
+    })?
+    .ok_or_else(|| ServerError::NotFound(format!("session {session_id} has no recording")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE),
+    );
+    headers.insert(
+        CONTENT_DISPOSITION,
+        named_header_value(
+            "content-disposition",
+            format!("attachment; filename=\"session-{session_id}.ahr\""),
+        )?,
+    );
+    headers.insert(
+        "x-ah-session-id",
+        named_header_value("x-ah-session-id", session_id)?,
+    );
+    headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
+    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+}
+
 /// Download durable session recording data reconstructed from AHR events.
 pub async fn download_session_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<SessionRecordingQuery>,
+    upload_auth: Option<Extension<crate::recording_upload_auth::RecordingUploadAuthorization>>,
 ) -> ServerResult<Response> {
+    // An executor's recording credential reaches one download: the AHR of the
+    // session its continuation continues (Fleet-Session-Archive.md §5,
+    // "Executor targeting"). The tenant middleware admitted the route; the
+    // continuation's link and placement are checked here, at use time.
+    if let Some(Extension(authorization)) = upload_auth.as_ref() {
+        if query.format.as_deref() != Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) {
+            return Err(ServerError::Forbidden(
+                "an executor's recording credential downloads only the AHR of the session its \
+                 continuation continues"
+                    .to_string(),
+            ));
+        }
+        crate::recording_upload_auth::authorize_continuation_source_download(
+            state.db.as_ref(),
+            &tenant_ctx,
+            authorization,
+            &session_id,
+        )
+        .await?;
+    }
+    match query.format.as_deref() {
+        None => {}
+        Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) => {
+            return download_session_recording_ahr(&state, &tenant_ctx, &session_id).await;
+        }
+        Some(other) => {
+            return Err(ServerError::BadRequest(format!(
+                "unknown recording format {other:?}; the formats are the default JSON document \
+                 and `{}`",
+                ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR
+            )));
+        }
+    }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
     let events = data
         .events
@@ -6255,6 +6495,39 @@ async fn get_session_diff_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
+    // that registered it; that machine's daemon answers the diff over its
+    // reverse stream (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = match state
+            .daemon_channels
+            .request_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let status = axum::http::StatusCode::from_u16(answer.status)
+            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        if !status.is_success() {
+            return Ok((status, Json(answer.body)).into_response());
+        }
+        let diff: SessionDiffResponse = serde_json::from_value(answer.body).map_err(|err| {
+            ServerError::Internal(format!(
+                "the session's machine answered a malformed diff: {err}"
+            ))
+        })?;
+        return Ok(redacted_json_response(diff, policy));
+    }
 
     // M15 executor-routing path. The router returning `None` (no opinion)
     // or `Some(Local)` both fall through to the existing local-only
@@ -8432,14 +8705,92 @@ fn strip_diff_prefix(path: &str) -> String {
         .to_string()
 }
 
-/// Update a session (placeholder)
+/// Update the client-changeable fields of a session: today, its priority.
+///
+/// `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`
+/// (`specs/Inbox-Prioritization.md`, Session Priority). A change is recorded
+/// as a `priority_changed` timeline event and broadcast over SSE, so every open
+/// view re-sorts; setting the level the session already has changes nothing
+/// and records nothing. An unknown level, an unknown field or an empty body is
+/// a `400` and leaves the session untouched.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{id}",
+    params(("id" = String, Path, description = "Session to update")),
+    request_body = UpdateSessionRequest,
+    responses(
+        (status = 200, description = "The session after the update", body = Session),
+        (status = 400, description = "Unknown priority level, unknown field or nothing to update"),
+        (status = 404, description = "No such session for this tenant"),
+        (status = 409, description = "The session has no record that can store a priority")
+    ),
+    tag = "sessions"
+)]
 pub async fn update_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> ServerResult<Json<Session>> {
+    body: Result<Json<UpdateSessionRequest>, axum::extract::rejection::JsonRejection>,
+) -> ServerResult<Json<SessionView>> {
+    // Authorization first: a caller who may not see the session learns
+    // nothing about which bodies it would have accepted.
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    Err(ServerError::NotImplemented("Session updates".to_string()))
+    // axum answers a body it cannot deserialize with 422; this endpoint's
+    // contract is 400 for an unknown level, the same as every other invalid
+    // request here.
+    let Json(request) = body.map_err(|rejection| ServerError::BadRequest(rejection.body_text()))?;
+    let Some(priority) = request.priority else {
+        return Err(ServerError::BadRequest(
+            "nothing to update: the body names no field (supported: priority)".to_string(),
+        ));
+    };
+
+    let previous = state
+        .session_store
+        .set_session_priority(&session_id, priority)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to store the session priority: {error:#}"))
+        })?
+        // `require_tenant_session` above found the session, so a store that
+        // holds no record of it means it is reconstructed from a recording (a
+        // direct local launch): there is no session record to keep a level on.
+        .ok_or_else(|| {
+            ServerError::Conflict(format!(
+                "session {session_id} has no session record that can store a priority; it is \
+                 reconstructed from its recording"
+            ))
+        })?;
+
+    if previous != priority {
+        // Who made the change, as the timeline should show it: the
+        // authenticated user when the request carried one.
+        let by = principal
+            .and_then(|Extension(principal)| principal.user_id)
+            .filter(|user_id| !user_id.trim().is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::priority_changed(
+                    previous,
+                    priority,
+                    &by,
+                    Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "priority changed but its timeline event was not recorded: {error:#}"
+                ))
+            })?;
+    }
+
+    let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    Ok(Json(SessionView::new(updated.session)))
 }
 
 /// Delete/cancel a session
@@ -9636,6 +9987,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_acp_session_requires_launch_command() {
         let log = write_test_log(
             "direct-acp-session-requires-launch-command",
@@ -9654,6 +10006,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_acp_session_allows_launch_command_in_single_user_mode() {
         let log = write_test_log(
             "direct-acp-session-allows-launch-command-single-user",
@@ -9675,6 +10028,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_session_rejects_tenant_supplied_acp_launch_command() {
         let log = write_test_log(
             "direct-session-rejects-tenant-acp-launch-command",
@@ -9697,6 +10051,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_event_log_entry_preserves_message_level_and_timestamp() {
         let entry = session_event_log_entry(SessionEvent::log(
             SessionLogLevel::Warn,
@@ -9712,6 +10067,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn apply_log_query_filters_level_since_and_tail() {
         let base = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
         let mut logs = vec![
@@ -9746,6 +10102,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_logs_merge_event_rows_before_tailing() {
         let log_path = write_test_log(
             "session-logs-merge-event-rows-before-tailing",
@@ -9801,6 +10158,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_session_log_entries_extract_agent_messages() {
         let log_path = write_test_log(
             "codex-native-session-log-entries",
@@ -9839,6 +10197,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_log_events_render_as_timeline_log_moments() {
         let log_path = write_test_log(
             "codex-native-log-events-render-as-timeline-moments",
@@ -9874,6 +10233,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn live_codex_session_selection_prefers_open_rollout_over_wrapper_home_scan() {
         let log_path = write_test_log(
             "live-codex-session-selection-prefers-open-rollout",
@@ -9905,6 +10265,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn live_codex_session_selection_ignores_newer_nested_agent_rollout() {
         let log_path = write_test_log(
             "live-codex-session-selection-ignores-nested-agent",
@@ -9932,6 +10293,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_codex_session_file_from_process_reads_open_rollout_fd() {
         let log_path = write_test_log(
             "linux-codex-session-file-from-process",
@@ -9953,6 +10315,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn newest_codex_session_file_prefers_latest_rollout_under_isolated_home() {
         let log_path = write_test_log(
             "newest-codex-session-file",
@@ -9987,6 +10350,7 @@ mod session_logs_tests {
     /// events) still showed it Running. `require_tenant_session` now loads
     /// events via `load_session_events` before calling this constructor.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_with_empty_events_returns_completed_now_placeholder() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(&tenant, "stub-session", &[]).session;
@@ -10002,6 +10366,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_latest_status_event() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(
@@ -10025,6 +10390,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_recorded_agent_choice() {
         let tenant = TenantContext::default();
         let agent = AgentChoice {
@@ -10064,6 +10430,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_session_reconciliation_preserves_complete_agent_choice() {
         let log = write_test_log(
             "persisted-session-reconciliation-preserves-complete-agent-choice",
@@ -10243,6 +10610,7 @@ mod session_logs_tests {
     /// of the actual cwd. The launcher now puts `workspace_path` in the
     /// session_metadata payload, and the consumer reads it.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_launcher_workspace_path() {
         let tenant = TenantContext::default();
         let agent = AgentChoice {
@@ -10286,6 +10654,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_recorded_task_prompt() {
         let log = write_test_log(
             "legacy-session-metadata-task-prompt",
@@ -10322,6 +10691,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_workspace_provider() {
         let log = write_test_log(
             "legacy-session-metadata-workspace-provider",
@@ -10365,6 +10735,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_summary_uses_latest_status_and_metadata() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let recordings_dir = tmp.path().join("recordings");
@@ -10427,6 +10798,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_summary_treats_cancel_event_as_terminal() {
         let log_path = write_test_log(
             "legacy-recording-summary-cancel-event-terminal",
@@ -10481,6 +10853,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_cmdline_matcher_requires_exact_session_id() {
         let log_path = write_test_log(
             "agent-record-cmdline-exact-session",
@@ -10541,6 +10914,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_session_id_parser_stops_at_child_separator() {
         let log_path = write_test_log(
             "agent-record-session-id-parser",
@@ -10589,6 +10963,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_live_recorder_scan_ignores_non_ah_processes() {
         let log_path = write_test_log(
             "linux-live-recorder-scan-candidates",
@@ -10638,6 +11013,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn live_recorder_reconciliation_promotes_terminal_session_to_running() {
         let log_path = write_test_log(
             "live-recorder-promotes-terminal-session",
@@ -10681,6 +11057,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_out_file_parser_ignores_child_args_after_separator() {
         let log_path = write_test_log(
             "agent-record-out-file-parser",
@@ -10722,6 +11099,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ahr_event_path_selection_prefers_live_recorder_out_file() {
         let log_path = write_test_log(
             "ahr-event-path-selection-live-precedence",
@@ -10749,6 +11127,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_scan_limit_bounds_paginated_lists() {
         let default_filters = FilterQuery::default();
         assert_eq!(legacy_recording_scan_limit(&default_filters), Some(200));
@@ -10775,6 +11154,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_active_filter_ignores_stale_files() {
         let now = UNIX_EPOCH + Duration::from_secs(10 * 24 * 60 * 60);
         let recent = now - Duration::from_secs(60 * 60);
@@ -10795,6 +11175,7 @@ mod session_logs_tests {
     /// sessions emitted before the Bug C fix), the constructor still falls
     /// back to the `/tmp/workspace` placeholder. Verifies backward compat.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_falls_back_when_workspace_path_absent() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(
@@ -10816,6 +11197,7 @@ mod session_logs_tests {
     /// worktree instead of falling back to the `/tmp/workspace` placeholder
     /// (which yields a 404: "not a git worktree").
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_reconstruction_uses_db_workspace_path_fallback() {
         let tenant = TenantContext::default();
         let repo = "/home/me/agent-harbor";
@@ -10840,6 +11222,7 @@ mod session_logs_tests {
     /// An explicit `workspace_path` in the `session_metadata` event always wins
     /// over the DB fallback (the event reflects the launcher's actual --cwd).
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_reconstruction_prefers_event_workspace_path_over_db_fallback() {
         let tenant = TenantContext::default();
         let event_path = "/home/me/.cache/ah/git-worktrees/ah_1_2_0_main";
@@ -10954,6 +11337,9 @@ pub(crate) async fn build_session_event_sse(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
+        // The session's `cache_warmth` updates ride the same live stream as
+        // their own SSE event type (module `crate::cache_warmth`).
+        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
             let item = match result {
                 Ok(event) => {
@@ -10972,7 +11358,15 @@ pub(crate) async fn build_session_event_sse(
             };
             async move { item }
         });
-        Box::pin(history_stream.chain(live_stream))
+        // The merged stream ends when the timeline stream does (the warmth
+        // stream never ends on its own).
+        let timeline =
+            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
+        Box::pin(
+            stream::select(timeline, warmth_stream.map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
@@ -11003,6 +11397,33 @@ pub(crate) async fn build_session_event_sse(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+/// The `cache_warmth` SSE frames of `session_id`: every later change of the
+/// session's warmth estimate's state or deadline
+/// ([`ah_rest_api_contract::SessionCacheWarmthEvent`]). Frames carry no id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor; the
+/// estimate is derived state and is never replayed.
+fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let updates = BroadcastStream::new(state.cache_warmth.subscribe());
+    Box::pin(updates.filter_map(move |update| {
+        let frame = match update {
+            Ok(update) if update.session_id == session_id => match serde_json::to_string(&update) {
+                Ok(payload) => Some(Ok(Event::default()
+                    .event(ah_rest_api_contract::CACHE_WARMTH_SSE_EVENT)
+                    .data(payload))),
+                Err(error) => {
+                    tracing::warn!(%error, "SSE: could not encode a cache_warmth update");
+                    None
+                }
+            },
+            // Another session's, or a lagged receiver's gap: the next read
+            // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
 }
 
 fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
@@ -11202,6 +11623,46 @@ pub async fn stream_session_terminal(
     // asked only the first would let anyone who can audit an agent also steer
     // it.
     gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
+
+    // Self-Hosted-Fleet M20: a direct session runs on the machine that
+    // registered it, and is attached over that machine's reverse stream
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let (cols, rows) = query.viewport();
+        let request = ah_connectivity::control_messages::AttachSessionTerminal {
+            session_id: session_id.clone(),
+            execution_id: None,
+            mode: query.attach_mode().to_string(),
+            backlog: query.backlog.clone(),
+            cols,
+            rows,
+            connection_epoch: None,
+        };
+        let attached = match state
+            .daemon_channels
+            .open_attach(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                request,
+            )
+            .await
+        {
+            Ok(attached) => attached,
+            Err(crate::daemon_channel::AttachRefusal::Refused(err)) => {
+                return Ok(attach_refusal_response(&err));
+            }
+            Err(crate::daemon_channel::AttachRefusal::Channel(err)) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let can_inject = !query.is_observer();
+        return Ok(ws.on_upgrade(move |socket| async move {
+            relay_terminal_ws_direct(socket, attached, can_inject).await;
+        }));
+    }
 
     // Fleet-Connect M10: route BEFORE reaching for the local recorder.
     //
@@ -11805,6 +12266,71 @@ async fn relay_terminal_ws_remote(
         _ = downstream => {}
         _ = upstream => {}
     }
+}
+
+/// Self-Hosted-Fleet M20: pump an attached WebSocket to a direct session's
+/// attachment on the daemon that runs it.
+///
+/// Downstream is the daemon's streamed answer, re-chunked so each WebSocket
+/// message carries one whole frame exactly as [`relay_terminal_ws_remote`]
+/// does; upstream goes down the daemon's reverse stream. Read-only is enforced
+/// here and again on the daemon.
+async fn relay_terminal_ws_direct(
+    socket: WebSocket,
+    attached: crate::daemon_channel::DirectAttachment,
+    can_inject: bool,
+) {
+    let crate::daemon_channel::DirectAttachment {
+        ok: _,
+        leading,
+        mut body,
+        done,
+        input,
+    } = attached;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let downstream = async move {
+        let mut carried = leading;
+        loop {
+            while let Some(frame) = take_leading_frame(&mut carried) {
+                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                    return;
+                }
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => carried.extend_from_slice(&chunk),
+                Some(Err(_)) | None => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let upstream = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => break,
+                _ => continue,
+            };
+            if !can_inject {
+                continue;
+            }
+            if !input.send(&bytes) {
+                break;
+            }
+        }
+        // Dropping `input` tells the daemon the client went away.
+        drop(input);
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    // Ends the daemon's POST.
+    let _ = done.send(());
 }
 
 /// Test hook for [`pty_to_sse`].
@@ -12497,6 +13023,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejected_delivery_state_does_not_mask_an_immutable_payload_conflict() {
         let log_path = create_test_log("rejected-delivery-payload-conflict");
         let _failure_log = FailureLog(log_path.clone());
@@ -12527,6 +13054,7 @@ mod tests {
     /// `structured_prompt_unavailable` or `delivery_uncertain` with nothing to
     /// act on (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
     #[test]
+    #[serial_test::parallel(env)]
     fn an_undelivered_prompt_reports_its_cause_and_a_delivered_one_does_not() {
         use ah_local_db::SessionDeliveryState;
         let log_path = create_test_log("undelivered-prompt-cause");
@@ -12584,6 +13112,7 @@ mod tests {
     /// malformed file produces no AHR events for that session without hiding
     /// events reconstructed from a valid sibling recording.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_projection_event_batch_isolates_corrupt_ahr_recording() {
         let log_path = create_test_log("task-projection-corrupt-ahr-isolation");
         let _failure_log = FailureLog(log_path.clone());
@@ -12631,6 +13160,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_response_work_does_not_block_runtime_worker() {
         let log_path = create_test_log("durable-inspection-response-blocking-boundary");
         let _failure_log = FailureLog(log_path.clone());
@@ -12765,6 +13295,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -12960,6 +13491,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branched_session_inherits_parent_team_scope() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -13040,7 +13572,272 @@ mod tests {
         );
     }
 
+    /// A branch of a session that runs under a tool allow-list runs under it
+    /// too: the list is read back from the parent's stored record and the
+    /// child's record carries it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branched_session_inherits_parent_tool_allow_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let parent_id = "allow-listed-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ? WHERE id = ?")
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(r#"{"allowed_tools":["Read","Edit(./report/**)"]}"#)
+            .bind(parent_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let parent = state.session_store.get_session(parent_id).await.unwrap().expect("parent");
+        assert_eq!(
+            parent.session.allowed_tools,
+            Some(vec!["Read".to_string(), "Edit(./report/**)".to_string()]),
+            "the parent's stored list reads back"
+        );
+        let snapshot = state
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("allow-list-branch-point".to_string()),
+                org_id: Some(tenant.org_id().as_str().to_string()),
+            })
+            .unwrap();
+        let child = create_session_branch_from_request(
+            &state,
+            &tenant,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some(snapshot.id),
+                name: Some("allow-list-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect("branch an allow-listed parent");
+        let child = state.session_store.get_session(&child.id).await.unwrap().expect("child");
+        assert_eq!(child.session.allowed_tools, parent.session.allowed_tools);
+    }
+
+    /// The branch handler refuses, at its call site, a branch of an
+    /// allow-listed session whose child agent cannot enforce the list (the
+    /// child runs the parent's agent, here codex), and the same branch of a
+    /// claude parent is admitted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_handler_refuses_a_child_agent_that_cannot_enforce_the_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        for (parent_id, software) in [
+            ("allow-listed-codex-parent", AgentSoftware::Codex),
+            ("allow-listed-claude-parent", AgentSoftware::Claude),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            let agent = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: "m".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            };
+            sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ?, agent_config = ? WHERE id = ?")
+                .bind(workspace.path().to_string_lossy().as_ref())
+                .bind(r#"{"allowed_tools":["Read"]}"#)
+                .bind(serde_json::to_string(&agent).unwrap())
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let snapshot = state
+                .agentharborfs_snapshots
+                .create_snapshot(CreateAgentHarborFsSnapshot {
+                    workspace_path: workspace.path().to_string_lossy().to_string(),
+                    session_id: Some(parent_id.to_string()),
+                    branch_id: None,
+                    name: Some(format!("{parent_id}-point")),
+                    org_id: Some(tenant.org_id().as_str().to_string()),
+                })
+                .unwrap();
+            let outcome = create_session_branch_from_request(
+                &state,
+                &tenant,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id),
+                    name: Some(format!("{parent_id}-child")),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await;
+            match software {
+                AgentSoftware::Codex => {
+                    let refused = outcome.expect_err("a codex child of an allow-listed parent");
+                    assert!(
+                        refused.to_string().contains("cannot be branched to agent 'codex'"),
+                        "{refused}"
+                    );
+                }
+                _ => {
+                    outcome.expect("a claude child of an allow-listed parent is admitted");
+                }
+            }
+        }
+    }
+
+    /// In a hosted deployment the branch handler refuses an allow-listed
+    /// parent before it reaches the executor (whose launch carries no list);
+    /// a parent without a list goes on to the hosted branch path, which here
+    /// fails for want of an executor, with a different error.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_hosted_branch_handler_refuses_an_allow_listed_parent() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        assert!(
+            crate::hosted_workspace::served_by_executors(&state),
+            "a hosted deployment"
+        );
+        let org = TenantContext::new(
+            ah_local_db::TenantId::new("44444444-4444-4444-8444-444444444444").unwrap(),
+        );
+        let team = ah_local_db::TeamId::new("55555555-5555-4555-8555-555555555555").unwrap();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted', 'active') ON CONFLICT(id) DO NOTHING")
+            .bind(org.org_id().as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'T', 't', 'active')",
+        )
+        .bind(team.as_str())
+        .bind(org.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let mut errors = Vec::new();
+        for (parent_id, runtime_config) in [
+            (
+                "hosted-allow-listed-parent",
+                r#"{"allowed_tools":["Read"]}"#,
+            ),
+            ("hosted-plain-parent", r#"{}"#),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                org.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sessions SET team_id = ?, workspace_path = ?, runtime_config = ? WHERE id = ?")
+                .bind(team.as_str())
+                .bind("/srv/hosted/workspace")
+                .bind(runtime_config)
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let refused = create_session_branch_from_request(
+                &state,
+                &org,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some("snap".to_string()),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await
+            .expect_err("no executor serves this test, so neither branch is created");
+            errors.push(refused.to_string());
+        }
+        assert!(
+            errors[0].contains("cannot be branched onto an executor"),
+            "{}",
+            errors[0]
+        );
+        assert!(!errors[1].contains("tool allow-list"), "{}", errors[1]);
+    }
+
+    /// Where a branch child could not run under its parent's list, the branch
+    /// is refused: a child agent that cannot enforce it, or a hosted branch.
+    #[test]
+    fn branching_an_allow_listed_session_is_refused_where_the_child_could_not_enforce_it() {
+        let parent = crate::handlers::session_continuation::tests_support_session();
+        let claude = parent.agent.clone();
+        let mut codex = claude.clone();
+        codex.agent.software = AgentSoftware::Codex;
+        assert!(
+            refuse_branching_an_allow_listed_session(&parent, &codex, true).is_ok(),
+            "no list"
+        );
+        let mut bounded = parent.clone();
+        bounded.allowed_tools = Some(vec!["Read".to_string()]);
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, false).is_ok());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &codex, false).is_err());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, true).is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
         let log = create_test_log("session-team-scope-path-inventory");
         for matched_path in [
@@ -13149,6 +13946,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn org_level_session_scope_is_operator_only_when_hosted_role_is_present() {
         let log = create_test_log("org-level-session-role-policy");
         for role in ["owner", "operator"] {
@@ -13175,6 +13973,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_share_capability_boundary_is_exact_and_unambiguous() {
         let log = create_test_log("session-share-capability-boundary");
         for (method, path) in [
@@ -13222,6 +14021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_fork_agent_type_maps_grok_to_core_grok() {
         let choice = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -13240,6 +14040,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn seed_native_session_for_branch_writes_grok_resume_layout() {
         use ah_core::observed_events::{
             ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata, ToolResult,
@@ -13437,10 +14238,13 @@ mod tests {
                 events: format!("/api/v1/sessions/{id}/events"),
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
+            priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_titles_empty_acp_session_from_first_prompt() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_titles_empty_acp_session_from_first_prompt-{}.log",
@@ -13499,6 +14303,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_native_launch_titles_are_recognized_for_every_agent() {
         let log = std::env::temp_dir().join(format!(
             "native-placeholder-titles-{}.log",
@@ -13519,6 +14324,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_projects_activity_metadata() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_projects_activity_metadata-{}.log",
@@ -13597,6 +14403,7 @@ mod tests {
     /// "How the result reaches the parent": "Triage without opening every
     /// report").
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_stored_report_s_outcome_reaches_the_session_view() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("daemon.sqlite");
@@ -13631,6 +14438,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_preserves_acknowledged_model() {
         let log = std::env::temp_dir().join(format!("model-summary-{}.log", uuid::Uuid::new_v4()));
         let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
@@ -13657,6 +14465,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_exposes_provider_failure() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_exposes_provider_failure-{}.log",
@@ -13695,6 +14504,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_history_serializes_legacy_seconds_as_milliseconds() {
         let log_path = std::env::temp_dir().join(format!(
             "session_history_serializes_legacy_seconds_as_milliseconds-{}.log",
@@ -13713,6 +14523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_terminal_session_status_wins_over_stale_ahr_status() {
         let started_at = DateTime::parse_from_rfc3339("2026-07-10T16:56:25Z")
             .unwrap()
@@ -13759,6 +14570,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_status_summary_uses_newest_valid_timestamp_independent_of_order() {
         let log_path = create_test_log("legacy-status-summary-newest-valid-timestamp");
         let newer_running = SessionEvent::status(SessionStatus::Running, 1_783_752_799_008);
@@ -13860,6 +14672,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn out_of_order_events_reconcile_terminal_session_to_newer_running() {
         let log_path = create_test_log("out-of-order-terminal-to-running-reconciliation");
         let started_at = DateTime::parse_from_rfc3339("2026-07-11T06:53:18.000Z")
@@ -13908,6 +14721,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
         let duplicate_status = SessionEvent::status(SessionStatus::Completed, 1_779_997_177_415);
         let history_log = SessionEvent::log(SessionLogLevel::Info, "history".to_string(), None, 2);
@@ -13942,6 +14756,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_events_are_merged_for_session_inspection() {
         let log_path = create_test_log("mixed-sql-and-ahr-events-session-inspection");
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -13971,6 +14786,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_events_are_replayed_in_timestamp_order() {
         let log_path = create_test_log("mixed-sql-and-ahr-events-timestamp-order");
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_002_000);
@@ -14001,6 +14817,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_statuses_are_deduplicated_across_timestamp_skew() {
         let log_path = create_test_log("mixed-sql-and-ahr-status-skew-dedup");
         let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -14026,6 +14843,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_merge_preserves_ahr_status_multiplicity() {
         let log_path = create_test_log("mixed-sql-and-ahr-status-multiplicity");
         let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -14045,6 +14863,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_ahr_tail_stream_emits_appended_recording_events() {
         let tmp = tempfile::tempdir().expect("temp recordings dir");
         let session_id = "legacy-tail-session";
@@ -14087,6 +14906,7 @@ mod tests {
     /// session-keyed and cross-contaminated concurrent same-agent sessions (a
     /// supervisor's transcript leaking into an implementer's `ah session logs`).
     #[test]
+    #[serial_test::parallel(env)]
     fn recorded_session_events_are_isolated_by_session_id() {
         let tmp = tempfile::tempdir().expect("temp recordings dir");
         let registry = crate::ahr_events::AhrEventWriterRegistry::new(
@@ -14145,6 +14965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn public_session_event_json_renders_log_and_error_bytes_as_text() {
         let log = SessionEvent::log(
             SessionLogLevel::Info,
@@ -14167,6 +14988,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn timeline_response_advances_current_time_for_running_session() {
         let started_at = Utc::now() - chrono::Duration::seconds(120);
         let data = TimelineData {
@@ -14203,6 +15025,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn timeline_uses_second_precision_event_timestamps_for_live_recordings() {
         let started_at = Utc::now() - chrono::Duration::seconds(120);
         let event_timestamp = started_at.timestamp() as u64;
@@ -14261,6 +15084,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_defaults_to_recent_bounded_page() {
         let filters = FilterQuery::default();
         let (start, end, next_page) = session_list_page_window(&filters, 51).unwrap();
@@ -14273,6 +15097,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_status_filter_uses_full_prefix_while_recorder_is_live() {
         let log_path = create_test_log("session-list-status-filter-live-recorder-prefix");
         let status_filter = FilterQuery {
@@ -14316,6 +15141,7 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_total_rejects_rest_contract_overflow() {
         let log_path = create_test_log("session-list-total-overflow");
         let overflow = (u32::MAX as usize) + 1;
@@ -14330,6 +15156,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_honors_explicit_page_and_filters() {
         let filters = FilterQuery {
             status: Some("running".to_string()),
@@ -14352,6 +15179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_all_mode_and_invalid_bounds() {
         let all = FilterQuery {
             per_page: Some(0),
@@ -14381,6 +15209,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_escape() {
         let log_path = create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -14405,6 +15234,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_escape() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_blocks_intermediate_symlink");
@@ -14431,6 +15261,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_allows_plain_relative_file() {
         let log_path = create_test_log("reject_symlinks_in_workspace_path_plain_relative_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -14448,6 +15279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_rejects_traversal_components() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
@@ -14482,6 +15314,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redacted_json_response_scrubs_diff_hunk_under_secrets_only() {
         // A diff-hunk-shaped payload with a secret planted in the hunk text.
         let value = json!({
@@ -14513,6 +15346,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redacted_json_response_scrubs_snapshot_label_under_secrets_only() {
         // A snapshot-list-shaped payload with a secret in a snapshot label.
         let value = json!({
@@ -14545,6 +15379,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn maybe_redact_file_bytes_scrubs_body_under_secrets_only() {
         let body =
             format!("export TOKEN={S2_GITHUB_TOKEN}\nexport AWS={S2_AWS_KEY}\n").into_bytes();
@@ -14562,6 +15397,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
         let rendered = format!(
             "## Tool Result: Bash (ok)\n\n```\nran deploy using {S2_AWS_KEY}\n```\n\nbenign line\n"

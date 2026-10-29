@@ -425,6 +425,7 @@ mod unix {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn retirement_kills_a_busy_group_that_ignores_term_and_end_of_input() {
             let dir = tempfile::tempdir().expect("temp dir");
             let registry = leaked_registry();
@@ -477,6 +478,7 @@ mod unix {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn an_agent_exiting_on_term_is_not_kept_waiting() {
             let registry = leaked_registry();
             let mut command = Command::new("/bin/sh");
@@ -498,6 +500,7 @@ mod unix {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn no_agent_starts_once_retirement_began() {
             let registry = leaked_registry();
             assert_eq!(registry.retire_all(Duration::from_millis(10)).await, 0);
@@ -508,6 +511,7 @@ mod unix {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn a_reaped_leaders_group_is_not_signalled() {
             let registry = leaked_registry();
             let mut command = Command::new("/bin/sh");
@@ -520,6 +524,7 @@ mod unix {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn dropping_the_registration_unregisters_the_group() {
             let registry = leaked_registry();
             let mut command = Command::new("/bin/sh");

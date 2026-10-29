@@ -40,7 +40,12 @@
 //! | GitHub Copilot | `<COPILOT_HOME or ~/.copilot>/session-state/<session-id>/events.jsonl` |
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
-//! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+//! | Muse Code | `$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<session-uuid>/session.jsonl` (`XDG_DATA_HOME` defaults to `~/.local/share` on macOS too; child sessions under `<session-uuid>/subagent/<child-uuid>/session.jsonl`) |
+//! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
+//! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
+//! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
+//! | Windsurf | `~/.codeium/windsurf/cascade/<id>.pb` (a sealed Cascade trajectory, read as AntiGravity's IDE `.pb`; `crate::windsurf_session`) |
+//! | Zed | `<Zed data dir>/threads/threads.db` (many threads), the legacy `threads/threads-db.1.mdb/data.mdb` (LMDB), or a text thread `conversations/*.zed.json`; see `crate::zed_session` |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -78,10 +83,13 @@ pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
+pub mod copilot_chat;
+pub mod cursor;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
 pub mod ignored;
+pub mod muse;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -89,7 +97,10 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod rendered;
 pub mod store_layout;
+pub mod store_records;
+pub mod zed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -106,13 +117,19 @@ use tracing::warn;
 
 // Re-exports for convenience
 pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
-pub use claude_code::ClaudeCodeSessionWatcher;
+pub use claude_code::{ClaudeCodeSessionWatcher, ClaudeRecordsSeen};
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
-pub use gemini::GeminiSessionWatcher;
+pub use copilot_chat::CopilotChatSessionWatcher;
+pub use cursor::CursorSessionWatcher;
+pub use gemini::{
+    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
+    is_migrated_legacy_session_document, legacy_session_document_records,
+};
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;
+pub use muse::{MuseRecordParser, MuseSessionWatcher};
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
 pub use opencode_index::{
@@ -123,6 +140,7 @@ pub use store_layout::{
     GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
     grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
 };
+pub use zed::ZedSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -441,6 +459,26 @@ pub struct SqliteStoreSession {
     /// How many messages the store holds for it. A session with none has
     /// nothing to convert.
     pub message_count: u64,
+    /// The times the store records for it, in milliseconds since the Unix
+    /// epoch, earliest first ([`recorded_time_span_ms`]): Goose's first and
+    /// last message `created_timestamp` (stored in seconds), OpenCode's
+    /// `time_created` and `time_updated`, the Cursor IDE composer's
+    /// `lastUpdatedAt` (else `createdAt`). Empty when the store records none.
+    /// The rows themselves are not the records a reader converts, so a
+    /// reader that reports when a session happened (`ah session-file
+    /// audit`'s provenance) takes them from here.
+    pub recorded_times_ms: Vec<i64>,
+}
+
+/// The times a store records for one session, as
+/// [`SqliteStoreSession::recorded_times_ms`] holds them: earliest first,
+/// each once, without the unset ones (`None`, or at or before the Unix
+/// epoch, which no session was written at).
+pub fn recorded_time_span_ms(times: impl IntoIterator<Item = Option<i64>>) -> Vec<i64> {
+    let mut times: Vec<i64> = times.into_iter().flatten().filter(|millis| *millis > 0).collect();
+    times.sort_unstable();
+    times.dedup();
+    times
 }
 
 /// Counts the entries a line-oriented watcher could not parse.
@@ -510,6 +548,23 @@ impl EntryParseFailures {
     }
 }
 
+/// Where a watcher starts reading its session file
+/// ([`SessionFileWatcher::start_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStart {
+    /// From the first byte: the entries already written are processed too.
+    Beginning,
+    /// From the end of the file when the watch starts.
+    End,
+    /// From this byte offset, which must be the start of a record: every byte
+    /// before it is left unread. A recorder that resumes a native session
+    /// follows its transcript from the length it had when the launch was
+    /// prepared (`specs/AHR-Event-Fusion.md`, "Native Session Ownership
+    /// Invariant"); an exact offset, not the end at some later moment, is what
+    /// keeps the history out and every new turn in.
+    Offset(u64),
+}
+
 /// Trait for session file watchers.
 ///
 /// Each agent type has its own implementation that knows how to parse
@@ -536,6 +591,30 @@ pub trait SessionFileWatcher: Send + Sync {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>;
+
+    /// Start watching the session file from `start`.
+    ///
+    /// [`WatchStart::Beginning`] and [`WatchStart::End`] are [`Self::start`].
+    /// [`WatchStart::Offset`] is supported by the watchers of one append-only
+    /// JSONL file whose [`Self::current_offset`] is a byte offset (Claude
+    /// Code, Codex); the others refuse it with
+    /// [`std::io::ErrorKind::Unsupported`] rather than read from elsewhere.
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        match start {
+            WatchStart::Beginning => self.start(false).await,
+            WatchStart::End => self.start(true).await,
+            WatchStart::Offset(offset) => Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "the {:?} session watcher cannot start at byte offset {offset}",
+                    self.agent_type()
+                ),
+            ))),
+        }
+    }
 
     /// Stop watching the session file.
     ///
@@ -999,6 +1078,45 @@ impl ParentChainGate {
     }
 }
 
+/// Whether `path_str` (with `/` separators) is a session file in an OpenCode
+/// data directory, wherever that directory is.
+///
+/// OpenCode's data directory is `$XDG_DATA_HOME/opencode` on every platform
+/// (`~/.local/share/opencode` by default, `%LOCALAPPDATA%\opencode` on a
+/// Windows host that sets `XDG_DATA_HOME` to `%LOCALAPPDATA%`; see
+/// `ah_core::agent_paths`), so its location is arbitrary and only its name
+/// and inner layout identify it. Accepted, under a directory named exactly
+/// `opencode`:
+///
+/// - `opencode.db`, or `opencode-<channel>.db` of another release channel's
+///   builds (the SQLite store of OpenCode >= 1.2;
+///   [`opencode_index::is_opencode_sqlite_store_name`]);
+/// - `storage/session/<projectID>/ses_*.json` (OpenCode 1.1.x);
+/// - `sessions/<session-id>.json` (older OpenCode).
+fn is_opencode_store_path(path_str: &str) -> bool {
+    let data_dir = format!("/{}/", ah_core::agent_paths::OPENCODE_APP_DIR_NAME);
+    // A leading `/` lets a relative path that starts at the data directory
+    // match as well.
+    let rooted = if path_str.starts_with('/') {
+        std::borrow::Cow::Borrowed(path_str)
+    } else {
+        std::borrow::Cow::Owned(format!("/{path_str}"))
+    };
+    let Some((before_name, file_name)) = rooted.rsplit_once('/') else {
+        return false;
+    };
+    if opencode_index::is_opencode_sqlite_store_name(file_name) {
+        return format!("{before_name}/").ends_with(&data_dir);
+    }
+    file_name.ends_with(".json")
+        && [
+            format!("{data_dir}storage/session/"),
+            format!("{data_dir}sessions/"),
+        ]
+        .iter()
+        .any(|layout| rooted.contains(layout.as_str()))
+}
+
 /// Infer the agent type from a session file path.
 ///
 /// This function examines the file path to determine which agent created
@@ -1110,34 +1228,24 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode SQLite stores: ~/.local/share/opencode/opencode.db, or
-    // opencode-<channel>.db for a build of another release channel
-    // (opencode-stable.db, opencode-local.db, …); see
-    // `opencode_index::is_opencode_sqlite_store_name`.
-    if path_str.contains(".local/share/opencode/")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(opencode_index::is_opencode_sqlite_store_name)
-    {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/{projectID}/ses_*.json
-    // The session files are named with a "ses_" prefix.
-    if path_str.contains(".local/share/opencode/storage/session/") && path_str.ends_with(".json") {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode (legacy): ~/.local/share/opencode/sessions/<session-id>.json
-    // Keep for backwards compatibility with older OpenCode versions.
-    if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json") {
+    // OpenCode: its SQLite stores (`opencode.db`, or `opencode-<channel>.db`
+    // for a build of another release channel; see
+    // `opencode_index::is_opencode_sqlite_store_name`) and session JSON files
+    // under any data directory named `opencode` (`~/.local/share/opencode`,
+    // `$XDG_DATA_HOME/opencode`, `%LOCALAPPDATA%\opencode`).
+    if is_opencode_store_path(&path_str) {
         return AgentType::OpenCode;
     }
 
     // Grok Build: ~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl
     if path_str.contains(".grok/sessions/") && path_str.ends_with("chat_history.jsonl") {
         return AgentType::Grok;
+    }
+
+    // Muse Code: $XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<uuid>/session.jsonl
+    // (and a child session's log below its parent's `subagent/<uuid>/`).
+    if muse::is_muse_session_log(&path_str) {
+        return AgentType::Muse;
     }
 
     // Gemini CLI auto-session: ~/.gemini/tmp/<projId>/chats/session-<ts>-<id>.jsonl
@@ -1180,6 +1288,35 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     if crate::agy_session::source::is_agy_store_path(path) {
         return AgentType::AntiGravity;
     }
+
+    // Cursor: the CLI's per-conversation store
+    // (`chats/<md5(cwd)>/<id>/store.db`), its agent transcripts
+    // (`agent-transcripts/<id>/<id>.jsonl`, `…/<parent>/subagents/<id>.jsonl`)
+    // and the IDE's `Cursor/User/globalStorage/state.vscdb`
+    // (`crate::cursor_session::paths`).
+    if crate::cursor_session::CursorSourceKind::of_path(path).is_some() {
+        return AgentType::Cursor;
+    }
+
+    // VS Code Copilot Chat: `workspaceStorage/<window>/chatSessions/<id>.json[l]`
+    // and the global `emptyWindowChatSessions/` and `transferredChatSessions/`
+    // (`crate::copilot_chat_session::paths`).
+    if crate::copilot_chat_session::CopilotChatSourceKind::of_path(path).is_some() {
+        return AgentType::CopilotChat;
+    }
+
+    // Windsurf: a Cascade trajectory, `.codeium/windsurf*/cascade/<uuid>.pb`
+    // (`crate::windsurf_session`).
+    if crate::windsurf_session::is_cascade_path(path) {
+        return AgentType::Windsurf;
+    }
+
+    // Zed: `threads/threads.db`, the legacy `threads/threads-db.<n>.mdb/data.mdb`
+    // and `conversations/*.zed.json` (`crate::zed_session`).
+    if crate::zed_session::ZedStoreFile::of_path(path).is_some_and(|kind| kind.is_session_source())
+    {
+        return AgentType::Zed;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1217,10 +1354,17 @@ pub async fn create_watcher_for_path(
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+        AgentType::Muse => Box::new(MuseSessionWatcher::new(path.to_path_buf())),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
+        AgentType::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
+        AgentType::CopilotChat => Box::new(CopilotChatSessionWatcher::new(path.to_path_buf())),
+        AgentType::Windsurf => {
+            Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
+        }
+        AgentType::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
@@ -1232,6 +1376,41 @@ pub async fn create_watcher_for_path(
     };
 
     Ok((watcher, agent_type))
+}
+
+/// U+FEFF, the byte order mark, which a UTF-8 file may start with: three
+/// bytes, `EF BB BF`. Windows PowerShell 5.1 writes one when a session file
+/// is rewritten with `Out-File` or `Set-Content -Encoding UTF8`
+/// (<https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>);
+/// RFC 8259 §8.1 (<https://www.rfc-editor.org/rfc/rfc8259#section-8.1>)
+/// lets a JSON parser ignore it, and `serde_json` does not. `str::trim`
+/// keeps it too: it is not white space.
+pub const UTF8_BOM: char = '\u{feff}';
+
+/// `text`, the start of a file, without one leading [`UTF8_BOM`].
+pub fn strip_leading_bom(text: &str) -> &str {
+    text.strip_prefix(UTF8_BOM).unwrap_or(text)
+}
+
+/// The text of the JSONL record on `line`, a line that starts at byte
+/// `line_offset` of its file: the line trimmed, and for the file's first
+/// line (offset 0) without one leading [`UTF8_BOM`]. The converters
+/// ([`IncrementalJsonlParser`]), `ah session-file`'s input sniff and the
+/// audit's record scan take a session file's records through this, so a
+/// record's text (its `raw_json`, and the audit's line hash) is the same
+/// whoever reads it. A reader that reads a whole file as text strips the
+/// BOM with [`strip_leading_bom`] instead.
+///
+/// The BOM's bytes still count toward the offsets of the lines that follow:
+/// offsets are positions in the file. A BOM anywhere else is the record's
+/// own text and leaves it unparseable, as it is.
+pub fn jsonl_record_text(line: &str, line_offset: u64) -> &str {
+    let line = if line_offset == 0 {
+        strip_leading_bom(line)
+    } else {
+        line
+    };
+    line.trim()
 }
 
 /// Incremental JSONL parser for append-only session files.
@@ -1249,6 +1428,10 @@ pub struct IncrementalJsonlParser {
     /// boundary may fall inside a multi-byte UTF-8 code point. Decoding only
     /// after the terminating newline arrives preserves the original text.
     line_buffer: Vec<u8>,
+    /// Bytes the newline search has examined so far, so that a test can bound
+    /// the framing's work by the input's size.
+    #[cfg(test)]
+    newline_scan_bytes: u64,
 }
 
 impl IncrementalJsonlParser {
@@ -1257,7 +1440,15 @@ impl IncrementalJsonlParser {
         Self {
             offset: start_offset,
             line_buffer: Vec::new(),
+            #[cfg(test)]
+            newline_scan_bytes: 0,
         }
+    }
+
+    /// Bytes the newline search has examined since the parser was created.
+    #[cfg(test)]
+    pub(crate) fn newline_scan_bytes(&self) -> u64 {
+        self.newline_scan_bytes
     }
 
     /// Get the current file offset.
@@ -1280,22 +1471,29 @@ impl IncrementalJsonlParser {
     pub fn parse_new_content(&mut self, content: &[u8]) -> Vec<(u64, String)> {
         let mut results = Vec::new();
         let buffered_start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        // The buffered partial line holds no newline: every call consumes the
+        // buffer up to its last one. So only the new bytes are searched.
+        // Searching the whole partial line again on every read made a record
+        // that arrives over `k` reads cost `k²/2` reads' worth of scanning: a
+        // Codex `item_completed` record of 2.4 MB, read 8 KiB at a time,
+        // scanned 350 MB, and one 467 MB rollout of such records 6.4 GB,
+        // enough to exceed the import audit's per-file limit.
+        let mut search_from = self.line_buffer.len();
         self.line_buffer.extend_from_slice(content);
 
         // A newline terminates the entire JSON record, so decoding here cannot
         // mistake a valid UTF-8 prefix for malformed input merely because a
         // previous file read ended in the middle of a code point.
         let mut consumed = 0;
-        while let Some(relative_newline) =
-            self.line_buffer[consumed..].iter().position(|byte| *byte == b'\n')
-        {
-            let newline = consumed + relative_newline;
+        while let Some(newline) = self.find_newline(search_from) {
+            let line_offset = buffered_start + consumed as u64;
             let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
-            let trimmed = line.trim();
+            let trimmed = jsonl_record_text(&line, line_offset);
             if !trimmed.is_empty() {
-                results.push((buffered_start + consumed as u64, trimmed.to_string()));
+                results.push((line_offset, trimmed.to_string()));
             }
             consumed = newline + 1;
+            search_from = consumed;
         }
 
         if consumed > 0 {
@@ -1308,6 +1506,17 @@ impl IncrementalJsonlParser {
         results
     }
 
+    /// The index of the first newline in the buffer at or after `from`.
+    fn find_newline(&mut self, from: usize) -> Option<usize> {
+        let found = self.line_buffer[from..].iter().position(|byte| *byte == b'\n');
+        #[cfg(test)]
+        {
+            self.newline_scan_bytes +=
+                found.map_or(self.line_buffer.len() - from, |position| position + 1) as u64;
+        }
+        found.map(|position| from + position)
+    }
+
     /// Clear the parser state and reset to a new offset.
     pub fn reset(&mut self, new_offset: u64) {
         self.offset = new_offset;
@@ -1317,6 +1526,34 @@ impl IncrementalJsonlParser {
     /// Check if there's a partial line buffered.
     pub fn has_partial_line(&self) -> bool {
         !self.line_buffer.is_empty()
+    }
+
+    /// The offset just past the last complete line: [`Self::offset`] less the
+    /// buffered partial line. A reader whose progress marker must not count
+    /// bytes it has not turned into records yet reports this one.
+    pub fn complete_offset(&self) -> u64 {
+        self.offset.saturating_sub(self.line_buffer.len() as u64)
+    }
+
+    /// Take the buffered partial line, with its offset, when it is already a
+    /// complete JSON value: the last record of a file written whole without a
+    /// trailing newline (Cursor's agent transcripts are, `crate::cursor_session`).
+    ///
+    /// A JSON value that parses cannot grow into another record without a
+    /// newline first, so taking it never splits a record a writer is still
+    /// appending; the newline that may follow it later yields an empty line,
+    /// which [`Self::parse_new_content`] skips. A partial line that does not
+    /// parse (a record still being written) stays buffered.
+    pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
+        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        let line = String::from_utf8_lossy(&self.line_buffer);
+        let trimmed = jsonl_record_text(&line, start);
+        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+            return None;
+        }
+        let record = trimmed.to_string();
+        self.line_buffer.clear();
+        Some((start, record))
     }
 }
 
@@ -1349,6 +1586,7 @@ mod tests {
     /// `c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole`
     /// failure; this pins the decision itself, without the timing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_file_that_grew_after_the_eof_read_is_not_reopened() {
         use tokio::io::AsyncReadExt as _;
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1383,6 +1621,7 @@ mod tests {
     /// the old one (an empty placeholder atomically replaced), and a
     /// truncated file is reopened at its new end.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_replaced_or_truncated_file_is_reopened() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("replaced.jsonl");
@@ -1413,6 +1652,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_claude_code() {
         let paths = [
             "/home/user/.claude/projects/-home-user-project/abc123.jsonl",
@@ -1427,6 +1667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_codex() {
         let paths = [
             "/home/user/.codex/sessions/2025/01/15/session-id.rollout.jsonl",
@@ -1440,6 +1681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_goose() {
         let paths = [
             "/home/user/.local/share/goose/sessions/20250115_143022.jsonl",
@@ -1453,6 +1695,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_opencode() {
         let paths = [
             "/home/user/.local/share/opencode/opencode.db",
@@ -1473,7 +1716,67 @@ mod tests {
         }
     }
 
+    /// OpenCode stores outside `~/.local/share` (FSA2w W1): on Windows a host
+    /// that sets `XDG_DATA_HOME=%LOCALAPPDATA%` keeps OpenCode's store at
+    /// `%LOCALAPPDATA%\opencode`, and any `XDG_DATA_HOME` moves it on every
+    /// platform. The audit's discovery recognizes OpenCode files by this
+    /// inference alone, so before the fix such a store was never discovered.
+    /// Windows separators are classified on every host (paths may come from
+    /// another machine), and look-alikes that are not an OpenCode data
+    /// directory stay unknown.
     #[test]
+    #[serial_test::parallel(env)]
+    fn test_infer_agent_type_opencode_outside_the_xdg_default() {
+        let log_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/session-watchers")
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("infer_agent_type_opencode_outside_the_xdg_default.log");
+        let opencode = [
+            r"C:\Users\dev\AppData\Local\opencode\opencode.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-stable.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-local.db",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session\global\ses_123.json",
+            r"C:\Users\dev\AppData\Local\opencode\sessions\session-123.json",
+            "C:/Users/dev/AppData/Local/opencode/opencode.db",
+            "/srv/xdg-data/opencode/opencode.db",
+            "/srv/xdg-data/opencode/storage/session/0123abcd/ses_456.json",
+            "opencode/opencode.db",
+        ];
+        let not_opencode = [
+            // The store's name, outside a data directory named `opencode`.
+            r"C:\Users\dev\AppData\Local\notopencode\opencode.db",
+            "/srv/data/opencode.db",
+            "/srv/data/opencode-old/opencode.db",
+            // Other files of the data directory.
+            r"C:\Users\dev\AppData\Local\opencode\storage\message\ses_1\msg_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\part\msg_1\prt_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session_diff\ses_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\models.json",
+            r"C:\Users\dev\AppData\Local\opencode\other.db",
+        ];
+        let mut log = String::new();
+        let mut misclassified = Vec::new();
+        for (paths, expect_opencode) in [(&opencode[..], true), (&not_opencode[..], false)] {
+            for path in paths {
+                let result = infer_agent_type_from_path(Path::new(path));
+                log.push_str(&format!("{path} => {result:?}\n"));
+                if (result == AgentType::OpenCode) != expect_opencode {
+                    misclassified.push(*path);
+                }
+            }
+        }
+        let written = std::fs::create_dir_all(log_path.parent().expect("log dir"))
+            .and_then(|()| std::fs::write(&log_path, &log));
+        assert!(
+            misclassified.is_empty(),
+            "misclassified {misclassified:?}; log: {} ({} bytes, written: {written:?})",
+            log_path.display(),
+            log.len()
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_grok() {
         let paths = [
             "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019f139d-fb6a-7000-9a7e-c72159670611/chat_history.jsonl",
@@ -1490,6 +1793,7 @@ mod tests {
     /// journal beside the sub-agent transcripts it starts. The transcripts
     /// are Claude Code sessions; the journal is none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_claude_workflow_journal_is_not_inferred_as_a_claude_session() {
         let workflow = "/home/user/.claude/projects/-home-user-project/\
                         0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001";
@@ -1504,6 +1808,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_qwen() {
         let paths = [
             "/home/user/.qwen/projects/-home-user-project/chats/d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl",
@@ -1521,6 +1826,7 @@ mod tests {
     /// root, and any other `--app_data_dir` name; so do the trajectory
     /// stores under an `antigravity*` root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript.jsonl",
@@ -1560,6 +1866,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_entry_parse_failures_count_whether_quiet_or_not() {
         let failures = EntryParseFailures::new();
         failures.record("Test", Some(3), &"bad line");
@@ -1571,6 +1878,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_unknown() {
         let paths = [
             "/tmp/random.jsonl",
@@ -1593,6 +1901,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_complete_lines() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1609,6 +1918,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_partial_line() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1630,6 +1940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_preserves_multibyte_utf8_across_reads() {
         let mut parser = IncrementalJsonlParser::new(0);
         let line = "{\"content\":\"truncate…without corruption\"}\n";
@@ -1652,7 +1963,64 @@ mod tests {
         assert!(!parser.has_partial_line());
     }
 
+    /// A store's session times are kept earliest first, each once, without
+    /// the unset ones: OpenCode's `time_created` comes before its
+    /// `time_updated` whichever order a reader passes them in.
     #[test]
+    #[serial_test::parallel(env)]
+    fn recorded_time_spans_are_ordered_and_skip_unset_times() {
+        assert_eq!(recorded_time_span_ms([Some(50), Some(5)]), vec![5, 50]);
+        assert_eq!(recorded_time_span_ms([Some(7), Some(7)]), vec![7]);
+        assert_eq!(
+            recorded_time_span_ms([None, Some(0), Some(-3), Some(9)]),
+            vec![9]
+        );
+        assert_eq!(recorded_time_span_ms([None, None]), Vec::<i64>::new());
+    }
+
+    /// A JSONL file rewritten by Windows PowerShell 5.1 (`Out-File`,
+    /// `Set-Content -Encoding UTF8`) starts with a UTF-8 byte order mark.
+    /// It is not part of the first record, but its three bytes still count
+    /// toward every offset; a BOM anywhere else is the record's own text.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_utf8_bom_is_dropped_only_at_the_start_of_the_file() {
+        let content = "\u{feff}{\"a\":1}\n{\"b\":2}\n\u{feff}{\"c\":3}\n";
+        let expected = vec![
+            (0, "{\"a\":1}".to_string()),
+            (11, "{\"b\":2}".to_string()),
+            (19, "\u{feff}{\"c\":3}".to_string()),
+        ];
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert_eq!(parser.parse_new_content(content.as_bytes()), expected);
+        assert_eq!(parser.offset(), content.len() as u64);
+
+        // The same when every read is one byte, splitting the BOM itself.
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut results = Vec::new();
+        for byte in content.as_bytes() {
+            results.extend(parser.parse_new_content(std::slice::from_ref(byte)));
+        }
+        assert_eq!(results, expected);
+
+        // A whole file written without a trailing newline.
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert!(parser.parse_new_content("\u{feff}{\"a\":1}".as_bytes()).is_empty());
+        assert_eq!(
+            parser.take_complete_partial_line(),
+            Some((0, "{\"a\":1}".to_string()))
+        );
+
+        // A read resumed past the start of the file keeps what it reads.
+        let mut parser = IncrementalJsonlParser::new(8);
+        assert_eq!(
+            parser.parse_new_content("\u{feff}{\"b\":2}\n".as_bytes()),
+            vec![(8, "\u{feff}{\"b\":2}".to_string())]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_batched_writes() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1664,6 +2032,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_empty_lines() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1675,6 +2044,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_reset() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1687,11 +2057,271 @@ mod tests {
         assert_eq!(parser.offset(), 1000);
     }
 
+    /// A log file of its own for one framing test, under the crate's
+    /// `target/test-logs`; the assertions name it, with its size, on failure.
+    fn framing_test_log(name: &str) -> std::path::PathBuf {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/session-watchers-jsonl-framing");
+        std::fs::create_dir_all(&directory).expect("create the framing test log directory");
+        let path = directory.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "JSONL framing test log\n").expect("create the framing test log");
+        path
+    }
+
+    /// `log` and its size, for an assertion message.
+    fn framing_log_hint(log: &std::path::Path) -> String {
+        let size = std::fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", log.display())
+    }
+
+    /// Append `line` to `log`.
+    fn framing_log_note(log: &std::path::Path, line: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .expect("open the framing test log");
+        writeln!(file, "{line}").expect("write the framing test log");
+    }
+
+    /// Feed `input` to `parser` in reads of `chunk` bytes, as a watcher does.
+    fn parse_in_chunks(
+        parser: &mut IncrementalJsonlParser,
+        input: &[u8],
+        chunk: usize,
+    ) -> Vec<(u64, String)> {
+        let mut results = Vec::new();
+        for piece in input.chunks(chunk) {
+            results.extend(parser.parse_new_content(piece));
+        }
+        results
+    }
+
+    /// A synthetic JSONL stream with every framing edge case at once: a BOM,
+    /// CRLF and bare-CR-LF lines, blank lines, multi-byte characters of two,
+    /// three and four bytes, invalid UTF-8 (a stray continuation byte and a
+    /// truncated two-byte sequence), a run of newline-dense short records, a
+    /// record many reads long, and a final record with no newline.
+    fn framing_edge_case_stream() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("\u{feff}{\"first\":1}\r\n".as_bytes());
+        bytes.extend_from_slice(b"\r\n\n\n");
+        bytes.extend_from_slice("{\"text\":\"é … 😀\"}\n".as_bytes());
+        bytes.extend_from_slice(b"{\"bad\":\"\x80\xc3\"}\r\n");
+        bytes.extend_from_slice(b"{}\n{}\n{}\n{}\n");
+        let long = "long é…😀 ".repeat(1_000);
+        bytes.extend_from_slice(format!("{{\"long\":\"{long}\"}}\n").as_bytes());
+        bytes.extend_from_slice(b"{\"tail\":true}");
+        bytes
+    }
+
+    /// FSA2m (`codex 0.157.1 kind=timeout` on m1): the framing searched the
+    /// whole buffered partial line for a newline again on every read, so a
+    /// record of `L` bytes read `c` bytes at a time cost `L²/2c` bytes of
+    /// searching. Every read size must now frame the same records as one
+    /// whole-buffer read, leave the parser in the same state, and search each
+    /// byte at most once.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn jsonl_framing_is_the_same_for_every_read_size_and_scans_each_byte_once() {
+        let log = framing_test_log("every-read-size");
+        let input = framing_edge_case_stream();
+        let mut whole = IncrementalJsonlParser::new(0);
+        let expected = whole.parse_new_content(&input);
+        framing_log_note(
+            &log,
+            &format!("input_bytes={} records={}", input.len(), expected.len()),
+        );
+
+        // The whole-buffer parse itself: CR and BOM gone, blank lines skipped,
+        // invalid UTF-8 replaced, the unterminated record still buffered.
+        let texts: Vec<&str> = expected.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts.len(), 8, "{}", framing_log_hint(&log));
+        assert_eq!(texts[0], "{\"first\":1}", "{}", framing_log_hint(&log));
+        assert_eq!(
+            texts[1],
+            "{\"text\":\"é … 😀\"}",
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            texts[2],
+            "{\"bad\":\"\u{fffd}\u{fffd}\"}",
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(
+            texts[7].starts_with("{\"long\":"),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(whole.has_partial_line(), "{}", framing_log_hint(&log));
+
+        let tail_offset = (input.len() - b"{\"tail\":true}".len()) as u64;
+        let read_sizes = (1..=97).chain([4_096, 8_191, 8_192, 8_193, 65_536, input.len()]);
+        for chunk in read_sizes {
+            let mut parser = IncrementalJsonlParser::new(0);
+            let results = parse_in_chunks(&mut parser, &input, chunk);
+            let scanned = parser.newline_scan_bytes();
+            framing_log_note(&log, &format!("chunk={chunk} scanned={scanned}"));
+            assert!(
+                scanned <= input.len() as u64,
+                "read size {chunk}: searched {scanned} bytes for {} bytes of input; {}",
+                input.len(),
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                results,
+                expected,
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                (
+                    parser.offset(),
+                    parser.complete_offset(),
+                    parser.has_partial_line()
+                ),
+                (input.len() as u64, tail_offset, true),
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                parser.take_complete_partial_line(),
+                Some((tail_offset, "{\"tail\":true}".to_string())),
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+        }
+    }
+
+    /// Read boundaries right at, just before and just after a newline, and a
+    /// read that consumes the buffer and leaves a remainder for the next one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn jsonl_framing_handles_reads_that_end_at_or_around_a_newline() {
+        let log = framing_test_log("newline-boundaries");
+        let mut parser = IncrementalJsonlParser::new(0);
+        // A read that ends exactly on the newline consumes the whole buffer.
+        assert_eq!(
+            parser.parse_new_content(b"{\"a\":1}\n"),
+            vec![(0, "{\"a\":1}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(!parser.has_partial_line(), "{}", framing_log_hint(&log));
+        // A read that ends on the CR of a CRLF, then one that starts with
+        // its LF and goes on into the next record.
+        assert!(
+            parser.parse_new_content(b"{\"b\":2}\r").is_empty(),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            parser.parse_new_content(b"\n{\"c\":3}\n{\"d\""),
+            vec![(8, "{\"b\":2}".to_string()), (17, "{\"c\":3}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(parser.complete_offset(), 25, "{}", framing_log_hint(&log));
+        // The remainder the last read left is completed by a read that is
+        // only a newline.
+        assert!(
+            parser.parse_new_content(b":4}").is_empty(),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            parser.parse_new_content(b"\n"),
+            vec![(25, "{\"d\":4}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            (
+                parser.offset(),
+                parser.complete_offset(),
+                parser.has_partial_line()
+            ),
+            (33, 33, false),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(
+            parser.newline_scan_bytes() <= 33,
+            "{}",
+            framing_log_hint(&log)
+        );
+    }
+
+    /// A watcher resets the parser when it finds its file truncated (to 0)
+    /// or replaced (to the offset it resumes at). A reset drops the buffered
+    /// partial line, so the newline search must start over too: a parser
+    /// reset in the middle of a long record frames what follows exactly as
+    /// a fresh parser at that offset does, and searches it once.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn jsonl_framing_after_a_reset_matches_a_fresh_parser() {
+        let log = framing_test_log("reset");
+        let input = framing_edge_case_stream();
+        let mut whole = IncrementalJsonlParser::new(0);
+        let expected = whole.parse_new_content(&input);
+        let long_start = expected
+            .iter()
+            .find(|(_, text)| text.starts_with("{\"long\":"))
+            .map(|(offset, _)| *offset as usize)
+            .expect("the stream has a long record");
+
+        for resume_at in [0, long_start] {
+            let mut parser = IncrementalJsonlParser::new(0);
+            // Read into the middle of the long record, then reset.
+            parse_in_chunks(&mut parser, &input[..long_start + 5_000], 64);
+            assert!(parser.has_partial_line(), "{}", framing_log_hint(&log));
+            let scanned_before_reset = parser.newline_scan_bytes();
+            parser.reset(resume_at as u64);
+            assert!(!parser.has_partial_line(), "{}", framing_log_hint(&log));
+
+            let results = parse_in_chunks(&mut parser, &input[resume_at..], 64);
+            let scanned = parser.newline_scan_bytes() - scanned_before_reset;
+            framing_log_note(
+                &log,
+                &format!("resume_at={resume_at} scanned_after_reset={scanned}"),
+            );
+            let wanted: Vec<_> = expected
+                .iter()
+                .filter(|(offset, _)| *offset as usize >= resume_at)
+                .cloned()
+                .collect();
+            assert_eq!(
+                results,
+                wanted,
+                "resume at {resume_at}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                parser.offset(),
+                input.len() as u64,
+                "{}",
+                framing_log_hint(&log)
+            );
+            assert!(
+                scanned <= (input.len() - resume_at) as u64,
+                "resume at {resume_at}: searched {scanned} bytes; {}",
+                framing_log_hint(&log)
+            );
+        }
+    }
+
     // ========================================================================
     // Content Hash Tests
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_identical() {
         let hash1 = content_hash("Hello, world!");
         let hash2 = content_hash("Hello, world!");
@@ -1699,6 +2329,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_whitespace_normalization() {
         let hash1 = content_hash("Hello,  world!");
         let hash2 = content_hash("Hello, world!");
@@ -1710,6 +2341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_different_content() {
         let hash1 = content_hash("Hello, world!");
         let hash2 = content_hash("Goodbye, world!");
@@ -1721,6 +2353,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_creation() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -1741,6 +2374,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_with_raw_json() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -1758,6 +2392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_thinking_message() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -1774,6 +2409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_tool_use() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -1795,6 +2431,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_entry_type_serialization() {
         let entries = vec![
             SessionEntryType::AgentMessage {
@@ -1837,6 +2474,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -1859,6 +2497,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -1876,6 +2515,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_user_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -1892,6 +2532,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_use_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -1920,6 +2561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_result_returns_none() {
         let entry = SessionEntryType::ToolResult {
             tool_id: "toolu_123".to_string(),
@@ -1930,6 +2572,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_header_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -1955,6 +2598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_unknown_returns_none() {
         let entry = SessionEntryType::Unknown {
             description: "Unrecognized entry".to_string(),
@@ -1963,6 +2607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_all_convertible_entry_types_produce_events() {
         // Verify that every SessionEntryType except ToolResult and Unknown
         // produces a valid ObservedEventKind

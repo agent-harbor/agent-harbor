@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use ah_server::vault_sync::{PeriodicSyncConfig, PeriodicSyncHandle, spawn_periodic_sync};
 use ah_vault::Vault;
-use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
 use tracing::{debug, info, warn};
 
 use crate::login::session::SessionStore;
@@ -162,9 +162,10 @@ pub fn production_sync_pass(
         let binding = binding.clone();
         Box::pin(async move {
             let transport = VaultSyncTransport::from_url(&binding.server, binding.bearer.clone())?;
-            let client = VaultSyncClient::new(transport);
-
             let mut vault = Vault::open(&binding.credentials_dir);
+            // The passphrase, when that is what unlocked the vault: it lets the
+            // pass write encrypted-at-rest accounts it materializes.
+            let mut passphrase: Option<String> = None;
             // Opportunistic unlock (`AH_VAULT_PASSPHRASE`, else an enrolled OS
             // keystore; never a prompt): an unlocked vault lets shared-object
             // provenance verify. Without one the pull path still installs
@@ -176,6 +177,7 @@ pub fn production_sync_pass(
                 crate::credentials::vault_unlock::PromptPolicy::Never,
             ) {
                 Ok(Some(how)) => {
+                    passphrase = how.passphrase().map(str::to_string);
                     debug!(
                         method = how.method().as_str(),
                         "background sync: vault unlocked"
@@ -187,11 +189,50 @@ pub fn production_sync_pass(
                 }
             }
 
-            let report = client.sync_once(&mut vault, SyncDirection::Both).await?;
+            let credentials_config = ah_credentials::CredentialsConfig {
+                storage_path: Some(binding.credentials_dir.clone()),
+                ..Default::default()
+            };
+            // Concurrent versions of the vault's account entries merge
+            // (decisions Q71, Q88), as in `ah credentials sync`.
+            let client = crate::credentials::sync::with_entry_merger(
+                VaultSyncClient::new(transport),
+                &credentials_config,
+            );
+            // Sync both ways, then materialize what was pulled into the
+            // registry (Self-Hosted-Fleet G9a), so a pulled account launches
+            // without anyone running `ah credentials pull`. A failure to apply
+            // pulled objects is a local-state problem the next tick retries;
+            // it is logged, not raised as a transport error.
+            let report = match crate::credentials::sync::run_background_pass(
+                &client,
+                &credentials_config,
+                &mut vault,
+                passphrase.as_deref(),
+            )
+            .await
+            {
+                Ok(pass) => pass,
+                Err(err) => {
+                    vault.lock();
+                    // A transport / protocol failure goes back to the interval
+                    // driver as before; a local materialization failure is logged.
+                    return match err.downcast::<ah_vault_sync_client::SyncError>() {
+                        Ok(sync_error) => Err(sync_error),
+                        Err(other) => {
+                            warn!(error = %format!("{other:#}"), "background credential sync pass failed");
+                            Ok(())
+                        }
+                    };
+                }
+            };
+            vault.lock();
             debug!(
-                pushed = report.pushed.len(),
-                pulled = report.pulled.len(),
-                conflicts = report.conflicts.len(),
+                pushed = report.sync.pushed.len(),
+                pulled = report.sync.pulled.len(),
+                conflicts = report.sync.conflicts.len(),
+                materialized = report.bridge.materialized.len(),
+                removed = report.bridge.removed.len(),
                 "background credential sync pass complete"
             );
             Ok(())
@@ -237,6 +278,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_none_without_vault() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -246,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_none_without_session() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -256,6 +299,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_binding_when_enrolled_and_logged_in() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -269,6 +313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interval_defaults_and_parses() {
         // Default when unset.
         // (We avoid mutating the process env here to stay parallel-safe; the

@@ -66,7 +66,6 @@ fn unavailable_modes() -> ah_core::resident::ResidentModes {
 /// switch on autostart is still a working install.
 async fn apply_mode_answers(
     backend: &backend::CliOnboardingBackend<'_>,
-    config: &crate::config::ConfigResult,
     answers: [Option<bool>; 2],
 ) {
     use ah_core::resident::ResidentMode;
@@ -85,23 +84,175 @@ async fn apply_mode_answers(
             );
         }
     }
+}
 
-    // Record the autostart intent as well as the registration.
-    //
-    // The registration is that mode's source of truth, so `ah server autostart`
-    // writes only that. But the daemon-start self-heal consults
-    // `daemon.autostart` to decide whether a stale registration is one the user
-    // asked for, and onboarding is where that intent is recorded
-    // (Fleet-Connect M4 leaves this to M5 by design).
-    //
-    // It MUST be a boolean. `ah config set` renders every value as a string,
-    // and `autostart = "true"` is not a boolean — the gate would read it as
-    // "not asked for" and never heal the registration.
-    if let Some(enabled) = answers[0] {
-        if let Err(error) = record_autostart_intent(&config.paths.user, enabled) {
-            debug!(%error, "could not record the autostart intent");
+/// The configuration writes one onboarding run makes once the wizard is done,
+/// beyond the multiplexer and agent selections.
+#[derive(Debug, Default, Clone, Copy)]
+struct OnboardWrites<'a> {
+    /// The autostart answer, when the run-modes step asked it.
+    ///
+    /// Recorded as `daemon.autostart` as well as the registration: the
+    /// registration is that mode's source of truth, so `ah server autostart`
+    /// writes only that, but the daemon-start self-heal consults
+    /// `daemon.autostart` to decide whether a stale registration is one the user
+    /// asked for, and onboarding is where that intent is recorded (Fleet-Connect
+    /// M4 leaves this to M5 by design). It MUST be a boolean: `autostart =
+    /// "true"` is not one, and the gate would read it as "not asked for".
+    autostart: Option<bool>,
+    /// A fresh sign-in skip. Only a fresh skip is written: re-writing it on
+    /// every run would churn the file, and writing `false` when the step did not
+    /// run would erase an earlier decision the user has not revisited.
+    sign_in_skipped: bool,
+    /// The server this run signed in to. `remote-server` is recorded only when
+    /// this run signed in AND the key was previously unset
+    /// (User-Onboarding.md §Step 4): a machine that already points somewhere
+    /// keeps pointing there.
+    signed_in_to: Option<&'a str>,
+}
+
+/// What an onboarding run saved, and what it did not.
+#[derive(Debug, Default)]
+struct OnboardSaved {
+    /// The files written, each once, in the order first written.
+    files: Vec<std::path::PathBuf>,
+    /// One refusal per value a pin kept out of the user scope; the
+    /// admin-enforced value is in effect for each.
+    enforced: Vec<config_core::provenance::PinnedWrite>,
+    /// One message per write that failed.
+    failed: Vec<String>,
+}
+
+impl OnboardSaved {
+    fn wrote(&mut self, file: &std::path::Path) {
+        if !self.files.iter().any(|known| known == file) {
+            self.files.push(file.to_path_buf());
         }
     }
+}
+
+/// Make every configuration write of an onboarding run, each checked against
+/// `pins` first (`specs/Configuration.md` §"Admin-enforced values").
+///
+/// The non-interactive core of `ah onboard`: the wizard collects the answers,
+/// this persists them. A value a pin bound below the user scope covers is
+/// **not written** — the merge would discard it — and is returned in
+/// [`OnboardSaved::enforced`] instead; nothing is reported saved that was not.
+/// Before, every write went straight to the file and the run printed
+/// "Configuration saved … You are all set!" while a pinned value was silently
+/// dropped by the merge.
+///
+/// `user_file` is the user-scope file the `daemon.autostart`,
+/// `general.sign-in-skipped` and `remote-server` writes go to;
+/// `selections_file` is the one the selections go to (ah-core's onboarding
+/// path). An I/O failure writing the selections is returned as an error, as
+/// before; one writing another key is reported in [`OnboardSaved::failed`].
+fn persist_onboarding(
+    pins: &config_core::provenance::Provenance,
+    user_file: &std::path::Path,
+    writes: OnboardWrites<'_>,
+    selections_file: &std::path::Path,
+    selections: &config_writer::OnboardSelections,
+) -> anyhow::Result<OnboardSaved> {
+    use ah_core::resident::ResidentMode;
+    use config_core::Scope;
+
+    let mut saved = OnboardSaved::default();
+    let write = |saved: &mut OnboardSaved,
+                 key: &str,
+                 what: &str,
+                 action: &dyn Fn() -> anyhow::Result<bool>| {
+        if let Err(refusal) = pins.refuse_pinned_write("save", key, Scope::User) {
+            saved.enforced.push(refusal);
+            return;
+        }
+        match action() {
+            Ok(true) => saved.wrote(user_file),
+            Ok(false) => {}
+            Err(error) => saved.failed.push(format!("could not record {what}: {error:#}")),
+        }
+    };
+
+    if let Some(enabled) = writes.autostart {
+        write(
+            &mut saved,
+            ResidentMode::Autostart.config_key(),
+            "the autostart intent",
+            &|| record_autostart_intent(user_file, enabled).map(|()| true),
+        );
+    }
+    if writes.sign_in_skipped {
+        write(
+            &mut saved,
+            SIGN_IN_SKIPPED_KEY,
+            "that sign-in was skipped",
+            &|| record_sign_in_skip(user_file).map(|()| true),
+        );
+    }
+    if let Some(server) = writes.signed_in_to {
+        // Only a write onboarding would make is checked: when the user's own
+        // file already names a server, nothing is written and nothing refused.
+        match remote_server_unset(user_file) {
+            Ok(true) => write(
+                &mut saved,
+                REMOTE_SERVER_KEY,
+                "the platform server",
+                &|| record_remote_server_if_unset(user_file, server),
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                saved.failed.push(format!("could not record the platform server: {error:#}"))
+            }
+        }
+    }
+
+    let persisted = ah_core::onboard::persist_selections_at(selections_file, selections, pins)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to write configuration: {e}\n\n\
+                 You can manually edit the config file at:\n   {}",
+                selections_file.display()
+            )
+        })?;
+    if !persisted.written.is_empty() {
+        saved.wrote(&persisted.path);
+    }
+    saved.enforced.extend(persisted.enforced);
+    Ok(saved)
+}
+
+/// The summary `ah onboard` prints once the wizard is done: what was saved
+/// where, each admin-enforced value that was not saved (key, pinning scope,
+/// pinned path), each failed write — and "You are all set!" only when every
+/// answer was saved.
+fn render_onboard_summary(saved: &OnboardSaved) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out);
+    for file in &saved.files {
+        let _ = writeln!(out, "Configuration saved to {}", file.display());
+    }
+    for refusal in &saved.enforced {
+        let _ = writeln!(
+            out,
+            "Not saved: {refusal}. The admin-enforced value is in effect."
+        );
+    }
+    for failure in &saved.failed {
+        let _ = writeln!(out, "Not saved: {failure}");
+    }
+    let _ = writeln!(out);
+    if saved.enforced.is_empty() && saved.failed.is_empty() {
+        let _ = writeln!(out, "You are all set! ✅");
+    } else {
+        let _ = writeln!(
+            out,
+            "Onboarding is finished, but the settings listed as not saved above were not \
+             changed."
+        );
+    }
+    let _ = writeln!(out, "Next steps: Run `ah tui`");
+    out
 }
 
 /// Write `daemon.autostart` as the boolean the self-heal gate reads.
@@ -117,29 +268,64 @@ fn record_autostart_intent(target: &std::path::Path, enabled: bool) -> anyhow::R
     )
 }
 
-/// Write `remote-server` only when the user config does not already set it.
+/// The key recording the platform server onboarding signed in to.
+const REMOTE_SERVER_KEY: &str = "remote-server";
+
+/// Whether the user's own file leaves `remote-server` unset.
 ///
 /// Reads the user-scope file directly rather than the merged view: the merged
 /// value can come from a system or repo layer, and "someone else configured a
 /// server" is not the same question as "does this user's own file pin one".
-/// Overwriting the user's own choice is the failure this guards against.
-fn record_remote_server_if_unset(target: &std::path::Path, server: &str) -> anyhow::Result<()> {
-    const KEY: &str = "remote-server";
-
+/// The caller asks this to decide whether onboarding would write the key at
+/// all — only a write it would make is checked against the pins.
+fn remote_server_unset(target: &std::path::Path) -> anyhow::Result<bool> {
     if target.exists() {
         let existing = std::fs::read_to_string(target)?;
-        if let Ok(document) = existing.parse::<toml::Value>() {
-            let already_set = document.get(KEY).is_some()
-                // The wizard writes its own keys under `[general]`, which the
-                // loader hoists to the root, so a value there counts as set.
-                || document.get("general").and_then(|g| g.get(KEY)).is_some();
-            if already_set {
-                return Ok(());
-            }
-        }
+        let document = config_core::writer::parse_config_document(&existing, target)?;
+        return Ok(!remote_server_set_in(&document));
     }
+    Ok(true)
+}
 
-    crate::config_commands::write_config_key(target, KEY, toml::Value::String(server.to_owned()))
+/// Whether `document` sets `remote-server`, at the root or under `[general]`
+/// (the wizard writes its own keys under `[general]`, which the loader hoists
+/// to the root, so a value there counts as set).
+fn remote_server_set_in(document: &config_core::writer::toml_edit::Document) -> bool {
+    document.get(REMOTE_SERVER_KEY).is_some()
+        || document
+            .get("general")
+            .and_then(|general| general.as_table_like())
+            .is_some_and(|general| general.get(REMOTE_SERVER_KEY).is_some())
+}
+
+/// Write `remote-server` only when the user config does not already set it,
+/// answering whether it wrote. Overwriting the user's own choice is the
+/// failure this guards against.
+///
+/// The check is part of the patch, so it is re-made on the file as it is at
+/// commit time: a value another writer put there in the meantime is kept
+/// (Self-Hosted-Fleet M9, compare-and-swap commit), and the answer is that of
+/// the application that was committed.
+fn record_remote_server_if_unset(target: &std::path::Path, server: &str) -> anyhow::Result<bool> {
+    let wrote = std::cell::Cell::new(false);
+    let edit = |document: &mut config_core::writer::toml_edit::Document| -> anyhow::Result<()> {
+        let unset = !remote_server_set_in(document);
+        wrote.set(unset);
+        if unset {
+            config_core::writer::set_dotted_item(
+                document,
+                REMOTE_SERVER_KEY,
+                &toml::Value::String(server.to_owned()),
+            )?;
+        }
+        Ok(())
+    };
+    config_core::writer::edit_config_cas(
+        target,
+        &edit,
+        &config_core::writer::CasOptions::default(),
+    )?;
+    Ok(wrote.get())
 }
 
 /// Whether an earlier run recorded that the user skipped signing in.
@@ -290,48 +476,29 @@ impl OnboardArgs {
         //
         // Only answers the user was actually shown are applied: a step that did
         // not run leaves `None`, and switching a mode off because it was never
-        // offered would be a decision the user did not make.
-        apply_mode_answers(&backend, config, outcome.mode_answers).await;
+        // offered would be a decision the user did not make. (A pinned
+        // `daemon.accept-remote-tasks` is refused by the toggle itself, with the
+        // pin named.)
+        apply_mode_answers(&backend, outcome.mode_answers).await;
 
-        // Record a skip so the next run does not ask again. Only a fresh skip
-        // is written: re-writing it on every run would churn the file, and
-        // writing `false` when the step did not run would erase an earlier
-        // decision the user has not revisited.
-        if outcome.sign_in_skipped {
-            if let Err(error) = record_sign_in_skip(&config.paths.user) {
-                debug!(%error, "could not record that sign-in was skipped");
-            }
-        }
+        // ---- Persist every answer, each behind the pin check ----
+        //
+        // Checked against the same resolution every `ah` command loads, so a
+        // pin `ah config explain` shows is the pin that keeps a value out here.
+        let saved = persist_onboarding(
+            &config.provenance,
+            &config.paths.user,
+            OnboardWrites {
+                autostart: outcome.mode_answers[0],
+                sign_in_skipped: outcome.sign_in_skipped,
+                signed_in_to: outcome.signed_in_to.as_deref(),
+            },
+            &config_writer::user_config_path(),
+            &outcome.selections,
+        )?;
 
-        // `remote-server` is recorded only when this run signed in AND the key
-        // was previously unset (User-Onboarding.md §Step 4): a machine that
-        // already points somewhere keeps pointing there, and onboarding never
-        // silently repoints it.
-        if let Some(server) = outcome.signed_in_to.as_deref() {
-            if let Err(error) = record_remote_server_if_unset(&config.paths.user, server) {
-                debug!(%error, "could not record the platform server");
-            }
-        }
-
-        // ---- Persist selections ----
-        let selections = outcome.selections;
-        config_writer::persist_selections(&selections).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to write configuration: {e}\n\n\
-                 You can manually edit the config file at:\n   {}",
-                config_writer::user_config_path().display()
-            )
-        })?;
-
-        // ---- Post-wizard confirmation (printed outside TUI) ----
-        println!();
-        println!(
-            "Configuration saved to {}",
-            config_writer::user_config_path().display()
-        );
-        println!();
-        println!("You are all set! ✅");
-        println!("Next steps: Run `ah tui`");
+        // ---- Post-wizard summary (printed outside TUI) ----
+        print!("{}", render_onboard_summary(&saved));
 
         info!("Onboarding completed successfully");
         Ok(())
@@ -376,14 +543,61 @@ fn print_header() {
 #[cfg(test)]
 mod tests {
 
+    /// Self-Hosted-Fleet M9: the onboarding writers commit patches through the
+    /// compare-and-swap writer. A comment and an unrelated key survive, and a
+    /// `remote-server` an editor writes inside the race window wins over the
+    /// wizard's default, because the "is it set?" check is re-made on the file
+    /// as it is at commit time.
     #[test]
+    #[serial_test::parallel(env)]
+    fn test_onboard_writes_keep_comments_and_a_concurrent_remote_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# mine\nui = \"tui\" # keep\n").expect("seed");
+
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let text = std::fs::read_to_string(target).unwrap();
+                std::fs::write(
+                    target,
+                    format!("remote-server = \"editor.example\"\n{text}"),
+                )
+                .unwrap();
+            },
+            || record_remote_server_if_unset(&path, "agent-harbor.com"),
+        )
+        .expect("write");
+        record_sign_in_skip(&path).expect("record skip");
+        record_autostart_intent(&path, true).expect("record autostart");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("ui = \"tui\" # keep"),
+            "{text}"
+        );
+        let after: toml::Value = text.parse().expect("valid TOML");
+        assert_eq!(
+            after.get("remote-server").and_then(|v| v.as_str()),
+            Some("editor.example"),
+            "the concurrent writer's server is kept and not overwritten:\n{text}"
+        );
+        assert_eq!(
+            after["general"][SIGN_IN_SKIPPED_KEY].as_bool(),
+            Some(true),
+            "{text}"
+        );
+        assert_eq!(after["daemon"]["autostart"].as_bool(), Some(true), "{text}");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_does_not_overwrite_existing_remote_server() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
 
         // A config that already points somewhere keeps pointing there.
         std::fs::write(&path, "remote-server = \"my.server.example\"\n").expect("seed");
-        record_remote_server_if_unset(&path, "agent-harbor.com").expect("write");
+        assert!(!record_remote_server_if_unset(&path, "agent-harbor.com").expect("write"));
         let after: toml::Value =
             std::fs::read_to_string(&path).unwrap().parse().expect("valid TOML");
         assert_eq!(
@@ -431,6 +645,7 @@ mod tests {
     /// registration. A string here would break the feature silently — nothing
     /// errors, the machine just quietly stops starting at login.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_autostart_intent_is_written_as_a_boolean_not_a_string() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -457,8 +672,217 @@ mod tests {
 
     /// Ensure the header function doesn't panic (smoke test).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_header_does_not_panic() {
         // Captures stdout in tests; just verifying no crash.
         print_header();
+    }
+
+    /// The pins of a system file holding `system`, over files in `dir`.
+    fn system_pins(dir: &std::path::Path, system: &str) -> config_core::provenance::Provenance {
+        let paths = config_core::paths::Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("pins-user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        std::fs::write(&paths.system, system).expect("write the system file");
+        config_core::load_all(&paths, None).expect("resolve").provenance
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|_| "(absent)".to_owned())
+    }
+
+    /// Every answer of one onboarding run, through the non-interactive core
+    /// the wizard hands its answers to.
+    fn all_answers() -> OnboardWrites<'static> {
+        OnboardWrites {
+            autostart: Some(true),
+            sign_in_skipped: true,
+            signed_in_to: Some("https://other.example"),
+        }
+    }
+
+    fn selections() -> config_writer::OnboardSelections {
+        config_writer::OnboardSelections {
+            multiplexer: "zellij".to_owned(),
+            agents: vec!["claude-code".to_owned()],
+        }
+    }
+
+    /// THE DEFECT (`repro_onboard_pin`): with system pins on `multiplexer`,
+    /// `remote-server` and the `daemon` table, onboarding wrote all three into
+    /// the user file and printed "Configuration saved … You are all set!",
+    /// while the merge discarded every one. Now each pinned value is not
+    /// written and is reported with its pinning scope and pinned path, the
+    /// unpinned ones (`agents`, `sign-in-skipped`) still are, and the summary
+    /// does not claim the run is all set.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn onboarding_skips_and_reports_every_pinned_write() {
+        crate::unit_test_log::logged("onboarding_skips_and_reports_every_pinned_write", |log| {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let pins = system_pins(
+                dir.path(),
+                "enforced = [\"multiplexer\", \"remote-server\", \"daemon\"]\n\
+                 multiplexer = \"tmux\"\nremote-server = \"https://corp.example\"\n",
+            );
+            let user = dir.path().join("user.toml");
+            let selections_file = dir.path().join("selections.toml");
+
+            let saved =
+                persist_onboarding(&pins, &user, all_answers(), &selections_file, &selections())
+                    .map_err(|e| format!("{e:#}"))?;
+            let summary = render_onboard_summary(&saved);
+            log.line(format!("user file:\n{}", read(&user)));
+            log.line(format!("selections file:\n{}", read(&selections_file)));
+            log.line(format!("summary:\n{summary}"));
+
+            let mut refused: Vec<String> = saved.enforced.iter().map(ToString::to_string).collect();
+            refused.sort();
+            log.ensure(
+                refused
+                    == [
+                        "Cannot save 'daemon.autostart' in user scope: it is enforced by the \
+                         system scope's pin on 'daemon', which a user value cannot override",
+                        "Cannot save 'multiplexer' in user scope: it is enforced by the system \
+                         scope's pin on 'multiplexer', which a user value cannot override",
+                        "Cannot save 'remote-server' in user scope: it is enforced by the system \
+                         scope's pin on 'remote-server', which a user value cannot override",
+                    ],
+                format!("each pinned write is refused, naming the pin: {refused:?}"),
+            )?;
+            let user_text = read(&user);
+            log.ensure(
+                !user_text.contains("autostart") && !user_text.contains("other.example"),
+                "the pinned daemon.autostart and remote-server are not written",
+            )?;
+            log.ensure(
+                user_text.contains("sign-in-skipped = true"),
+                "the unpinned sign-in skip is written",
+            )?;
+            let selections_text = read(&selections_file);
+            log.ensure(
+                !selections_text.contains("zellij"),
+                "the pinned multiplexer is not written",
+            )?;
+            log.ensure(
+                selections_text.contains("claude-code"),
+                "the unpinned agents selection is written",
+            )?;
+            log.ensure(
+                saved.failed.is_empty(),
+                format!("no write failed: {:?}", saved.failed),
+            )?;
+            log.ensure(
+                !summary.contains("You are all set"),
+                "the summary does not claim success",
+            )?;
+            for refusal in &refused {
+                log.ensure(
+                    summary.contains(&format!(
+                        "Not saved: {refusal}. The admin-enforced value is in effect."
+                    )),
+                    format!("the summary names {refusal}"),
+                )?;
+            }
+            log.ensure(
+                summary.contains(&format!("Configuration saved to {}", user.display()))
+                    && summary.contains(&format!(
+                        "Configuration saved to {}",
+                        selections_file.display()
+                    )),
+                "the summary names the files that were written",
+            )
+        });
+    }
+
+    /// The positive control, one variable changed: no pin, and every answer
+    /// is written and the run is all set.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn onboarding_writes_every_answer_when_nothing_is_pinned() {
+        crate::unit_test_log::logged(
+            "onboarding_writes_every_answer_when_nothing_is_pinned",
+            |log| {
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let pins = system_pins(dir.path(), "");
+                let user = dir.path().join("user.toml");
+                let selections_file = dir.path().join("selections.toml");
+
+                let saved = persist_onboarding(
+                    &pins,
+                    &user,
+                    all_answers(),
+                    &selections_file,
+                    &selections(),
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                let summary = render_onboard_summary(&saved);
+                log.line(format!("user file:\n{}", read(&user)));
+                log.line(format!("summary:\n{summary}"));
+
+                let user_text = read(&user);
+                log.ensure(saved.enforced.is_empty(), "nothing is refused")?;
+                log.ensure(
+                    user_text.contains("autostart = true")
+                        && user_text.contains("sign-in-skipped = true")
+                        && user_text.contains("remote-server = \"https://other.example\""),
+                    "every user-file answer is written",
+                )?;
+                log.ensure(
+                    read(&selections_file).contains("multiplexer = \"zellij\""),
+                    "the selections are written",
+                )?;
+                log.ensure(
+                    summary.contains("You are all set! ✅"),
+                    "the run is all set",
+                )
+            },
+        );
+    }
+
+    /// A pin bound by the user scope itself does not refuse a user write (the
+    /// user's own pin binds the scopes above it), and a value already in the
+    /// user's file is not a write onboarding makes, so it is not refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_pin_below_the_user_scope_refuses_and_only_a_write_onboarding_makes() {
+        crate::unit_test_log::logged(
+            "only_a_pin_below_the_user_scope_refuses_and_only_a_write_onboarding_makes",
+            |log| {
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let mut pins = system_pins(dir.path(), "enforced = [\"remote-server\"]\n");
+                pins.pinned_by.insert("multiplexer".to_owned(), config_core::Scope::User);
+                let user = dir.path().join("user.toml");
+                std::fs::write(&user, "remote-server = \"https://mine.example\"\n")
+                    .map_err(|e| e.to_string())?;
+                let selections_file = dir.path().join("selections.toml");
+
+                let saved = persist_onboarding(
+                    &pins,
+                    &user,
+                    all_answers(),
+                    &selections_file,
+                    &selections(),
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                log.line(format!("enforced: {:?}", saved.enforced));
+                log.ensure(
+                    saved.enforced.is_empty(),
+                    "neither the user's own pin nor an unmade write is refused",
+                )?;
+                log.ensure(
+                    read(&selections_file).contains("multiplexer = \"zellij\""),
+                    "a user-scope pin does not keep the user's own write out",
+                )?;
+                log.ensure(
+                    read(&user).contains("remote-server = \"https://mine.example\""),
+                    "the user's own server is kept",
+                )
+            },
+        );
     }
 }

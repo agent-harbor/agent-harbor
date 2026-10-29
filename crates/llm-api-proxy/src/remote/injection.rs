@@ -40,6 +40,13 @@
 //!   proxy host as well as from the device that refreshes it would trip
 //!   refresh-token reuse detection (RFC 9700 §4.14.2) and invalidate the
 //!   token family (decision Q10);
+//! - a login the vault's view (the store's `accounts.toml`) does not let
+//!   this host serve (`specs/Vault-Account-Registry.md` § When the vault and
+//!   the secrets disagree, Q76 per credential): a credential retired or
+//!   removed, held by another device, handed over, of another identity than
+//!   its account, or held here for the device's own agents
+//!   (`serves = "device"`); and a login the vault records as held here whose
+//!   secret is missing — `remote_proxy_held_credential_missing`;
 //! - a held login that cannot be served now —
 //!   `remote_proxy_held_credential_needs_login`, `..._reuse_detected`
 //!   (`502`) or `..._refresh_unavailable` (`503` with `Retry-After`);
@@ -56,7 +63,7 @@
 //!
 //! A Codex ChatGPT or `grok login` OIDC login whose registry entry carries a
 //! holder record naming this host (`ah_credentials::held`) is the one
-//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy.md`
+//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, Q17-Q27). This host is its only holder: the proxy
 //! refreshes it itself, one refresh in flight per account, under the
 //! credential-file lock and through the write-ahead refresh journal
@@ -64,6 +71,33 @@
 //! request** from that cache, not once per connection, because a tunnel can
 //! outlive an access token; an upstream `401` answered to the current access
 //! token triggers a refresh before the `401` is passed on (Q21).
+//!
+//! # Google logins
+//!
+//! agy's Google-account login and Gemini CLI's "Sign in with Google" login
+//! carry a refresh token, but Google's do not rotate, so they are served
+//! without custody (decisions Q32 and Q48, [`ah_credentials::google_login`]):
+//! the proxy refreshes the access token itself, keeps it in memory, and
+//! presents it as `Authorization: Bearer` on the agent's own Cloud Code hosts
+//! ([`google_login_hosts`]: agy's three frontends; Gemini CLI's Code Assist
+//! host `cloudcode-pa.googleapis.com`, never the Gemini API host its API-key
+//! accounts use) and for the user-info lookup on the identity host, looked up
+//! per request like a held login's, with the same `401` rule. An agy login
+//! of another `auth_method` (or a Gemini CLI credential of another `type`)
+//! is `remote_proxy_unsupported_credential`.
+//!
+//! # Cursor accounts
+//!
+//! A Cursor API key is exchanged for an access token **on this host**
+//! (decision Q45, [`ah_credentials::cursor_login`]): the token is kept in
+//! memory, exchanged again when due or after a `401`, and presented on
+//! `api2.cursor.sh` as `Authorization: Bearer`. The device's `cursor-agent`
+//! runs with the remote-mode placeholder as its API key; its own exchange of
+//! that placeholder is answered here with a placeholder token
+//! (`ConnectionInjection::answer_cursor_exchange`) and never forwarded, so
+//! no credential derived from the proxy host's key reaches the device. A
+//! Cursor login's access token is presented as stored until it expires
+//! (decision Q46); its refresh token is never presented.
 //!
 //! Credential values are never logged or formatted: [`UpstreamCredential`]
 //! redacts them in `Debug`, and error messages carry account and agent names
@@ -73,23 +107,44 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ah_credentials::held::{HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints};
+use ah_credentials::cursor_login::{CursorCredential, CursorExchanges, CursorFailure};
+use ah_credentials::google_login::{GoogleFailure, GoogleLogin, GoogleLogins};
+use ah_credentials::held::{
+    HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
+};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
 };
-use ah_credentials::{Account, AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig};
+use ah_credentials::routing::ConfiguredAccount;
+use ah_credentials::{
+    Account, AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig,
+    NoPermittedAccountError,
+};
 use ah_domain_types::AgentSoftware;
 use futures::future::BoxFuture;
 
-use super::capture::CaptureSession;
+use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
+use super::selection::{
+    BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
+    candidate_order, replay_bound,
+};
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
-use crate::mitm::{MitmCapture, UpstreamHeaders, UpstreamRefusal, UpstreamRequestHooks};
+use crate::mitm::{
+    LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
+    UpstreamRefusal, UpstreamRequestHooks,
+};
+use crate::rate_limit_wait::RateLimitWaitPolicy;
 use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
 
 /// Error code of a refused rotating credential (decision Q10).
 pub const ROTATING_CREDENTIAL_UNSUPPORTED: &str = "remote_proxy_rotating_credential_unsupported";
+
+/// Error code of a login the vault records as held by this host whose secret
+/// is missing (`specs/Vault-Account-Registry.md` § When the vault and the
+/// secrets disagree, Q76).
+pub const HELD_CREDENTIAL_MISSING: &str = "remote_proxy_held_credential_missing";
 
 /// Headers the remote proxy never forwards from an agent: the account-bound
 /// headers, plus Google's API-key header, which the local account rewrite
@@ -138,7 +193,15 @@ pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'st
         ProviderKind::OpenAi => &["api.openai.com", "chatgpt.com"],
         ProviderKind::Google => &["generativelanguage.googleapis.com"],
         ProviderKind::Cursor => &["api2.cursor.sh"],
-        ProviderKind::GitHub | ProviderKind::OpenRouter => &[],
+        // A GitHub token goes to Copilot's API only (OpenCode's Copilot
+        // login, a `copilot` account; decision Q55), never to
+        // `api.github.com`.
+        ProviderKind::GitHub => &[ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST],
+        ProviderKind::OpenRouter => &[],
+        // The Amp account's key or OAuth access token goes to Amp's API only
+        // (G6), never to `static.ampcode.com`. The thread gateway WebSocket
+        // is on `ampcode.com` too, so its upgrade carries the credential.
+        ProviderKind::Amp => &[ah_domain_types::REMOTE_PROXY_AMP_HOST],
     };
     let agent_hosts: BTreeSet<&str> = agent
         .provider_model()
@@ -170,13 +233,14 @@ pub enum CredentialAudience {
 
 impl CredentialAudience {
     /// Every audience, for the host-coverage check ([`has_injection_rule`]).
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Provider(ProviderKind::OpenAi),
         Self::Provider(ProviderKind::Anthropic),
         Self::Provider(ProviderKind::Google),
         Self::Provider(ProviderKind::GitHub),
         Self::Provider(ProviderKind::Cursor),
         Self::Provider(ProviderKind::OpenRouter),
+        Self::Provider(ProviderKind::Amp),
         Self::OpenCodeGateway,
     ];
 
@@ -220,20 +284,23 @@ impl CredentialAudience {
 /// An intercepted host without an injection rule is refused with
 /// `remote_proxy_no_injection_rule` before any upstream connection: the proxy
 /// has nothing to present there, and it never forwards the agent's own
-/// credential instead. Today these are OpenCode's gateway (`opencode.ai`:
-/// the registry stores no OpenCode accounts, so the proxy never holds
-/// OpenCode's own key) and Gemini's and agy's Cloud Code hosts (whose OAuth
-/// logins the mapping does not present). The rule set follows the registry:
-/// once OpenCode accounts become storable, `opencode.ai` gains a rule for
-/// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) without a
-/// change here.
+/// credential instead. OpenCode's gateway (`opencode.ai`) has the rule of
+/// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) since
+/// OpenCode accounts are storable (G5), and Copilot's API that of
+/// OpenCode's Copilot login. The Cloud Code hosts have the rule of agy's and
+/// Gemini CLI's Google logins ([`google_login_hosts`], decisions Q32 and
+/// Q48). The rule set follows the registry.
 pub fn has_injection_rule(host: &str) -> bool {
     let host = crate::mitm::normalize_host(host);
-    AgentSoftware::credential_capable_variants().iter().any(|agent| {
-        CredentialAudience::ALL
-            .iter()
-            .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
-    })
+    [AgentSoftware::AntiGravity, AgentSoftware::Gemini]
+        .iter()
+        .any(|agent| google_login_hosts(*agent).contains(&host.as_str()))
+        || AgentSoftware::credential_capable_variants().iter().any(|agent| {
+            CredentialAudience::ALL
+                .iter()
+                .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
+        })
+        || endpoint_key_hosts().contains(&host.as_str())
 }
 
 /// Which account a device wants its requests presented as.
@@ -260,10 +327,35 @@ pub struct UpstreamCredential {
     auth_mode: AuthMode,
     headers: Vec<(String, String)>,
     hosts: Vec<&'static str>,
-    held: Option<Arc<HeldBinding>>,
-    /// For a held login, the non-secret shape the device's placeholder
-    /// login is written from.
+    /// For a login the proxy refreshes (held, or a Google login), how its
+    /// current token is looked up per request.
+    refreshed: Option<Refreshed>,
+    /// For a login the proxy refreshes, and for an OpenCode key or Copilot
+    /// login, the non-secret shape the device's placeholder login is written
+    /// from.
     placeholder: Option<PlaceholderDescriptor>,
+    /// OpenCode's gateway key: presented in whichever credential header the
+    /// request carries ([`UpstreamCredential::apply`]), because OpenCode's
+    /// gateway serves the OpenAI-compatible, Anthropic and Gemini protocols
+    /// on one host, each with its own header.
+    mirror_request_header: bool,
+}
+
+/// The credential headers OpenCode's gateway takes, in the protocols that
+/// use them: `authorization` (`Bearer`; `chat/completions`, `responses`),
+/// `x-api-key` (`messages`, the Anthropic SDK) and `x-goog-api-key` (Gemini
+/// models).
+const GATEWAY_KEY_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
+
+/// The cache a refreshed login's current token comes from.
+#[derive(Clone)]
+enum Refreshed {
+    /// A rotating login this host holds.
+    Held(Arc<HeldBinding>),
+    /// A Google login served without custody.
+    Google(Arc<GoogleBinding>),
+    /// A Cursor API key, exchanged on this host (decision Q45).
+    Cursor(Arc<CursorBinding>),
 }
 
 impl std::fmt::Debug for UpstreamCredential {
@@ -275,7 +367,15 @@ impl std::fmt::Debug for UpstreamCredential {
             .field("auth_mode", &self.auth_mode)
             .field("header_names", &self.header_names())
             .field("hosts", &self.hosts)
-            .field("held", &self.held.is_some())
+            .field(
+                "refreshed",
+                &match &self.refreshed {
+                    None => "no",
+                    Some(Refreshed::Held(_)) => "held",
+                    Some(Refreshed::Google(_)) => "google",
+                    Some(Refreshed::Cursor(_)) => "cursor",
+                },
+            )
             .finish()
     }
 }
@@ -297,11 +397,191 @@ impl HeldBinding {
             .await
             .map_err(|failure| InjectionError::held(&self.account, &failure))?;
         let mut credential = credential_from_payload(&self.account, &snapshot.payload)?;
-        credential.held = Some(self.clone());
+        credential.refreshed = Some(Refreshed::Held(self.clone()));
         credential.placeholder = HeldLoginShape::of(self.account.agent, &snapshot.payload)
             .map(|shape| PlaceholderDescriptor::of_held(&shape, &snapshot.payload));
         Ok((credential, snapshot.generation))
     }
+}
+
+/// A Google login's account and the cache its access token is refreshed
+/// through.
+struct GoogleBinding {
+    logins: Arc<GoogleLogins>,
+    account: String,
+    login: GoogleLogin,
+}
+
+impl GoogleBinding {
+    /// The login's current credential (refreshed first when due) and its
+    /// generation.
+    async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
+        let access = self.logins.current(&self.account, &self.login).await.map_err(|failure| {
+            InjectionError::google(self.login.agent(), &self.account, &failure)
+        })?;
+        let agent = self.login.agent();
+        let mut credential = google_credential(&self.account, agent, &access.access_token)?;
+        credential.refreshed = Some(Refreshed::Google(self.clone()));
+        credential.placeholder = PlaceholderDescriptor::google_login(agent);
+        Ok((credential, access.generation))
+    }
+}
+
+/// A Cursor API key's account and the cache its exchanged access token is
+/// kept in (decision Q45). `Debug` is not derived: the key is a secret.
+struct CursorBinding {
+    exchanges: Arc<CursorExchanges>,
+    account: String,
+    agent: AgentSoftware,
+    api_key: String,
+}
+
+impl CursorBinding {
+    /// The key's current access token (exchanged first when due) as a
+    /// credential, and its generation.
+    async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
+        let access = self
+            .exchanges
+            .current(&self.account, &self.api_key)
+            .await
+            .map_err(|failure| InjectionError::cursor(&self.account, &failure))?;
+        let mut credential = cursor_credential(&self.account, self.agent, &access.access_token)?;
+        credential.refreshed = Some(Refreshed::Cursor(self.clone()));
+        Ok((credential, access.generation))
+    }
+}
+
+/// The upstream credential of a Cursor access token (an exchanged one, or a
+/// login's): `Authorization: Bearer` on Cursor's API host.
+fn cursor_credential(
+    account: &str,
+    agent: AgentSoftware,
+    access_token: &str,
+) -> Result<UpstreamCredential, InjectionError> {
+    UpstreamCredential::new(
+        account,
+        agent,
+        ProviderKind::Cursor,
+        &ah_credentials::provider_headers::CredentialInfo::bearer_token(access_token.to_string()),
+    )
+}
+
+/// Whether a request is `cursor-agent`'s API-key exchange
+/// (`POST api2.cursor.sh/auth/exchange_user_api_key`), which the proxy
+/// answers itself for a Cursor session (decision Q45).
+fn is_cursor_exchange(origin_host: &str, method: &str, path: &str) -> bool {
+    crate::mitm::normalize_host(origin_host) == ah_credentials::cursor_login::CURSOR_API_HOST
+        && method.eq_ignore_ascii_case("POST")
+        && path == ah_credentials::cursor_login::EXCHANGE_PATH
+}
+
+/// Error code: a device's `cursor-agent` exchanged an API key other than the
+/// remote-mode placeholder. Nothing is forwarded: a real key on a device is
+/// a copy remote mode should have removed.
+pub const DEVICE_API_KEY_REFUSED: &str = "remote_proxy_device_api_key_refused";
+
+/// The hosts an agy Google access token is presented to: agy's own Cloud
+/// Code frontends (its backend-serviced production hosts), and agy's
+/// identity host ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the
+/// identity requests [`is_identity_request`] admits, never another Google
+/// API.
+pub fn agy_google_hosts() -> Vec<&'static str> {
+    google_login_hosts(AgentSoftware::AntiGravity)
+}
+
+/// Gemini CLI's Code Assist host, where its Google login's requests go
+/// (`CODE_ASSIST_ENDPOINT` of `packages/core/src/code_assist/server.ts`).
+/// Its other production host, `generativelanguage.googleapis.com`, is the
+/// Gemini API its API-key accounts use; the Google login's token is never
+/// presented there.
+const GEMINI_CODE_ASSIST_HOST: &str = "cloudcode-pa.googleapis.com";
+
+/// The hosts the Google access token of `agent`'s login is presented to:
+/// the agent's Cloud Code hosts (agy's backend-serviced production hosts;
+/// Gemini CLI's [`GEMINI_CODE_ASSIST_HOST`]) and the identity host
+/// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the identity
+/// requests [`is_identity_request`] admits, never another Google API. Empty
+/// for an agent without a Google login.
+pub fn google_login_hosts(agent: AgentSoftware) -> Vec<&'static str> {
+    let cloud_code = agent
+        .provider_model()
+        .production_redirect_hosts()
+        .filter(|host| !host.forward_only)
+        .map(|host| host.host);
+    match agent {
+        AgentSoftware::AntiGravity => {
+            cloud_code.chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS).collect()
+        }
+        AgentSoftware::Gemini => cloud_code
+            .filter(|host| *host == GEMINI_CODE_ASSIST_HOST)
+            .chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Error code: a request to an identity host
+/// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) that is not an identity
+/// lookup. Nothing is forwarded: the host serves every Google API, and the
+/// login's token is presented there for the user's identity only.
+pub const IDENTITY_PATH_REFUSED: &str = "remote_proxy_identity_path_refused";
+
+/// Whether a request to an identity host is the identity lookup the proxy
+/// forwards: `GET` of Google's OAuth 2.0 user info (`/oauth2/v2/userinfo`,
+/// which agy 1.4.5 calls before it starts, or `/oauth2/v3/userinfo`), with
+/// any query.
+pub fn is_identity_request(method: &str, target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    method.eq_ignore_ascii_case("GET")
+        && matches!(path, "/oauth2/v2/userinfo" | "/oauth2/v3/userinfo")
+}
+
+/// The path and the query of a request target (origin-form, or absolute-form
+/// as a proxy request may carry it), as URL parsing resolves them.
+fn split_target(target: &str) -> (String, Option<String>) {
+    match reqwest::Url::parse("https://target.invalid/").and_then(|base| base.join(target)) {
+        Ok(url) => (url.path().to_string(), url.query().map(str::to_string)),
+        Err(_) => (
+            target.split(['?', '#']).next().unwrap_or("").to_string(),
+            None,
+        ),
+    }
+}
+
+/// Whether `host` is an identity host.
+fn is_identity_host(host: &str) -> bool {
+    let host = crate::mitm::normalize_host(host);
+    ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS.contains(&host.as_str())
+}
+
+/// The upstream credential of a Google access token of `agent`'s login:
+/// `Authorization: Bearer`, for [`google_login_hosts`].
+fn google_credential(
+    account: &str,
+    agent: AgentSoftware,
+    access_token: &str,
+) -> Result<UpstreamCredential, InjectionError> {
+    let hosts = google_login_hosts(agent);
+    if hosts.is_empty() {
+        return Err(InjectionError::ProviderNotRouted {
+            account: account.to_string(),
+            provider: ProviderKind::Google.name(),
+        });
+    }
+    Ok(UpstreamCredential {
+        account_name: account.to_string(),
+        agent,
+        provider: ProviderKind::Google,
+        auth_mode: AuthMode::OAuthSubscription,
+        headers: vec![(
+            "authorization".to_string(),
+            format!("Bearer {access_token}"),
+        )],
+        hosts,
+        refreshed: None,
+        placeholder: None,
+        mirror_request_header: false,
+    })
 }
 
 impl UpstreamCredential {
@@ -351,19 +631,21 @@ impl UpstreamCredential {
             auth_mode: credential.auth_mode,
             headers,
             hosts,
-            held: None,
+            refreshed: None,
             placeholder: None,
+            mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
         })
     }
 
     /// Whether this is the credential of a login this host holds.
     pub fn is_held(&self) -> bool {
-        self.held.is_some()
+        matches!(self.refreshed, Some(Refreshed::Held(_)))
     }
 
-    /// For a login this host holds, the non-secret shape of the placeholder
-    /// login a device's agent runs with (`specs/Remote-LLM-Proxy.md`
-    /// § What the device's agent sees).
+    /// For a login the proxy refreshes (one this host holds, or a Google
+    /// login), the non-secret shape of the placeholder login a device's
+    /// agent runs with (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+    /// agent sees; § Google OAuth logins (agy)).
     pub fn placeholder(&self) -> Option<&PlaceholderDescriptor> {
         self.placeholder.as_ref()
     }
@@ -372,29 +654,59 @@ impl UpstreamCredential {
     /// generation of the token pair it carries: a held login's current
     /// access token (refreshed first when due), else this credential.
     pub async fn for_request(&self) -> Result<(UpstreamCredential, Option<u64>), InjectionError> {
-        match &self.held {
-            Some(binding) => {
-                let (credential, generation) = binding.current().await?;
-                Ok((credential, Some(generation)))
-            }
-            None => Ok((self.clone(), None)),
-        }
+        let (credential, generation) = match &self.refreshed {
+            Some(Refreshed::Held(binding)) => binding.current().await?,
+            Some(Refreshed::Google(binding)) => binding.current().await?,
+            Some(Refreshed::Cursor(binding)) => binding.current().await?,
+            None => return Ok((self.clone(), None)),
+        };
+        Ok((credential, Some(generation)))
     }
 
     /// An upstream answer with `status` was given to a request this
     /// credential presented at `generation`: a `401` to a held login's
     /// current access token refreshes the login (Q21) before returning.
     pub async fn observe_status(&self, status: u16, generation: Option<u64>) {
-        if let (401, Some(binding), Some(generation)) = (status, &self.held, generation) {
-            tracing::info!(
-                agent = binding.account.agent.cli_arg(),
-                account = %binding.account.name,
-                "upstream answered 401 to a held login; refreshing it before passing the 401 on"
-            );
-            binding
-                .logins
-                .upstream_rejected(&binding.config, &binding.account, generation)
-                .await;
+        let (401, Some(generation)) = (status, generation) else {
+            return;
+        };
+        match &self.refreshed {
+            Some(Refreshed::Held(binding)) => {
+                tracing::info!(
+                    agent = binding.account.agent.cli_arg(),
+                    account = %binding.account.name,
+                    "upstream answered 401 to a held login; refreshing it before passing the 401 on"
+                );
+                binding
+                    .logins
+                    .upstream_rejected(&binding.config, &binding.account, generation)
+                    .await;
+            }
+            Some(Refreshed::Google(binding)) => {
+                tracing::info!(
+                    agent = binding.login.agent().cli_arg(),
+                    account = %binding.account,
+                    "upstream answered 401 to a Google login; refreshing it before passing the \
+                     401 on"
+                );
+                binding
+                    .logins
+                    .upstream_rejected(&binding.account, &binding.login, generation)
+                    .await;
+            }
+            Some(Refreshed::Cursor(binding)) => {
+                tracing::info!(
+                    agent = binding.agent.cli_arg(),
+                    account = %binding.account,
+                    "upstream answered 401 to an exchanged Cursor token; exchanging the API key \
+                     again before passing the 401 on"
+                );
+                binding
+                    .exchanges
+                    .upstream_rejected(&binding.account, &binding.api_key, generation)
+                    .await;
+            }
+            None => {}
         }
     }
 
@@ -431,13 +743,26 @@ impl UpstreamCredential {
     /// (`llm_api_proxy::subscription_mode`), which an agent configured with a
     /// placeholder API key did not send; it is merged into the agent's
     /// `anthropic-beta` list.
+    ///
+    /// OpenCode's gateway key is presented in each of the gateway's
+    /// credential headers the request carried, with the shape of that header
+    /// (`authorization: Bearer <key>`, `x-api-key: <key>`,
+    /// `x-goog-api-key: <key>`), and as `Bearer` when it carried none.
     pub fn apply(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
         let anthropic_oauth = self.provider == ProviderKind::Anthropic
             && self.auth_mode == AuthMode::OAuthSubscription;
         let mut beta_features: Vec<String> = Vec::new();
         let mut forwarded: Vec<(String, String)> = Vec::with_capacity(headers.len() + 2);
+        let mut carried: Vec<&'static str> = Vec::new();
         for (name, value) in headers {
             if is_agent_credential_header(name) {
+                if let Some(gateway_header) =
+                    GATEWAY_KEY_HEADERS.iter().find(|header| header.eq_ignore_ascii_case(name))
+                {
+                    if !carried.contains(gateway_header) {
+                        carried.push(gateway_header);
+                    }
+                }
                 continue;
             }
             if anthropic_oauth && name.eq_ignore_ascii_case("anthropic-beta") {
@@ -458,8 +783,39 @@ impl UpstreamCredential {
             }
             forwarded.push(("anthropic-beta".to_string(), beta_features.join(",")));
         }
-        forwarded.extend(self.headers.iter().cloned());
+        if self.mirror_request_header {
+            forwarded.extend(self.gateway_headers(&carried));
+        } else {
+            forwarded.extend(self.headers.iter().cloned());
+        }
         forwarded
+    }
+
+    /// OpenCode's gateway key in each header of `carried` (the gateway's
+    /// credential headers the request carried), else as `Bearer`.
+    fn gateway_headers(&self, carried: &[&'static str]) -> Vec<(String, String)> {
+        let key = self
+            .headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .and_then(|(_, value)| value.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        let carried = if carried.is_empty() {
+            &["authorization"][..]
+        } else {
+            carried
+        };
+        carried
+            .iter()
+            .map(|header| {
+                let value = if *header == "authorization" {
+                    format!("Bearer {key}")
+                } else {
+                    key.to_string()
+                };
+                (header.to_string(), value)
+            })
+            .collect()
     }
 }
 
@@ -501,6 +857,17 @@ pub enum InjectionError {
          tokens, and the Codex ChatGPT and grok logins this host holds"
     )]
     RotatingCredentialUnsupported {
+        /// The account name.
+        account: String,
+    },
+    /// The vault records the login as held by this host, but its secret is
+    /// missing here (Q76): not served, never reassigned automatically.
+    #[error(
+        "the proxy host's account {account:?} is held by this host, but its secret is missing \
+         there; sign in again on the proxy host (`ah credentials reauth`), or hand a login over \
+         to it"
+    )]
+    HeldCredentialMissing {
         /// The account name.
         account: String,
     },
@@ -563,11 +930,65 @@ pub enum InjectionError {
         /// Names the agent, the account and the reason.
         message: String,
     },
+    /// Google rejected the refresh of a Google login (decision Q32).
+    #[error("{message}")]
+    GoogleNeedsLogin {
+        /// The account name.
+        account: String,
+        /// Names the account, the reason and the fix.
+        message: String,
+    },
+    /// A Google login cannot be refreshed now; retry later.
+    #[error("{message}")]
+    GoogleRefreshUnavailable {
+        /// The account name.
+        account: String,
+        /// Seconds until the next attempt.
+        retry_after_secs: u64,
+        /// Names the account and the reason.
+        message: String,
+    },
+    /// Cursor refused the proxy host's API key at the exchange (decision
+    /// Q45).
+    #[error("{message}")]
+    CursorKeyRejected {
+        /// The account name.
+        account: String,
+        /// Names the account, the reason and the fix.
+        message: String,
+    },
+    /// A Cursor API key cannot be exchanged now; retry later.
+    #[error("{message}")]
+    CursorExchangeUnavailable {
+        /// The account name.
+        account: String,
+        /// Seconds until the next attempt.
+        retry_after_secs: u64,
+        /// Names the account and the reason.
+        message: String,
+    },
+    /// A Cursor login's access token has expired (decision Q46).
+    #[error("{message}")]
+    CursorLoginExpired {
+        /// The account name.
+        account: String,
+        /// Names the account and the fix.
+        message: String,
+    },
+    /// The session's repository LLM policy permits no account of the proxy
+    /// host for the agent, or not the named one (decision Q36). The message
+    /// starts with `disjoint-repository-llm-policy` and names the governed
+    /// repositories and the refused accounts.
+    #[error("{message}")]
+    PolicyRefused {
+        /// The diagnosis.
+        message: String,
+    },
 }
 
 impl InjectionError {
     /// The refusal of a held login that cannot be served
-    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).
     pub fn held(account: &Account, failure: &HeldFailure) -> Self {
         let message = failure.message(account.agent, &account.name);
         let account = account.name.clone();
@@ -583,20 +1004,82 @@ impl InjectionError {
         }
     }
 
-    /// The HTTP status the refusal is answered with: `503` for a held login
-    /// that cannot be refreshed now (with [`InjectionError::retry_after_secs`]),
+    /// The refusal of a Google login that cannot be served
+    /// (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
+    pub fn google(agent: AgentSoftware, account: &str, failure: &GoogleFailure) -> Self {
+        let message = failure.message(agent, account);
+        let account = account.to_string();
+        match failure {
+            GoogleFailure::NeedsLogin { .. } => Self::GoogleNeedsLogin { account, message },
+            GoogleFailure::RefreshUnavailable { retry_after, .. } => {
+                Self::GoogleRefreshUnavailable {
+                    account,
+                    // Rounded up: an agent that retries at once is refused again.
+                    retry_after_secs: retry_after.as_secs()
+                        + u64::from(retry_after.subsec_nanos() > 0),
+                    message,
+                }
+            }
+        }
+    }
+
+    /// The refusal of a Cursor account that cannot be served
+    /// (`specs/Remote-LLM-Proxy-Cursor.md` § Failures).
+    pub fn cursor(account: &str, failure: &CursorFailure) -> Self {
+        let message = failure.message(account);
+        let account = account.to_string();
+        match failure {
+            CursorFailure::KeyRejected { .. } => Self::CursorKeyRejected { account, message },
+            CursorFailure::LoginExpired => Self::CursorLoginExpired { account, message },
+            CursorFailure::ExchangeUnavailable { retry_after, .. } => {
+                Self::CursorExchangeUnavailable {
+                    account,
+                    // Rounded up: an agent that retries at once is refused again.
+                    retry_after_secs: retry_after.as_secs()
+                        + u64::from(retry_after.subsec_nanos() > 0),
+                    message,
+                }
+            }
+        }
+    }
+
+    /// The HTTP status the refusal is answered with: `503` for a held or
+    /// Google login that cannot be refreshed now, or a Cursor key that
+    /// cannot be exchanged now (with [`InjectionError::retry_after_secs`]),
     /// `502` for everything else.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::HeldRefreshUnavailable { .. } => 503,
+            Self::HeldRefreshUnavailable { .. }
+            | Self::GoogleRefreshUnavailable { .. }
+            | Self::CursorExchangeUnavailable { .. } => 503,
+            Self::PolicyRefused { .. } => 403,
             _ => 502,
         }
+    }
+
+    /// Whether another account may be tried after this refusal when the
+    /// proxy chose the account (an account it cannot present now), as
+    /// opposed to a refusal that holds for every account.
+    fn is_account_specific(&self) -> bool {
+        !matches!(
+            self,
+            Self::CredentialStoreUnavailable
+                | Self::PolicyRefused { .. }
+                | Self::NoInjectionRule { .. }
+                | Self::NoAccount { .. }
+        )
     }
 
     /// The `Retry-After` of the refusal, in seconds.
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             Self::HeldRefreshUnavailable {
+                retry_after_secs, ..
+            }
+            | Self::GoogleRefreshUnavailable {
+                retry_after_secs, ..
+            }
+            | Self::CursorExchangeUnavailable {
                 retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),
             _ => None,
@@ -614,18 +1097,95 @@ impl InjectionError {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
+            Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
+            Self::GoogleRefreshUnavailable { .. } => {
+                ah_credentials::google_login::REFRESH_UNAVAILABLE
+            }
+            Self::CursorKeyRejected { .. } => ah_credentials::cursor_login::KEY_REJECTED,
+            Self::CursorExchangeUnavailable { .. } => {
+                ah_credentials::cursor_login::EXCHANGE_UNAVAILABLE
+            }
+            Self::CursorLoginExpired { .. } => ah_credentials::cursor_login::LOGIN_EXPIRED,
             Self::NoAccount { .. } => "remote_proxy_no_account",
             Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
             Self::AccountInactive { .. } => "remote_proxy_account_inactive",
             Self::AccountLocked { .. } => "remote_proxy_account_locked",
             Self::RotatingCredentialUnsupported { .. } => ROTATING_CREDENTIAL_UNSUPPORTED,
+            Self::HeldCredentialMissing { .. } => HELD_CREDENTIAL_MISSING,
             Self::UnsupportedCredential { .. } => "remote_proxy_unsupported_credential",
             Self::ProviderNotRouted { .. } => "remote_proxy_provider_not_routed",
             Self::HostNotServed { .. } => "remote_proxy_host_not_served_by_account",
             Self::CredentialStoreUnavailable => "remote_proxy_credential_store_unavailable",
             Self::NoInjectionRule { .. } => "remote_proxy_no_injection_rule",
+            Self::PolicyRefused { .. } => {
+                ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE
+            }
         }
     }
+}
+
+/// What one account choice asks the proxy host for
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+/// gets).
+#[derive(Debug, Clone)]
+pub struct SelectionRequest {
+    /// The agent.
+    pub agent: AgentSoftware,
+    /// `--account`.
+    pub named: Option<String>,
+    /// The proxy's affinity record for the session's AH session id.
+    pub session_affinity: Option<String>,
+    /// The device's `associated_account` hint.
+    pub associated_account: Option<String>,
+    /// The session's portable repository LLM policy.
+    pub policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+    /// Live sessions per session agent and bound account name (every
+    /// device); [`live_load`] turns it into the load of each candidate.
+    pub live: super::selection::LiveBindings,
+    /// Accounts never to choose (a switch's current account).
+    pub exclude: Vec<String>,
+    /// A runtime switch: alternates only (no affinity, no load fallback,
+    /// never a limited account).
+    pub alternates_only: bool,
+}
+
+impl SelectionRequest {
+    /// A request for `agent` with nothing named, no hint and no policy.
+    pub fn unnamed(agent: AgentSoftware) -> Self {
+        Self {
+            agent,
+            named: None,
+            session_affinity: None,
+            associated_account: None,
+            policy: None,
+            live: super::selection::LiveBindings::new(),
+            exclude: Vec::new(),
+            alternates_only: false,
+        }
+    }
+}
+
+/// The account a choice bound, with its credential.
+#[derive(Debug, Clone)]
+pub struct SelectedCredential {
+    /// The credential (its account name is the bound account).
+    pub credential: UpstreamCredential,
+    /// Why this account.
+    pub reason: SelectionReason,
+}
+
+/// What [`RegistryCredentialSource`] ranked for one selection request.
+enum Ranked {
+    /// The named account, permitted by the policy.
+    Named {
+        config: CredentialsConfig,
+        account: Box<Account>,
+    },
+    /// The accounts to try, in order, each with why.
+    Order {
+        config: CredentialsConfig,
+        order: Vec<(Account, SelectionReason)>,
+    },
 }
 
 /// Resolves a device's account selection to an upstream credential.
@@ -633,11 +1193,68 @@ impl InjectionError {
 /// Implementations must fail closed: an error is a refusal, never a reason
 /// to forward the agent's own credential.
 pub trait UpstreamCredentialSource: Send + Sync {
-    /// Resolve `selection`.
+    /// Resolve `selection` (a bound account; without one, the account the
+    /// proxy host would select for an unnamed session without policy).
     fn resolve<'a>(
         &'a self,
         selection: &'a AccountSelection,
     ) -> BoxFuture<'a, Result<UpstreamCredential, InjectionError>>;
+
+    /// Choose and resolve the account for `request`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md`), reading telemetry
+    /// from `book`.
+    fn select<'a>(
+        &'a self,
+        request: &'a SelectionRequest,
+        book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<SelectedCredential, InjectionError>>;
+
+    /// Every account an unnamed session of `request`'s agent may use under
+    /// its policy, whatever its load and limits, as (the account's own
+    /// agent, name). The default knows none.
+    fn permitted<'a>(
+        &'a self,
+        _request: &'a SelectionRequest,
+        _book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The proxy host's selection and switching settings, read now.
+    fn settings(&self) -> SelectionSettings {
+        SelectionSettings::default()
+    }
+
+    /// The limit view the custodian's sync left in the store, read now
+    /// (decision Q86). The default has none.
+    fn limit_view(&self) -> Option<ah_credentials::account_limits::view::LimitView> {
+        None
+    }
+
+    /// The store directory the account health file is kept in
+    /// (`ah_credentials::account_health::ACCOUNT_HEALTH_FILE`, decision Q95),
+    /// where `ah credentials status` on this host reads it. The default has
+    /// none: health is then kept in memory only.
+    fn health_store(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// The live sessions of `live` (per session agent and bound account
+    /// name) per account, as (agent, name) of the account itself: an
+    /// OpenCode session bound to a held Codex login counts toward that
+    /// login (decision Q39). The default names each by its session's agent.
+    fn load_by_account<'a>(
+        &'a self,
+        live: &'a super::selection::LiveBindings,
+    ) -> BoxFuture<'a, std::collections::HashMap<(AgentSoftware, String), u32>> {
+        Box::pin(async move {
+            let mut load = std::collections::HashMap::new();
+            for ((agent, name), count) in live {
+                *load.entry((*agent, name.clone())).or_insert(0) += count;
+            }
+            load
+        })
+    }
 }
 
 /// [`UpstreamCredentialSource`] over the proxy host's own `ah-credentials`
@@ -654,6 +1271,8 @@ pub struct RegistryCredentialSource {
     config_file: Option<PathBuf>,
     storage_dir: Option<PathBuf>,
     held: Option<Arc<HeldLogins>>,
+    google: Option<Arc<GoogleLogins>>,
+    cursor: Option<Arc<CursorExchanges>>,
 }
 
 impl RegistryCredentialSource {
@@ -667,24 +1286,35 @@ impl RegistryCredentialSource {
     /// Held logins are refreshed against the real token endpoints; see
     /// [`RegistryCredentialSource::with_refresh_endpoints`].
     pub fn new(config_file: Option<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
-        let held = match RefreshEndpoints::new(None) {
-            Ok(endpoints) => Some(Arc::new(HeldLogins::new(endpoints))),
+        let (held, google, cursor) = match RefreshEndpoints::new(None) {
+            Ok(endpoints) => (
+                Some(Arc::new(HeldLogins::new(endpoints.clone()))),
+                Some(Arc::new(GoogleLogins::new(endpoints.clone()))),
+                Some(Arc::new(CursorExchanges::new(endpoints))),
+            ),
             Err(error) => {
                 tracing::warn!(%error, "cannot build the held-login refresh client");
-                None
+                (None, None, None)
             }
         };
         Self {
             config_file,
             storage_dir,
             held,
+            google,
+            cursor,
         }
     }
 
     /// Refresh held logins through `endpoints` (for example with the token
     /// endpoint hosts redirected to simulated providers).
+    /// The same endpoints refresh agy's Google logins (an override of
+    /// `oauth2.googleapis.com` redirects those) and exchange Cursor API keys
+    /// (an override of `api2.cursor.sh`).
     pub fn with_refresh_endpoints(mut self, endpoints: RefreshEndpoints) -> Self {
-        self.held = Some(Arc::new(HeldLogins::new(endpoints)));
+        self.held = Some(Arc::new(HeldLogins::new(endpoints.clone())));
+        self.google = Some(Arc::new(GoogleLogins::new(endpoints.clone())));
+        self.cursor = Some(Arc::new(CursorExchanges::new(endpoints)));
         self
     }
 
@@ -702,7 +1332,7 @@ impl RegistryCredentialSource {
     }
 
     /// Recover the refresh journal of every login this host holds (at
-    /// `serve-remote` start; `specs/Remote-LLM-Proxy.md` § Refreshing a held
+    /// `serve-remote` start; `specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held
     /// login, "Recovery runs under the lock whenever a journal is found").
     /// Failures are logged; the next request for the account retries.
     pub async fn recover_held_logins(&self) {
@@ -728,34 +1358,261 @@ impl RegistryCredentialSource {
         }
     }
 
+    /// The proxy host's selection and switching settings
+    /// (`[credentials.selection]`, `[credentials.switching]` of the
+    /// configuration file), re-read on every call like the rest of it.
+    pub fn selection_settings(&self) -> SelectionSettings {
+        SelectionSettings::from_file(self.config_file.as_deref())
+    }
+
+    fn config_or_unavailable(&self) -> Result<CredentialsConfig, InjectionError> {
+        self.load_config().map_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "cannot load the credentials configuration");
+            InjectionError::CredentialStoreUnavailable
+        })
+    }
+
     async fn resolve_selection(
         &self,
         selection: &AccountSelection,
     ) -> Result<UpstreamCredential, InjectionError> {
-        let agent_name = selection.agent.cli_arg().to_string();
-        let config = self.load_config().map_err(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "cannot load the credentials configuration");
-            InjectionError::CredentialStoreUnavailable
-        })?;
-        let account_name = match &selection.account {
-            Some(name) => name.clone(),
-            None => config.default_account_for_agent(&agent_name).map(str::to_string).ok_or_else(
-                || InjectionError::NoAccount {
-                    agent: agent_name.clone(),
-                },
-            )?,
+        let Some(account_name) = &selection.account else {
+            // A session recorded before proxy-side selection: the account
+            // the proxy would choose now.
+            return self
+                .select_impl(
+                    &SelectionRequest::unnamed(selection.agent),
+                    &LimitBook::default(),
+                )
+                .await
+                .map(|selected| selected.credential);
         };
+        let config = self.config_or_unavailable()?;
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
-        let account = registry
-            .find_account_by_name_and_agent(&account_name, &selection.agent)
-            .await
+        // The session's agent's own account, else a held login of a family
+        // that serves it (decision Q39).
+        let account = accounts_serving(&registry.all_accounts().await, selection.agent)
+            .into_iter()
+            .find(|account| &account.name == account_name)
             .ok_or_else(|| InjectionError::AccountNotFound {
-                agent: agent_name.clone(),
+                agent: selection.agent.cli_arg().to_string(),
                 account: account_name.clone(),
             })?;
+        self.resolve_account(config, account).await
+    }
+
+    /// Choose the account of `request` and resolve it
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a
+    /// session gets): a named account (checked against the policy), else
+    /// the accounts [`super::selection::candidate_order`] ranks, in order,
+    /// until one can be presented.
+    async fn select_impl(
+        &self,
+        request: &SelectionRequest,
+        book: &LimitBook,
+    ) -> Result<SelectedCredential, InjectionError> {
+        let agent = request.agent;
+        let (config, order) = match self.ranked(request, book).await? {
+            Ranked::Named { config, account } => {
+                let credential = self.resolve_account(config, *account).await?;
+                return Ok(SelectedCredential {
+                    credential,
+                    reason: SelectionReason::Named,
+                });
+            }
+            Ranked::Order { config, order } => (config, order),
+        };
+        let mut last_error = None;
+        for (account, reason) in order {
+            let name = account.name.clone();
+            match self.resolve_account(config.clone(), account).await {
+                Ok(credential) => return Ok(SelectedCredential { credential, reason }),
+                Err(error) if error.is_account_specific() => {
+                    tracing::info!(
+                        agent = agent.cli_arg(),
+                        account = %name,
+                        code = error.code(),
+                        "skipped an account the proxy cannot present now"
+                    );
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| InjectionError::NoAccount {
+            agent: agent.cli_arg().to_string(),
+        }))
+    }
+
+    /// Every account an unnamed session of `request`'s agent under its
+    /// policy may use (any load, limited or not), as (account agent, name).
+    async fn permitted_impl(
+        &self,
+        request: &SelectionRequest,
+        book: &LimitBook,
+    ) -> Result<Vec<(AgentSoftware, String)>, InjectionError> {
+        let unnamed = SelectionRequest {
+            policy: request.policy.clone(),
+            ..SelectionRequest::unnamed(request.agent)
+        };
+        match self.ranked(&unnamed, book).await? {
+            Ranked::Order { order, .. } => {
+                Ok(order.into_iter().map(|(account, _)| (account.agent, account.name)).collect())
+            }
+            Ranked::Named { account, .. } => Ok(vec![(account.agent, account.name)]),
+        }
+    }
+
+    /// The named account of `request` (checked against the policy), else the
+    /// accounts [`super::selection::candidate_order`] ranks for it, in order.
+    async fn ranked(
+        &self,
+        request: &SelectionRequest,
+        book: &LimitBook,
+    ) -> Result<Ranked, InjectionError> {
+        let agent = request.agent;
+        let config = self.config_or_unavailable()?;
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
+        let all = registry.all_accounts().await;
+        let policy_error = |message: String| InjectionError::PolicyRefused { message };
+        // The policy over the proxy host's own accounts (Q35); one that
+        // restricts nothing is no policy.
+        let policy = match request.policy.as_ref().filter(|policy| policy.restricts()) {
+            None => None,
+            Some(policy) => {
+                let configured: Vec<ConfiguredAccount> =
+                    all.iter().map(ConfiguredAccount::from_account).collect();
+                Some(policy.evaluate(&configured))
+            }
+        };
+
+        // The session's agent's accounts, and for OpenCode the held logins of
+        // the ChatGPT and grok families, which serve it too (decision Q39).
+        let serving = accounts_serving(&all, agent);
+        if let Some(name) = &request.named {
+            let account = serving.iter().find(|account| &account.name == name).cloned();
+            let account = account.ok_or_else(|| InjectionError::AccountNotFound {
+                agent: agent.cli_arg().to_string(),
+                account: name.clone(),
+            })?;
+            match &policy {
+                Some(Err(error)) => return Err(policy_error(error.to_string())),
+                Some(Ok(policy)) if !policy.permits_account(&account) => {
+                    return Err(policy_error(
+                        NoPermittedAccountError::new(&agent, [name.clone()], policy).to_string(),
+                    ));
+                }
+                _ => {}
+            }
+            return Ok(Ranked::Named {
+                config,
+                account: Box::new(account),
+            });
+        }
+
+        // An account the store lists from the vault without a secret of it
+        // (a metadata entry: every credential is held by another device) is
+        // never a candidate (`specs/Vault-Account-Registry.md` § The vault is
+        // the account registry); named, it is refused as inactive.
+        let agent_accounts: Vec<Account> =
+            serving.into_iter().filter(|account| !account.is_metadata_entry()).collect();
+        let no_account = || InjectionError::NoAccount {
+            agent: agent.cli_arg().to_string(),
+        };
+        let any_active = agent_accounts.iter().any(|account| {
+            account.status == AccountStatus::Active
+                && !account.encrypted
+                && !request.exclude.contains(&account.name)
+        });
+        if !any_active {
+            return Err(no_account());
+        }
+        let policy = match policy {
+            None => None,
+            Some(Ok(policy)) => Some(policy),
+            Some(Err(error)) => return Err(policy_error(error.to_string())),
+        };
+        let settings = self.selection_settings();
+        let rotation = ah_credentials::load_rotation_state(&config).await.unwrap_or_default();
+        let now = chrono::Utc::now();
+        let snapshots = book.snapshots();
+        // What every other device knows (decision Q86): the custodian's sync
+        // leaves the merged windows and load reports in the store.
+        let view = read_view(&config, now);
+        // Limits and load are per account, whichever agent's session met them
+        // or runs on it (decision Q39: the provider meters the account), and
+        // whichever device's credential of it met them (Q86).
+        // Account health (decision Q95): a successful verification the
+        // registry recorded after an account's 401s began (`ah credentials
+        // verify`, a re-authentication) ends the episode; an unhealthy
+        // account is then held back like a limited one, with no reset to
+        // wait for.
+        for account in &agent_accounts {
+            if let (Some(at), Some(ah_credentials::VerifyResult::Success)) = (
+                account.telemetry.last_verified,
+                account.telemetry.last_verify_result.as_ref(),
+            ) {
+                book.health().record_verified(account.agent, &account.name, at);
+            }
+        }
+        let limited: std::collections::HashSet<String> = agent_accounts
+            .iter()
+            .filter(|account| {
+                book.is_unhealthy(account.agent, &account.name)
+                    || account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
+                        .is_some()
+            })
+            .map(|account| account.name.clone())
+            .collect();
+        let mut live = live_load(&agent_accounts, &all, &request.live);
+        add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
+        let weights = settings.weights();
+        let order = candidate_order(&OrderInputs {
+            agent,
+            accounts: &agent_accounts,
+            policy: policy.as_ref(),
+            default_account: config.default_account_for_agent(agent.cli_arg()),
+            session_affinity: request.session_affinity.as_deref(),
+            associated_account: request.associated_account.as_deref(),
+            exclude: &request.exclude,
+            alternates_only: request.alternates_only,
+            live: &live,
+            limited: &limited,
+            limits: &snapshots,
+            weights: &weights,
+            rotation: &rotation,
+            now,
+        })
+        .map_err(|error| policy_error(error.to_string()))?;
+        let order = order
+            .into_iter()
+            .filter_map(|(name, reason)| {
+                agent_accounts
+                    .iter()
+                    .find(|account| account.name == name)
+                    .map(|account| (account.clone(), reason))
+            })
+            .collect();
+        Ok(Ranked::Order { config, order })
+    }
+
+    /// The credential of the registry `account`: refusals for its status,
+    /// its encryption, a rotating login this host does not hold; a held or
+    /// Google login refreshed through the shared caches.
+    async fn resolve_account(
+        &self,
+        config: CredentialsConfig,
+        account: Account,
+    ) -> Result<UpstreamCredential, InjectionError> {
         let this_device = ah_credentials::held::this_host_device_id(&config);
         let held_here = ah_credentials::held::is_held_by(&account, this_device.as_deref());
+        if account.is_metadata_entry() {
+            return Err(InjectionError::AccountInactive {
+                account: account.name,
+            });
+        }
         // A held login whose refresh was rejected is `expired`; its own code
         // says why, rather than "inactive".
         if let Some(failure) = HeldFailure::recorded(&account).filter(|_| held_here) {
@@ -771,10 +1628,67 @@ impl RegistryCredentialSource {
                 account: account.name,
             });
         }
+        if let Some(refusal) = vault_view_refusal(&account, this_device.as_deref()) {
+            return Err(refusal);
+        }
+        let held_by_view = held_here_in_vault(&account, this_device.as_deref());
+        if (held_here || held_by_view) && !key_file_present(&config, &account) {
+            // Q76: held here and the secret is gone. An interrupted handover
+            // or intake explains it (its journal's recovery decides); else
+            // it is `secret_missing`, which only the operator repairs.
+            let journaled = ah_credentials::vault_account::handover::read_handover_journal(
+                &config,
+                &account.name,
+                account.agent,
+            )
+            .await
+            .map_or(true, |journal| journal.is_some())
+                || ah_credentials::vault_account::handover::read_intake_journal(
+                    &config,
+                    &account.name,
+                    account.agent,
+                )
+                .await
+                .map_or(true, |journal| journal.is_some());
+            return Err(if journaled {
+                InjectionError::AccountInactive {
+                    account: account.name,
+                }
+            } else {
+                InjectionError::HeldCredentialMissing {
+                    account: account.name,
+                }
+            });
+        }
         // The storage error is dropped on purpose: it can quote the file.
         let payload = ah_credentials::storage::read_account_credentials(&config, &account, None)
             .await
             .map_err(|_| InjectionError::CredentialStoreUnavailable)?;
+        // Decision Q32: a Google login's refresh token does not rotate, so
+        // the rotation guard below does not apply to it, whatever kind an
+        // earlier release recorded for the account.
+        match GoogleLogin::of(account.agent, &payload) {
+            Some(Ok(login)) => return self.resolve_google(account.name, login).await,
+            Some(Err(unsupported)) => {
+                tracing::info!(
+                    account = %account.name,
+                    agent = account.agent.cli_arg(),
+                    auth_method = %unsupported.auth_method,
+                    "a Google login of this auth_method (agy) or type (Gemini CLI) is not served"
+                );
+                return Err(InjectionError::UnsupportedCredential {
+                    account: account.name,
+                });
+            }
+            None => {}
+        }
+        // Decisions Q45 and Q46: a Cursor API key is exchanged here, and a
+        // Cursor login's access token is presented as stored; `cursor-agent`
+        // never sends a refresh grant, so the refresh token a login carries
+        // is never presented and the rotation guard below does not apply.
+        if let Some(cursor) = CursorCredential::of(account.agent, &payload) {
+            return self.resolve_cursor(account, cursor).await;
+        }
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
             let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
             return match (&self.held, held_here && holdable) {
@@ -792,6 +1706,66 @@ impl RegistryCredentialSource {
             };
         }
         credential_from_payload(&account, &payload)
+    }
+
+    /// The credential of a Google login: its current access token, refreshed
+    /// first when due (so a dead login fails the capture session).
+    async fn resolve_google(
+        &self,
+        account: String,
+        login: GoogleLogin,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        let Some(logins) = &self.google else {
+            return Err(InjectionError::google(
+                login.agent(),
+                &account,
+                &GoogleFailure::RefreshUnavailable {
+                    retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
+                    reason: "the refresh client is unavailable".into(),
+                },
+            ));
+        };
+        let binding = Arc::new(GoogleBinding {
+            logins: logins.clone(),
+            account,
+            login,
+        });
+        binding.current().await.map(|(credential, _)| credential)
+    }
+
+    /// The credential of a Cursor account: an API key's exchanged access
+    /// token (exchanged first when due, so a refused key fails the capture
+    /// session), or a login's stored access token while it has not expired.
+    async fn resolve_cursor(
+        &self,
+        account: Account,
+        cursor: CursorCredential,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        if let Some(token) = cursor.login_token_at(chrono::Utc::now()) {
+            let token = token.map_err(|failure| InjectionError::cursor(&account.name, &failure))?;
+            return cursor_credential(&account.name, account.agent, token);
+        }
+        let CursorCredential::ApiKey(api_key) = cursor else {
+            return Err(InjectionError::UnsupportedCredential {
+                account: account.name,
+            });
+        };
+        let Some(exchanges) = &self.cursor else {
+            return Err(InjectionError::cursor(
+                &account.name,
+                &CursorFailure::ExchangeUnavailable {
+                    retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
+                    reason: "the exchange client is unavailable".into(),
+                },
+            ));
+        };
+        let binding = Arc::new(CursorBinding {
+            exchanges: exchanges.clone(),
+            account: account.name,
+            agent: account.agent,
+            api_key,
+        });
+        binding.current().await.map(|(credential, _)| credential)
     }
 
     /// The credential of a login this host holds: the cache is brought in
@@ -816,24 +1790,421 @@ impl RegistryCredentialSource {
     }
 }
 
+/// Whether a key file of `account` (plain or encrypted) is in the store.
+fn key_file_present(config: &CredentialsConfig, account: &Account) -> bool {
+    [false, true].iter().any(|encrypted| {
+        ah_credentials::storage::credential_file_path(
+            config,
+            &account.name,
+            &account.agent,
+            *encrypted,
+        )
+        .is_ok_and(|path| path.is_file())
+    })
+}
+
+/// Whether the store's view of the vault records a non-reusable credential
+/// of `account` as held by this host (`this_device`) for the proxy to serve:
+/// active, held (not handed over), `serves = "llm-proxy"`.
+fn held_here_in_vault(account: &Account, this_device: Option<&str>) -> bool {
+    use ah_credentials::vault_account::{CredentialReuse, EntryState, HolderCustody, HolderServes};
+    let Some(this_device) = this_device else {
+        return false;
+    };
+    account.credentials.iter().any(|credential| {
+        credential.in_vault
+            && credential.kind == CredentialReuse::NonReusable
+            && credential.state == EntryState::Active
+            && credential.holder.as_ref().is_some_and(|holder| {
+                holder.device == this_device
+                    && holder.custody.unwrap_or(HolderCustody::Held) == HolderCustody::Held
+                    && holder.serves_or_default() == HolderServes::LlmProxy
+            })
+    })
+}
+
+/// Why the store's view of the vault (`specs/Vault-Account-Registry.md`
+/// § When the vault and the secrets disagree, Q76 per credential) keeps this
+/// host from serving the login `account` stores, if it does. The proxy
+/// never opens the vault (Q75): it reads what the custodian's last sync
+/// recorded in `accounts.toml`, at every connection, so a change the sync
+/// brings applies to the next connection.
+///
+/// The login is the credential whose secret the view places in this store
+/// (`key_path`). Refused:
+///
+/// - a credential retired or removed (by itself or by its account), or one
+///   whose identity, read from its claims, is another account's than the
+///   one it is recorded under (`account_identity_mismatch`): inactive;
+/// - a non-reusable credential the vault records as held by another device,
+///   or handed over from here (`handover-pending`), even while a holder
+///   record of this host's says otherwise (two claims; the earlier keeps
+///   it, Q71): not held here;
+/// - a credential held here for the custodian's own agents
+///   (`serves = "device"`, the Free login of the migration): listed, never
+///   served.
+///
+/// `None` when the view says nothing (an account the vault does not record
+/// yet) or allows it.
+pub(crate) fn vault_view_refusal(
+    account: &Account,
+    this_device: Option<&str>,
+) -> Option<InjectionError> {
+    use ah_credentials::vault_account::{
+        CredentialReuse, EntryState, HolderCustody, HolderServes, IdentitySource,
+    };
+    let view = account.vault.as_ref()?;
+    let inactive = || InjectionError::AccountInactive {
+        account: account.name.clone(),
+    };
+    let not_held = || InjectionError::RotatingCredentialUnsupported {
+        account: account.name.clone(),
+    };
+    // An account merged into another (Q82 rule 5) keeps its entry here, with
+    // the key file where it is, and is served under its old name; its
+    // credential's own state decides.
+    if view.state != EntryState::Active && view.merged_into.is_none() {
+        return Some(inactive());
+    }
+    let local = account
+        .credentials
+        .iter()
+        .find(|credential| credential.in_vault && credential.secret_here())?;
+    if local.state != EntryState::Active {
+        return Some(inactive());
+    }
+    let claimed = view.identity.as_ref().filter(|identity| {
+        identity.source == IdentitySource::Claims && !identity.provider_account_sha256.is_empty()
+    });
+    if claimed.is_some_and(|identity| {
+        !local.provider_account_sha256.is_empty()
+            && local.provider_account_sha256 != identity.provider_account_sha256
+    }) {
+        return Some(inactive());
+    }
+    if local.kind == CredentialReuse::Reusable {
+        return None;
+    }
+    let holder = local.holder.as_ref()?;
+    if Some(holder.device.as_str()) != this_device
+        || holder.custody.unwrap_or(HolderCustody::Held) != HolderCustody::Held
+        || holder.serves_or_default() != HolderServes::LlmProxy
+    {
+        return Some(not_held());
+    }
+    None
+}
+
+/// The hosts an endpoint-bound key of `agent` may be presented on: the
+/// endpoint's host, when it is one of the agent's own backend-serviced
+/// production hosts (`ah_credentials::endpoint_keys`, G9).
+fn endpoint_hosts(agent: AgentSoftware, host: &str) -> Vec<&'static str> {
+    agent
+        .provider_model()
+        .production_redirect_hosts()
+        .filter(|provider_host| !provider_host.forward_only && provider_host.host == host)
+        .map(|provider_host| provider_host.host)
+        .collect()
+}
+
+/// Every host an endpoint-bound key (a Goose provider key, a Qwen Code key)
+/// can be presented on ([`endpoint_hosts`]), for [`has_injection_rule`].
+fn endpoint_key_hosts() -> Vec<&'static str> {
+    use ah_credentials::endpoint_keys::{GooseProvider, QWEN_ENDPOINTS, qwen_endpoint_host};
+    GooseProvider::ALL
+        .iter()
+        .flat_map(|provider| endpoint_hosts(AgentSoftware::Goose, provider.host()))
+        .chain(
+            QWEN_ENDPOINTS.iter().flat_map(|endpoint| {
+                endpoint_hosts(AgentSoftware::Qwen, qwen_endpoint_host(endpoint))
+            }),
+        )
+        .collect()
+}
+
+/// G9 (decisions Q53 and Q54): the credential of a Goose or Qwen Code
+/// account, an API key presented on its provider's or endpoint's host only,
+/// with the descriptor that points the device's agent there. `None` for
+/// another agent.
+fn endpoint_key_credential(
+    account: &Account,
+    payload: &serde_json::Value,
+) -> Option<Result<UpstreamCredential, InjectionError>> {
+    use ah_credentials::endpoint_keys::{goose_key, is_model_id, qwen_key};
+    use ah_credentials::provider_headers::CredentialInfo;
+    let unsupported = || InjectionError::UnsupportedCredential {
+        account: account.name.clone(),
+    };
+    let (provider, key, host, placeholder) = match account.agent {
+        AgentSoftware::Goose => {
+            let Some(key) = goose_key(payload) else {
+                return Some(Err(unsupported()));
+            };
+            let placeholder = PlaceholderDescriptor::GooseKey {
+                provider: key.provider.id().to_string(),
+                model: key.model.filter(|model| is_model_id(model)),
+            };
+            (
+                key.provider.header_provider(),
+                key.key,
+                key.provider.host(),
+                placeholder,
+            )
+        }
+        AgentSoftware::Qwen => {
+            let key = match qwen_key(payload) {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::info!(
+                        account = %account.name,
+                        reason = %error,
+                        "a Qwen Code account the remote proxy does not serve"
+                    );
+                    return Some(Err(unsupported()));
+                }
+            };
+            let host = key.host();
+            let placeholder = PlaceholderDescriptor::QwenKey {
+                base_url: key.base_url.to_string(),
+                model: key.model.filter(|model| is_model_id(model)),
+            };
+            (ProviderKind::OpenAi, key.key, host, placeholder)
+        }
+        _ => return None,
+    };
+    let hosts = endpoint_hosts(account.agent, host);
+    if hosts.is_empty() {
+        return Some(Err(InjectionError::ProviderNotRouted {
+            account: account.name.clone(),
+            provider: provider.name(),
+        }));
+    }
+    let mut headers: Vec<(String, String)> =
+        provider_headers(provider.name(), &CredentialInfo::api_key(key))
+            .into_iter()
+            .collect();
+    headers.sort();
+    Some(Ok(UpstreamCredential {
+        account_name: account.name.clone(),
+        agent: account.agent,
+        provider,
+        auth_mode: AuthMode::ApiKey,
+        headers,
+        hosts,
+        refreshed: None,
+        placeholder: Some(placeholder),
+        mirror_request_header: false,
+    }))
+}
+
 /// The upstream credential a stored `account` payload presents.
 fn credential_from_payload(
     account: &Account,
     payload: &serde_json::Value,
 ) -> Result<UpstreamCredential, InjectionError> {
+    if let Some(credential) = endpoint_key_credential(account, payload) {
+        return credential;
+    }
+    // G9 (decision Q55): a Copilot account is a GitHub token Copilot CLI
+    // presents itself; one it would refuse (a classic or an expiring token)
+    // is not served either.
+    if account.agent == AgentSoftware::Copilot
+        && ah_credentials::copilot_login::stored_token(payload)
+            .is_none_or(|token| ah_credentials::copilot_login::servable_token(&token).is_err())
+    {
+        return Err(InjectionError::UnsupportedCredential {
+            account: account.name.clone(),
+        });
+    }
     let (provider, credential) = credential_info_from_stored(account.agent, payload).ok_or(
         InjectionError::UnsupportedCredential {
             account: account.name.clone(),
         },
     )?;
     let audience = CredentialAudience::of_stored(account.agent, provider, payload);
-    UpstreamCredential::for_audience(
+    let mut upstream = UpstreamCredential::for_audience(
         account.name.clone(),
         account.agent,
         provider,
         audience,
         &credential,
-    )
+    )?;
+    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload)
+        .or_else(|| amp_placeholder(account.agent, payload))
+        .or_else(|| claude_oauth_token_placeholder(account.agent, provider, credential.auth_mode))
+        .or_else(|| {
+            // The device's Copilot runs with the placeholder token; the
+            // descriptor names the session-scoped host its relay forwards.
+            (account.agent == AgentSoftware::Copilot).then_some(PlaceholderDescriptor::Copilot {})
+        });
+    Ok(upstream)
+}
+
+/// The descriptor of a Claude account that is a static subscription token
+/// (a minted setup token, or a stored key with the OAuth prefix): the
+/// device's Claude Code runs on it in subscription mode, as the token would
+/// put it (`CLAUDE_CODE_OAUTH_TOKEN`), rather than as a third-party API
+/// credential (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
+/// device's agent sees). A rotating claude.ai login reaches here only when
+/// it is held, and its descriptor then comes from its shape
+/// ([`HeldBinding::current`]); an Anthropic API key gets none, so the device
+/// keeps API-key mode, which is what that account bills as.
+fn claude_oauth_token_placeholder(
+    agent: AgentSoftware,
+    provider: ProviderKind,
+    auth_mode: AuthMode,
+) -> Option<PlaceholderDescriptor> {
+    (agent == AgentSoftware::Claude
+        && provider == ProviderKind::Anthropic
+        && auth_mode == AuthMode::OAuthSubscription)
+        .then_some(PlaceholderDescriptor::ClaudeOauthToken {})
+}
+
+/// The descriptor of an Amp account (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G6): the device's Amp runs with the placeholder `AMP_API_KEY` whatever
+/// the account is, and the descriptor names the session-scoped hosts its
+/// relay forwards here. A held OAuth login's descriptor comes from its
+/// shape ([`HeldBinding::current`]); this is the API key's.
+fn amp_placeholder(
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Option<PlaceholderDescriptor> {
+    (agent == AgentSoftware::Amp).then(|| PlaceholderDescriptor::Amp {
+        oauth: ah_credentials::amp_login::stored_workos_client(payload).is_some(),
+    })
+}
+
+/// The placeholder a device's OpenCode runs with for an OpenCode account
+/// presented as `provider` to `audience` (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G5): its gateway's entry for a Zen or Go key, the Copilot entry for the
+/// Copilot login. A provider key needs none: the device's OpenCode is given
+/// the placeholder API key of every provider, as for every agent.
+fn opencode_placeholder(
+    agent: AgentSoftware,
+    provider: ProviderKind,
+    audience: CredentialAudience,
+    payload: &serde_json::Value,
+) -> Option<PlaceholderDescriptor> {
+    use ah_credentials::opencode_login::{COPILOT_PROVIDER, stored_gateway};
+    if agent != AgentSoftware::Opencode {
+        return None;
+    }
+    let provider_id = match (audience, provider) {
+        (CredentialAudience::OpenCodeGateway, _) => {
+            // A key stored as `OPENCODE_API_KEY` (or bare) is Zen's.
+            stored_gateway(payload)
+                .map_or(ah_credentials::opencode_login::ZEN_PROVIDER, |gateway| {
+                    gateway.provider_id()
+                })
+        }
+        (CredentialAudience::Provider(ProviderKind::GitHub), _) => COPILOT_PROVIDER,
+        _ => return None,
+    };
+    Some(PlaceholderDescriptor::OpencodeKey {
+        provider: provider_id.to_string(),
+    })
+}
+
+/// The limit view the custodian's sync left in the store `config` names
+/// (decision Q86), read at each selection; `None` when there is none (the
+/// proxy then selects on its own book and load). The proxy never opens the
+/// vault (Q75): the view carries no secret.
+fn read_view(
+    config: &CredentialsConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<ah_credentials::account_limits::view::LimitView> {
+    let dir = config.storage_dir().ok()?;
+    ah_credentials::account_limits::view::read_limit_view(&dir, now).0
+}
+
+/// Until when (Unix ms) `name` of `agent` is held back at `now`: by this
+/// proxy's own book, or by a window the limit view shows limited with a
+/// reset still to come (another device's credential of the account met the
+/// limit; Q86). A reset time is a fact about the provider, so such a window
+/// holds however old the view is, except where the book has a later reading
+/// of the same window that does not hold (the later observation wins).
+pub(crate) fn account_limited_until(
+    view: Option<&ah_credentials::account_limits::view::LimitView>,
+    book: &LimitBook,
+    agent: AgentSoftware,
+    name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    let now_ms = now.timestamp_millis();
+    let account_id = ah_account_limits::account_id(agent, name);
+    let from_view = view.and_then(|view| {
+        view.limiting_windows(&account_id, now_ms)
+            .filter(|window| {
+                match book.window_reading(&account_id, &window.window_kind, &window.scope, now_ms) {
+                    Some((observed_at_ms, holds)) => {
+                        holds || observed_at_ms <= window.observed_at_ms
+                    }
+                    None => true,
+                }
+            })
+            .filter_map(|window| window.reset_at_ms)
+            .max()
+    });
+    match (book.limited_until(agent, name, now_ms), from_view) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Add to `live` (the proxy's own live load of `candidates`, by name) the
+/// sessions other devices report for the same accounts in a fresh limit
+/// view (Q86): a workstation's local-mode sessions with its own credential
+/// of the account. The proxy's own reports are left out (its count is
+/// live), as is a stale view's load.
+fn add_other_devices_load(
+    live: &mut ah_credentials::LiveSessionCounts,
+    candidates: &[Account],
+    view: Option<&ah_credentials::account_limits::view::LimitView>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let Some(view) = view else {
+        return;
+    };
+    let others = view.other_load(now, |report| {
+        report.reporter == ah_account_limits::PROXY_LOAD_REPORTER
+            || report.device_id.starts_with("proxy:")
+    });
+    for account in candidates {
+        if let Some(sessions) =
+            others.get(&ah_account_limits::account_id(account.agent, &account.name))
+        {
+            *live.entry(account.name.clone()).or_insert(0) += sessions;
+        }
+    }
+}
+
+/// The live load of each of `candidates` (the accounts serving one agent),
+/// by name: every live session bound to that account, whichever agent's
+/// session it is. A binding names an account by name for its session's
+/// agent ([`accounts_serving`] over `all`), so an OpenCode session bound to
+/// a held Codex login counts toward that login, and so does a Codex session
+/// (decision Q39: selection counts load per account across both agents).
+pub fn live_load(
+    candidates: &[Account],
+    all: &[Account],
+    live: &super::selection::LiveBindings,
+) -> ah_credentials::LiveSessionCounts {
+    let mut load = ah_credentials::LiveSessionCounts::new();
+    for ((session_agent, name), count) in live {
+        let Some(bound) = accounts_serving(all, *session_agent)
+            .into_iter()
+            .find(|account| &account.name == name)
+        else {
+            continue;
+        };
+        if candidates
+            .iter()
+            .any(|candidate| candidate.agent == bound.agent && candidate.name == bound.name)
+        {
+            *load.entry(bound.name).or_insert(0) += count;
+        }
+    }
+    load
 }
 
 impl UpstreamCredentialSource for RegistryCredentialSource {
@@ -842,6 +2213,60 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         selection: &'a AccountSelection,
     ) -> BoxFuture<'a, Result<UpstreamCredential, InjectionError>> {
         Box::pin(self.resolve_selection(selection))
+    }
+
+    fn select<'a>(
+        &'a self,
+        request: &'a SelectionRequest,
+        book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<SelectedCredential, InjectionError>> {
+        Box::pin(self.select_impl(request, book))
+    }
+
+    fn permitted<'a>(
+        &'a self,
+        request: &'a SelectionRequest,
+        book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
+        Box::pin(self.permitted_impl(request, book))
+    }
+
+    fn settings(&self) -> SelectionSettings {
+        self.selection_settings()
+    }
+
+    fn limit_view(&self) -> Option<ah_credentials::account_limits::view::LimitView> {
+        let config = self.load_config().ok()?;
+        read_view(&config, chrono::Utc::now())
+    }
+
+    fn health_store(&self) -> Option<PathBuf> {
+        self.load_config().ok()?.storage_dir().ok()
+    }
+
+    fn load_by_account<'a>(
+        &'a self,
+        live: &'a super::selection::LiveBindings,
+    ) -> BoxFuture<'a, std::collections::HashMap<(AgentSoftware, String), u32>> {
+        Box::pin(async move {
+            let mut load = std::collections::HashMap::new();
+            let Ok(config) = self.load_config() else {
+                return load;
+            };
+            let registry = AccountRegistry::new(config);
+            if registry.load().await.is_err() {
+                return load;
+            }
+            let all = registry.all_accounts().await;
+            for ((agent, name), count) in live {
+                if let Some(account) =
+                    accounts_serving(&all, *agent).into_iter().find(|account| &account.name == name)
+                {
+                    *load.entry((account.agent, account.name.clone())).or_insert(0) += count;
+                }
+            }
+            load
+        })
     }
 }
 
@@ -864,23 +2289,252 @@ fn read_credentials_config(path: &Path) -> anyhow::Result<CredentialsConfig> {
     }
 }
 
-/// The upstream rewriting of one authenticated connection: a resolved
-/// credential and the capture session its requests are attributed to.
+/// What account selection and runtime switching share across the
+/// connections of one `serve-remote` process: the credential source, the
+/// limit book and the capture-session table (for the live load and the
+/// affinity records).
+pub(crate) struct RemoteAccounts {
+    pub(crate) source: Arc<dyn UpstreamCredentialSource>,
+    pub(crate) book: Arc<LimitBook>,
+    pub(crate) sessions: Arc<CaptureSessions>,
+    /// Held from an unnamed capture session's selection until it is issued,
+    /// so the next selection counts it in the live load (the per-account cap
+    /// under concurrent openings).
+    pub(crate) selection_turn: tokio::sync::Mutex<()>,
+    /// How a switched session's new account reaches its agent: through the
+    /// agent's own login where its measured strategy allows (a shim writes
+    /// it), else by substitution (ACS-AREQ1,
+    /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
+    pub(crate) coordinator: super::switch_coordinator::SwitchCoordinator,
+}
+
+impl RemoteAccounts {
+    /// Choose the account of a new capture session for `request` (decision
+    /// Q34's order: named, the proxy's affinity record, the device's hint,
+    /// selection).
+    pub(crate) async fn select_for(
+        &self,
+        request: &CaptureSessionRequest,
+        agent: AgentSoftware,
+    ) -> Result<SelectedCredential, InjectionError> {
+        let selection = SelectionRequest {
+            agent,
+            named: request.account.clone(),
+            session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            associated_account: request.associated_account.clone(),
+            policy: request.llm_policy.clone(),
+            live: self.sessions.live_bindings(chrono::Utc::now()),
+            exclude: Vec::new(),
+            alternates_only: false,
+        };
+        self.source.select(&selection, &self.book).await
+    }
+
+    /// Report this proxy's live load per account, as `schedule` decides
+    /// (decision Q86): its open capture sessions bound to each account, as
+    /// `load` observations of the reporter [`ah_account_limits::PROXY_LOAD_REPORTER`]
+    /// through the limit reporter (sink (c), the server's ingest). A
+    /// remote-mode session is counted here only, never by the device that
+    /// launched it. Nothing is sent without a reporter.
+    pub(crate) async fn report_load(&self, schedule: &mut ah_account_limits::LoadReportSchedule) {
+        let now = chrono::Utc::now();
+        let live = self.sessions.live_bindings(now);
+        let by_account = self.source.load_by_account(&live).await;
+        let mut agents = std::collections::HashMap::new();
+        let counts: std::collections::HashMap<String, u32> = by_account
+            .into_iter()
+            .map(|((agent, name), count)| {
+                let id = ah_account_limits::account_id(agent, &name);
+                agents.insert(id.clone(), agent);
+                (id, count)
+            })
+            .collect();
+        let now_ms = now.timestamp_millis();
+        let observations: Vec<ah_account_limits::WindowObservation> = schedule
+            .due(&counts, now_ms)
+            .into_iter()
+            .filter_map(|(account_id, sessions)| {
+                let agent = agents.get(&account_id).copied().or_else(|| {
+                    let (agent, _) = account_id.split_once(':')?;
+                    agent.parse::<AgentSoftware>().ok()
+                })?;
+                let observed = ah_account_limits::ObservedAccount {
+                    account_id,
+                    agent: agent.cli_arg().to_string(),
+                    limit_provider: ah_account_limits::limit_provider_for(agent, None),
+                };
+                Some(ah_account_limits::load_observation(
+                    &observed,
+                    ah_account_limits::PROXY_LOAD_REPORTER,
+                    sessions,
+                    ah_account_limits::LimitSource::ProxyHeader,
+                    super::selection::LIMIT_BOOK_DEVICE,
+                    now_ms,
+                ))
+            })
+            .collect();
+        self.book.report(observations);
+    }
+
+    /// The credential of `session`'s bound account. A session recorded
+    /// before proxy-side selection (no bound account) is bound now.
+    pub(crate) async fn credential_for(
+        &self,
+        session: &CaptureSession,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        if session.binding().account.is_some() {
+            return self.source.resolve(&session.selection()).await;
+        }
+        let agent = session.agent();
+        let selected = self
+            .source
+            .select(
+                &SelectionRequest {
+                    live: self.sessions.live_bindings(chrono::Utc::now()),
+                    policy: session.llm_policy().cloned(),
+                    ..SelectionRequest::unnamed(agent)
+                },
+                &self.book,
+            )
+            .await?;
+        let account = selected.credential.account_name().to_string();
+        session.rebind(&account, selected.reason);
+        self.sessions.record_affinity(agent, session.ah_session_id(), &account);
+        Ok(selected.credential)
+    }
+
+    /// A permitted alternate for `session`, away from every account in
+    /// `tried` (the current one and those this request was sent on): the
+    /// scored selection under the session's policy, never a limited account
+    /// (decisions Q37, Q94). `None` for a named session or when none exists.
+    async fn alternate_for(
+        &self,
+        session: &CaptureSession,
+        tried: &[String],
+    ) -> Option<SelectedCredential> {
+        if session.is_named() {
+            return None;
+        }
+        let agent = session.agent();
+        let request = SelectionRequest {
+            policy: session.llm_policy().cloned(),
+            live: self.sessions.live_bindings(chrono::Utc::now()),
+            exclude: tried.to_vec(),
+            alternates_only: true,
+            ..SelectionRequest::unnamed(agent)
+        };
+        match self.source.select(&request, &self.book).await {
+            Ok(selected) => Some(selected),
+            Err(error) => {
+                tracing::debug!(
+                    capture_session_id = %session.id(),
+                    code = error.code(),
+                    "no permitted alternate account"
+                );
+                None
+            }
+        }
+    }
+
+    /// When every account `session` may use is limited at `now_ms`, the
+    /// earliest time (Unix ms) one of them is released; `None` when one is
+    /// not limited, when the session is named (its own account's answer
+    /// stands), or when the accounts cannot be read (decision Q94).
+    async fn earliest_release(&self, session: &CaptureSession, now_ms: i64) -> Option<i64> {
+        if session.is_named() {
+            return None;
+        }
+        let request = SelectionRequest {
+            policy: session.llm_policy().cloned(),
+            ..SelectionRequest::unnamed(session.agent())
+        };
+        let permitted = self.source.permitted(&request, &self.book).await.ok()?;
+        // Another device's limit of an account holds here too (Q86).
+        let view = self.source.limit_view();
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)?;
+        let mut earliest: Option<i64> = None;
+        for (agent, name) in &permitted {
+            // An unhealthy account (decision Q95) serves no retry and has no
+            // reset: it neither holds the earliest release back nor names it.
+            if self.book.is_unhealthy(*agent, name) {
+                continue;
+            }
+            let until = account_limited_until(view.as_ref(), &self.book, *agent, name, now)?;
+            earliest = Some(earliest.map_or(until, |earliest| earliest.min(until)));
+        }
+        earliest
+    }
+}
+
+/// The upstream rewriting of one authenticated connection: the capture
+/// session its requests are attributed to, and the credential of the
+/// account the session is bound to.
 ///
-/// A held login's credential is looked up again for every request
-/// ([`UpstreamCredential::for_request`]), so a token refreshed while the
-/// tunnel is open is used by the next request in it.
+/// The credential is looked up again for every request: a held login's
+/// current access token ([`UpstreamCredential::for_request`]), and the
+/// session's account itself, which a runtime switch on any of the
+/// session's connections may have changed.
 pub(crate) struct ConnectionInjection {
-    credential: UpstreamCredential,
+    credential: std::sync::Mutex<UpstreamCredential>,
     session: Arc<CaptureSession>,
+    accounts: Arc<RemoteAccounts>,
+    /// The account a held request waits on (for `limit_wait_completed`).
+    holding: std::sync::Mutex<Option<String>>,
+    /// The credentials of the accounts a request was detoured to
+    /// ([`ReplayDecision::Detour`], decision Q95), by account name: looked
+    /// up again by the detoured attempt and by the hooks that observe its
+    /// answer. At most one per account the session may use.
+    detours: std::sync::Mutex<std::collections::HashMap<String, UpstreamCredential>>,
 }
 
 impl ConnectionInjection {
-    pub(crate) fn new(credential: UpstreamCredential, session: Arc<CaptureSession>) -> Self {
+    pub(crate) fn new(
+        credential: UpstreamCredential,
+        session: Arc<CaptureSession>,
+        accounts: Arc<RemoteAccounts>,
+    ) -> Self {
         Self {
-            credential,
+            credential: std::sync::Mutex::new(credential),
             session,
+            accounts,
+            holding: std::sync::Mutex::new(None),
+            detours: std::sync::Mutex::default(),
         }
+    }
+
+    fn credential(&self) -> UpstreamCredential {
+        self.credential.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// The credential an attempt was sent with: the detour's (`detour`
+    /// names its account), else the connection's.
+    fn attempt_credential(&self, detour: Option<&str>) -> UpstreamCredential {
+        detour
+            .and_then(|account| {
+                self.detours
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(account)
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.credential())
+    }
+
+    fn set_credential(&self, credential: UpstreamCredential) {
+        *self.credential.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = credential;
+    }
+
+    /// The credential of the session's bound account now: the cached one,
+    /// or, after a switch made on another connection, the new account's.
+    async fn current_credential(&self) -> Result<UpstreamCredential, InjectionError> {
+        let cached = self.credential();
+        let bound = self.session.binding().account;
+        if bound.as_deref().is_none_or(|bound| bound == cached.account_name()) {
+            return Ok(cached);
+        }
+        let fresh = self.accounts.source.resolve(&self.session.selection()).await?;
+        self.set_credential(fresh.clone());
+        Ok(fresh)
     }
 
     /// A refusal answered inside the tunnel: the error's status, its
@@ -899,11 +2553,687 @@ impl ConnectionInjection {
             body: error.json_body(),
         }
     }
+
+    /// The `403` [`super::path_policy::PATH_REFUSED`] refusal of a request
+    /// outside its host's allowlist (decision Q42). The log names the path,
+    /// never the query or the body, which can carry identifiers.
+    fn path_refusal(&self, origin_host: &str, method: &str, path: &str) -> UpstreamRefusal {
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            host = %origin_host,
+            method = %method,
+            path = %path,
+            code = super::path_policy::PATH_REFUSED,
+            "refused a request outside the injected host's allowlist; nothing was forwarded"
+        );
+        UpstreamRefusal {
+            status: 403,
+            retry_after_secs: None,
+            content_type: "application/json",
+            body: super::path_policy::refusal_body(origin_host, method, path),
+        }
+    }
+
+    /// Decision Q45: the answer to a device's Cursor API-key exchange
+    /// (`POST api2.cursor.sh/auth/exchange_user_api_key`). Nothing is
+    /// forwarded:
+    ///
+    /// - for a session whose account is not a Cursor account, the request is
+    ///   refused like any path outside the allowlist;
+    /// - an exchange of anything but the remote-mode placeholder key is
+    ///   refused `403` [`DEVICE_API_KEY_REFUSED`];
+    /// - otherwise the session's account must be servable now (an API key is
+    ///   exchanged on this host first when due, so a refused key answers its
+    ///   own code here), and the answer is `cursor-agent`'s exchange shape
+    ///   with placeholders: an unsigned JWT-shaped access token whose `exp`
+    ///   is a year ahead (the CLI exchanges again only within 300 seconds of
+    ///   it) and the placeholder refresh token, which the CLI never presents.
+    async fn answer_cursor_exchange(
+        &self,
+        origin_host: &str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> UpstreamRefusal {
+        if self.credential().provider() != ProviderKind::Cursor {
+            return self.path_refusal(origin_host, method, path);
+        }
+        let presented = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| {
+                let (scheme, token) = value.trim().split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+            });
+        if presented != Some(ah_credentials::cursor_login::PLACEHOLDER_API_KEY) {
+            tracing::info!(
+                capture_session_id = %self.session.id(),
+                code = DEVICE_API_KEY_REFUSED,
+                "refused a Cursor API-key exchange that does not carry the placeholder; nothing \
+                 was forwarded"
+            );
+            return UpstreamRefusal {
+                status: 403,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({
+                    "error": DEVICE_API_KEY_REFUSED,
+                    "message": "the remote LLM proxy exchanges only the remote-mode placeholder \
+                                API key; the proxy host holds the account's credential. Remove \
+                                the Cursor API key from the device's environment and arguments",
+                })
+                .to_string(),
+            };
+        }
+        // As for a forwarded request: an expired or evicted session serves
+        // nothing more.
+        if let Err(error) = self.session.touch() {
+            return UpstreamRefusal {
+                status: 502,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
+                    .to_string(),
+            };
+        }
+        let current = match self.current_credential().await {
+            Ok(current) => current,
+            Err(error) => return self.refusal(&error),
+        };
+        if let Err(error) = current.for_request().await {
+            return self.refusal(&error);
+        }
+        let now = chrono::Utc::now();
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            account = %current.account_name(),
+            "answered a Cursor API-key exchange with a placeholder token"
+        );
+        UpstreamRefusal {
+            status: 200,
+            retry_after_secs: None,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "accessToken": ah_credentials::held_placeholder::placeholder_access_token(now),
+                "refreshToken": ah_credentials::held_placeholder::PLACEHOLDER_REFRESH_TOKEN,
+            })
+            .to_string(),
+        }
+    }
+
+    /// The headers of a request presented with `credential`: the agent's
+    /// `headers` with the credential applied, and the credential's version.
+    async fn headers_with(
+        &self,
+        credential: &UpstreamCredential,
+        origin_host: &str,
+        headers: &[(String, String)],
+    ) -> Result<UpstreamHeaders, UpstreamRefusal> {
+        // The listener checked the CONNECT / base-URL host already and the
+        // tunnel is bound to it; this re-check keeps the rule local to the
+        // credential (and covers a switched or detoured account).
+        if !credential.serves_host(origin_host) {
+            return Err(self.refusal(&InjectionError::HostNotServed {
+                account: credential.account_name().to_string(),
+                host: origin_host.to_string(),
+            }));
+        }
+        let (presented, credential_generation) =
+            credential.for_request().await.map_err(|error| self.refusal(&error))?;
+        Ok(UpstreamHeaders {
+            headers: presented.apply(headers),
+            credential_generation,
+        })
+    }
+
+    fn event(&self, event: &str, account: &str, reason: &str) -> AccountEventLine {
+        AccountEventLine {
+            at: chrono::Utc::now(),
+            event: event.to_string(),
+            account: account.to_string(),
+            from_account: None,
+            reason: reason.to_string(),
+            reset_at_ms: None,
+            wait_seconds: None,
+        }
+    }
+
+    /// Move the session from `from` to the account of `credential`: the
+    /// durable binding, the AH session's affinity record, this connection's
+    /// credential and the `account_switched` event (decision Q37).
+    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: &str) {
+        let to = credential.account_name().to_string();
+        self.session.rebind(&to, SelectionReason::Switched);
+        self.accounts.sessions.record_affinity(
+            self.session.agent(),
+            self.session.ah_session_id(),
+            &to,
+        );
+        self.set_credential(credential);
+        let mut line = self.event("account_switched", &to, reason);
+        line.from_account = Some(from.to_string());
+        self.session.record_event(&line);
+    }
+
+    /// The session was just switched to `to`'s account by a fault to a
+    /// pending request: ask the switch coordinator how the agent gets the
+    /// new account (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence). `Some` is M1's retryable answer or M1′'s `401` for the
+    /// request (the shim acknowledged writing the new login); `None` serves
+    /// the request by substitution. A session without a shim is substituted
+    /// without asking anything.
+    async fn coordinate_switch(
+        &self,
+        to: &UpstreamCredential,
+        retry_of: Option<&str>,
+    ) -> Option<LocalAnswer> {
+        use super::switch_coordinator::SwitchAnswer;
+        let coordinator = &self.accounts.coordinator;
+        if !coordinator.has_shim(self.session.id()) {
+            return None;
+        }
+        // A held login's placeholder is known once its current credential
+        // was looked up.
+        let placeholder = match to.placeholder() {
+            Some(placeholder) => Some(placeholder.clone()),
+            None => to
+                .for_request()
+                .await
+                .ok()
+                .and_then(|(current, _)| current.placeholder().cloned()),
+        };
+        let account = to.account_name().to_string();
+        match coordinator
+            .on_switch(
+                self.session.id(),
+                self.session.agent(),
+                &account,
+                placeholder.as_ref(),
+                retry_of,
+                chrono::Utc::now(),
+            )
+            .await
+        {
+            SwitchAnswer::Retryable(answer) => {
+                self.session
+                    .record_event(&self.event("switch_ordered", &account, "native_file"));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            // M1′ (decision Q1): the shim acknowledged the new login, so the
+            // request is answered with the measured `401`. It is this
+            // proxy's own answer, never an upstream status: it reaches no
+            // health record (decision Q95 counts provider `401`s, which only
+            // `decide_replay` and `observe_upstream_status` see).
+            SwitchAnswer::CredentialError(answer) => {
+                self.session.record_event(&self.event(
+                    "switch_ordered",
+                    &account,
+                    "native_file_credential_error",
+                ));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            // Another request pending on the old account met the same switch:
+            // answered as the first was, without a new order.
+            SwitchAnswer::Reanswer {
+                answer,
+                credential_error,
+            } => {
+                self.session.record_event(&self.event(
+                    "switch_answered",
+                    &account,
+                    if credential_error {
+                        "native_file_credential_error"
+                    } else {
+                        "native_file"
+                    },
+                ));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            SwitchAnswer::Substitute(reason) => {
+                self.session.record_event(&self.event(
+                    "switch_substituted",
+                    &account,
+                    reason.as_str(),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Step 4 of the shim's sequence: the first request after an ordered
+    /// switch that carries the account identity tells whether the agent
+    /// adopted the new login (`switch_adopted`) or kept the old one
+    /// (`switch_not_adopted`, with the agent version, which is substituted
+    /// from then on). Either way the request is sent with the session's
+    /// current credential, so a request that kept the old identity is
+    /// served by substitution.
+    fn observe_switch_adoption(&self, headers: &[(String, String)], body: &[u8]) {
+        use super::switch_coordinator::Adoption;
+        match self.accounts.coordinator.observe_request(self.session.id(), headers, body) {
+            Some(Adoption::Adopted { account }) => {
+                self.session
+                    .record_event(&self.event("switch_adopted", &account, "native_file"));
+            }
+            Some(Adoption::NotAdopted { account, version }) => {
+                let reason = format!("agent_version {version}");
+                self.session.record_event(&self.event("switch_not_adopted", &account, &reason));
+            }
+            None => {}
+        }
+    }
+
+    /// Decision Q94: `current` is an account the limit book holds as limited
+    /// (a request of this or another session met its limit) and the decision
+    /// rule would switch away from it rather than wait it out: switch to a
+    /// permitted alternate before anything is sent, so the request costs the
+    /// limited account no upstream attempt. Otherwise `current` unchanged (a
+    /// near reset is still waited out on it, and with no alternate its own
+    /// answer decides).
+    async fn skip_known_limited(&self, current: UpstreamCredential) -> UpstreamCredential {
+        use crate::proxy::{RateLimitDecision, decide_rate_limit_action};
+        if self.session.is_named() {
+            return current;
+        }
+        let now_time = chrono::Utc::now();
+        let now = now_time.timestamp_millis();
+        let account = current.account_name().to_string();
+        // Decision Q95: an unhealthy account (401s persisted, or a second
+        // channel confirmed them) has no reset to wait for; the session moves
+        // to a permitted alternate before anything is sent. With none, its
+        // own answer decides (and a success heals it).
+        if self.accounts.book.is_unhealthy(current.agent(), &account) {
+            return match self
+                .accounts
+                .alternate_for(&self.session, std::slice::from_ref(&account))
+                .await
+            {
+                Some(alternate) => {
+                    tracing::info!(
+                        capture_session_id = %self.session.id(),
+                        from = %account,
+                        to = %alternate.credential.account_name(),
+                        "the session's account is unhealthy; switched before sending"
+                    );
+                    self.switch_to(alternate.credential.clone(), &account, "account_unhealthy");
+                    alternate.credential
+                }
+                None => current,
+            };
+        }
+        // Known limited by this proxy's book, or by another device whose
+        // credential of the account met the limit (the limit view, Q86).
+        let view = self.accounts.source.limit_view();
+        let Some(until) = account_limited_until(
+            view.as_ref(),
+            &self.accounts.book,
+            current.agent(),
+            &account,
+            now_time,
+        ) else {
+            return current;
+        };
+        let fault = ah_credentials::UpstreamFault::TimeBoundedLimit(ah_credentials::LimitReset {
+            reset_at_ms: u64::try_from(until).unwrap_or(0),
+            exhausted: Vec::new(),
+            source: ah_credentials::ResetSource::CachedTelemetry,
+        });
+        let settings = self.accounts.source.settings();
+        let policy =
+            RateLimitWaitPolicy::for_agent(Some(self.session.agent()), settings.wait_out_up_to);
+        let now_ms = u64::try_from(now).unwrap_or(0);
+        if !matches!(
+            decide_rate_limit_action(&fault, now_ms, &policy, true),
+            RateLimitDecision::SwitchAccount { .. }
+        ) {
+            return current;
+        }
+        match self.accounts.alternate_for(&self.session, std::slice::from_ref(&account)).await {
+            Some(alternate) => {
+                tracing::info!(
+                    capture_session_id = %self.session.id(),
+                    from = %account,
+                    to = %alternate.credential.account_name(),
+                    "the session's account is known to be limited; switched before sending"
+                );
+                self.switch_to(alternate.credential.clone(), &account, "known_limited");
+                alternate.credential
+            }
+            None => current,
+        }
+    }
+
+    /// The provider's answer passed on to the agent. A `429` when every
+    /// account the session may use is limited names the earliest of their
+    /// resets, the soonest the agent's retry can be served, everywhere the
+    /// agent reads a reset ([`earliest_reset_rewrite`], decision Q94).
+    async fn pass_on(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        now_ms: u64,
+    ) -> ReplayDecision {
+        if status != 429 {
+            return ReplayDecision::PassOn;
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        match self.accounts.earliest_release(&self.session, now).await {
+            Some(until) => ReplayDecision::PassOnRewritten(earliest_reset_rewrite(
+                headers,
+                body,
+                now_ms,
+                u64::try_from(until).unwrap_or(0),
+            )),
+            None => ReplayDecision::PassOn,
+        }
+    }
+
+    /// The RAR5 decision on a fault the provider answered to `account`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching
+    /// and wait-out). `history` is the request's: the accounts it was sent
+    /// on (this one is noted here), its replays and its holds.
+    ///
+    /// Decision Q94: the roll-over continues while an account the session
+    /// may use is neither limited nor tried by this request. Each account
+    /// gets at most one attempt per request (a wait-out hold, on an account
+    /// whose reset is near, is the one replay on the same account), and the
+    /// replays stay within [`replay_bound`] of the accounts tried.
+    ///
+    /// Decision Q95 (spec § Account health): a `401` is recorded as health
+    /// evidence and moves the session only once the account is unhealthy;
+    /// until then the request alone is detoured once
+    /// ([`ReplayDecision::Detour`]) and a detour's own fault is passed on.
+    async fn decide_replay(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        history: &mut ReplayHistory,
+    ) -> ReplayDecision {
+        use crate::proxy::{RateLimitDecision, WaitOutCause, decide_rate_limit_action};
+        use ah_credentials::UpstreamFault;
+        use ah_credentials::account_health::HealthTransition;
+        // The account this attempt was sent on: a detour's, else the
+        // connection's.
+        let credential = self.attempt_credential(history.detour.as_deref());
+        // The account's own agent keys its limits: a held login of a family
+        // (decision Q39) is one account whichever agent's session met them.
+        let account_agent = credential.agent();
+        let account = credential.account_name().to_string();
+        history.note(&account);
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        // Decision Q95: every provider 401 to the account's credential is
+        // evidence about the account's health, recorded before anything else
+        // decides (the Q21 pass-on below included). A 401 the proxy answers
+        // itself (device token, guest key) never reaches here.
+        let health = (status == 401).then(|| {
+            self.accounts.book.health().record_auth_failure(
+                account_agent,
+                &account,
+                body,
+                &self.accounts.source.settings().health,
+            )
+        });
+        if health == Some(HealthTransition::BecameSuspect) {
+            self.session.record_event(&self.event(
+                "account_suspect",
+                &account,
+                &ah_credentials::account_health::auth_failure_class(body),
+            ));
+        }
+        // Q21: a login the proxy refreshes was refreshed by the status
+        // observer; its 401 is passed on for the agent to retry.
+        if status == 401 && credential.refreshed.is_some() {
+            return ReplayDecision::PassOn;
+        }
+        let agent = self.session.agent();
+        let header_map: std::collections::HashMap<String, String> =
+            headers.iter().cloned().collect();
+        let cached = ah_credentials::LimitSnapshotSource::exhausted_window(
+            &self.accounts.book.snapshots(),
+            &ah_account_limits::account_id(account_agent, &account),
+            now_ms as i64,
+        );
+        let fault = ah_credentials::classify_upstream_fault(
+            status,
+            &header_map,
+            &String::from_utf8_lossy(body),
+            now_ms,
+            cached.as_ref(),
+        );
+        let backoff_until =
+            now_ms as i64 + i64::try_from(BACKOFF_WITHOUT_RESET.as_millis()).unwrap_or(i64::MAX);
+        match &fault {
+            UpstreamFault::TimeBoundedLimit(reset) => {
+                self.accounts
+                    .book
+                    .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
+            }
+            // Decision Q95: a 401 is not held back here; account health
+            // (recorded above) decides whether it marks the account.
+            UpstreamFault::AuthFailure { status: 401 } => {}
+            // An account-level 403 (suspended, out of credit) names its cause
+            // in the body: held back as before.
+            UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
+                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
+            }
+            UpstreamFault::Overload { .. } | UpstreamFault::Other => {
+                return ReplayDecision::PassOn;
+            }
+        }
+        // One detour per request (decision Q95): the detour's own fault was
+        // recorded and marked above, and its answer goes to the agent.
+        if history.detour.is_some() {
+            return self.pass_on(status, headers, body, now_ms).await;
+        }
+        // The safety bound, checked after the account is marked: the mark
+        // keeps concurrent requests off it however this one ends.
+        if history.replays >= replay_bound(history.tried.len()) {
+            return self.pass_on(status, headers, body, now_ms).await;
+        }
+        // Another connection of the session switched it away from `account`
+        // while this request was in flight: replay on the account the session
+        // is bound to now (it was chosen inside the policy), rather than
+        // switching a second time and moving the session again.
+        let moved_on = self.session.binding().account.is_some_and(|bound| {
+            bound != account
+                && !history.tried.contains(&bound)
+                && !ah_credentials::held::account_agents_serving(agent).into_iter().any(|serving| {
+                    self.accounts.book.is_limited(serving, &bound, now_ms as i64)
+                        || self.accounts.book.is_unhealthy(serving, &bound)
+                })
+        });
+        if moved_on {
+            return ReplayDecision::Replay {
+                after: std::time::Duration::ZERO,
+            };
+        }
+        // Decision Q95: a 401 to an account that is not (yet) unhealthy moves
+        // nothing. The session keeps its account and its affinity; this one
+        // request is sent once more on a permitted alternate, so the agent
+        // does not see a fault that may be transient. With no alternate (a
+        // named session, a single account) the 401 goes to the agent.
+        if status == 401 && !self.accounts.book.is_unhealthy(account_agent, &account) {
+            let Some(alternate) = self.accounts.alternate_for(&self.session, &history.tried).await
+            else {
+                return self.pass_on(status, headers, body, now_ms).await;
+            };
+            let to = alternate.credential.account_name().to_string();
+            self.detours
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(to.clone(), alternate.credential);
+            let mut line = self.event("request_detoured", &to, "suspect_401");
+            line.from_account = Some(account);
+            self.session.record_event(&line);
+            return ReplayDecision::Detour { account: to };
+        }
+        let settings = self.accounts.source.settings();
+        let policy = RateLimitWaitPolicy::for_agent(Some(agent), settings.wait_out_up_to);
+        let alternate = self.accounts.alternate_for(&self.session, &history.tried).await;
+        match decide_rate_limit_action(&fault, now_ms, &policy, alternate.is_some()) {
+            RateLimitDecision::WaitOut {
+                wait,
+                reset_at_ms,
+                cause,
+                ..
+            } => {
+                let hold = history.held.saturating_add(wait) <= policy.client_hold_limit;
+                let reason = match cause {
+                    WaitOutCause::WithinThreshold => "within_threshold",
+                    WaitOutCause::NoPermittedAlternate => "no_permitted_alternate",
+                };
+                let mut line = self.event("waiting_for_limit_reset", &account, reason);
+                line.reset_at_ms = Some(reset_at_ms);
+                line.wait_seconds = Some(wait.as_secs());
+                self.session.record_event(&line);
+                if !hold {
+                    // The proxy cannot park the device's session (Q37): the
+                    // provider's answer goes to the agent.
+                    return self.pass_on(status, headers, body, now_ms).await;
+                }
+                *self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(account);
+                ReplayDecision::Replay { after: wait }
+            }
+            RateLimitDecision::SwitchAccount { reason } => {
+                let Some(alternate) = alternate else {
+                    return self.pass_on(status, headers, body, now_ms).await;
+                };
+                let to = alternate.credential.clone();
+                self.switch_to(
+                    alternate.credential,
+                    &account,
+                    match reason {
+                        // Decision Q95: only an unhealthy account's 401 gets
+                        // here (a suspect one's was detoured above).
+                        ah_domain_types::AccountLineageReason::AuthFailure if status == 401 => {
+                            "account_unhealthy"
+                        }
+                        ah_domain_types::AccountLineageReason::AuthFailure => "auth_failure",
+                        _ => "rate_limit",
+                    },
+                );
+                // ACS-AREQ1: the coordinator decides how the new account
+                // reaches the agent. M1 and M1′ answer this request themselves,
+                // once the session's shim acknowledged the new native login;
+                // anything else replays it with the new credential.
+                if let Some(answer) =
+                    self.coordinate_switch(&to, history.request_fingerprint.as_deref()).await
+                {
+                    return ReplayDecision::Answer(answer);
+                }
+                ReplayDecision::Replay {
+                    after: std::time::Duration::ZERO,
+                }
+            }
+            RateLimitDecision::FailClosed => self.pass_on(status, headers, body, now_ms).await,
+            RateLimitDecision::NotACredentialFault => ReplayDecision::PassOn,
+        }
+    }
 }
 
 impl UpstreamRequestHooks for ConnectionInjection {
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url) {
         strip_query_credentials(url);
+    }
+
+    /// Step 4 of the shim's sequence, once per request the agent sent (never
+    /// for a replay, a detour or an overload retry, which carry the headers
+    /// the agent sent before the switch): whether a switched session adopted
+    /// its new login.
+    fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
+        self.observe_switch_adoption(headers, body);
+    }
+
+    /// Decision Q42: a request outside its host's allowlist
+    /// ([`super::path_policy`]) is refused before any credential is looked
+    /// up. The identity host keeps its own, stricter rule
+    /// ([`is_identity_request`], in [`Self::answer_locally`]).
+    fn refuse_upstream_request(
+        &self,
+        origin_host: &str,
+        method: &str,
+        upstream_url: &reqwest::Url,
+    ) -> Option<UpstreamRefusal> {
+        if is_identity_host(origin_host)
+            || super::path_policy::is_allowed(origin_host, method, upstream_url.path())
+        {
+            return None;
+        }
+        // Decision Q45: a Cursor session's API-key exchange is answered by
+        // [`Self::answer_locally`], never forwarded.
+        if is_cursor_exchange(origin_host, method, upstream_url.path())
+            && self.credential().provider() == ProviderKind::Cursor
+        {
+            return None;
+        }
+        Some(self.path_refusal(origin_host, method, upstream_url.path()))
+    }
+
+    /// On an identity host only the identity lookup is forwarded
+    /// ([`is_identity_request`]); everything else is refused here, before
+    /// any credential is looked up. A request that names an operation in its
+    /// query or body (Amp's `/api/internal`) is refused unless the operation
+    /// is allowed too ([`super::path_policy::rpc_allowed`]), and so is a
+    /// request that asks for another method in a header
+    /// ([`super::path_policy::overrides_method`]), which would make an allowed
+    /// `GET` another operation upstream.
+    fn answer_locally<'a>(
+        &'a self,
+        origin_host: &'a str,
+        method: &'a str,
+        target: &'a str,
+        headers: &'a [(String, String)],
+        body: &'a [u8],
+    ) -> BoxFuture<'a, Option<UpstreamRefusal>> {
+        Box::pin(async move {
+            let (path, query) = split_target(target);
+            if super::path_policy::overrides_method(headers)
+                || !super::path_policy::rpc_allowed(origin_host, &path, query.as_deref(), body)
+            {
+                return Some(self.path_refusal(origin_host, method, &path));
+            }
+            if is_cursor_exchange(origin_host, method, &path) {
+                return Some(
+                    self.answer_cursor_exchange(origin_host, method, &path, headers).await,
+                );
+            }
+            if !is_identity_host(origin_host) || is_identity_request(method, target) {
+                return None;
+            }
+            tracing::info!(
+                capture_session_id = %self.session.id(),
+                host = %origin_host,
+                method = %method,
+                path = %target.split(['?', '#']).next().unwrap_or(""),
+                code = IDENTITY_PATH_REFUSED,
+                "refused a request to an identity host that is not an identity lookup"
+            );
+            Some(UpstreamRefusal {
+                status: 403,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({
+                    "error": IDENTITY_PATH_REFUSED,
+                    "message": "the remote LLM proxy forwards only the user-info lookup to this \
+                                host",
+                })
+                .to_string(),
+            })
+        })
     }
 
     fn rewrite_upstream_headers<'a>(
@@ -922,21 +3252,35 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
                     .to_string(),
             })?;
-            // The listener checked the CONNECT / base-URL host already and
-            // the tunnel is bound to it; this re-check keeps the rule local
-            // to the credential.
-            if !self.credential.serves_host(origin_host) {
-                return Err(self.refusal(&InjectionError::HostNotServed {
-                    account: self.credential.account_name().to_string(),
-                    host: origin_host.to_string(),
-                }));
+            let current = self.current_credential().await.map_err(|error| self.refusal(&error))?;
+            let current = self.skip_known_limited(current).await;
+            self.headers_with(&current, origin_host, headers).await
+        })
+    }
+
+    /// Decision Q95: the one detoured attempt of a request whose account
+    /// answered a `401` but is not unhealthy, on the alternate
+    /// [`ConnectionInjection::decide_replay`] chose. The session's binding
+    /// is not touched.
+    fn rewrite_upstream_headers_on_detour<'a>(
+        &'a self,
+        origin_host: &'a str,
+        headers: &'a [(String, String)],
+        detour: &'a str,
+    ) -> BoxFuture<'a, Result<UpstreamHeaders, UpstreamRefusal>> {
+        Box::pin(async move {
+            let credential = self
+                .detours
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(detour)
+                .cloned();
+            match credential {
+                Some(credential) => self.headers_with(&credential, origin_host, headers).await,
+                // Not reachable (the decision stores it first); the
+                // connection's own account is the safe answer.
+                None => self.rewrite_upstream_headers(origin_host, headers).await,
             }
-            let (credential, credential_generation) =
-                self.credential.for_request().await.map_err(|error| self.refusal(&error))?;
-            Ok(UpstreamHeaders {
-                headers: credential.apply(headers),
-                credential_generation,
-            })
         })
     }
 
@@ -944,14 +3288,172 @@ impl UpstreamRequestHooks for ConnectionInjection {
         &'a self,
         _origin_host: &'a str,
         status: u16,
-        credential_generation: Option<u64>,
+        attempt: UpstreamAttempt<'a>,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.credential.observe_status(status, credential_generation))
+        Box::pin(async move {
+            let credential = self.attempt_credential(attempt.detour);
+            credential.observe_status(status, attempt.credential_generation).await;
+            // Decision Q95: a successful answer heals a suspect or unhealthy
+            // account. A 401 that cannot be replayed (a refused WebSocket
+            // upgrade) is recorded here; a replayable one is recorded with
+            // its body's error code by the replay decision.
+            let health = self.accounts.book.health();
+            if status < 400 {
+                health.record_success(credential.agent(), credential.account_name());
+            } else if status == 401 && !attempt.replayable {
+                health.record_auth_failure(
+                    credential.agent(),
+                    credential.account_name(),
+                    b"",
+                    &self.accounts.source.settings().health,
+                );
+            }
+        })
     }
 
-    fn record_exchange(&self, capture: &MitmCapture) {
-        self.session.record_exchange(capture, self.credential.account_name());
+    fn observe_upstream_response(
+        &self,
+        _origin_host: &str,
+        status: u16,
+        headers: &[(String, String)],
+        detour: Option<&str>,
+    ) {
+        // Recorded under the account's own agent: its limits are the
+        // account's, whichever agent's session met them (decision Q39).
+        let credential = self.attempt_credential(detour);
+        let account = credential.account_name().to_string();
+        let observations = self.accounts.book.observe_headers(
+            credential.agent(),
+            &account,
+            headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        // Sink (c), milestone AL17: every proxied response's windows reach
+        // the server, except those of a response that refused the
+        // credential (AL-INVALID-FIX), as on every other sink.
+        if !crate::account_limits::response_refuses_credential(status) {
+            self.accounts.book.report(observations);
+        }
+        if status < 400 {
+            let held = self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+            if let Some(held) = held {
+                self.session.record_event(&self.event(
+                    "limit_wait_completed",
+                    &held,
+                    "resumed_same_account",
+                ));
+            }
+        }
     }
+
+    fn replays_on(&self, status: u16) -> bool {
+        matches!(status, 401 | 403 | 429)
+    }
+
+    fn replay_decision<'a>(
+        &'a self,
+        _origin_host: &'a str,
+        status: u16,
+        headers: &'a [(String, String)],
+        body: &'a [u8],
+        history: &'a mut ReplayHistory,
+    ) -> BoxFuture<'a, ReplayDecision> {
+        Box::pin(self.decide_replay(status, headers, body, history))
+    }
+
+    /// The exchange is logged against the account its last attempt was
+    /// presented as: a detour's account (decision Q95), not the session's.
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+        self.session
+            .record_exchange(capture, self.attempt_credential(detour).account_name());
+    }
+}
+
+/// Anthropic's aggregate unified-limit reset (Unix seconds). Claude Code
+/// reads it, with `anthropic-ratelimit-unified-representative-claim`, for the
+/// reset time it shows on a usage limit ("You've hit your limit · resets
+/// …"; `V4n` and `QIs` in its 2.1.300 bundle).
+/// <https://docs.anthropic.com/en/api/rate-limits#response-headers>
+const ANTHROPIC_UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
+
+/// The millisecond `Retry-After` the Anthropic and OpenAI SDKs read before
+/// `Retry-After` itself (`retryRequest` in the Anthropic TypeScript SDK).
+const RETRY_AFTER_MS: &str = "retry-after-ms";
+
+/// Decision Q94: the changes that make a passed-on `429` name `until_ms`
+/// (Unix ms, the earliest reset among the accounts a session may use) as its
+/// reset everywhere an agent reads one, instead of the reset of the account
+/// that answered last. Each is rewritten only where the answer carries it,
+/// so nothing a provider did not send is invented:
+///
+/// - `Retry-After` (RFC 9110 §10.2.3,
+///   <https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3>), always set:
+///   the delay in whole seconds, rounded up and at least one, as a retry
+///   sooner than the reset would only be limited again; `retry-after-ms`
+///   too when present, since the SDKs prefer it;
+/// - [`ANTHROPIC_UNIFIED_RESET`], the reset Claude Code shows;
+/// - the `resets_at` (Unix seconds) and `resets_in_seconds` of OpenAI's
+///   `usage_limit_reached` error body; Codex shows `resets_at`
+///   (`codex-rs/codex-api/src/api_bridge.rs`, `UsageLimitReachedError`).
+///
+/// The per-window headers (`anthropic-ratelimit-unified-<window>-*`,
+/// `x-codex-*`) still describe the windows of the account that answered:
+/// they are that account's usage, not a promise of when a retry is served.
+fn earliest_reset_rewrite(
+    headers: &[(String, String)],
+    body: &[u8],
+    now_ms: u64,
+    until_ms: u64,
+) -> crate::mitm::PassOnRewrite {
+    use http::{HeaderName, HeaderValue};
+    let delay_ms = until_ms.saturating_sub(now_ms);
+    let delay_secs = delay_ms.div_ceil(1000).max(1);
+    let reset_secs = until_ms.div_ceil(1000);
+    let carries =
+        |name: &str| headers.iter().any(|(present, _)| present.eq_ignore_ascii_case(name));
+    let mut rewrite = crate::mitm::PassOnRewrite {
+        headers: vec![(http::header::RETRY_AFTER, HeaderValue::from(delay_secs))],
+        body: usage_limit_body_with_reset(body, reset_secs, delay_secs),
+    };
+    if carries(RETRY_AFTER_MS) {
+        rewrite.headers.push((
+            HeaderName::from_static(RETRY_AFTER_MS),
+            HeaderValue::from(delay_secs.saturating_mul(1000)),
+        ));
+    }
+    if carries(ANTHROPIC_UNIFIED_RESET) {
+        rewrite.headers.push((
+            HeaderName::from_static(ANTHROPIC_UNIFIED_RESET),
+            HeaderValue::from(reset_secs),
+        ));
+    }
+    rewrite
+}
+
+/// OpenAI's `usage_limit_reached` error `body` with its `resets_at` set to
+/// `reset_secs` and its `resets_in_seconds` to `delay_secs`, each only when
+/// present; `None` for any other body or when neither is present.
+fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) -> Option<Vec<u8>> {
+    let mut document = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    {
+        let error = document.get_mut("error")?.as_object_mut()?;
+        if error.get("type").and_then(serde_json::Value::as_str) != Some("usage_limit_reached") {
+            return None;
+        }
+        let mut changed = false;
+        if error.contains_key("resets_at") {
+            error.insert("resets_at".into(), reset_secs.into());
+            changed = true;
+        }
+        if error.contains_key("resets_in_seconds") {
+            error.insert("resets_in_seconds".into(), delay_secs.into());
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+    }
+    serde_json::to_vec(&document).ok()
 }
 
 #[cfg(test)]
@@ -959,8 +3461,147 @@ mod tests {
     use super::*;
     use ah_credentials::provider_headers::CredentialInfo;
 
+    /// Decision Q94: the passed-on `429` names the earliest reset in the
+    /// `Retry-After` always, and in the Anthropic aggregate reset, the
+    /// SDKs' `retry-after-ms` and OpenAI's `usage_limit_reached` body only
+    /// where the answer carries them.
+    #[test]
+    fn the_last_429_names_the_earliest_reset_wherever_the_agent_reads_one() {
+        let now_ms = 1_000_000_000_500;
+        let until_ms = now_ms + 7_199_600; // 7199.6 s ahead
+        let value = |rewrite: &crate::mitm::PassOnRewrite, name: &str| {
+            rewrite
+                .headers
+                .iter()
+                .find(|(present, _)| present.as_str() == name)
+                .map(|(_, value)| value.to_str().expect("ascii").to_string())
+        };
+
+        let anthropic = earliest_reset_rewrite(
+            &headers(&[
+                ("Retry-After", "9000"),
+                ("anthropic-ratelimit-unified-reset", "1000000009500"),
+                ("anthropic-ratelimit-unified-status", "rejected"),
+            ]),
+            br#"{"type":"error","error":{"type":"rate_limit_error"}}"#,
+            now_ms,
+            until_ms,
+        );
+        assert_eq!(value(&anthropic, "retry-after").as_deref(), Some("7200"));
+        assert_eq!(
+            value(&anthropic, ANTHROPIC_UNIFIED_RESET),
+            Some(until_ms.div_ceil(1000).to_string())
+        );
+        assert_eq!(value(&anthropic, RETRY_AFTER_MS), None, "not invented");
+        assert_eq!(anthropic.body, None, "an Anthropic body names no reset");
+
+        let openai = earliest_reset_rewrite(
+            &headers(&[("retry-after-ms", "9000000")]),
+            br#"{"error":{"type":"usage_limit_reached","resets_at":1,"resets_in_seconds":9,"plan_type":"pro"}}"#,
+            now_ms,
+            until_ms,
+        );
+        assert_eq!(value(&openai, RETRY_AFTER_MS).as_deref(), Some("7200000"));
+        assert_eq!(value(&openai, ANTHROPIC_UNIFIED_RESET), None);
+        let body: serde_json::Value =
+            serde_json::from_slice(&openai.body.expect("rewritten body")).expect("json");
+        assert_eq!(body["error"]["resets_at"], until_ms.div_ceil(1000));
+        assert_eq!(body["error"]["resets_in_seconds"], 7_200);
+        assert_eq!(body["error"]["plan_type"], "pro", "the rest is kept");
+
+        let only_in = earliest_reset_rewrite(
+            &[],
+            br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":9}}"#,
+            now_ms,
+            until_ms,
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&only_in.body.expect("rewritten body")).expect("json");
+        assert_eq!(body["error"]["resets_in_seconds"], 7_200);
+        assert!(body["error"].get("resets_at").is_none(), "not invented");
+
+        let other = earliest_reset_rewrite(
+            &[],
+            br#"{"error":{"type":"rate_limit_exceeded","resets_in_seconds":9}}"#,
+            now_ms,
+            now_ms,
+        );
+        assert_eq!(other.body, None, "only a usage limit's body is rewritten");
+        assert_eq!(
+            value(&other, "retry-after").as_deref(),
+            Some("1"),
+            "a reset already passed still asks for a second"
+        );
+    }
+
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    /// Decision Q86: a window the limit view shows limited with a future
+    /// reset holds the account back however old the view is, unless this
+    /// proxy's own book has a later reading of the same window that does not
+    /// hold it (the later observation wins); a reset that passed holds
+    /// nothing; the book's own limit holds whatever the view says.
+    #[test]
+    fn the_limit_view_holds_an_account_unless_the_book_read_the_window_later() {
+        use ah_credentials::account_limits::view::{LimitView, ViewWindow};
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let now_ms = now.timestamp_millis();
+        let reset_s = 1_800_000_000_i64 + 3_600;
+        let view_window = |account: &str, observed_at_ms: i64, reset_at_ms: i64| ViewWindow {
+            account_id: format!("claude:{account}"),
+            window_kind: "rolling_5h".into(),
+            scope: String::new(),
+            status: "limited".into(),
+            used_percent: Some(100.0),
+            reset_at_ms: Some(reset_at_ms),
+            observed_at_ms,
+            device_id: "laptop-a".into(),
+        };
+        // A week-old view: the limit holds.
+        let mut view = LimitView::new(now - chrono::Duration::days(7));
+        view.windows = vec![
+            view_window("a", now_ms - 60_000, reset_s * 1000),
+            view_window("b", now_ms - 60_000, now_ms - 1),
+            view_window("c", now_ms - 60_000, reset_s * 1000),
+        ];
+        let book = LimitBook::default();
+        // The book read `c`'s 5-hour window later, allowed.
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "c",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.25"),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    reset_s.to_string().as_str(),
+                ),
+            ],
+            now_ms,
+        );
+        book.mark_limited(AgentSoftware::Claude, "d", now_ms + 5_000);
+        let until = |name: &str| {
+            account_limited_until(Some(&view), &book, AgentSoftware::Claude, name, now)
+        };
+        assert_eq!(
+            until("a"),
+            Some(reset_s * 1000),
+            "another device's limit holds"
+        );
+        assert_eq!(until("b"), None, "a reset that passed holds nothing");
+        assert_eq!(until("c"), None, "the book's later reading wins");
+        assert_eq!(
+            until("d"),
+            Some(now_ms + 5_000),
+            "the book's own limit holds"
+        );
+        assert_eq!(
+            account_limited_until(None, &book, AgentSoftware::Claude, "a", now),
+            None,
+            "without a view, only the book"
+        );
     }
 
     #[test]
@@ -1074,7 +3715,12 @@ mod tests {
         );
         assert_eq!(
             injection_hosts(AgentSoftware::Opencode, ProviderKind::OpenAi),
-            vec!["api.openai.com"]
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        // OpenCode's Copilot login goes to Copilot's API only.
+        assert_eq!(
+            injection_hosts(AgentSoftware::Opencode, ProviderKind::GitHub),
+            vec!["api.githubcopilot.com"]
         );
         // OpenCode's own key goes to its gateway only, and only OpenCode
         // presents it.
@@ -1090,7 +3736,12 @@ mod tests {
                 );
             }
         }
-        assert!(injection_hosts(AgentSoftware::Copilot, ProviderKind::GitHub).is_empty());
+        // A `copilot` account's GitHub token goes to Copilot's API only (G9,
+        // decision Q55).
+        assert_eq!(
+            injection_hosts(AgentSoftware::Copilot, ProviderKind::GitHub),
+            vec!["api.githubcopilot.com"]
+        );
         // Every injection host is one the remote proxy intercepts.
         let intercepted = ah_domain_types::remote_proxy_intercept_hosts();
         for agent in AgentSoftware::all() {
@@ -1118,22 +3769,101 @@ mod tests {
         assert_eq!(
             uncovered,
             vec![
-                // The token endpoint hosts of held logins: the proxy answers
-                // them itself and presents no credential there
-                // (`super::super::auth_host`).
+                // The token endpoint hosts of the logins the proxy refreshes:
+                // it answers them itself and presents no credential there
+                // (`super::super::auth_host`). agy's Cloud Code hosts have
+                // the Google login's rule (decision Q32).
                 "auth.openai.com",
                 "auth.x.ai",
-                "businessaicode.googleapis.com",
-                "cloudcode-pa.googleapis.com",
-                "daily-cloudcode-pa.googleapis.com",
-                // The registry stores no OpenCode accounts, so the proxy never
-                // holds OpenCode's own key.
-                OPENCODE_GATEWAY_HOST,
+                "authapi.ampcode.com",
+                "oauth2.googleapis.com",
+                // Claude Code's claude.ai token host (G2, Q40): the held
+                // login is never presented there.
+                "platform.claude.com",
             ]
         );
-        assert!(!AgentSoftware::Opencode.supports_credentials());
+        assert!(!has_injection_rule("platform.claude.com"));
+        // Amp accounts are storable (G6): Amp's API has the rule of an Amp
+        // account's key or access token.
+        assert!(AgentSoftware::Amp.supports_credentials());
+        assert!(has_injection_rule("ampcode.com"));
+        assert!(!has_injection_rule("static.ampcode.com"));
+        // OpenCode accounts are storable (G5): its gateway and Copilot's API
+        // have rules.
+        assert!(AgentSoftware::Opencode.supports_credentials());
+        assert!(has_injection_rule(OPENCODE_GATEWAY_HOST));
+        assert!(has_injection_rule("api.githubcopilot.com"));
         assert!(has_injection_rule("API.Anthropic.com"));
         assert!(!has_injection_rule("example.com"));
+        assert_eq!(
+            agy_google_hosts(),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "businessaicode.googleapis.com",
+                "www.googleapis.com",
+            ],
+            "an agy Google access token goes to agy's Cloud Code hosts and its identity host"
+        );
+        // Decision Q48: Gemini CLI's Google login goes to its Code Assist host
+        // and the identity host, never to the Gemini API its keys use.
+        assert_eq!(
+            google_login_hosts(AgentSoftware::Gemini),
+            vec!["cloudcode-pa.googleapis.com", "www.googleapis.com"]
+        );
+        assert!(google_login_hosts(AgentSoftware::Codex).is_empty());
+        assert_eq!(
+            injection_hosts(AgentSoftware::Gemini, ProviderKind::Google),
+            vec!["generativelanguage.googleapis.com"],
+            "a Gemini API key goes to the Gemini API only"
+        );
+        assert!(is_identity_request("GET", "/oauth2/v2/userinfo?alt=json"));
+        assert!(is_identity_request("get", "/oauth2/v3/userinfo"));
+        for (method, target) in [
+            ("POST", "/oauth2/v2/userinfo"),
+            ("GET", "/drive/v3/files"),
+            ("GET", "/oauth2/v3/tokeninfo?access_token=x"),
+            ("GET", "/oauth2/v2/userinfo/../../drive/v3/files"),
+        ] {
+            assert!(!is_identity_request(method, target), "{method} {target}");
+        }
+    }
+
+    /// Decision Q42: every intercepted host with an injection rule has a
+    /// path allowlist (the identity host has its own, stricter rule), and
+    /// every allowlist is of such a host, so a host cannot gain an injection
+    /// rule without one.
+    #[test]
+    fn every_injected_host_has_a_path_allowlist() {
+        let injected: Vec<&str> = ah_domain_types::remote_proxy_intercept_hosts()
+            .into_iter()
+            .filter(|host| has_injection_rule(host))
+            .collect();
+        assert!(injected.contains(&"api.anthropic.com"));
+        for host in &injected {
+            assert_eq!(
+                super::super::path_policy::has_policy(host),
+                !is_identity_host(host),
+                "{host}"
+            );
+        }
+        for (host, _, _) in super::super::path_policy::KNOWN_MINTING {
+            assert!(injected.contains(host), "{host} is an injected host");
+        }
+        assert_eq!(
+            split_target("/api/internal?getUserInfo&x=1"),
+            (
+                "/api/internal".to_string(),
+                Some("getUserInfo&x=1".to_string())
+            )
+        );
+        assert_eq!(
+            split_target("https://ampcode.com/api/../api/internal?createAccessToken"),
+            (
+                "/api/internal".to_string(),
+                Some("createAccessToken".to_string())
+            )
+        );
     }
 
     #[test]
@@ -1202,5 +3932,241 @@ mod tests {
         let debug = format!("{credential:?}");
         assert!(!debug.contains("sk-secret-value"), "{debug}");
         assert!(debug.contains("authorization"), "{debug}");
+    }
+
+    /// Decision Q99: a Claude account that is a static subscription token
+    /// (a minted setup token, or a stored key with the OAuth prefix) is
+    /// described to the device as `claude-oauth-token`, so its Claude Code
+    /// runs in subscription mode; an Anthropic API key is not described, so
+    /// the device keeps API-key mode. The bearer the device sends is replaced
+    /// by the account's token either way.
+    #[test]
+    fn a_claude_setup_token_is_described_as_a_subscription_token() {
+        let mut account = Account::new("setup".to_string(), AgentSoftware::Claude);
+        account.status = AccountStatus::Active;
+        for payload in [
+            serde_json::json!({ "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake-setup", "token_kind": "setup-token" }),
+            serde_json::json!({ "api_key": "sk-ant-oat01-fake-prefixed" }),
+        ] {
+            let credential = credential_from_payload(&account, &payload).expect("credential");
+            assert_eq!(
+                credential.placeholder(),
+                Some(&PlaceholderDescriptor::ClaudeOauthToken {}),
+                "{payload}"
+            );
+            let applied = credential.apply(&headers(&[
+                ("authorization", "Bearer ah-proxy-managed"),
+                ("anthropic-beta", "oauth-2025-04-20"),
+            ]));
+            assert!(
+                applied.iter().any(|(name, value)| name == "authorization"
+                    && value.starts_with("Bearer sk-ant-oat01-fake")),
+                "{applied:?}"
+            );
+            assert!(!applied.iter().any(|(_, value)| value.contains("ah-proxy-managed")));
+        }
+        let key = serde_json::json!({ "api_key": "sk-ant-api03-fake-key" });
+        let credential = credential_from_payload(&account, &key).expect("key");
+        assert!(credential.placeholder().is_none());
+    }
+
+    /// OpenCode's gateway takes its key in the header of the protocol the
+    /// request speaks; the proxy replaces exactly the credential headers the
+    /// request carried (G5).
+    #[test]
+    fn opencode_gateway_key_follows_the_header_shape_of_the_request() {
+        let payload = serde_json::json!({ "opencode-go": { "type": "api", "key": "fake-go" } });
+        let mut account = Account::new("go".to_string(), AgentSoftware::Opencode);
+        account.status = AccountStatus::Active;
+        let credential = credential_from_payload(&account, &payload).expect("credential");
+        assert!(credential.serves_host(OPENCODE_GATEWAY_HOST));
+        assert_eq!(
+            credential.placeholder(),
+            Some(&PlaceholderDescriptor::OpencodeKey {
+                provider: "opencode-go".into()
+            })
+        );
+        type Headers = &'static [(&'static str, &'static str)];
+        let shapes: [(Headers, Headers); 5] = [
+            (
+                &[("Authorization", "Bearer ah-proxy-managed")],
+                &[("authorization", "Bearer fake-go")],
+            ),
+            (
+                &[("x-api-key", "ah-proxy-managed")],
+                &[("x-api-key", "fake-go")],
+            ),
+            (
+                &[("X-Goog-Api-Key", "ah-proxy-managed")],
+                &[("x-goog-api-key", "fake-go")],
+            ),
+            // None: Bearer.
+            (&[], &[("authorization", "Bearer fake-go")]),
+            // Both: both replaced, nothing of the agent's forwarded.
+            (
+                &[
+                    ("x-api-key", "real-key-left-on-the-device"),
+                    ("authorization", "Bearer ah-proxy-managed"),
+                ],
+                &[
+                    ("x-api-key", "fake-go"),
+                    ("authorization", "Bearer fake-go"),
+                ],
+            ),
+        ];
+        for (sent, expected) in shapes {
+            let mut request = headers(sent);
+            request.push(("content-type".to_string(), "application/json".to_string()));
+            let applied = credential.apply(&request);
+            let credentials: Vec<(String, String)> = applied
+                .iter()
+                .filter(|(name, _)| is_agent_credential_header(name))
+                .cloned()
+                .collect();
+            assert_eq!(credentials, headers(expected), "{sent:?}");
+            assert!(
+                applied.contains(&("content-type".to_string(), "application/json".to_string()))
+            );
+        }
+        // A provider key of an OpenCode account keeps its provider's shape.
+        let anthropic = serde_json::json!({ "anthropic": { "type": "api", "key": "fake-a" } });
+        let credential = credential_from_payload(&account, &anthropic).expect("anthropic");
+        assert!(credential.placeholder().is_none());
+        assert_eq!(
+            credential.apply(&headers(&[("authorization", "Bearer x")])),
+            headers(&[("x-api-key", "fake-a")])
+        );
+    }
+
+    /// ACS-AREQ1 (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence): a switched OpenCode session with a shim is answered by
+    /// M1 (the shim wrote the new account's placeholder login, the request
+    /// gets the measured `503`), and the next request's identity is logged as
+    /// adopted. Without a shim the request is substituted and nothing is
+    /// recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switched_session_with_a_shim_is_answered_by_m1_and_its_adoption_logged() {
+        use super::super::switch_coordinator::SwitchCoordinator;
+        use crate::remote::auth::{AuthenticatedDevice, DeviceIdentity};
+        use ah_credentials::held_placeholder::PlaceholderDescriptor;
+        use ah_credentials::switch_shim::{
+            ConfigRoot, LineShimChannel, NativeLoginWriter, ShimEndpoint, ShimKey,
+            serve_shim_channel,
+        };
+
+        let state = tempfile::tempdir().expect("state");
+        let sessions = Arc::new(
+            CaptureSessions::open(
+                state.path(),
+                super::super::capture::CaptureSessionLimits::default(),
+            )
+            .expect("sessions"),
+        );
+        let device = AuthenticatedDevice {
+            identity: DeviceIdentity {
+                device_id: "device-a".to_string(),
+            },
+            token_sha256: "aa".to_string(),
+            capture_session_id: None,
+        };
+        let request = CaptureSessions::parse_request(
+            serde_json::json!({"ah_session_id": "01J-acs", "agent": "opencode"})
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("request");
+        let session = sessions
+            .issue(&device, &request, "account-a", SelectionReason::Named)
+            .expect("session");
+        let accounts = Arc::new(RemoteAccounts {
+            source: Arc::new(RegistryCredentialSource::new(None, None)),
+            book: Arc::default(),
+            sessions: sessions.clone(),
+            selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: SwitchCoordinator::default(),
+        });
+        let credential = |name: &str, account_id: &str| {
+            let mut credential = UpstreamCredential::new(
+                name,
+                AgentSoftware::Opencode,
+                ProviderKind::OpenAi,
+                &CredentialInfo::api_key("fake-upstream-key"),
+            )
+            .expect("credential");
+            credential.placeholder = Some(PlaceholderDescriptor::CodexChatgpt {
+                account_id: Some(account_id.to_string()),
+                plan_type: None,
+            });
+            credential
+        };
+        let injection = ConnectionInjection::new(
+            credential("account-a", "acct-a"),
+            session.clone(),
+            accounts.clone(),
+        );
+        let events = state
+            .path()
+            .join(super::super::capture::CAPTURE_SESSIONS_DIR)
+            .join(session.id())
+            .join("events.jsonl");
+        let events_text = || std::fs::read_to_string(&events).unwrap_or_default();
+
+        assert_eq!(
+            injection.coordinate_switch(&credential("account-b", "acct-b"), None).await,
+            None
+        );
+        assert!(!events_text().contains("switch_"), "{}", events_text());
+
+        let home = tempfile::tempdir().expect("home");
+        let key = ShimKey::generate();
+        let (proxy_side, shim_side) = tokio::net::UnixStream::pair().expect("pair");
+        let (root, shim_key, shim_session) = (
+            home.path().to_path_buf(),
+            key.clone(),
+            session.id().to_string(),
+        );
+        let _shim = tokio::spawn(async move {
+            let mut writer = NativeLoginWriter::new(&root, shim_session, shim_key)?;
+            let (reader, output) = shim_side.into_split();
+            serve_shim_channel(reader, output, &mut writer).await
+        });
+        let (reader, writer) = proxy_side.into_split();
+        assert!(!accounts.coordinator.attach(Arc::new(LineShimChannel::new(
+            ShimEndpoint {
+                session: session.id().to_string(),
+                key,
+                agent: AgentSoftware::Opencode,
+                version: Some("1.19.0".to_string()),
+                root: ConfigRoot::Home,
+            },
+            reader,
+            writer,
+        ))));
+
+        let answer = injection
+            .coordinate_switch(&credential("account-b", "acct-b"), None)
+            .await
+            .expect("M1 answers the request");
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.content_type, "application/json");
+        let auth: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.path().join(".local/share/opencode/auth.json")).expect("auth"),
+        )
+        .expect("json");
+        assert_eq!(auth["openai"]["accountId"], "acct-b");
+        assert!(
+            events_text().contains("\"switch_ordered\""),
+            "{}",
+            events_text()
+        );
+
+        injection.observe_switch_adoption(&headers(&[("ChatGPT-Account-Id", "acct-b")]), b"");
+        assert!(
+            events_text().contains("\"switch_adopted\""),
+            "{}",
+            events_text()
+        );
+        assert!(!events_text().contains("fake-upstream-key"));
     }
 }

@@ -132,6 +132,7 @@ mod tests {
 
     /// Verifies mock file enumerator respects delay and returns expected files.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_mock_service_with_delay() {
         let start_time = time::Instant::now();
 
@@ -157,6 +158,7 @@ mod tests {
 
     /// Verifies that EmptyWorkspaceFilesEnumerator returns an empty stream.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn empty_workspace_files_enumerator_returns_empty_stream() {
         let enumerator = EmptyWorkspaceFilesEnumerator;
         let mut stream = enumerator.stream_repository_files().await.unwrap();
@@ -170,6 +172,7 @@ mod tests {
 
     /// Verifies mock file enumerator streams files without delay.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_mock_service_no_delay() {
         let service = MockWorkspaceFilesEnumerator::with_test_files();
 

@@ -129,6 +129,20 @@ To bypass Claude Code's initial onboarding and authentication prompts (essential
 
 **Note:** The `--dangerously-skip-permissions` flag should only be used in controlled testing environments, as it allows Claude to execute file operations without user confirmation.
 
+**A launch with a tool allow-list does not bypass permissions.** When a task
+sets `allowedTools` ([REST-Service/API.md](../REST-Service/API.md), "Per-task
+tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
+`--dangerously-skip-permissions` and starts Claude Code with `--tools <the
+built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
+Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
+the process `--settings` document with `"defaultMode": "dontAsk"`,
+`--permission-mode dontAsk` and `--setting-sources ""`. The last one matters: allow
+rules from every settings source are merged, so without it a user-level
+`permissions.allow` of `Write` let a session bounded to `Edit(./report/**)` write
+outside `report/` (measured with Claude Code 2.1.310). Passthrough options that
+could widen the list are refused (`ClaudeToolAllowList` in
+`crates/ah-agents/src/claude.rs`).
+
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
 Claude Code does not provide an official checkpointing mechanism that restores both chat and filesystem state to a specific moment in time. There is no built‑in facility to create file‑system snapshots or to roll back workspace changes via a checkpoint identifier.
@@ -343,6 +357,52 @@ Claude Code stores credentials and configuration in the following precise locati
 
 The configuration system supports hierarchical settings (global → local → command-line overrides).
 
+**The claude.ai login and its refresh** (read from the bundle of Claude Code 2.1.300 and checked
+with the real binary; the basis of decision Q40 in
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](../Remote-LLM-Proxy-Held-Logins.md#decisions)):
+
+- **Store.** `claudeAiOauth` (`accessToken`, `refreshToken`, `expiresAt` in milliseconds, `scopes`,
+  `subscriptionType`, `rateLimitTier`) in `.credentials.json` of the secure-storage directory:
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` (honoured since at least 2.1.146), else `CLAUDE_CONFIG_DIR`,
+  else `~/.claude`. The file also holds Claude Code's MCP servers' logins (`mcpOAuth`). On macOS the
+  primary store is the login Keychain item `Claude Code-credentials` (account `$USER`), suffixed
+  `-<first 8 hex of the SHA-256 of the directory>` when either variable is set, with the file as
+  its fallback (`keychain-with-plaintext-fallback`).
+- **Precedence.** `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY` (used without approval in
+  `--print`), then `CLAUDE_CODE_OAUTH_TOKEN` (a setup token: `user:inference` only, no plan, no
+  refresh), then the stored login.
+- **Refresh.** JSON `POST https://platform.claude.com/v1/oauth/token` (`TOKEN_URL`, the same since
+  at least 2.1.77) `{grant_type: "refresh_token", refresh_token, client_id:
+"9d1c250a-e61b-44d9-88ed-5944d1962f5e", scope: <the login's scopes>}`. The answer's
+  `access_token`, `expires_in`, `scope` and `refresh_token` replace the stored ones (the old refresh
+  token is kept only when the answer has none). The refresh token is single-use
+  ([Credentials-Management.md](../Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Only `CLAUDE_CODE_CUSTOM_OAUTH_URL` (a compiled-in list of Anthropic hosts) and
+  `CLAUDE_CODE_OAUTH_CLIENT_ID` move it.
+- **Trigger.** `expiresAt` at most five minutes away, and after a `401` (it re-reads its store
+  first, in case another process refreshed).
+- **TLS.** A Bun-compiled binary: Bun's bundled roots plus `NODE_EXTRA_CA_CERTS`, on macOS too
+  (decision Q41).
+
+Through the remote LLM proxy the login is held by the proxy host and the device's Claude Code runs
+on a placeholder `.credentials.json` in a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2). A setup token the proxy
+host presents runs the device's Claude Code on a placeholder `CLAUDE_CODE_OAUTH_TOKEN`, so it stays
+in subscription mode (decision Q99,
+[Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+
+**Billing label and claude.ai connectors** (read from the bundle of Claude Code 2.1.300). The
+banner's billing segment is the plan name (`Claude Max`, `Claude Pro`, …, else `Claude API`) when
+Claude Code counts the session as a claude.ai subscriber, and `API Usage Billing` otherwise. It does
+not count it as one when `ANTHROPIC_AUTH_TOKEN` is set, when an `ANTHROPIC_API_KEY` it uses or an
+`apiKeyHelper` is set, or on a third-party provider. A login from `CLAUDE_CODE_OAUTH_TOKEN` counts
+when its scopes (`CLAUDE_CODE_OAUTH_SCOPES`, else `user:inference`) include `user:inference`. Its plan
+and tier come from `CLAUDE_CODE_SUBSCRIPTION_TYPE` / `CLAUDE_CODE_RATE_LIMIT_TIER`, and it has no
+refresh token. When the session is not a subscriber but a stored claude.ai login has
+`user:mcp_servers`, Claude Code shows "claude.ai connectors are disabled because ANTHROPIC_API_KEY
+or another auth source is set and takes precedence over your claude.ai login" and loads none. A
+subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
+
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
 [long-lived issued-token](../Credential-Automation.md) path: minted by one interactive login, then
@@ -357,9 +417,12 @@ precedence** so AH unsets it at projection. Cross-agent comparison:
 `x-api-key`), while AH projects only subscription OAuth credentials, so a token switched that way
 could not authenticate (`401 API key is invalid` on `2.1.272`). The earlier `2.1.137` probe observed
 only that the backing file was re-read, not that the request succeeded. Launch therefore passes the
-projected credential as an `ANTHROPIC_AUTH_TOKEN` bearer, and hot-swap relies on proxy-side auth. Full analysis + the per-agent matrix:
-[Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md) and
-[Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md).
+projected credential as an `ANTHROPIC_AUTH_TOKEN` bearer, and hot-swap relies on proxy-side auth.
+What Claude Code itself does when its native `.credentials.json` is rewritten mid-session, measured
+for every pinned version with its vanilla configuration, and the strategy selected from it:
+[§ Credential switching](#credential-switching). Cross-agent design:
+[Credential-Switching.md](Credential-Switching.md) and
+[Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md#runtime-credential-switching).
 
 Structured metadata (worked example of the template's `# ah:credentials` convention — the
 cross-cutting catalog is generated from these blocks):
@@ -376,6 +439,51 @@ token_lifetime: '1y'
 subscription_backed: true
 multi_executor: shareable
 ```
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.claude/.credentials.json` (`claudeAiOauth`). First-run state the probe writes as a logged-in user has it: `~/.claude.json` `oauthAccount` and `hasCompletedOnboarding` (without the latter, releases up to at least 2.1.272 start the onboarding over and ask for a login method). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS` (Bun honours both). **Sessions:** `claude -p` (headless), the TUI (`claude`, its theme, security-notes and folder-trust screens answered), and the SDK stream (`-p --input-format stream-json --output-format stream-json`).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/claude.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
+| ----------------- | ------------------ | ------------------ | ---------------------- |
+| 2.1.140 – 2.1.300 | kept A (4 retries) | B on the 1st retry | B                      |
+
+| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529      | ui-login, 401                               |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ------------------ | ------------------------------------------- |
+| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- No pinned version re-reads its login within a turn's retries of a `529`: every retry carries the old login until the retry budget ends.
+- On a `401` every version re-reads `.credentials.json` before it would refresh, finds the new login, and retries once with it; no refresh grant reaches the token endpoint when the file already holds a valid login.
+- The session's next turn uses the rewritten login (TUI and SDK stream), so Claude Code checks the file between turns.
+- **Second-session login** (`claude auth login` in another process, the paste flow `code#state`): the login completes and writes the file; the running session then behaves exactly as for a rewritten file. The login process first looks up the current login's profile; it revokes nothing.
+- **Programmatic** (the SDK control requests `claude_authenticate`, `claude_oauth_callback`, `claude_oauth_wait_for_completion`, sent to the session's own process while the turn is pending): the login completes in-process and behaves as a rewritten file: kept on a `529` retry, used after a `401` and from the next turn.
+- **UI login** (`/login` typed while the turn is pending): the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+
+**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
+
+**Needs a real test account:** The real authorize page of `claude auth login` / `/login`; whether a `401` answered by the proxy with a valid new login in the file is ever followed by a refresh grant against the real token endpoint.
+
+**Superseded measurements.** These rows of 2026-05-20 (moved from
+[Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md#dynamic-credential-reread-experiments))
+are superseded because the AH `apiKeyHelper` made them measure the helper, not Claude Code: the
+legacy probe installed an `apiKeyHelper` script reading a file, with
+`CLAUDE_CODE_API_KEY_HELPER_TTL_MS=0`, and rewrote that file.
+
+| Date       | Probe                                                                                  | Agent and version     | Fault                        | Observation (superseded)                                                                                                         |
+| ---------- | -------------------------------------------------------------------------------------- | --------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-credential-reload claude`                                            | Claude Code `2.1.137` | HTTP 500                     | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate one. |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505`                                  | Claude Code `2.1.137` | HTTP 505                     | Yes, 2 attempts; alternate seen on attempt 4.                                                                                    |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429`                                  | Claude Code `2.1.137` | HTTP 429                     | Yes, 2 attempts; alternate seen on attempt 4.                                                                                    |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent claude --fault-profile anthropic_rate_limit` | Claude Code `2.1.137` | `anthropic_rate_limit` (429) | Yes, 2 inference retries; alternate credential seen on attempt 4.                                                                |
 
 ### Agent Harbor Output Options Mapping
 

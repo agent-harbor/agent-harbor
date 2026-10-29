@@ -8,7 +8,9 @@
  * Gemini serves signed-out visitors a usable page with an empty sidebar, and
  * its listing RPC can answer such a page with no rows, so an empty listing is
  * an empty account only after the login check confirms a signed-in page.
- * These tests run the real `backfillThroughPage` with the real
+ * These tests run the real sync listing (`listEnvelopePage` over a
+ * `SyncSession`, the account id check of
+ * `specs/Chat-History-Sync-State.md` §4.1.2 included) with the real
  * `GeminiAdapter` (sidebar scrape, `MaZiqc` listing RPC, `verifyLogin`) in
  * real headless Chromium. The pages of `gemini-login-fixtures.ts` are served
  * from gemini.google.com by request routing, which also answers the listing
@@ -19,9 +21,11 @@
  * that side.
  *
  * `checkLogin` is the adapter's own `verifyLogin`, called once instead of the
- * host's 20-second poll. The test calls `backfillThroughPage` directly, without
+ * host's 20-second poll. The test calls `listEnvelopePage` directly, without
  * the login check the host makes before listing, because that is the case the
- * re-check exists for: a page that passed (or raced) the first check.
+ * re-check exists for: a page that passed (or raced) the first check. Since
+ * HBR8 a signed-out page is found before the listing: it has no account id,
+ * and a missing id is checked against the login the same way.
  */
 
 import { test, expect } from '@playwright/test';
@@ -31,7 +35,8 @@ import { GeminiAdapter } from '../gemini/index.js';
 import {
   BackfillListingError,
   BackfillNotAuthenticatedError,
-  backfillThroughPage,
+  SyncSession,
+  listEnvelopePage,
   type BackfillContext,
 } from '../../chat-history/backfill.js';
 import {
@@ -67,7 +72,7 @@ test.describe('backfill outcomes (real Chromium)', () => {
     await context?.close();
   });
 
-  /** Open `html` as gemini.google.com/app and run the page backfill on it. */
+  /** Open `html` as gemini.google.com/app and list it, as a sweep's first request does. */
   async function backfillPage(html: string, listing: ListingAnswer) {
     await serveGemini(context, { 'gemini.google.com/app': html }, listing);
     await page.goto(GEMINI_APP_URL);
@@ -78,24 +83,24 @@ test.describe('backfill outcomes (real Chromium)', () => {
       frame,
       page,
       adapter,
-      maxThreads: 50,
-      skip: new Set<string>(),
       checkLogin: () => adapter.verifyLogin(frame),
       log: line => log.push(line),
     };
-    return { run: () => backfillThroughPage(ctx, 'gemini'), log };
+    return { run: () => listEnvelopePage(new SyncSession(ctx, 'gemini'), {}), log };
   }
 
   test('backfill_outcomes_distinguish_signed_out_from_empty', async () => {
-    // Signed out: the listing RPC answers with no rows, the sidebar is empty,
-    // and the re-check finds the sign-in page. Never ok with zero.
+    // Signed out: the listing RPC would answer with no rows and the sidebar
+    // is empty, but the page has no account id, and the re-check of the
+    // missing id finds the sign-in page. Never ok with zero, and never an
+    // account id error either.
     const signedOut = await backfillPage(SIGNED_OUT_LANDING_PAGE, 'no-rows');
     const failure = await signedOut.run().then(
       result => result,
       (e: unknown) => e,
     );
     expect(failure).toBeInstanceOf(BackfillNotAuthenticatedError);
-    expect((failure as BackfillNotAuthenticatedError).listing).toBe('empty');
+    expect((failure as BackfillNotAuthenticatedError).listing).toBe('not-listed');
     expect((failure as BackfillNotAuthenticatedError).loginStatus).toBe('not_authenticated');
     expect(signedOut.log.join('\n')).toContain('login re-check: not_authenticated');
 
@@ -103,11 +108,10 @@ test.describe('backfill outcomes (real Chromium)', () => {
     await context.unrouteAll();
     const empty = await backfillPage(SIGNED_IN_EMPTY_PAGE, 'no-rows');
     const result = await empty.run();
-    expect(result.discovered).toEqual([]);
-    expect(result.threads).toEqual([]);
-    expect(result.failures).toEqual([]);
-    expect(result.throttledCount).toBe(0);
-    expect(empty.log.join('\n')).toContain('login re-check: authenticated');
+    expect(result.items).toEqual([]);
+    expect(result.throttleStop).toBeUndefined();
+    expect(result.listingSource).toBe('api');
+    expect(empty.log.join('\n')).toContain('listing empty; login re-check: authenticated');
   });
 
   test('a listing that got no answer is an error, not an empty account', async () => {

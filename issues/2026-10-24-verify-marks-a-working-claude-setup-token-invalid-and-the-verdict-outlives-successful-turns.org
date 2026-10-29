@@ -1,0 +1,109 @@
+#+TITLE: Verify marks a working Claude setup token invalid, and the verdict outlives the turns it serves
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress -- fixed by AL-INVALID-FIX on the account-limits branch; the live check on the macOS workstation remains (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org, AL-INVALID-FIX)
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor @ ac7387082 (operator's macOS build); root cause read in 08d9bb729cc
+  :area: crates/ah-credentials/src/health.rs, crates/ah-credentials/src/account_limits/facts.rs, crates/ah-rest-server/src/handlers/account_limits.rs, crates/ah-cli/src/credentials/status.rs, crates/ah-account-limits/src/freshness.rs
+  :END:
+
+* Observed
+
+  On the operator's macOS workstation, a one-shot
+  =ah claude --account <setup-token account> --no-sandbox --non-interactive "Reply with exactly: OK"=
+  succeeded: the model replied =OK=, so the setup token is valid for
+  inference. =ah credentials status= then showed, for that account (here
+  renamed =claude:invented-setup=):
+
+  - real =proxy_header= windows from that turn (AGE =3m proxy=,
+    =source_detail= =anthropic-ratelimit-unified=): =rolling_5h= 13 % =ok=,
+    =weekly= 4 % =ok=, and an =overage= window with status =limited= and
+    null values;
+  - AVAILABLE =invalid=, CREDENTIAL =invalid=, =signed_in= =invalid=,
+    =availability.reason= =invalid=;
+  - the CREDENTIAL badge =setup token · 352d left= replaced by =invalid=.
+
+* Expected
+
+  - =signed_in= is =invalid= for a 401/403 or a revoked credential
+    (specs/Account-Limits-Dashboard.md § =account_credential_facts=). A
+    credential that has just served a successful turn is not refused.
+  - Verification never spends model quota and never sends a setup token to
+    an endpoint its scope cannot use (§ AL-AREQ11; Open Question 2: "an
+    unexpected 401 would mark a working inference credential invalid").
+  - AVAILABLE is =now= when the windows are fresh and not limited
+    (§ Availability). Extra usage that is not available is not a limit
+    (issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org).
+  - CREDENTIAL is a badge naming the kind and its expiry (§ CLI, "Display
+    revision (AL4b)"); the signed-in state is a separate state, as on the
+    WebUI card, not a replacement of the badge.
+
+* Evidence
+
+  Read from the code at =08d9bb729cc=; reproduced by tests with invented
+  fixtures.
+
+  1. *The =invalid= verdict comes from =ah credentials verify=.* A setup
+     token is stored as ={"CLAUDE_CODE_OAUTH_TOKEN": …, "token_kind":
+     "setup-token", "expires_at": …}= (=setup_token_credential_json=).
+     =probe_claude_credentials= (=crates/ah-credentials/src/health.rs=)
+     looks for =api_key=, then =claudeAiOauth= (none, so
+     =validate_or_refresh_claude_oauth= answers =None=), then =sessionKey=,
+     and finally returns =ApiProbeError::invalid("Missing required
+     credential fields (api_key, claudeAiOauth.accessToken, or
+     sessionKey)", false)=. =check_account_health= records
+     =VerifyResult::Invalid= and sets =AccountStatus::Error=. No request is
+     made: the token is not refused by the provider, it is not recognized.
+     Hypothesis "a scope refusal of a profile or usage call" is ruled out:
+     nothing is sent. The test
+     =health::tests::test_health_check_accepts_claude_setup_token_without_http_probe=
+     failed before the fix with exactly that error.
+  2. *Nothing else can produce it for this account.* The only writers of
+     =VerifyResult::Invalid= are =health.rs= (above, and an unreadable
+     credential file). The AL12 collector supports only a rotating token
+     (=AnthropicOauthUsageCollector::supports=), so no collector verdict
+     (=collector_verdict=, AL10) exists for a setup token. AL6
+     (=signed_in_state= in =account_limits/facts.rs=) copies the verify
+     verdict, and =availability()= returns =unknown/invalid= for it before
+     looking at any window.
+  3. *The verdict outlives successful turns.* AL6 keeps =invalid= until the
+     next verify; the proxy's later windows were never weighed.
+  4. *The overage window is not the cause* of =invalid= (=availability()=
+     checks =signed_in= first), but once =invalid= is gone it would have
+     made AVAILABLE read =limited= (=limited_reset_unknown=): a =rejected=
+     overage with no reset on a 200.
+  5. *The SIGTERM'd turn is not the cause.* A killed session writes no
+     verification telemetry; the facts derivation reads the registry and the
+     stored credential only.
+  6. *CREDENTIAL replaced by =invalid=*: =credential_cell= in
+     =crates/ah-cli/src/credentials/status.rs= returned the signed-in state
+     instead of the badge.
+
+  Reproductions:
+  =e2e_a_setup_token_that_served_a_turn_after_a_failed_verify_is_not_invalid=
+  (=crates/ah-cli/tests/credentials_status.rs=) and
+  =a_successful_turn_after_an_invalid_verdict_reads_signed_in_and_available_now=
+  (=crates/ah-account-limits/src/freshness.rs=).
+
+* Suggested direction
+
+  As fixed by AL-INVALID-FIX: verify checks a setup token structurally and
+  by its stated expiry, with no request, and says "not probed (setup
+  token)"; a provider observation of the same device that accepted the
+  credential (=proxy_header=, =proxy_body=, =provider_api=) newer than an
+  =invalid= or =signed_out= verdict makes the served =signed_in=
+  =signed_in= (served state only; selection still reads the registry
+  status); the proxy records no window from a 401/403; the
+  CLI badge keeps the credential description; an =overage= window never
+  makes an account limited. Open: whether selection should also ignore a
+  stale =status = error= that an older build's verify left in
+  =accounts.toml= (selection excludes it until the next verify); recorded
+  in the milestone and as spec Open Question 13. Remedy: re-run =ah credentials verify <account>= with this build (it resets =active= and clears the backoff). The issue stays =in_progress= until the operator's live check passes.
+
+* Related
+
+  - issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org
+  - issues/2026-10-24-a-one-shot-claude-turn-waits-about-two-minutes-for-background-work-before-exiting.org
+  - specs/Account-Limits-Dashboard.md § =account_credential_facts=, § Availability, § CLI
+  - specs/Credentials-Management.md (health verification)

@@ -49,6 +49,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use ah_breakage_report::{ChangedField, ErrorClass, Expected, FieldPath, Observed};
+
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
     WindowKind, WindowObservation, WindowStatus, WindowValues,
@@ -99,6 +101,19 @@ impl HeaderFamily {
         HeaderFamily::CodexCredits,
         HeaderFamily::OpenAiRateLimit,
     ];
+
+    /// The `proxy_header` surface the family is registered as in the breakage
+    /// registry (milestone AL22): one per family the parser reads, the Codex
+    /// credits headers with the Codex limits. `x-ratelimit-*` is registered
+    /// as OpenAI's, the convention's origin.
+    pub fn surface(self) -> &'static str {
+        match self {
+            HeaderFamily::AnthropicUnified => "anthropic.ratelimit_unified_headers",
+            HeaderFamily::AnthropicApi => "anthropic_api.ratelimit_headers",
+            HeaderFamily::Codex | HeaderFamily::CodexCredits => "openai_chatgpt.codex_headers",
+            HeaderFamily::OpenAiRateLimit => "openai_api.ratelimit_headers",
+        }
+    }
 
     /// The stored `source_detail` spelling.
     pub fn as_str(self) -> &'static str {
@@ -278,19 +293,166 @@ where
     N: AsRef<str>,
     V: AsRef<str>,
 {
+    read_limit_headers(provider, headers, now_ms).windows
+}
+
+/// What one response's limit headers said: the windows
+/// ([`parse_limit_headers`]) and the values the table read and rejected
+/// ([`HeaderDrift`], milestone AL22).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderReading {
+    /// The windows, as [`parse_limit_headers`] returns them.
+    pub windows: Vec<HeaderWindow>,
+    /// The rejected values, in table order: one per header name.
+    pub drifts: Vec<HeaderDrift>,
+}
+
+/// [`parse_limit_headers`], with the values the table read and rejected.
+pub fn read_limit_headers<I, N, V>(
+    provider: LimitProvider,
+    headers: I,
+    now_ms: i64,
+) -> HeaderReading
+where
+    I: IntoIterator<Item = (N, V)>,
+    N: AsRef<str>,
+    V: AsRef<str>,
+{
     let headers = Headers::new(headers);
     let mut windows = Vec::new();
+    let mut drifts = Vec::new();
     for family in HeaderFamily::for_provider(provider) {
         match family {
-            HeaderFamily::AnthropicUnified => anthropic_unified(&headers, &mut windows),
-            HeaderFamily::AnthropicApi => anthropic_api(&headers, &mut windows),
-            HeaderFamily::Codex => codex(&headers, now_ms, &mut windows),
+            HeaderFamily::AnthropicUnified => {
+                anthropic_unified(&headers, &mut windows, &mut drifts)
+            }
+            HeaderFamily::AnthropicApi => anthropic_api(&headers, &mut windows, &mut drifts),
+            HeaderFamily::Codex => codex(&headers, now_ms, &mut windows, &mut drifts),
             HeaderFamily::CodexCredits => codex_credits(&headers, &mut windows),
-            HeaderFamily::OpenAiRateLimit => openai_rate_limit(&headers, now_ms, &mut windows),
+            HeaderFamily::OpenAiRateLimit => {
+                let mut rejected = Vec::new();
+                openai_rate_limit(&headers, now_ms, &mut windows, &mut rejected);
+                // `x-ratelimit-*` is registered as OpenAI's surface; another
+                // provider's gateway that sends it is not that surface.
+                if matches!(
+                    provider,
+                    LimitProvider::OpenAiApi | LimitProvider::OpenAiChatgpt
+                ) {
+                    drifts.extend(rejected);
+                }
+            }
         }
     }
-    windows
+    HeaderReading { windows, drifts }
 }
+
+/// A value the header table reads and rejects (spec § Breakage telemetry,
+/// `proxy_header`; milestone AL22): a unified `-utilization` outside
+/// `[0, 1.5]` or not a number, a reset that the family's format does not
+/// read. Only header names of the parser's own table are named
+/// ([`HeaderDrift::header`] is `&'static str`): a label the table does not
+/// know (`slow-budget`, `grace-5h`) and a `-status` value it ignores yield
+/// none, since they are not breakage. Never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderDrift {
+    /// The family the header belongs to.
+    pub family: HeaderFamily,
+    /// The header's name, lower-cased, from the table.
+    pub header: &'static str,
+    /// `value_out_of_range` or `type_mismatch`.
+    pub error_class: ErrorClass,
+    /// What the table reads there.
+    pub expected: Expected,
+    /// What it found (`out_of_range`, `unparseable`).
+    pub observed: Observed,
+}
+
+impl HeaderDrift {
+    fn out_of_range(family: HeaderFamily, header: &'static str) -> Self {
+        HeaderDrift {
+            family,
+            header,
+            error_class: ErrorClass::ValueOutOfRange,
+            expected: Expected::Number,
+            observed: Observed::OutOfRange,
+        }
+    }
+
+    fn unparseable(family: HeaderFamily, header: &'static str, expected: Expected) -> Self {
+        HeaderDrift {
+            family,
+            header,
+            error_class: ErrorClass::TypeMismatch,
+            expected,
+            observed: Observed::Unparseable,
+        }
+    }
+
+    /// The occurrence as a breakage report names it: the family's
+    /// `proxy_header` surface, no variant (the header parser has none), and
+    /// the header name as the one path.
+    pub fn breakage(&self) -> crate::breakage::Breakage {
+        crate::breakage::Breakage::Drift {
+            surface: self.family.surface(),
+            detail: crate::breakage::DriftDetail {
+                error_class: self.error_class,
+                variant: crate::variants::UNKNOWN_VARIANT,
+                changed_fields: vec![
+                    ChangedField::expected(FieldPath::root().push_key(self.header), self.expected)
+                        .observed(self.observed),
+                ],
+            },
+        }
+    }
+}
+
+/// The unified windows the table knows (Claude Code's four), with their
+/// header names as static strings, so a rejected value can be named.
+const UNIFIED_KNOWN_HEADERS: &[(&str, &str, &str)] = &[
+    (
+        "5h",
+        "anthropic-ratelimit-unified-5h-utilization",
+        "anthropic-ratelimit-unified-5h-reset",
+    ),
+    (
+        "7d",
+        "anthropic-ratelimit-unified-7d-utilization",
+        "anthropic-ratelimit-unified-7d-reset",
+    ),
+    (
+        "7d_oi",
+        "anthropic-ratelimit-unified-7d_oi-utilization",
+        "anthropic-ratelimit-unified-7d_oi-reset",
+    ),
+    (
+        "overage",
+        "anthropic-ratelimit-unified-overage-utilization",
+        "anthropic-ratelimit-unified-overage-reset",
+    ),
+];
+
+/// The unified aggregate's reset.
+const UNIFIED_AGGREGATE_RESET: &str = "anthropic-ratelimit-unified-reset";
+
+/// The Anthropic API key counters and their reset headers.
+const ANTHROPIC_API_COUNTERS: &[(&str, &str)] = &[
+    ("input-tokens", "anthropic-ratelimit-input-tokens-reset"),
+    ("output-tokens", "anthropic-ratelimit-output-tokens-reset"),
+    ("requests", "anthropic-ratelimit-requests-reset"),
+    ("tokens", "anthropic-ratelimit-tokens-reset"),
+];
+
+/// The OpenAI-compatible counters and their reset headers.
+const OPENAI_COUNTERS: &[(&str, &str)] = &[
+    ("requests", "x-ratelimit-reset-requests"),
+    ("tokens", "x-ratelimit-reset-tokens"),
+];
+
+/// The reset headers of the default Codex limit's two slots.
+const CODEX_DEFAULT_RESETS: &[(&str, &str)] = &[
+    ("primary", "x-codex-primary-reset-at"),
+    ("secondary", "x-codex-secondary-reset-at"),
+];
 
 /// A window's status from its used share alone, when the provider states
 /// none: `limited` at 100 %, `warning` at 80 %, `ok` below, `unknown` with
@@ -391,7 +553,12 @@ fn unified_status(
     }
 }
 
-fn anthropic_unified(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
+fn anthropic_unified(
+    headers: &Headers,
+    windows: &mut Vec<HeaderWindow>,
+    drifts: &mut Vec<HeaderDrift>,
+) {
+    const FAMILY: HeaderFamily = HeaderFamily::AnthropicUnified;
     const SUFFIXES: [&str; 4] = ["-utilization", "-reset", "-status", "-surpassed-threshold"];
     let mut labels: Vec<String> = headers
         .names()
@@ -411,15 +578,42 @@ fn anthropic_unified(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
         // the aggregate must not stand in for a window whose own headers were
         // refused.
         seen.push(label.clone());
+        // The static names of a window the table knows, for a rejected value
+        // (an unknown label is not breakage: its meaning is not known).
+        let known = UNIFIED_KNOWN_HEADERS.iter().find(|(known, ..)| *known == label);
         let status = known_unified_status(headers.get(&header("-status")));
         let rejected = status.as_deref() == Some("rejected");
+        let reset_text = headers.get(&header("-reset"));
+        let reset_at_ms = reset_text.and_then(parse_reset_time_ms);
+        if let (Some(_), None, Some((_, _, reset_header))) = (reset_text, reset_at_ms, known) {
+            drifts.push(HeaderDrift::unparseable(
+                FAMILY,
+                reset_header,
+                Expected::Number,
+            ));
+        }
         let utilization = match headers.get(&header("-utilization")) {
             None => None,
-            Some(text) => match text.parse::<f64>() {
-                Ok(value)
+            Some(text) => match (text.parse::<f64>(), known) {
+                (Ok(value), _)
                     if value.is_finite() && (0.0..=UNIFIED_UTILIZATION_MAX).contains(&value) =>
                 {
                     Some(value)
+                }
+                // A rejected value of a window the table knows is breakage
+                // (milestone AL22); it is refused all the same, as below.
+                (parsed, Some((_, utilization_header, _))) => {
+                    drifts.push(match parsed {
+                        Ok(value) if !value.is_nan() => {
+                            HeaderDrift::out_of_range(FAMILY, utilization_header)
+                        }
+                        _ => HeaderDrift::unparseable(FAMILY, utilization_header, Expected::Number),
+                    });
+                    if rejected {
+                        None
+                    } else {
+                        continue;
+                    }
                 }
                 // Out of range or not a number: the scale is not the one this
                 // parser knows, so the value is refused rather than guessed
@@ -432,7 +626,6 @@ fn anthropic_unified(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
             },
         };
         let used_percent = utilization.map(|fraction| fraction * 100.0);
-        let reset_at_ms = headers.get(&header("-reset")).and_then(parse_reset_time_ms);
         let surpassed = headers.get(&header("-surpassed-threshold")).is_some();
         if used_percent.is_none() && reset_at_ms.is_none() && status.is_none() {
             continue;
@@ -459,8 +652,15 @@ fn anthropic_unified(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
     // The aggregate status names one window by its claim; it stands in for
     // that window only when the window has no headers of its own.
     let aggregate_status = known_unified_status(headers.get("anthropic-ratelimit-unified-status"));
-    let aggregate_reset =
-        headers.get("anthropic-ratelimit-unified-reset").and_then(parse_reset_time_ms);
+    let aggregate_reset_text = headers.get(UNIFIED_AGGREGATE_RESET);
+    let aggregate_reset = aggregate_reset_text.and_then(parse_reset_time_ms);
+    if aggregate_reset_text.is_some() && aggregate_reset.is_none() {
+        drifts.push(HeaderDrift::unparseable(
+            FAMILY,
+            UNIFIED_AGGREGATE_RESET,
+            Expected::Number,
+        ));
+    }
     if aggregate_status.is_none() && aggregate_reset.is_none() {
         return;
     }
@@ -544,13 +744,26 @@ impl Counter {
     }
 }
 
-fn anthropic_api(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
-    for counter in ["input-tokens", "output-tokens", "requests", "tokens"] {
+fn anthropic_api(
+    headers: &Headers,
+    windows: &mut Vec<HeaderWindow>,
+    drifts: &mut Vec<HeaderDrift>,
+) {
+    for (counter, reset_header) in ANTHROPIC_API_COUNTERS {
         let header = |part: &str| format!("anthropic-ratelimit-{counter}-{part}");
+        let reset_text = headers.get(reset_header);
+        let reset_at_ms = reset_text.and_then(parse_reset_time_ms);
+        if reset_text.is_some() && reset_at_ms.is_none() {
+            drifts.push(HeaderDrift::unparseable(
+                HeaderFamily::AnthropicApi,
+                reset_header,
+                Expected::String,
+            ));
+        }
         let parsed = Counter {
             limit: headers.number(&header("limit")),
             remaining: headers.number(&header("remaining")),
-            reset_at_ms: headers.get(&header("reset")).and_then(parse_reset_time_ms),
+            reset_at_ms,
         };
         windows.extend(parsed.into_window(
             HeaderFamily::AnthropicApi,
@@ -560,16 +773,27 @@ fn anthropic_api(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
     }
 }
 
-fn openai_rate_limit(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
-    for counter in ["requests", "tokens"] {
+fn openai_rate_limit(
+    headers: &Headers,
+    now_ms: i64,
+    windows: &mut Vec<HeaderWindow>,
+    drifts: &mut Vec<HeaderDrift>,
+) {
+    for (counter, reset_header) in OPENAI_COUNTERS {
         let header = |part: &str| format!("x-ratelimit-{part}-{counter}");
+        let reset_text = headers.get(reset_header);
+        let reset_after = reset_text.and_then(parse_go_duration);
+        if reset_text.is_some() && reset_after.is_none() {
+            drifts.push(HeaderDrift::unparseable(
+                HeaderFamily::OpenAiRateLimit,
+                reset_header,
+                Expected::String,
+            ));
+        }
         let parsed = Counter {
             limit: headers.number(&header("limit")),
             remaining: headers.number(&header("remaining")),
-            reset_at_ms: headers
-                .get(&header("reset"))
-                .and_then(parse_go_duration)
-                .map(|wait| now_ms.saturating_add(duration_ms(wait))),
+            reset_at_ms: reset_after.map(|wait| now_ms.saturating_add(duration_ms(wait))),
         };
         windows.extend(parsed.into_window(
             HeaderFamily::OpenAiRateLimit,
@@ -599,7 +823,12 @@ fn codex_limit_ids(headers: &Headers) -> Vec<String> {
     ids
 }
 
-fn codex(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
+fn codex(
+    headers: &Headers,
+    now_ms: i64,
+    windows: &mut Vec<HeaderWindow>,
+    drifts: &mut Vec<HeaderDrift>,
+) {
     for id in codex_limit_ids(headers) {
         let prefix = format!("x-{}", id.replace('_', "-"));
         let default_family = id == CODEX_DEFAULT_LIMIT_ID;
@@ -618,20 +847,34 @@ fn codex(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
                 .get(&header("window-minutes"))
                 .and_then(|text| text.parse::<i64>().ok())
                 .filter(|minutes| *minutes > 0);
-            let (reset_at_ms, reset_basis) =
-                match headers.get(&header("reset-at")).and_then(parse_reset_time_ms) {
-                    Some(at) => (Some(at), ResetBasis::Absolute),
-                    None => match headers
-                        .number(&header("reset-after-seconds"))
-                        .filter(|seconds| *seconds >= 0.0)
-                    {
-                        Some(seconds) => (
-                            Some(now_ms.saturating_add((seconds * 1000.0) as i64)),
-                            ResetBasis::Relative,
-                        ),
-                        None => (None, ResetBasis::Absolute),
-                    },
-                };
+            let reset_text = headers.get(&header("reset-at"));
+            let reset_at = reset_text.and_then(parse_reset_time_ms);
+            // Only the default limit's header names are the table's own; another
+            // limit id is named by the provider.
+            if default_family && reset_text.is_some() && reset_at.is_none() {
+                if let Some((_, reset_header)) =
+                    CODEX_DEFAULT_RESETS.iter().find(|(known, _)| *known == slot)
+                {
+                    drifts.push(HeaderDrift::unparseable(
+                        HeaderFamily::Codex,
+                        reset_header,
+                        Expected::Number,
+                    ));
+                }
+            }
+            let (reset_at_ms, reset_basis) = match reset_at {
+                Some(at) => (Some(at), ResetBasis::Absolute),
+                None => match headers
+                    .number(&header("reset-after-seconds"))
+                    .filter(|seconds| *seconds >= 0.0)
+                {
+                    Some(seconds) => (
+                        Some(now_ms.saturating_add((seconds * 1000.0) as i64)),
+                        ResetBasis::Relative,
+                    ),
+                    None => (None, ResetBasis::Absolute),
+                },
+            };
             // Codex's own rule: a 0 % window with no length and no reset
             // carries no data.
             if used_percent == 0.0 && window_minutes.is_none() && reset_at_ms.is_none() {
@@ -855,7 +1098,7 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn days_in_month(year: i64, month: i64) -> i64 {
+pub(crate) fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         2 if is_leap_year(year) => 29,
         2 => 28,
@@ -866,7 +1109,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's
 /// `days_from_civil`, <https://howardhinnant.github.io/date_algorithms.html#days_from_civil>).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;

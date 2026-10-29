@@ -29,11 +29,12 @@ use std::time::Duration;
 
 use ah_rest_api_contract::sandbox_jobs::{
     CreateSandboxJobRequest, MAX_STDIN_BYTES, SandboxJob, SandboxJobOptions, SandboxJobState,
-    SandboxSubstrate,
+    SandboxSubstrate, StartingPointRequest,
 };
 use ah_rest_server::sandbox_jobs::{
-    CapabilitySigner, JOB_ID_ENV, JOB_NAME_ENV, ProcessSubstrateBackend, SandboxJobConfig,
-    SandboxJobManager, SpawnSpec, SubstrateBackend,
+    CapabilitySigner, JOB_ID_ENV, JOB_NAME_ENV, JobStartingPoints, ProcessSubstrateBackend,
+    ProviderStartingPointSource, SandboxJobConfig, SandboxJobManager, SpawnSpec, SubstrateBackend,
+    provider_kind_can_branch,
 };
 use anyhow::{Context, Result, bail};
 
@@ -110,11 +111,166 @@ pub fn daemon_sandbox_state_dir() -> PathBuf {
     db.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir)
 }
 
+/// The daemon's sandbox-job ledger directory.
+pub fn daemon_sandbox_ledger_dir() -> PathBuf {
+    daemon_sandbox_state_dir().join("sandbox-jobs")
+}
+
+/// Lowest capability score at which a snapshot provider is usable rather
+/// than merely present (AgentHarborFS reports 5 without its mount; usable
+/// copy-on-write providers report 70 and up).
+const USABLE_PROVIDER_SCORE: u8 = 50;
+
+/// AH5: starting points for `local-sandbox` jobs, served from the daemon's
+/// starting-point store when this host has a snapshot provider that can
+/// branch (Direct-Sandbox-Launch.md § Starting a job from a starting point,
+/// "Substrates"); unsupported otherwise, with the reason the capability
+/// manifest reports.
+async fn daemon_starting_points(probe_dir: PathBuf) -> JobStartingPoints {
+    let probed = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&probe_dir)?;
+        let caps = ah_fs_snapshots::probe_all_providers(&probe_dir)?;
+        let best = caps
+            .iter()
+            .filter(|c| provider_kind_can_branch(&c.kind) && c.score >= USABLE_PROVIDER_SCORE)
+            .max_by_key(|c| c.score)
+            .map(|c| c.kind.clone());
+        let Some(kind) = best else {
+            let found: Vec<String> = caps
+                .iter()
+                .filter(|c| c.score > 0)
+                .map(|c| format!("{:?} (score {})", c.kind, c.score))
+                .collect();
+            bail!(
+                "no snapshot provider that can branch (AgentHarborFS, ZFS, Btrfs) is usable at {}; found: {}",
+                probe_dir.display(),
+                if found.is_empty() { "none".to_string() } else { found.join(", ") }
+            );
+        };
+        let provider = ah_fs_snapshots::provider_for_kind(&probe_dir, kind.clone())?;
+        anyhow::Ok((kind, provider))
+    })
+    .await;
+    let (kind, fs_provider) = match probed {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return JobStartingPoints::Unsupported(format!("{e:#}")),
+        Err(e) => {
+            return JobStartingPoints::Unsupported(format!("probing snapshot providers: {e}"));
+        }
+    };
+    let db_path = ah_server::recorder::default_daemon_db_path();
+    let db = match ah_local_db::Database::open(
+        &format!("sqlite:{}", db_path.to_string_lossy()),
+        &Default::default(),
+    )
+    .await
+    {
+        Ok(db) => db,
+        Err(e) => {
+            return JobStartingPoints::Unsupported(format!(
+                "cannot open the starting-point store: {e:#}"
+            ));
+        }
+    };
+    let tenant = ah_local_db::TenantContext::default();
+    let provider =
+        ah_starting_point::HostFsStartingPointProvider::persistent(fs_provider, &db, &tenant);
+    match ProviderStartingPointSource::new(
+        Arc::new(provider),
+        kind,
+        tenant.org_id().as_str().to_string(),
+    ) {
+        Ok(source) => JobStartingPoints::Supported(Arc::new(source)),
+        Err(e) => JobStartingPoints::Unsupported(format!("{e:#}")),
+    }
+}
+
+/// The daemon-identity variables a job's launcher takes from the daemon,
+/// never from the request: where the daemon keeps its state and how it is
+/// reached. Each is the daemon's own value, or removed when the daemon has
+/// none, so the launcher resolves it exactly as the daemon does.
+pub const DAEMON_IDENTITY_ENV: &[&str] = &[
+    "AH_HOME",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_PID_FILE",
+    // Dev mode adds the worktree suffix to every default state path.
+    "AH_DEV_MODE",
+];
+
+/// The daemon database variable, always pinned to the daemon's resolved path.
+pub const DAEMON_DB_ENV: &str = "AH_DAEMON_DB_PATH";
+
+/// The snapshot-daemon socket variable, always pinned to the socket this
+/// daemon resolves.
+pub const SNAPSHOTS_SOCKET_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_SOCKET";
+
+/// The environment a job's launcher must share with the daemon that runs it
+/// ([`SandboxJobConfig::pinned_env`]).
+///
+/// A job's launcher is another `ah` process with a cleared environment (the
+/// server allowlist plus the request's variables). Without these it resolves
+/// the daemon database and the snapshot daemon from defaults: the user's real
+/// `~/.local/share/agent-harbor/daemon.sqlite` and, on a host with a system
+/// service, the machine-wide `/run/agentharborfsd` socket, which would then
+/// snapshot whatever dataset holds the job's working directory. So the
+/// launcher gets the daemon's own database path and the socket the daemon
+/// itself would use, set explicitly and over anything the request carries.
+///
+/// # Errors
+///
+/// When the daemon database path cannot be resolved or is not absolute: the
+/// manager then refuses to open rather than let jobs fall back to a default.
+pub fn daemon_pinned_env(
+    lookup: impl Fn(&str) -> Option<String>,
+    daemon_db: Result<PathBuf>,
+    snapshots_socket: String,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let daemon_db = daemon_db.context("resolving the daemon database for sandbox jobs")?;
+    if !daemon_db.is_absolute() {
+        anyhow::bail!(
+            "the daemon database path {} is not absolute, so sandbox jobs could not be pointed \
+             at it",
+            daemon_db.display()
+        );
+    }
+    if snapshots_socket.is_empty() {
+        anyhow::bail!("the snapshot daemon socket could not be resolved for sandbox jobs");
+    }
+    let mut pinned: BTreeMap<String, Option<String>> = DAEMON_IDENTITY_ENV
+        .iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                lookup(key).filter(|value| !value.is_empty()),
+            )
+        })
+        .collect();
+    pinned.insert(
+        DAEMON_DB_ENV.to_string(),
+        Some(daemon_db.to_string_lossy().into_owned()),
+    );
+    pinned.insert(SNAPSHOTS_SOCKET_ENV.to_string(), Some(snapshots_socket));
+    Ok(pinned)
+}
+
 /// Open the manager the per-user daemon serves (startup reconcile included).
 pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
     let dir = daemon_sandbox_state_dir();
     let signer = CapabilitySigner::load_or_generate(&dir.join("sandbox-capability.key"))?;
-    let mut config = SandboxJobConfig::new(dir.join("sandbox-jobs"));
+    let mut config = SandboxJobConfig::new(daemon_sandbox_ledger_dir());
+    #[cfg(unix)]
+    let snapshots_socket =
+        ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path().to_string();
+    // There is no snapshot daemon off Unix, so there is no socket to pin: the
+    // manager refuses to open (the endpoints answer 501) rather than let a
+    // job's launcher resolve one from defaults.
+    #[cfg(not(unix))]
+    let snapshots_socket = String::new();
+    config.pinned_env = daemon_pinned_env(
+        |key| std::env::var(key).ok(),
+        ah_local_db::Database::default_daemon_path().map_err(anyhow::Error::from),
+        snapshots_socket,
+    )?;
     if let Ok(extra) = std::env::var("AH_SANDBOX_JOB_EXTRA_LABELS") {
         config.extra_labels = extra
             .split(',')
@@ -156,7 +312,18 @@ pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
             }
         },
     }
-    let manager = SandboxJobManager::open(config, backends, unavailable, signer).await?;
+    let starting_points = daemon_starting_points(dir.join("sandbox-workspaces")).await;
+    if let JobStartingPoints::Unsupported(reason) = &starting_points {
+        tracing::info!(%reason, "AH5: sandbox jobs cannot start from starting points on this host");
+    }
+    let manager = SandboxJobManager::open_with_starting_points(
+        config,
+        backends,
+        unavailable,
+        signer,
+        starting_points,
+    )
+    .await?;
     manager.spawn_sweeper();
     Ok(manager)
 }
@@ -190,6 +357,7 @@ async fn cloud_vm_backend(
 pub fn wants_daemon(args: &SandboxRunArgs) -> bool {
     args.via_daemon
         || args.detach
+        || args.from_snapshot.is_some()
         || std::env::var(VIA_DAEMON_ENV).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
@@ -284,7 +452,8 @@ pub fn job_request_from_args(
         command: args.command.clone(),
         stdin,
         env,
-        working_directory: Some(cwd.to_string_lossy().into_owned()),
+        // A job from a starting point runs in a branch of it, not in cwd.
+        working_directory: args.from_snapshot.is_none().then(|| cwd.to_string_lossy().into_owned()),
         labels,
         ttl_seconds: args.ttl,
         idle_timeout_seconds: None,
@@ -301,6 +470,7 @@ pub fn job_request_from_args(
         },
         image: None,
         flavor: None,
+        starting_point: args.from_snapshot.clone().map(StartingPointRequest::snapshot),
     };
     request
         .validate()
@@ -427,7 +597,62 @@ async fn drain_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The job's working directory must be absolute: a rooted Unix path is
+    // not on Windows, so the fixtures are spelled absolute on every platform.
+    use ah_test_paths::platform_absolute as abs;
     use clap::Parser as _;
+
+    /// A job's launcher takes the daemon's identity, not the request's: the
+    /// daemon's database and snapshot socket win over a request that names
+    /// others, a variable the daemon does not set is removed from the
+    /// request, and an unresolvable or relative database refuses to open the
+    /// manager instead of falling back to a default.
+    #[test]
+    fn a_job_launcher_inherits_the_daemons_identity_and_never_the_request_s() {
+        let daemon_env = |key: &str| match key {
+            "AH_HOME" => Some(abs("/fixture/daemon/ah-home")),
+            "AH_DEV_MODE" => Some("1".to_string()),
+            _ => None,
+        };
+        let db = PathBuf::from(abs("/fixture/daemon/state/daemon.sqlite"));
+        let pinned = daemon_pinned_env(
+            daemon_env,
+            Ok(db.clone()),
+            "/fixture/daemon/snapshots.sock".to_string(),
+        )
+        .unwrap();
+        let mut env: BTreeMap<String, String> = [
+            ("PATH", "/usr/bin"),
+            (DAEMON_DB_ENV, "/fixture/elsewhere/daemon.sqlite"),
+            (
+                SNAPSHOTS_SOCKET_ENV,
+                "/run/agentharborfsd/ah-fs-snapshots-daemon",
+            ),
+            ("AH_DAEMON_CONTROL_SOCK", "/fixture/elsewhere/d.sock"),
+            ("AH_HOME", "/fixture/elsewhere"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        ah_rest_server::sandbox_jobs::apply_pinned_env(&mut env, &pinned);
+        assert_eq!(env[DAEMON_DB_ENV], db.to_string_lossy());
+        assert_eq!(env[SNAPSHOTS_SOCKET_ENV], "/fixture/daemon/snapshots.sock");
+        assert_eq!(env["AH_HOME"], abs("/fixture/daemon/ah-home"));
+        assert_eq!(env["AH_DEV_MODE"], "1");
+        assert!(
+            !env.contains_key("AH_DAEMON_CONTROL_SOCK"),
+            "the request's control socket survived: {env:?}"
+        );
+        assert_eq!(env["PATH"], "/usr/bin", "other variables are untouched");
+
+        assert!(
+            daemon_pinned_env(daemon_env, Ok(PathBuf::from("daemon.sqlite")), "s".into()).is_err()
+        );
+        assert!(
+            daemon_pinned_env(daemon_env, Err(anyhow::anyhow!("no home")), "s".into()).is_err()
+        );
+        assert!(daemon_pinned_env(daemon_env, Ok(db), String::new()).is_err());
+    }
 
     #[derive(clap::Parser)]
     struct Wrapper {
@@ -442,6 +667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_flags_map_onto_the_same_launcher_argv_the_daemon_runs() {
         let args = parse(&[
             "--via-daemon",
@@ -461,7 +687,7 @@ mod tests {
         assert!(wants_daemon(&args));
         let req = job_request_from_args(
             &args,
-            Path::new("/work"),
+            Path::new(&abs("/work")),
             vec![
                 ("K".to_string(), "V".to_string()),
                 (VIA_DAEMON_ENV.into(), "1".into()),
@@ -529,6 +755,34 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn from_snapshot_launches_through_the_daemon_from_a_starting_point() {
+        let args = parse(&["--from-snapshot", "sp-42", "--", "make", "test"]);
+        assert!(
+            wants_daemon(&args),
+            "--from-snapshot implies the daemon path"
+        );
+        let req = job_request_from_args(&args, Path::new("/work"), Vec::new(), None).unwrap();
+        assert_eq!(
+            req.starting_point,
+            Some(StartingPointRequest::snapshot("sp-42"))
+        );
+        assert_eq!(
+            req.working_directory, None,
+            "the job runs in its branch, not in the caller's directory"
+        );
+        assert!(req.validate_option_combinations().is_ok());
+        // The same request a REST caller would send.
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            wire["startingPoint"],
+            serde_json::json!({ "snapshotId": "sp-42" })
+        );
+        assert!(wire.get("workingDirectory").is_none());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn interactive_only_flags_are_rejected_not_dropped() {
         for extra in [
             &["--mode", "dynamic"][..],
@@ -541,7 +795,7 @@ mod tests {
             let mut argv = vec!["--via-daemon"];
             argv.extend_from_slice(extra);
             argv.extend_from_slice(&["--", "true"]);
-            let err = job_request_from_args(&parse(&argv), Path::new("/w"), Vec::new(), None)
+            let err = job_request_from_args(&parse(&argv), Path::new(&abs("/w")), Vec::new(), None)
                 .expect_err("must reject");
             assert!(
                 err.to_string().contains("cannot be combined with --via-daemon"),
@@ -562,10 +816,11 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_session_id_flag_reaches_the_job_as_its_declaration() {
         let declared = job_request_from_args(
             &parse(&["--via-daemon", "--session-id", " ses-1 ", "--", "true"]),
-            Path::new("/w"),
+            Path::new(&abs("/w")),
             Vec::new(),
             None,
         )
@@ -580,7 +835,7 @@ mod tests {
 
         let blank = job_request_from_args(
             &parse(&["--via-daemon", "--session-id", "  ", "--", "true"]),
-            Path::new("/w"),
+            Path::new(&abs("/w")),
             Vec::new(),
             None,
         )

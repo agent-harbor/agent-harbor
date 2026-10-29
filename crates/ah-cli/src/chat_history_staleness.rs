@@ -281,7 +281,7 @@ pub(crate) fn assess(
 }
 
 /// Quote `value` for a POSIX shell command line when it needs it.
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     if !value.is_empty()
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "@._-/:+=".contains(c))
     {
@@ -303,7 +303,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 /// The import that refreshes `profile` from `source`.
-fn import_command(profile: &str, source: &SourceBrowserProfile) -> String {
+pub(crate) fn import_command(profile: &str, source: &SourceBrowserProfile) -> String {
     format!(
         "ah browser-profiles import-cookies --profile {} --from {}",
         shell_quote(profile),
@@ -594,6 +594,7 @@ mod tests {
     /// Only the provider's sign-in cookies count: a newer tracking cookie or a
     /// cookie of another site does not make a copy newer.
     #[test]
+    #[serial_test::parallel(env)]
     fn newest_session_cookie_ignores_other_cookies() {
         let cookies = [
             cookie(".google.com", "__Secure-1PSIDTS", 1_000),
@@ -606,6 +607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_newer_vault_copy_is_stale() {
         let s = assess(
             "p",
@@ -627,6 +629,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_newer_source_browser_is_stale() {
         let s = assess(
             "p",
@@ -639,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn equal_or_older_copies_are_current() {
         let s = assess(
             "p",
@@ -654,6 +658,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nothing_compared_is_unknown() {
         let s = assess("p", Some(1_000), &[], vec!["vault: locked".to_string()]);
         assert_eq!(s.state, StalenessState::Unknown);
@@ -661,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_copy_with_a_session_the_profile_lacks_is_stale() {
         let s = assess(
             "p",
@@ -672,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn import_command_quotes_browser_names() {
         let source = SourceBrowserProfile {
             browser_id: "Google Chrome".to_string(),
@@ -690,6 +697,7 @@ mod tests {
 
     /// A value a shell would expand inside double quotes stays literal.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_quote_escapes_expansions() {
         assert_eq!(
             shell_quote("Work $HOME `x` \"q\" \\"),

@@ -105,6 +105,31 @@ pub enum CaError {
     /// A permitted subtree of a kind this proxy never issues.
     #[error("CA permits a subtree of an unsupported kind: {0}")]
     UnsupportedPermittedSubtree(String),
+    /// A permitted DNS subtree beyond the intercepted hosts and the proxy's
+    /// own host has a single label, so it would cover a whole namespace
+    /// (`internal`, `lan`, a top-level domain).
+    #[error(
+        "CA permits DNS subtree {0:?}, a single label that would cover a whole namespace; use a \
+         fully qualified public name"
+    )]
+    PublicNameTooBroad(String),
+    /// A permitted DNS subtree that is not an intercepted host is a parent
+    /// domain of one (`openai.com` above `auth.openai.com`), so it would
+    /// cover the provider's other hosts too. The intercepted hosts are
+    /// permitted one by one; a proxy's own name is never such a parent.
+    #[error(
+        "CA permits DNS subtree {subtree:?}, a parent domain of the intercepted provider host \
+         {provider:?}; a proxy's public name must not cover a provider's domain"
+    )]
+    CoversProviderDomain {
+        /// The permitted subtree.
+        subtree: String,
+        /// The intercepted host it is a parent of.
+        provider: String,
+    },
+    /// The CA does not permit the host the device reaches the proxy at.
+    #[error("CA does not permit the proxy's own host {0:?}")]
+    ProxyHostNotPermitted(String),
 }
 
 /// A name the proxy's own listener is reachable under (`--public-name`).
@@ -304,7 +329,7 @@ impl From<IpSubnet> for String {
 /// The DNS and iPAddress subtrees of a name-constraints extension.
 ///
 /// This is also the `name_constraints` value the proxy reports in
-/// `proxy-ca.json` and to the server (`specs/Remote-LLM-Proxy.md`
+/// `proxy-ca.json` and to the server (`specs/Remote-LLM-Proxy-Trust.md`
 /// § Certificate distribution).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameConstraintSet {
@@ -603,16 +628,9 @@ pub fn require_name_constrained(
     let allowed = name_constraints_for(public_names);
     let allowed_dns: BTreeSet<&str> = allowed.permitted_dns.iter().map(String::as_str).collect();
     for subtree in &constraints.permitted_dns {
-        // A leading dot ("subdomains only") is a narrower form of the same
-        // subtree; a trailing dot is the absolute form of the same name.
-        let normalised = subtree.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        let normalised = normalise_dns_subtree(subtree);
         let in_scope = !normalised.is_empty()
-            && allowed_dns.iter().any(|allowed_host| {
-                normalised == *allowed_host
-                    || normalised
-                        .strip_suffix(allowed_host)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            });
+            && allowed_dns.iter().any(|allowed_host| is_at_or_under(&normalised, allowed_host));
         if !in_scope {
             return Err(CaError::DnsOutOfScope(subtree.clone()));
         }
@@ -640,6 +658,132 @@ pub fn require_name_constrained(
         if !restricted && !excluded {
             return Err(CaError::IpSpaceUnconstrained(family));
         }
+    }
+    Ok(())
+}
+
+/// A permitted DNS subtree in comparable form: a leading dot ("subdomains
+/// only") is a narrower form of the same subtree and a trailing dot the
+/// absolute form of the same name, so both are dropped, and the name is
+/// lowercased.
+fn normalise_dns_subtree(subtree: &str) -> String {
+    subtree.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether DNS name `name` equals `base` or is a subdomain of it (both
+/// normalised).
+fn is_at_or_under(name: &str, base: &str) -> bool {
+    name == base || name.strip_suffix(base).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// The public names a set of name constraints declares beyond the
+/// intercepted hosts: each permitted DNS subtree that is not an intercepted
+/// host (or a name under one) and parses as a [`PublicName`], and each
+/// single-address permitted iPAddress subtree.
+///
+/// A device takes these from the server's fingerprint report
+/// (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution, decision Q30);
+/// the device relay, which receives an already verified certificate pinned by
+/// fingerprint, takes them from the certificate itself. Subtrees that do not
+/// qualify are left out, so a CA that permits them fails
+/// [`require_proxy_ca`].
+pub fn declared_public_names(constraints: &NameConstraintSet) -> Vec<PublicName> {
+    let intercepted = ah_domain_types::remote_proxy_intercept_hosts();
+    let mut names: Vec<PublicName> = Vec::new();
+    for subtree in &constraints.permitted_dns {
+        let normalised = normalise_dns_subtree(subtree);
+        if intercepted.iter().any(|host| is_at_or_under(&normalised, host)) {
+            continue;
+        }
+        if let Ok(name) = normalised.parse::<PublicName>() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    for subnet in constraints.permitted_ip.iter().filter(|subnet| subnet.is_single_host()) {
+        let name = PublicName::Ip(subnet.network);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Refuse a CA a device must not trust for the remote proxy it reaches at
+/// `proxy_host` (decision Q30, `specs/Remote-LLM-Proxy-Trust.md` § Certificate
+/// distribution).
+///
+/// `declared` are the proxy's other public names as the server reports them
+/// ([`declared_public_names`] of the report). The CA must pass
+/// [`require_name_constrained`] for `proxy_host` and `declared`, and
+/// additionally:
+///
+/// - permit `proxy_host` itself (a DNS host equal to or under a permitted DNS
+///   subtree; an IP host as a single-address permitted subtree), so the
+///   device can authenticate the proxy's listener with it;
+/// - permit no DNS subtree beyond the intercepted hosts and `proxy_host` that
+///   has a single label (other than `localhost`): a subtree such as
+///   `internal` or `lan` would let a leaked CA key impersonate every name in
+///   that namespace, not just the proxy;
+/// - permit no DNS subtree beyond the intercepted hosts that is a parent
+///   domain of an intercepted host (`openai.com`): it would cover the
+///   provider's other hosts, which the proxy never intercepts.
+///
+/// Every iPAddress subtree is still a single declared address (or
+/// `proxy_host`), so a leaked key can impersonate exactly the provider hosts
+/// and the proxy's own names.
+pub fn require_proxy_ca(
+    ca: &InspectedCa,
+    proxy_host: &PublicName,
+    declared: &[PublicName],
+) -> Result<(), CaError> {
+    let mut public_names = vec![proxy_host.clone()];
+    for name in declared {
+        if !public_names.contains(name) {
+            public_names.push(name.clone());
+        }
+    }
+    require_name_constrained(ca, &public_names)?;
+    let constraints = &ca.name_constraints.as_ref().ok_or(CaError::Unconstrained)?.constraints;
+
+    let intercepted = ah_domain_types::remote_proxy_intercept_hosts();
+    for subtree in &constraints.permitted_dns {
+        let normalised = normalise_dns_subtree(subtree);
+        let provider = intercepted.iter().any(|host| is_at_or_under(&normalised, host));
+        let own_host =
+            matches!(proxy_host, PublicName::Dns(host) if is_at_or_under(&normalised, host));
+        if !provider && !own_host && normalised != "localhost" && !normalised.contains('.') {
+            return Err(CaError::PublicNameTooBroad(subtree.clone()));
+        }
+        // A server could otherwise declare `openai.com` as a "public name"
+        // and widen what a leaked key impersonates from the intercepted hosts
+        // to the provider's whole domain (API consoles, OAuth pages, ...).
+        if !provider {
+            if let Some(covered) = intercepted.iter().find(|host| is_at_or_under(host, &normalised))
+            {
+                return Err(CaError::CoversProviderDomain {
+                    subtree: subtree.clone(),
+                    provider: (*covered).to_string(),
+                });
+            }
+        }
+    }
+
+    let permitted = match proxy_host {
+        PublicName::Dns(host) => constraints.permitted_dns.iter().any(|subtree| {
+            let normalised = normalise_dns_subtree(subtree);
+            if subtree.starts_with('.') {
+                // "Subdomains only": the base name itself is not permitted.
+                host != &normalised && is_at_or_under(host, &normalised)
+            } else {
+                is_at_or_under(host, &normalised)
+            }
+        }),
+        PublicName::Ip(ip) => constraints.permitted_ip.contains(&IpSubnet::host(*ip)),
+    };
+    if !permitted {
+        return Err(CaError::ProxyHostNotPermitted(proxy_host.to_string()));
     }
     Ok(())
 }
@@ -752,14 +896,14 @@ mod tests {
         ));
 
         // Negative control: forward-only hosts other than the token endpoint
-        // hosts of held logins (decision Q26) are in neither the set nor the
-        // constraints.
+        // hosts (decision Q26) and agy's identity host (Q32) are in neither
+        // the set nor the constraints.
         let forward_only: BTreeSet<&str> = AgentSoftware::all()
             .iter()
             .flat_map(|agent| agent.provider_model().production_redirect_hosts())
             .filter(|host| host.forward_only)
             .map(|host| host.host)
-            .filter(|host| !ah_domain_types::REMOTE_PROXY_AUTH_HOSTS.contains(host))
+            .filter(|host| !ah_domain_types::remote_proxy_optional_ca_hosts().any(|h| h == *host))
             .collect();
         assert!(!forward_only.is_empty(), "the table has forward-only hosts");
         for host in forward_only {
@@ -778,9 +922,15 @@ mod tests {
         assert!(verify_leaf(&ca, "api.anthropic.com").is_ok());
         assert!(verify_leaf(&ca, "auth.x.ai").is_ok());
         assert!(verify_leaf(&ca, "auth.openai.com").is_ok());
+        assert!(verify_leaf(&ca, "oauth2.googleapis.com").is_ok());
+        assert!(verify_leaf(&ca, "www.googleapis.com").is_ok());
         assert_name_constraint_violation(
-            verify_leaf(&ca, "oauth2.googleapis.com"),
-            "oauth2.googleapis.com leaf",
+            verify_leaf(&ca, "play.googleapis.com"),
+            "play.googleapis.com leaf",
+        );
+        assert_name_constraint_violation(
+            verify_leaf(&ca, "antigravity-unleash.goog"),
+            "antigravity-unleash.goog leaf",
         );
     }
 
@@ -838,6 +988,132 @@ mod tests {
         let inspected = inspect(&unconstrained.cert_pem).expect("inspect");
         assert!(matches!(
             require_name_constrained(&inspected, &[]),
+            Err(CaError::Unconstrained)
+        ));
+    }
+
+    fn names(values: &[&str]) -> Vec<PublicName> {
+        values.iter().map(|value| value.parse().expect("public name")).collect()
+    }
+
+    fn declared_of(inspected: &InspectedCa) -> Vec<PublicName> {
+        declared_public_names(
+            &inspected.name_constraints.as_ref().expect("constraints").constraints,
+        )
+    }
+
+    /// Decision Q30: a proxy with several public names (two DNS names, a DNS
+    /// name and addresses) is accepted when the URL host is one of them and
+    /// the report declares the others; it is refused when the URL host is
+    /// not permitted, when the report does not declare an extra name, for a
+    /// one-label extra name, and (as before) when the CA is unconstrained.
+    #[test]
+    fn proxy_ca_with_several_public_names() {
+        // ---- two DNS names ----
+        let public = names(&["proxy.example", "proxy.internal.example"]);
+        let ca = generate("remote-proxy-ca-multi-dns-test", &public).expect("CA");
+        let inspected = inspect(&ca.cert_pem).expect("inspect");
+        let declared = declared_of(&inspected);
+        assert_eq!(declared, public, "the declared names are the public names");
+        for host in &public {
+            require_proxy_ca(&inspected, host, &declared)
+                .unwrap_or_else(|error| panic!("{host} is accepted: {error}"));
+        }
+        // The narrower pre-Q30 check refuses the same CA (the reported gap).
+        assert!(matches!(
+            require_name_constrained(&inspected, &public[..1]),
+            Err(CaError::DnsOutOfScope(name)) if name == "proxy.internal.example"
+        ));
+        // The URL host must be permitted.
+        let other: PublicName = "other.example".parse().expect("name");
+        assert!(matches!(
+            require_proxy_ca(&inspected, &other, &declared),
+            Err(CaError::ProxyHostNotPermitted(host)) if host == "other.example"
+        ));
+        // An extra name the report does not declare is refused.
+        assert!(matches!(
+            require_proxy_ca(&inspected, &public[0], &[]),
+            Err(CaError::DnsOutOfScope(name)) if name == "proxy.internal.example"
+        ));
+        // The constraint still reaches the verifier: the proxy's names, the
+        // LLM hosts and the auth hosts verify, anything else does not.
+        for name in [
+            "proxy.example",
+            "proxy.internal.example",
+            "api.anthropic.com",
+            "auth.openai.com",
+            "auth.x.ai",
+        ] {
+            assert!(verify_leaf(&ca, name).is_ok(), "{name} verifies");
+        }
+        assert_name_constraint_violation(verify_leaf(&ca, "other.example"), "other.example");
+
+        // ---- a DNS name and addresses of both families ----
+        let public = names(&["proxy.example", "198.51.100.7", "2001:db8::7"]);
+        let ca = generate("remote-proxy-ca-multi-ip-test", &public).expect("CA");
+        let inspected = inspect(&ca.cert_pem).expect("inspect");
+        let declared = declared_of(&inspected);
+        assert_eq!(declared, public);
+        for host in &public {
+            require_proxy_ca(&inspected, host, &declared)
+                .unwrap_or_else(|error| panic!("{host} is accepted: {error}"));
+        }
+        let unlisted: PublicName = "198.51.100.8".parse().expect("address");
+        assert!(matches!(
+            require_proxy_ca(&inspected, &unlisted, &declared),
+            Err(CaError::ProxyHostNotPermitted(host)) if host == "198.51.100.8"
+        ));
+        // An address the report does not declare is refused.
+        assert!(matches!(
+            require_proxy_ca(&inspected, &public[0], &public[..2]),
+            Err(CaError::IpOutOfScope(subnet)) if subnet == "2001:db8::7/128"
+        ));
+        assert!(verify_leaf(&ca, "198.51.100.7").is_ok());
+        assert!(verify_leaf(&ca, "auth.openai.com").is_ok());
+        assert_name_constraint_violation(verify_leaf(&ca, "198.51.100.8"), "198.51.100.8");
+
+        // ---- a one-label extra name is refused, as the URL host it is not ----
+        let public = names(&["proxy.example", "internal"]);
+        let ca = generate("remote-proxy-ca-one-label-test", &public).expect("CA");
+        let inspected = inspect(&ca.cert_pem).expect("inspect");
+        let declared = declared_of(&inspected);
+        assert!(matches!(
+            require_proxy_ca(&inspected, &public[0], &declared),
+            Err(CaError::PublicNameTooBroad(name)) if name == "internal"
+        ));
+        require_proxy_ca(&inspected, &public[1], &declared)
+            .expect("the device's own one-label proxy host is its choice");
+        let localhost = names(&["proxy.example", "localhost"]);
+        let ca = generate("remote-proxy-ca-localhost-test", &localhost).expect("CA");
+        let inspected = inspect(&ca.cert_pem).expect("inspect");
+        require_proxy_ca(&inspected, &localhost[0], &declared_of(&inspected))
+            .expect("localhost is not a namespace");
+
+        // ---- a declared name that is a provider's parent domain is refused ----
+        // A server cannot widen the CA to `openai.com` (or `anthropic.com`)
+        // by reporting it as a public name of the proxy; a name under an
+        // intercepted host is covered by that host already.
+        for parent in ["openai.com", "anthropic.com"] {
+            let wide = names(&["proxy.example", parent]);
+            let ca = generate("remote-proxy-ca-provider-parent-test", &wide).expect("CA");
+            let inspected = inspect(&ca.cert_pem).expect("inspect");
+            let declared = declared_of(&inspected);
+            assert!(declared.contains(&wide[1]), "{parent} is declared");
+            assert!(
+                matches!(
+                    require_proxy_ca(&inspected, &wide[0], &declared),
+                    Err(CaError::CoversProviderDomain { subtree, provider })
+                        if subtree == parent && provider.ends_with(parent)
+                ),
+                "{parent} is refused"
+            );
+        }
+
+        // ---- an unconstrained CA is still refused ----
+        let unconstrained = generate_ca("remote-proxy-ca-multi-unconstrained").expect("CA");
+        let inspected = inspect(&unconstrained.cert_pem).expect("inspect");
+        assert!(matches!(
+            require_proxy_ca(&inspected, &public[0], &public),
             Err(CaError::Unconstrained)
         ));
     }

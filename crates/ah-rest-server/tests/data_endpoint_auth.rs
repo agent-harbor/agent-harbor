@@ -96,6 +96,17 @@ async fn start_server() -> RunningServer {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         database_path: temp.path().join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.path().join("recordings")),
+        // SDS7: both history sources are offered to agent sessions, so a
+        // granted token reads them (the default offers nothing).
+        data_access_policy: ah_config_types::data_sources::DataAccessPolicy::default()
+            .with_agent_policy(
+                LLM_CHAT_HISTORY_SOURCE,
+                ah_config_types::data_sources::SourceAgentPolicy::granted(),
+            )
+            .with_agent_policy(
+                SESSION_HISTORY_SOURCE,
+                ah_config_types::data_sources::SourceAgentPolicy::granted(),
+            ),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -776,5 +787,7 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }

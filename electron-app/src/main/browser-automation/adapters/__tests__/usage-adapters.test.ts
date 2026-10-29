@@ -2,7 +2,9 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Usage adapter regression tests for Claude and Gemini.
+ * Usage adapter regression tests for Claude, and for Gemini having no browser
+ * usage source (Account Limits Dashboard AL12b: the cookie GET of
+ * `/v1internal:retrieveUserQuota` it once made is not an API Google serves).
  */
 
 import { test, expect } from '@playwright/test';
@@ -17,13 +19,17 @@ import { launchTestBrowser } from './test-browser-utils.js';
 
 interface MockServer {
   baseUrl: string;
+  /** The URL of every request received, in order. */
+  requested: string[];
   close: () => Promise<void>;
 }
 
 async function startUsageServer(mode: 'normal' | 'drift'): Promise<MockServer> {
   const sockets = new Set<Socket>();
+  const requested: string[] = [];
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url ?? '/';
+    requested.push(url);
     if (url === '/claude' || url === '/') {
       html(res, '<!doctype html><title>Claude</title><body>ok</body>');
       return;
@@ -34,10 +40,6 @@ async function startUsageServer(mode: 'normal' | 'drift'): Promise<MockServer> {
     }
     if (url === '/gemini') {
       html(res, '<!doctype html><title>Gemini</title><body>ok</body>');
-      return;
-    }
-    if (url === '/v1internal:retrieveUserQuota') {
-      json(res, mode === 'normal' ? geminiQuotaPayload() : geminiQuotaDriftPayload());
       return;
     }
     res.writeHead(404);
@@ -53,6 +55,7 @@ async function startUsageServer(mode: 'normal' | 'drift'): Promise<MockServer> {
       const address = server.address() as AddressInfo;
       resolve({
         baseUrl: `http://127.0.0.1:${address.port}`,
+        requested,
         close: () =>
           new Promise<void>((resolveClose, reject) => {
             for (const socket of sockets) {
@@ -68,16 +71,6 @@ async function startUsageServer(mode: 'normal' | 'drift'): Promise<MockServer> {
 function html(res: ServerResponse, body: string): void {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
   res.end(body);
-}
-
-function json(res: ServerResponse, body: unknown): void {
-  const encoded = JSON.stringify(body);
-  res.writeHead(200, {
-    'Content-Type': 'application/json',
-    'Content-Length': Buffer.byteLength(encoded),
-    Connection: 'close',
-  });
-  res.end(encoded);
 }
 
 function claudeUsageHtml(): string {
@@ -100,38 +93,6 @@ function claudeUsageHtml(): string {
 
 function claudeDriftHtml(): string {
   return '<!doctype html><title>Usage</title><main data-testid="usage-page">No meters</main>';
-}
-
-function geminiQuotaPayload(): unknown {
-  return {
-    quota: {
-      messages_used: 7,
-      messages_limit: 25,
-      window_seconds: 18000,
-      window_reset_at: '2026-06-19T12:30:00Z',
-      tier: 'ai-pro',
-      model_breakdown: [
-        {
-          model: 'gemini-2.5-pro',
-          messages_used: 7,
-          messages_limit: 25,
-          window_seconds: 18000,
-          window_reset_at: '2026-06-19T12:30:00Z',
-        },
-      ],
-    },
-  };
-}
-
-function geminiQuotaDriftPayload(): unknown {
-  return {
-    quota: {
-      messages_used: 7,
-      messages_limit: 25,
-      window_seconds: 18000,
-      model_breakdown: [{ unexpected: true }],
-    },
-  };
 }
 
 test.describe('Usage adapters', () => {
@@ -171,15 +132,18 @@ test.describe('Usage adapters', () => {
     }
   });
 
-  test('e2e_usage_gemini_adapter_returns_window', async () => {
+  // AL12b: Gemini has no browser usage source. The adapter fails closed
+  // (the base adapter's `NotImplemented`) and makes no request: the page
+  // origin never sees the quota path.
+  test('e2e_usage_gemini_adapter_makes_no_quota_request', async () => {
     const server = await startUsageServer('normal');
     try {
       await page.goto(`${server.baseUrl}/gemini`);
-      const usage = await new GeminiAdapter().getUsageInfo(page.mainFrame());
-      expect(usage.messages_used).toBeGreaterThanOrEqual(0);
-      expect(usage.messages_limit).toBe(25);
-      expect(usage.window_seconds).toBeGreaterThan(0);
-      expect(usage.model_breakdown[0].model).toBe('gemini-2.5-pro');
+      await expect(new GeminiAdapter().getUsageInfo(page.mainFrame())).rejects.toMatchObject({
+        code: 'NotImplemented',
+      });
+      expect(server.requested).toContain('/gemini');
+      expect(server.requested.filter(url => url.includes('retrieveUserQuota'))).toEqual([]);
     } finally {
       await server.close();
     }
@@ -190,11 +154,6 @@ test.describe('Usage adapters', () => {
     try {
       await page.goto(`${server.baseUrl}/claude`);
       await expect(new ClaudeAdapter().getUsageInfo(page.mainFrame())).rejects.toMatchObject({
-        code: 'USAGE_DOM_DRIFT',
-      });
-
-      await page.goto(`${server.baseUrl}/gemini`);
-      await expect(new GeminiAdapter().getUsageInfo(page.mainFrame())).rejects.toMatchObject({
         code: 'USAGE_DOM_DRIFT',
       });
     } finally {

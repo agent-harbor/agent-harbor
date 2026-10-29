@@ -1,0 +1,41 @@
+#+TITLE: =ah sandbox= exits 1 when the sandboxed command exits N, instead of propagating N
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ 586a77cf8 (debug build, NixOS x86_64, inside the dev shell)
+  :area: crates/ah-cli/src/sandbox.rs (=exec_result.context("Failed to execute command inside sandbox")=); crates/sandbox-core/src/process/mod.rs (=describe_child_exit=)
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ ah sandbox --type local --fs-snapshots disable -- sh -c 'exit 7'; echo outer=$?
+  …
+  Error: Failed to execute command inside sandbox
+
+  Caused by:
+      Process execution failed: Child process exited with code 7
+  outer=1
+  #+end_example
+
+  The child's status reaches the error text but not the exit code: every
+  failing command exits =ah sandbox= with 1, the code the spec reserves for a
+  general sandbox error.
+
+* Expected
+
+  =specs/CLI/sandbox.md= § Exit Codes: "When =<COMMAND>= exits with non-zero
+  status =N=, =ah sandbox= propagates =N= verbatim", with 1 meaning "Command
+  execution failed, or general sandbox error". A caller (such as
+  =TerminalCommandExecutor=, whose ACP terminals report the exit status to the
+  agent) cannot tell a failed command from a sandbox that did not start.
+
+* Notes
+
+  Found while reviewing the fix for
+  =issues/2026-10-22-sandbox-integration-tests-run-whichever-ah-is-first-on-path.org=:
+  =test_sandboxed_terminal_network_isolation= cannot assert the command's own
+  status, so it now records the =wget= outcome in a file in the sandbox's
+  read-write working directory instead.

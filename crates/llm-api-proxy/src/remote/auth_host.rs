@@ -1,10 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The remote proxy's answers on the token endpoint hosts of held logins
-//! (`auth.openai.com`, `auth.x.ai`; `specs/Remote-LLM-Proxy.md` § What the
-//! device's agent sees, "The agent's own refresh never reaches the
-//! provider", decisions Q20 and Q26).
+//! The remote proxy's answers on the token endpoint hosts of the logins it
+//! refreshes (`auth.openai.com`, `auth.x.ai`, `authapi.ampcode.com`,
+//! `platform.claude.com` (decision Q40), and `oauth2.googleapis.com` for agy's
+//! Google login; `specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+//! agent sees, "The agent's own refresh never reaches the provider",
+//! decisions Q20, Q26 and Q32).
 //!
 //! A device whose agent uses a login this proxy holds runs the agent with a
 //! placeholder login ([`ah_credentials::held_placeholder`]). Both agents still
@@ -22,6 +24,14 @@
 //! - a refresh grant carrying any other refresh token is refused with `403`
 //!   [`DEVICE_REFRESH_TOKEN_REFUSED`] and not forwarded: a real refresh token
 //!   on a device is a copy that should have been retired;
+//! - a token-info lookup on `oauth2.googleapis.com` (`GET` or `POST
+//!   /tokeninfo`, which Gemini CLI's client library sends once at start to
+//!   check its stored login) of the session's placeholder access token is
+//!   answered here from the placeholder
+//!   ([`ah_credentials::held_placeholder::PlaceholderDescriptor::token_info`],
+//!   decision Q48), once the session's account has a current token; one of
+//!   any other token is refused with `403` [`AUTH_HOST_REFUSED`] and not
+//!   forwarded;
 //! - `GET` of the issuer's OpenID discovery document or JWKS is fetched from
 //!   the issuer by the proxy, without any header of the agent's, and a
 //!   `token_endpoint` (or `jwks_uri`) naming another host is rewritten to the
@@ -57,9 +67,10 @@ pub const AUTH_HOST_REFUSED: &str = "remote_proxy_auth_host_refused";
 /// Error code: a refresh grant carrying a refresh token other than the
 /// placeholder.
 pub const DEVICE_REFRESH_TOKEN_REFUSED: &str = "remote_proxy_device_refresh_token_refused";
-/// Error code: the proxy's CA predates the auth hosts in its name
-/// constraints, so a held Codex or grok account cannot be served until the
-/// operator runs `serve-remote rotate-ca` (decision Q26).
+/// Error code: the proxy's CA predates an auth host in its name constraints,
+/// so an account whose placeholder refreshes there (a held Codex or grok
+/// login, an agy Google login) cannot be served until the operator runs
+/// `serve-remote rotate-ca` (decision Q26, per host since Q32).
 pub const CA_ROTATION_REQUIRED: &str = "remote_proxy_ca_rotation_required";
 
 /// How long the proxy waits for the issuer's discovery document or JWKS.
@@ -85,6 +96,10 @@ pub(crate) enum AuthRequest {
     Discovery,
     /// `GET` of the issuer's JWKS.
     Jwks,
+    /// Google's token-info lookup (`GET` or `POST` of `/tokeninfo`), with
+    /// the access token it asks about (`Authorization: Bearer`, else the
+    /// `access_token` parameter of the query or the form body).
+    TokenInfo(Option<String>),
     /// Anything else.
     Other,
 }
@@ -131,6 +146,40 @@ fn grant_of(headers: &[(String, String)], body: &[u8]) -> Option<(String, Option
     }
 }
 
+/// The paths of Google's token-info endpoint: `/tokeninfo` (what
+/// `google-auth-library`'s `getTokenInfo` calls) and the versioned
+/// spellings Google also serves.
+const TOKEN_INFO_PATHS: [&str; 4] = [
+    "/tokeninfo",
+    "/oauth2/v1/tokeninfo",
+    "/oauth2/v2/tokeninfo",
+    "/oauth2/v3/tokeninfo",
+];
+
+/// The `access_token` parameter of a URL query or a form-encoded body.
+fn access_token_parameter(encoded: &str) -> Option<String> {
+    let url = reqwest::Url::parse(&format!("http://form.invalid/?{}", encoded.trim())).ok()?;
+    url.query_pairs()
+        .find(|(name, _)| name == "access_token")
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The access token a token-info lookup asks about.
+fn token_info_subject(target: &str, headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    if let Some(bearer) = header(headers, "authorization").and_then(|value| {
+        value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim().to_string())
+    }) {
+        return Some(bearer);
+    }
+    target
+        .split_once('?')
+        .and_then(|(_, query)| access_token_parameter(query))
+        .or_else(|| std::str::from_utf8(body).ok().and_then(access_token_parameter))
+}
+
 /// Classify a request to an auth host.
 pub(crate) fn classify(
     method: &str,
@@ -139,6 +188,11 @@ pub(crate) fn classify(
     body: &[u8],
 ) -> AuthRequest {
     let path = path_of(target);
+    if (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("POST"))
+        && TOKEN_INFO_PATHS.contains(&path)
+    {
+        return AuthRequest::TokenInfo(token_info_subject(target, headers, body));
+    }
     if method.eq_ignore_ascii_case("GET") {
         if matches!(
             path,
@@ -211,11 +265,14 @@ impl IssuerUpstream {
         overrides: &HashMap<String, String>,
         extra_root_ca_pem: Option<&[u8]>,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(ISSUER_FETCH_TIMEOUT);
+        // Tests set the outbound guard (`ah_credentials::outbound_guard`).
+        let mut builder = ah_credentials::outbound_guard::guard(
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(ISSUER_FETCH_TIMEOUT),
+        );
         if let Some(pem) = extra_root_ca_pem {
             for certificate in reqwest::Certificate::from_pem_bundle(pem)? {
                 builder = builder.add_root_certificate(certificate);
@@ -319,12 +376,13 @@ impl AuthHostHooks {
             .unwrap_or_else(|| "<host default>".to_string())
     }
 
-    /// Answer a refresh grant carrying the placeholder: the session's held
-    /// account's current pair is obtained (refreshed first when due), then a
-    /// placeholder pair is returned.
-    async fn answer_placeholder_refresh(&self) -> UpstreamRefusal {
+    /// Answer a refresh grant carrying the placeholder on `origin_host`: the
+    /// session's account's current token is obtained (refreshed first when
+    /// due), then a placeholder pair is returned. Only an account whose
+    /// placeholder refreshes on `origin_host` is answered.
+    async fn answer_placeholder_refresh(&self, origin_host: &str) -> UpstreamRefusal {
         let selection = self.session.selection();
-        let credential = match self.credentials.resolve(selection).await {
+        let credential = match self.credentials.resolve(&selection).await {
             Ok(credential) => credential,
             Err(error) => {
                 tracing::info!(
@@ -337,19 +395,25 @@ impl AuthHostHooks {
                 return injection_refusal(&error);
             }
         };
-        if !credential.is_held() {
+        let host = crate::mitm::normalize_host(origin_host);
+        let refreshes_here = credential
+            .placeholder()
+            .is_some_and(|placeholder| placeholder.auth_host() == Some(host.as_str()));
+        if !refreshes_here {
             tracing::info!(
                 device_id = %self.device_id,
                 capture_session_id = %self.session.id(),
                 account = %credential.account_name(),
-                "refused a placeholder refresh: the session's account is not a login this host holds"
+                host = %host,
+                "refused a placeholder refresh: the session's account is not a login the proxy \
+                 refreshes on this host"
             );
             return refusal(
                 403,
                 AUTH_HOST_REFUSED,
                 &format!(
-                    "the proxy host's account {:?} is not a login it holds, so there is nothing to \
-                     refresh",
+                    "the proxy host's account {:?} is not a login it refreshes on {host}, so \
+                     there is nothing to refresh",
                     credential.account_name()
                 ),
             );
@@ -362,7 +426,13 @@ impl AuthHostHooks {
                     account = %credential.account_name(),
                     "answered a device agent's placeholder refresh; nothing was forwarded"
                 );
-                json_answer(200, refresh_answer(chrono::Utc::now()).to_string())
+                // The placeholder's own answer: Claude Code also stores the
+                // answer's `scope` as its login's scopes (Q40).
+                let answer = credential.placeholder().map_or_else(
+                    || refresh_answer(chrono::Utc::now()),
+                    |placeholder| placeholder.refresh_answer(chrono::Utc::now()),
+                );
+                json_answer(200, answer.to_string())
             }
             Err(error) => {
                 tracing::info!(
@@ -374,6 +444,64 @@ impl AuthHostHooks {
                 );
                 injection_refusal(&error)
             }
+        }
+    }
+
+    /// Answer a token-info lookup of `token` on `origin_host`: from the
+    /// session's placeholder when `token` is one of its placeholder access
+    /// tokens and the session's account is a Google login the proxy can
+    /// serve now; refused otherwise. Nothing is forwarded.
+    async fn answer_token_info(&self, origin_host: &str, token: Option<&str>) -> UpstreamRefusal {
+        let refused = |reason: &str| {
+            tracing::info!(
+                device_id = %self.device_id,
+                capture_session_id = %self.session.id(),
+                account = %self.account_label(),
+                host = %origin_host,
+                reason,
+                "refused a token-info lookup; it was not forwarded"
+            );
+            refusal(
+                403,
+                AUTH_HOST_REFUSED,
+                "the remote LLM proxy answers token-info lookups of its own placeholder tokens \
+                 only; nothing was forwarded",
+            )
+        };
+        let Some(token) =
+            token.filter(|token| ah_credentials::held_placeholder::is_placeholder_token(token))
+        else {
+            return refused("not a placeholder token");
+        };
+        let selection = self.session.selection();
+        let credential = match self.credentials.resolve(&selection).await {
+            Ok(credential) => credential,
+            Err(error) => return injection_refusal(&error),
+        };
+        let host = crate::mitm::normalize_host(origin_host);
+        let Some(placeholder) = credential
+            .placeholder()
+            .filter(|placeholder| placeholder.auth_host() == Some(host.as_str()))
+        else {
+            return refused("the session's account is not a Google login");
+        };
+        // The account must be servable now (a revoked login answers its own
+        // code here, before the agent starts its turn).
+        if let Err(error) = credential.for_request().await {
+            return injection_refusal(&error);
+        }
+        match placeholder.token_info(token, chrono::Utc::now()) {
+            Some(info) => {
+                tracing::info!(
+                    device_id = %self.device_id,
+                    capture_session_id = %self.session.id(),
+                    account = %credential.account_name(),
+                    "answered a device agent's token-info lookup of its placeholder; nothing \
+                     was forwarded"
+                );
+                json_answer(200, info.to_string())
+            }
+            None => refused("the session's placeholder has no token-info answer"),
         }
     }
 
@@ -430,7 +558,9 @@ impl UpstreamRequestHooks for AuthHostHooks {
                 return Some(refusal(502, error.code(), &error.to_string()));
             }
             let answer = match classify(method, target, headers, body) {
-                AuthRequest::PlaceholderRefresh => self.answer_placeholder_refresh().await,
+                AuthRequest::PlaceholderRefresh => {
+                    self.answer_placeholder_refresh(origin_host).await
+                }
                 AuthRequest::OtherRefresh => {
                     tracing::warn!(
                         device_id = %self.device_id,
@@ -454,6 +584,9 @@ impl UpstreamRequestHooks for AuthHostHooks {
                     self.answer_issuer_document(origin_host, target, true).await
                 }
                 AuthRequest::Jwks => self.answer_issuer_document(origin_host, target, false).await,
+                AuthRequest::TokenInfo(token) => {
+                    self.answer_token_info(origin_host, token.as_deref()).await
+                }
                 AuthRequest::Other => {
                     tracing::info!(
                         device_id = %self.device_id,
@@ -504,12 +637,12 @@ impl UpstreamRequestHooks for AuthHostHooks {
         &'a self,
         _origin_host: &'a str,
         _status: u16,
-        _credential_generation: Option<u64>,
+        _attempt: crate::mitm::UpstreamAttempt<'a>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn record_exchange(&self, capture: &MitmCapture) {
+    fn record_exchange(&self, capture: &MitmCapture, _detour: Option<&str>) {
         self.session.record_exchange(capture, &self.account_label());
     }
 }
@@ -524,9 +657,11 @@ mod tests {
 
     #[test]
     fn refresh_grants_are_classified_by_their_refresh_token_in_both_encodings() {
+        // (request headers, request body, expected classification)
+        type Case<'a> = (&'a [(String, String)], &'a str, AuthRequest);
         let json = headers("application/json");
         let form = headers("application/x-www-form-urlencoded");
-        let cases: &[(&[(String, String)], &str, AuthRequest)] = &[
+        let cases: &[Case<'_>] = &[
             (
                 &json,
                 r#"{"client_id":"c","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,
@@ -618,6 +753,42 @@ mod tests {
                 "{method} {target}"
             );
         }
+    }
+
+    /// Decision Q48: Gemini CLI's token-info lookup is recognised in each
+    /// way the token can travel; other Google paths stay refused.
+    #[test]
+    fn token_info_lookups_name_the_token_they_ask_about() {
+        let bearer = vec![("Authorization".to_string(), "Bearer tok-1".to_string())];
+        assert_eq!(
+            classify("POST", "/tokeninfo", &bearer, b""),
+            AuthRequest::TokenInfo(Some("tok-1".into()))
+        );
+        assert_eq!(
+            classify("GET", "/oauth2/v3/tokeninfo?access_token=tok-2", &[], b""),
+            AuthRequest::TokenInfo(Some("tok-2".into()))
+        );
+        assert_eq!(
+            classify(
+                "POST",
+                "/tokeninfo",
+                &headers("application/x-www-form-urlencoded"),
+                b"access_token=tok-3"
+            ),
+            AuthRequest::TokenInfo(Some("tok-3".into()))
+        );
+        assert_eq!(
+            classify("POST", "/tokeninfo", &[], b""),
+            AuthRequest::TokenInfo(None)
+        );
+        assert_eq!(
+            classify("DELETE", "/tokeninfo", &[], b""),
+            AuthRequest::Other
+        );
+        assert_eq!(
+            classify("POST", "/revoke", &bearer, b""),
+            AuthRequest::Other
+        );
     }
 
     #[test]

@@ -17,7 +17,8 @@
 //!   `*-session`). The Tier-2a gate (`AH_LIVE_SOFT_CRED_TESTS=1`) decrypts and
 //!   reads only these.
 //! * [`TestAccount::hard_secret_refs`] — account-takeover **hard** credentials
-//!   that only a full unattended login needs: TOTP seeds (`*-totp-seed`),
+//!   that only a full unattended login needs: first-factor passwords
+//!   (`*-password`), TOTP seeds (`*-totp-seed`),
 //!   soft passkeys (`*-soft-passkey`) and email magic-link channels
 //!   (`*-email-channel`). Only the Tier-2b gate (`AH_LIVE_CRED_TESTS=1`) uses
 //!   them.
@@ -87,7 +88,8 @@ pub fn soft_secret_kind(name: &str) -> Option<SoftSecretKind> {
 
 /// True iff a reference name denotes an account-takeover hard credential.
 fn is_hard_secret_name(name: &str) -> bool {
-    name.ends_with("-totp-seed")
+    name.ends_with("-password")
+        || name.ends_with("-totp-seed")
         || name.ends_with("-soft-passkey")
         || name.ends_with("-email-channel")
 }
@@ -213,7 +215,7 @@ impl TryFrom<RawTestAccount> for TestAccount {
                 _ => {
                     return Err(RegistryError(format!(
                         "account {}: hard secret ref `{name}` is not a hard-credential shape \
-                         (*-totp-seed, *-soft-passkey, *-email-channel)",
+                         (*-password, *-totp-seed, *-soft-passkey, *-email-channel)",
                         raw.id
                     )));
                 }
@@ -330,7 +332,11 @@ mod tests {
         }
         let hard = reg.secret_refs_of(SecretTier::Hard);
         for expected in [
-            "claude-totp-seed",
+            "claude-email-channel",
+            "codex-password",
+            "cursor-password",
+            "copilot-password",
+            "grok-password",
             "codex-totp-seed",
             "cursor-totp-seed",
             "grok-totp-seed",
@@ -377,7 +383,12 @@ mod tests {
             Some(SessionBundle)
         );
         assert_eq!(soft_secret_kind("gemini-session"), Some(SessionBundle));
-        for hard in ["claude-totp-seed", "x-soft-passkey", "claude-email-channel"] {
+        for hard in [
+            "claude-totp-seed",
+            "x-soft-passkey",
+            "claude-email-channel",
+            "codex-password",
+        ] {
             assert_eq!(classify_secret_ref(hard), Some(SecretTier::Hard), "{hard}");
             assert_eq!(soft_secret_kind(hard), None, "{hard}");
         }

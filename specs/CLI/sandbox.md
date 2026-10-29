@@ -149,6 +149,14 @@ with the escape hatch disabled.
   Job name, unique among live jobs (`--via-daemon`/`--detach`).
 - `--label <KEY=VALUE>`:
   Job label (`--via-daemon`/`--detach`; repeatable).
+- `--from-snapshot <STARTING_POINT_ID>`:
+  Start the job's workspace as a writable branch of this starting point instead
+  of the current directory (implies `--via-daemon`; the same id
+  `ah task --from-snapshot` takes). The job's writes go to its branch, which is
+  dropped with the job; the starting point is never modified. The request
+  carries `startingPoint: { "snapshotId": … }` and no `workingDirectory`. The
+  daemon needs a snapshot provider that can branch (AgentHarborFS, ZFS, Btrfs);
+  without one, or for an unknown id, the launch fails with the server's `422`.
 
 With `--via-daemon`/`--detach`, the options that only make sense for an
 interactive in-process sandbox are **rejected with an error rather than
@@ -221,6 +229,12 @@ Run the same command as a daemon sandbox job (auto-starts the daemon):
 
 ```shell
 ah sandbox --via-daemon --allow-network yes -- curl https://example.com
+```
+
+Run the tests from a prepared starting point (a branch of it, dropped afterwards):
+
+```shell
+ah sandbox --from-snapshot sp-abc123 -- make test
 ```
 
 Fire-and-forget job with a lifetime and labels; prints the job JSON:

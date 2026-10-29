@@ -3,6 +3,11 @@
 
 //! Shared test utilities for TUI tests
 
+/// An `AH_HOME` of this test process's own, set before `main`, so that a
+/// Settings save never reaches the real user configuration.
+#[path = "support/user_config_home.rs"]
+pub mod user_config_home;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};

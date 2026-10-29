@@ -1,0 +1,101 @@
+#+TITLE: The account-limits parsers never read Codex model and reset-credit fields
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 57e007a8561 and third-party/codex @ e1b9c9457c, by reading the code; no live account was used
+  :area: crates/ah-account-limits/src/bodies.rs (chatgpt_v1_parse), crates/ah-account-limits/src/headers.rs (codex)
+  :END:
+
+* Observed
+
+  The Codex client reads three things that Agent Harbor's ChatGPT parsers do not
+  (a search of =crates/= finds none of the three names):
+
+  - =normal_model_slug= of each =additional_rate_limits[]= entry (the model the
+    additional limit belongs to;
+    =third-party/codex/codex-rs/backend-client/src/types.rs=);
+  - =rate_limit_reset_credits.available_count= of the usage body, and the
+    list and consume calls behind it;
+  - the =x-codex-active-limit= response header, which names the limit a
+    request counted against.
+
+  So the store cannot map a Codex per-model window to a model, and it cannot
+  count a banked reset as an arrival.
+
+* Expected
+
+  =specs/Account-Limits-Dashboard.md= (AL8 usage bodies, AL2 headers) and
+  =specs/Credentials-Management.md= data contract questions 1, 2, 10 and 11
+  need a model identity for per-model windows and the count of banked resets.
+  Not specified: the storage of the raw model string. Proposed: keep the
+  provider's raw string next to the canonical model id, as question 11 asks.
+
+* Why it was not fixed
+
+  Found during the 2026-10-25 desk research; documentation only.
+
+* Workaround
+
+  Per-model windows are stored by their limit id, which usually names the
+  feature; the model is not recoverable from it.
+
+* Update 2026-10-26: the reset-credit part (AL-RESET-CREDITS, milestone AL27)
+  :PROPERTIES:
+  :status: in-progress (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org, AL27)
+  :observed_in: agent-harbor @ f1641eafc4, third-party/codex @ e1b9c9457c and the Claude Code 2.1.300 bundle, by reading the code; no live account was used
+  :area: crates/ah-account-limits/src/bodies.rs (chatgpt_v1_parse, anthropic_v1_parse), crates/llm-api-proxy/src/account_limits.rs, crates/ah-account-limits/src/api_collectors.rs
+  :END:
+
+  Searched first: =issues/= (open), the archive (=git log -i -S'reset_credits'=,
+  =-S'luna'= over =issues/=), the milestone file (AL9 "Known gaps" names the
+  missing =available_resets=) and =specs/Credentials-Management.md=
+  (=MAS-INV22=, OD-30, OD-33, questions 48 to 57). This file is the record;
+  the operator's request of 2026-10-26 is added to it rather than filed again.
+
+** Observed
+
+   - The ChatGPT body parser reads =rate_limit=, =additional_rate_limits[]= and
+     =credits= and drops =rate_limit_reset_credits= (=RateLimitResetCreditsSummary
+     {available_count}= in =backend-client/src/types.rs=) and
+     =rate_limit_upsell=, which ride the same =wham/usage= answer the proxy
+     already observes and the provider-API collector already fetches.
+   - Claude has bankable resets too. The Claude Code 2.1.300 bundle reads them
+     from two optional members of its own =/api/oauth/usage= body, which it
+     requests as =/api/oauth/usage?at_wall=1&skip_spend=1= (and
+     =?cedar_ember=1&skip_spend=1=; the bundle's =fetchUtilization= path table):
+     =juniper_tide= (the weekly session-limit reset: =eligible=, =available=,
+     =next_available_at=, =resets_per_week=) and =cedar_ember= (a grant program:
+     =eligible=, =grants[]= with =resets_left=, =usable_now=, =clears=,
+     =next_grant_id=, =cooldown_until=). The Anthropic parser drops both.
+   - The bundle's claim is =POST /api/organizations/{orgId}/reset_rate_limits=
+     (=program=, and for the grant program =grant_id= and =request_id=); Codex's
+     is =POST .../rate-limit-reset-credits/consume=. Neither is called by any
+     Agent Harbor path today, and none must be (=MAS-INV22=).
+   - The operator's note read =anthropic-ratelimit-unified-representative-claim=
+     as "a reset grant exists". The bundle does not support that: its error
+     reader takes the header as the limit error's =rateLimitType= (the window
+     the aggregate =-status= / =-reset= describe), and its mock-limit helper
+     (=updateRepresentativeClaim=) sets it to the exceeded limit with the latest
+     reset. The grant offer is then looked up in the usage body for that window.
+     The existing header parser's reading (the binding window) stands.
+
+** Expected
+
+   =specs/Account-Limits-Dashboard.md= § AL-AREQ8 (the proposed banked-reset
+   paragraph: keep =available_count= with its =as_of_ms=, read passively) and
+   § Window kinds and scopes; =specs/Credentials-Management.md= =MAS-INV22=
+   (passive reads never reserve and never claim) and =MAS-INV26= (banked supply
+   has its own =as_of_ms=). The Claude mapping is not specified by any
+   provider document: proposed, and marked U (unconfirmed) in the spec, from
+   the bundle's own reading.
+
+** Suggested direction
+
+   Done in AL27: a =credits= window scoped =reset_credits= per account (count in
+   =limit_value=, the next availability in =reset_at_ms=, the cleared windows in
+   =label=), read passively from both bodies; a reshaped member drifts alone;
+   no request is added; =x-openai-codex-luna-reserve= is never sent by a
+   collector. =normal_model_slug= and =x-codex-active-limit= remain open in this
+   file.

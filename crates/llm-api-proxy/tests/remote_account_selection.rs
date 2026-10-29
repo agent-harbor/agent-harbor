@@ -1,0 +1,1900 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Proxy-side account selection, session affinity, runtime switching and
+//! wait-out, and the repository LLM policy on the remote proxy
+//! (`specs/Remote-LLM-Proxy-Account-Selection.md`, decisions Q33-Q38;
+//! RLP-AREQ1 gap G1, RLP-AREQ6 gap G12).
+//!
+//! Every test runs the real `llm-api-proxy serve-remote` binary as a separate
+//! process on a `127.0.0.1` port with its own state directory and a real
+//! temporary `ah-credentials` registry of fake Claude API keys, and talks to
+//! it over real TLS with base-URL requests (`/p/api.anthropic.com/...`).
+//!
+//! # Mocks
+//!
+//! - **Simulated provider.** A loopback HTTPS server stands in for
+//!   `api.anthropic.com` (`--route`, trusted through `--upstream-ca-cert`). It
+//!   records every request and answers per the test: `200`, or a `429` usage
+//!   limit with a `Retry-After` for a chosen key. Justification: external
+//!   determinism, and no metered call to a real provider; the `x-api-key` the
+//!   simulator receives is what proves which account served a request.
+//! - **Static device-token verifier** (`--device-tokens`), as in the other
+//!   `serve-remote` tests.
+//!
+//! Every key, token and account here is a fake test value.
+
+#[path = "support/remote_proxy.rs"]
+mod support;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use support::*;
+
+const REQUEST_BODY: &str = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+const PLACEHOLDER: &str = "ah-proxy-managed";
+
+fn key_of(account: &str) -> String {
+    format!("sk-ant-api03-fake-{account}-account-key")
+}
+
+/// The account whose fake key `key` is.
+fn account_of(key: &str) -> String {
+    key.trim_start_matches("sk-ant-api03-fake-")
+        .trim_end_matches("-account-key")
+        .to_string()
+}
+
+/// A bare proxy setup (no default account) with Claude accounts `names` and
+/// `config_extra` after the default accounts.
+async fn setup_with(
+    work: &Path,
+    provider: &ProviderSim,
+    names: &[&str],
+    config_extra: &str,
+) -> ProxySetup {
+    let mut setup = ProxySetup::bare(work).with_provider(provider);
+    for name in names {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": key_of(name) }),
+            )
+            .await;
+    }
+    setup.set_config_extra(config_extra);
+    setup
+}
+
+/// A capture-session answer: its status and JSON body.
+struct Opened {
+    status: u16,
+    json: serde_json::Value,
+}
+
+impl Opened {
+    fn account(&self) -> String {
+        self.json["account"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn reason(&self) -> String {
+        self.json["selection_reason"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn auth(&self) -> String {
+        basic(
+            self.json["capture_session_id"].as_str().expect("capture_session_id"),
+            VALID_TOKEN,
+        )
+    }
+
+    fn id(&self) -> String {
+        self.json["capture_session_id"]
+            .as_str()
+            .expect("capture_session_id")
+            .to_string()
+    }
+}
+
+async fn open(proxy: &ProxyProcess, ca_pem: &str, body: serde_json::Value) -> Opened {
+    let response = open_capture_session(proxy.addr(), ca_pem, VALID_TOKEN, &body).await;
+    Opened {
+        status: response.status,
+        json: serde_json::from_slice(&response.body).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+fn session(id: &str) -> serde_json::Value {
+    serde_json::json!({ "ah_session_id": id, "agent": "claude" })
+}
+
+/// A base-URL request through `auth`'s capture session; the answer.
+async fn call(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    let request = format!(
+        "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{REQUEST_BODY}",
+        REQUEST_BODY.len()
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// The accounts whose keys the provider received, in order, drained now.
+fn served_accounts(provider: &mut ProviderSim) -> Vec<String> {
+    provider
+        .drain()
+        .iter()
+        .map(|request| account_of(&request.header_values("x-api-key").concat()))
+        .collect()
+}
+
+fn events_of(setup: &ProxySetup, capture_session_id: &str) -> String {
+    std::fs::read_to_string(
+        setup
+            .state_dir
+            .join("capture-sessions")
+            .join(capture_session_id)
+            .join("events.jsonl"),
+    )
+    .unwrap_or_default()
+}
+
+/// The accounts the session's request log (`requests.jsonl`) names, once it
+/// holds at least `count` lines (the line is written after the answer is
+/// passed on).
+async fn logged_accounts(
+    setup: &ProxySetup,
+    log: &mut TestLog,
+    capture_session_id: &str,
+    count: usize,
+) -> Vec<String> {
+    let path = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id)
+        .join("requests.jsonl");
+    let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        let accounts: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|line| line["account"].as_str().map(str::to_string))
+            .collect();
+        if accounts.len() >= count {
+            return accounts;
+        }
+        if std::time::Instant::now() > deadline {
+            log.fail(format!(
+                "the request log of {capture_session_id} has {accounts:?}, expected {count} lines"
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Spec § Which account a session gets, step 4 and the load fallback:
+/// twelve unnamed sessions over three accounts with a cap of four are spread
+/// four per account, and each session's requests carry its own account's
+/// key; a thirteenth session is still served (load never refuses).
+#[tokio::test]
+async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
+    let mut log = TestLog::new("twelve_sessions_spread_over_three_accounts_within_the_cap");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta", "gamma"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let mut per_account: HashMap<String, usize> = HashMap::new();
+    let mut opened = Vec::new();
+    for index in 0..12 {
+        let answer = open(&proxy, &ca_pem, session(&format!("spread-{index}"))).await;
+        log.line(format!(
+            "session {index}: {} {} {}",
+            answer.status,
+            answer.account(),
+            answer.reason()
+        ));
+        log.check(answer.status == 201, "the session is issued");
+        log.check(
+            answer.reason() == "policy",
+            "an unnamed session is chosen by the scored selection",
+        );
+        *per_account.entry(answer.account()).or_default() += 1;
+        opened.push(answer);
+    }
+    log.line(format!("spread: {per_account:?}"));
+    log.check(
+        per_account.len() == 3 && per_account.values().all(|count| *count == 4),
+        "twelve sessions spread four per account under a cap of four",
+    );
+
+    // Each session's request carries its own account's key.
+    for answer in opened.iter().step_by(5) {
+        let response = call(&proxy, &ca_pem, &answer.auth()).await;
+        log.check(response.status == 200, "the request is served");
+        let served = served_accounts(&mut provider);
+        log.check(
+            served == vec![answer.account()],
+            format!("the provider saw {served:?} for {}", answer.account()),
+        );
+    }
+
+    // Every account is at the cap: the next session is still served.
+    let thirteenth = open(&proxy, &ca_pem, session("spread-12")).await;
+    log.check(
+        thirteenth.status == 201 && thirteenth.reason() == "load_fallback",
+        format!(
+            "a session beyond every cap takes the load fallback: {} {}",
+            thirteenth.status, thirteenth.json
+        ),
+    );
+    let output = proxy.output();
+    for name in ["alpha", "beta", "gamma"] {
+        log.check(
+            !output.contains(&key_of(name)),
+            "no account key in the proxy's output",
+        );
+    }
+}
+
+/// Spec § Which account a session gets, step 4, under concurrency: twelve
+/// unnamed sessions opened **at once** over three accounts with a cap of four
+/// are still spread four per account. Each opening's selection reads the live
+/// load, so the proxy must count a session chosen by a concurrent opening
+/// before it ranks the next one; otherwise every opening sees the same empty
+/// load and they pile onto one account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_openings_stay_within_the_cap() {
+    let mut log = TestLog::new("concurrent_openings_stay_within_the_cap");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta", "gamma"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let answers = futures::future::join_all(
+        (0..12).map(|index| open(&proxy, &ca_pem, session(&format!("burst-{index}")))),
+    )
+    .await;
+    let mut per_account: HashMap<String, usize> = HashMap::new();
+    for answer in &answers {
+        log.check(
+            answer.status == 201,
+            format!("the session is issued: {}", answer.json),
+        );
+        *per_account.entry(answer.account()).or_default() += 1;
+    }
+    log.line(format!("concurrent spread: {per_account:?}"));
+    log.check(
+        per_account.len() == 3 && per_account.values().all(|count| *count == 4),
+        format!("twelve concurrent sessions spread four per account: {per_account:?}"),
+    );
+}
+
+/// Spec § Affinity (decision Q34, RAR-AREQ6): a session keeps its account
+/// across requests and a proxy restart; a new capture session of the same AH
+/// session (a relay reopening one, crash restore, `switch-os`) lands on the
+/// same account although selection would choose another; a fork's
+/// `associated_account` hint is honoured even at the cap; without either the
+/// scored selection decides.
+#[tokio::test]
+async fn a_session_keeps_its_account_across_requests_restart_and_continuations() {
+    let mut log =
+        TestLog::new("a_session_keeps_its_account_across_requests_restart_and_continuations");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha", "beta", "gamma"], "").await;
+    let proxy = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+
+    let first = open(&proxy, &ca_pem, session("keep-1")).await;
+    log.check(first.status == 201, "the session is issued");
+    let bound = first.account();
+    for _ in 0..3 {
+        log.check(
+            call(&proxy, &ca_pem, &first.auth()).await.status == 200,
+            "served",
+        );
+    }
+    log.check(
+        served_accounts(&mut provider) == vec![bound.clone(); 3],
+        "every request of the session carries its account",
+    );
+
+    // A restart: the capture session is reloaded on the same account.
+    drop(proxy);
+    let proxy = setup.start(&mut log, "second").await;
+    log.check(
+        call(&proxy, &ca_pem, &first.auth()).await.status == 200,
+        "served after the restart",
+    );
+    log.check(
+        served_accounts(&mut provider) == vec![bound.clone()],
+        "the restarted proxy presents the same account",
+    );
+
+    // A new capture session of the same AH session: the affinity record wins
+    // over selection, which would avoid the loaded account.
+    let reopened = open(&proxy, &ca_pem, session("keep-1")).await;
+    log.check(
+        reopened.account() == bound && reopened.reason() == "session_affinity",
+        format!(
+            "the AH session's next capture session keeps {bound}: {}",
+            reopened.json
+        ),
+    );
+    // Vacuity guard: an unrelated session avoids the loaded account.
+    let other = open(&proxy, &ca_pem, session("keep-other")).await;
+    log.check(
+        other.account() != bound && other.reason() == "policy",
+        format!("an unrelated session is chosen by load: {}", other.json),
+    );
+
+    // A fork (a new AH session id) inherits the parent's account through the
+    // device's hint, even though that account is at the cap of two now.
+    let fork = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "keep-1-fork", "agent": "claude", "associated_account": bound
+        }),
+    )
+    .await;
+    log.check(
+        fork.account() == bound && fork.reason() == "associated_account",
+        format!("the fork keeps the parent's account: {}", fork.json),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &fork.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec![bound.clone()],
+        "the fork's request carries the parent's account",
+    );
+    // A hint naming an account the proxy does not have is ignored.
+    let stale = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "keep-stale", "agent": "claude", "associated_account": "removed"
+        }),
+    )
+    .await;
+    log.check(
+        stale.status == 201 && stale.reason() == "policy",
+        format!(
+            "an unavailable hint falls back to selection: {}",
+            stale.json
+        ),
+    );
+    log.check(
+        events_of(&setup, &first.id()).contains("\"account_selected\""),
+        "the selection is logged against the capture session",
+    );
+}
+
+/// The portable policy of one governed repository.
+fn policy(providers: Option<&[&str]>, accounts: &[&str], preferred: &[&str]) -> serde_json::Value {
+    let mut repository = serde_json::json!({ "id": "governed-repo", "account_sets": [accounts] });
+    if let Some(providers) = providers {
+        repository["allowed_providers"] = serde_json::json!(providers);
+    }
+    serde_json::json!({ "repositories": [repository], "preferred_accounts": preferred })
+}
+
+fn governed(id: &str, policy: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "ah_session_id": id, "agent": "claude", "llm_policy": policy })
+}
+
+/// Spec § Which account a session gets, step 1: a named account wins over
+/// load (it is chosen even at the cap), but not outside the session's
+/// policy, which is refused with the policy error.
+#[tokio::test]
+async fn a_named_account_wins_but_not_outside_the_policy() {
+    let mut log = TestLog::new("a_named_account_wins_but_not_outside_the_policy");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha", "beta", "gamma"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    for index in 0..3 {
+        let named = open(
+            &proxy,
+            &ca_pem,
+            serde_json::json!({
+                "ah_session_id": format!("named-{index}"), "agent": "claude", "account": "beta"
+            }),
+        )
+        .await;
+        log.check(
+            named.account() == "beta" && named.reason() == "named",
+            format!("the named account wins, even past the cap: {}", named.json),
+        );
+        if index == 2 {
+            log.check(
+                call(&proxy, &ca_pem, &named.auth()).await.status == 200
+                    && served_accounts(&mut provider) == vec!["beta".to_string()],
+                "the named session presents beta",
+            );
+        }
+    }
+
+    let outside = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "named-outside", "agent": "claude", "account": "beta",
+            "llm_policy": policy(None, &["alpha", "gamma"], &[])
+        }),
+    )
+    .await;
+    log.line(format!("outside: {} {}", outside.status, outside.json));
+    log.check(
+        outside.status == 403 && outside.json["error"] == "disjoint-repository-llm-policy",
+        "a named account outside the policy is refused with the policy error",
+    );
+    let inside = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "named-inside", "agent": "claude", "account": "gamma",
+            "llm_policy": policy(None, &["alpha", "gamma"], &[])
+        }),
+    )
+    .await;
+    log.check(
+        inside.account() == "gamma" && inside.reason() == "named",
+        "a named account inside the policy is served",
+    );
+}
+
+/// Spec § The portable policy (RLP-AREQ6, decisions Q35-Q36): a governed
+/// session gets only permitted accounts, preferred first, never another one
+/// however idle; a policy that admits only some proxy accounts confines the
+/// session to them; a policy that admits none is refused with the policy
+/// error before any upstream connection, and a provider restriction excludes
+/// the agent's provider altogether.
+#[tokio::test]
+async fn a_governed_session_gets_only_permitted_accounts() {
+    let mut log = TestLog::new("a_governed_session_gets_only_permitted_accounts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["personal", "corp-1", "corp-2"],
+        "",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let corporate = policy(Some(&["anthropic"]), &["corp-1", "corp-2"], &["corp-2"]);
+    let first = open(&proxy, &ca_pem, governed("gov-0", corporate.clone())).await;
+    log.check(
+        first.account() == "corp-2",
+        format!("the preferred account comes first: {}", first.json),
+    );
+    let mut seen = vec![first.account()];
+    for index in 1..6 {
+        let answer = open(
+            &proxy,
+            &ca_pem,
+            governed(&format!("gov-{index}"), corporate.clone()),
+        )
+        .await;
+        log.line(format!(
+            "gov-{index}: {} {}",
+            answer.account(),
+            answer.reason()
+        ));
+        seen.push(answer.account());
+    }
+    log.check(
+        seen.iter().all(|account| account == "corp-1" || account == "corp-2"),
+        format!("every governed session got a permitted account: {seen:?}"),
+    );
+    log.check(
+        seen.iter().filter(|account| *account == "corp-1").count() >= 2,
+        "the policy's accounts share the load",
+    );
+    log.check(
+        call(&proxy, &ca_pem, &first.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["corp-2".to_string()],
+        "the governed session's request carries the permitted account",
+    );
+
+    // A policy that admits only some of the proxy's accounts (and names one
+    // the proxy does not have).
+    let narrow = policy(None, &["corp-1", "not-on-this-proxy"], &[]);
+    for index in 0..3 {
+        let answer = open(
+            &proxy,
+            &ca_pem,
+            governed(&format!("narrow-{index}"), narrow.clone()),
+        )
+        .await;
+        log.check(
+            answer.account() == "corp-1",
+            format!("only the admitted account is used: {}", answer.json),
+        );
+    }
+
+    // Vacuity guard: without the policy the idle `personal` account is used.
+    let free = open(&proxy, &ca_pem, session("ungoverned")).await;
+    log.check(
+        free.account() == "personal",
+        format!(
+            "an ungoverned session takes the idle account: {}",
+            free.json
+        ),
+    );
+
+    // No permitted account: the policy error, and nothing reaches upstream.
+    let accepted = provider.accepted();
+    for (label, refused) in [
+        ("accounts", policy(None, &["company-z"], &[])),
+        ("providers", policy(Some(&["openai"]), &["corp-1"], &[])),
+    ] {
+        let answer = open(
+            &proxy,
+            &ca_pem,
+            governed(&format!("refused-{label}"), refused),
+        )
+        .await;
+        log.line(format!(
+            "refused {label}: {} {}",
+            answer.status, answer.json
+        ));
+        log.check(
+            answer.status == 403 && answer.json["error"] == "disjoint-repository-llm-policy",
+            format!(
+                "a policy admitting no proxy account ({label}) is refused with the policy error"
+            ),
+        );
+        log.check(
+            answer.json["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("governed-repo")),
+            "the refusal names the governed repository",
+        );
+    }
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == accepted,
+        "the refused sessions opened no upstream connection",
+    );
+}
+
+/// The simulated provider's answers per account key: how many `429`s to
+/// give, and with which `Retry-After`.
+#[derive(Default)]
+struct LimitScript {
+    limits: HashMap<String, (usize, u64)>,
+}
+
+fn limited_provider_responder(script: Arc<Mutex<LimitScript>>) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = request.header_values("x-api-key").concat();
+        let mut script = script.lock().expect("script");
+        match script.limits.get_mut(&key) {
+            Some((remaining, retry_after)) if *remaining > 0 => {
+                *remaining -= 1;
+                SimResponse {
+                    status: 429,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("retry-after".into(), retry_after.to_string()),
+                    ],
+                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+                        .into(),
+                }
+            }
+            _ => SimResponse::ok(),
+        }
+    })
+}
+
+/// Spec § Runtime switching and wait-out (decision Q37, RAR-AREQ8, RAR5):
+///
+/// 1. a limit whose reset is near is held and the request replayed on the
+///    same account: the agent sees one `200`, the provider saw the account
+///    twice;
+/// 2. a limit whose reset is far switches the session to the policy's other
+///    account, never to the idle forbidden one; the session's later requests
+///    and its AH session's next capture session use the new account;
+/// 3. with no permitted alternate a far limit is waited out: the proxy cannot
+///    park the device's session, so the `429` reaches the agent, and no other
+///    account is tried;
+/// 4. a named session is never switched: its far limit reaches the agent
+///    although the policy permits another account.
+#[tokio::test]
+async fn a_limit_is_waited_out_or_switched_inside_the_policy() {
+    let mut log = TestLog::new("a_limit_is_waited_out_or_switched_inside_the_policy");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(LimitScript::default()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), limited_provider_responder(script.clone())).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["personal", "corp-1", "corp-2"],
+        "[credentials.switching]\nwait-out-session-limit-up-to = \"15m\"\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let corporate = policy(None, &["corp-1", "corp-2"], &[]);
+    let bound_to_corp_1 = |id: &str, policy: serde_json::Value| {
+        serde_json::json!({
+            "ah_session_id": id, "agent": "claude", "associated_account": "corp-1",
+            "llm_policy": policy
+        })
+    };
+
+    // ---- 1. near reset: hold and replay on the same account ----
+    script.lock().expect("script").limits.insert(key_of("corp-1"), (1, 1));
+    let held = open(
+        &proxy,
+        &ca_pem,
+        bound_to_corp_1("limit-hold", corporate.clone()),
+    )
+    .await;
+    log.check(held.account() == "corp-1", "the session is bound to corp-1");
+    let started = std::time::Instant::now();
+    let response = call(&proxy, &ca_pem, &held.auth()).await;
+    let elapsed = started.elapsed();
+    log.line(format!("hold: {} after {elapsed:?}", response.status));
+    log.check(response.status == 200, "the agent sees the replayed answer");
+    log.check(
+        elapsed >= std::time::Duration::from_millis(900),
+        "the request was held until the reset",
+    );
+    log.check(
+        served_accounts(&mut provider) == vec!["corp-1".to_string(), "corp-1".to_string()],
+        "the limited request was replayed on the same account",
+    );
+    let events = events_of(&setup, &held.id());
+    log.line(format!("hold events: {events}"));
+    log.check(
+        events.contains("\"waiting_for_limit_reset\"")
+            && events.contains("\"within_threshold\"")
+            && events.contains("\"limit_wait_completed\""),
+        "the wait-out is logged against the capture session",
+    );
+
+    // ---- 2. far reset: switch inside the policy ----
+    script.lock().expect("script").limits.insert(key_of("corp-1"), (1, 7200));
+    let switching = open(
+        &proxy,
+        &ca_pem,
+        bound_to_corp_1("limit-switch", corporate.clone()),
+    )
+    .await;
+    log.check(
+        switching.account() == "corp-1" && switching.reason() == "associated_account",
+        format!("bound to corp-1: {}", switching.json),
+    );
+    let response = call(&proxy, &ca_pem, &switching.auth()).await;
+    log.check(
+        response.status == 200,
+        "the agent sees the alternate's answer",
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["corp-1".to_string(), "corp-2".to_string()],
+        format!("switched to the permitted alternate, never the idle forbidden one: {served:?}"),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &switching.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["corp-2".to_string()],
+        "the session's next request stays on the new account",
+    );
+    let next = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({ "ah_session_id": "limit-switch", "agent": "claude", "llm_policy": corporate }),
+    )
+    .await;
+    log.check(
+        next.account() == "corp-2" && next.reason() == "session_affinity",
+        format!(
+            "the AH session's affinity followed the switch: {}",
+            next.json
+        ),
+    );
+    let events = events_of(&setup, &switching.id());
+    log.check(
+        events.contains("\"account_switched\"") && events.contains("\"from_account\":\"corp-1\""),
+        "the switch is logged against the capture session",
+    );
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            setup
+                .state_dir
+                .join("capture-sessions")
+                .join(switching.id())
+                .join("session.json"),
+        )
+        .expect("session.json"),
+    )
+    .expect("record");
+    log.check(
+        record["account"] == "corp-2" && record["account_source"] == "switched",
+        "the switch is durable in the session record",
+    );
+
+    // ---- 3. no permitted alternate: wait it out, pass the 429 on ----
+    script.lock().expect("script").limits.insert(key_of("corp-1"), (1, 7200));
+    let only = open(
+        &proxy,
+        &ca_pem,
+        bound_to_corp_1("limit-only", policy(None, &["corp-1"], &[])),
+    )
+    .await;
+    log.check(
+        only.account() == "corp-1",
+        "bound to the only permitted account",
+    );
+    let response = call(&proxy, &ca_pem, &only.auth()).await;
+    log.line(format!(
+        "no alternate: {} {}",
+        response.status,
+        response.body_text()
+    ));
+    log.check(
+        response.status == 429,
+        "with no permitted alternate the limit reaches the agent",
+    );
+    log.check(
+        served_accounts(&mut provider) == vec!["corp-1".to_string()],
+        "no other account was tried",
+    );
+    log.check(
+        events_of(&setup, &only.id()).contains("\"no_permitted_alternate\""),
+        "the wait-out names its cause",
+    );
+
+    // ---- 4. a named session never switches, though corp-2 is permitted ----
+    script.lock().expect("script").limits.insert(key_of("corp-1"), (1, 7200));
+    let named = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "limit-named", "agent": "claude", "account": "corp-1",
+            "llm_policy": policy(None, &["corp-1", "corp-2"], &[])
+        }),
+    )
+    .await;
+    log.check(
+        named.account() == "corp-1" && named.reason() == "named",
+        format!("the named session is bound to corp-1: {}", named.json),
+    );
+    let response = call(&proxy, &ca_pem, &named.auth()).await;
+    log.check(
+        response.status == 429,
+        "a named session's limit reaches the agent",
+    );
+    log.check(
+        served_accounts(&mut provider) == vec!["corp-1".to_string()],
+        "a named session is never switched to another account",
+    );
+}
+
+/// Spec § Which account a session gets (decision Q33): without a policy the
+/// scored selection decides; the proxy host's configured default is a
+/// preference, not a pin — first while it has room, skipped at the cap — and
+/// one account is `only_account`.
+#[tokio::test]
+async fn a_session_without_policy_uses_scored_selection() {
+    let mut log = TestLog::new("a_session_without_policy_uses_scored_selection");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha", "beta", "gamma"], "").await;
+    setup.set_default_account("claude", "beta");
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Codex,
+            "solo-codex",
+            serde_json::json!({ "OPENAI_API_KEY": "sk-fake-solo-codex-key" }),
+        )
+        .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let mut accounts = Vec::new();
+    for index in 0..3 {
+        let answer = open(&proxy, &ca_pem, session(&format!("free-{index}"))).await;
+        log.line(format!(
+            "free-{index}: {} {}",
+            answer.account(),
+            answer.reason()
+        ));
+        accounts.push(answer.account());
+    }
+    log.check(
+        accounts[0] == "beta" && accounts[1] == "beta",
+        format!("the default is preferred while it has room: {accounts:?}"),
+    );
+    log.check(
+        accounts[2] != "beta",
+        "at the cap of two the default yields to another account",
+    );
+    let codex = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({ "ah_session_id": "solo", "agent": "codex" }),
+    )
+    .await;
+    log.check(
+        codex.account() == "solo-codex" && codex.reason() == "only_account",
+        format!("one account is the only account: {}", codex.json),
+    );
+    let none = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({ "ah_session_id": "nothing", "agent": "grok" }),
+    )
+    .await;
+    log.check(
+        none.status == 502 && none.json["error"] == "remote_proxy_no_account",
+        "an agent without accounts is still remote_proxy_no_account (Q31)",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Roll-over past every limited account (decision Q94, FC8)
+// ---------------------------------------------------------------------------
+
+/// The fake OpenAI API key of the Codex account `account`.
+fn openai_key_of(account: &str) -> String {
+    format!("sk-proj-fake-{account}-account-key")
+}
+
+/// The provider a limited account's usage limit is shaped like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitShape {
+    /// Anthropic's unified subscription limit: `anthropic-ratelimit-unified-*`
+    /// headers naming the rejected 5-hour window and its reset (Unix
+    /// seconds), and a `Retry-After`
+    /// (<https://docs.anthropic.com/en/api/rate-limits#response-headers>).
+    Anthropic,
+    /// OpenAI's structured usage limit: a `usage_limit_reached` body with
+    /// `resets_in_seconds`.
+    OpenAi,
+}
+
+/// The simulated provider's limited accounts: key -> (shape, seconds from
+/// the answer to the reset). Every request presenting a listed key is
+/// answered with the usage limit; every other one with `200`.
+#[derive(Default)]
+struct RollScript {
+    limits: HashMap<String, (LimitShape, u64)>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs()
+}
+
+/// The key a request presented: `x-api-key`, else the bearer token.
+fn presented_key(request: &ObservedRequest) -> String {
+    let api_key = request.header_values("x-api-key").concat();
+    if !api_key.is_empty() {
+        return api_key;
+    }
+    request
+        .header_values("authorization")
+        .concat()
+        .trim_start_matches("Bearer ")
+        .to_string()
+}
+
+fn roll_responder(script: Arc<Mutex<RollScript>>) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = presented_key(request);
+        let script = script.lock().expect("script");
+        let Some((shape, reset_in)) = script.limits.get(&key).copied() else {
+            return SimResponse::ok();
+        };
+        match shape {
+            LimitShape::Anthropic => {
+                let reset = (unix_now_secs() + reset_in).to_string();
+                SimResponse {
+                    status: 429,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("retry-after".into(), reset_in.to_string()),
+                        ("anthropic-ratelimit-unified-status".into(), "rejected".into()),
+                        ("anthropic-ratelimit-unified-reset".into(), reset.clone()),
+                        (
+                            "anthropic-ratelimit-unified-representative-claim".into(),
+                            "five_hour".into(),
+                        ),
+                        ("anthropic-ratelimit-unified-5h-status".into(), "rejected".into()),
+                        ("anthropic-ratelimit-unified-5h-reset".into(), reset),
+                        ("anthropic-ratelimit-unified-5h-utilization".into(), "1.0".into()),
+                    ],
+                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+                        .into(),
+                }
+            }
+            LimitShape::OpenAi => SimResponse {
+                status: 429,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": reset_in,
+                    }
+                })
+                .to_string(),
+            },
+        }
+    })
+}
+
+/// The account a key belongs to (either provider's fake key shape).
+fn account_of_any(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("sk-proj-fake-") {
+        return rest.trim_end_matches("-account-key").to_string();
+    }
+    account_of(key)
+}
+
+/// The accounts the provider received requests for, in order, drained now.
+fn served_any(provider: &mut ProviderSim) -> Vec<String> {
+    provider
+        .drain()
+        .iter()
+        .map(|request| account_of_any(&presented_key(request)))
+        .collect()
+}
+
+/// How many requests each account received.
+fn attempts(served: &[String]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for account in served {
+        *counts.entry(account.clone()).or_default() += 1;
+    }
+    counts
+}
+
+/// The header `name` of a response, as a number.
+fn numeric_header(response: &HttpResponse, name: &str) -> Option<u64> {
+    response
+        .head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(present, _)| present.trim().eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.trim().parse().ok())
+}
+
+/// The `Retry-After` of a response, in seconds.
+fn retry_after(response: &HttpResponse) -> Option<u64> {
+    numeric_header(response, "retry-after")
+}
+
+/// A base-URL Chat Completions request through `auth`'s capture session.
+async fn call_openai(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    const BODY: &str = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let request = format!(
+        "POST /p/api.openai.com/v1/chat/completions HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nauthorization: Bearer {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{BODY}",
+        BODY.len()
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// A session of `agent` under a policy permitting `accounts`, preferring
+/// `preferred` in that order (so the limited accounts rank before the free
+/// one, deterministically).
+fn ranked_session(
+    id: &str,
+    agent: &str,
+    accounts: &[&str],
+    preferred: &[&str],
+    hint: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "ah_session_id": id, "agent": agent, "llm_policy": policy(None, accounts, preferred)
+    });
+    if let Some(hint) = hint {
+        body["associated_account"] = serde_json::json!(hint);
+    }
+    body
+}
+
+/// Decision Q94 (FC8): six Claude accounts that each answer a usage limit
+/// rank before the one free account. The request rolls over all of them —
+/// more than the four replays the proxy once stopped at — and is served by
+/// the free account; each account receives exactly one upstream attempt.
+/// The session's next request, and a new session, go to the free account
+/// with no attempt on a limited one (FC10's observable: with N accounts of
+/// which N-1 are limited, the request reaches the free one regardless of N).
+#[tokio::test]
+async fn a_request_rolls_over_past_more_than_four_limited_accounts() {
+    let mut log = TestLog::new("a_request_rolls_over_past_more_than_four_limited_accounts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["lim-1", "lim-2", "lim-3", "lim-4", "lim-5", "lim-6"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("zz-free");
+    let setup = setup_with(work.path(), &provider, &all, "").await;
+    for (index, name) in limited.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            key_of(name),
+            (LimitShape::Anthropic, 7_200 + index as u64 * 60),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let opened = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("roll-1", "claude", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        opened.status == 201 && opened.account() == "lim-1",
+        format!(
+            "the session is bound to the first preferred account: {}",
+            opened.json
+        ),
+    );
+    let response = call(&proxy, &ca_pem, &opened.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!("roll-over: {} via {served:?}", response.status));
+    log.check(
+        response.status == 200,
+        format!(
+            "the free account serves the request: {} {}",
+            response.status,
+            response.body_text()
+        ),
+    );
+    log.check(
+        served.last().map(String::as_str) == Some("zz-free") && served.len() == all.len(),
+        format!("every limited account was tried before the free one: {served:?}"),
+    );
+    log.check(
+        attempts(&served).values().all(|count| *count == 1),
+        format!("each account received at most one attempt: {served:?}"),
+    );
+    let events = events_of(&setup, &opened.id());
+    log.check(
+        events.matches("\"account_switched\"").count() == limited.len(),
+        "each roll-over step is logged as a switch",
+    );
+
+    // The session stays on the free account; a new session skips the
+    // limited ones without an upstream request.
+    log.check(
+        call(&proxy, &ca_pem, &opened.auth()).await.status == 200
+            && served_any(&mut provider) == vec!["zz-free".to_string()],
+        "the session's next request goes straight to the free account",
+    );
+    let fresh = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("roll-2", "claude", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        fresh.account() == "zz-free",
+        format!("a new session is bound to the free account: {}", fresh.json),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &fresh.auth()).await.status == 200
+            && served_any(&mut provider) == vec!["zz-free".to_string()],
+        "a new session's request costs no limited account an attempt",
+    );
+}
+
+/// Decision Q94 (FC8): accounts the limit book already holds as limited are
+/// skipped without an upstream request, and do not use up the roll-over:
+/// three accounts limited by an earlier request plus five that answer a
+/// usage limit for the first time still leave the request to the free one.
+#[tokio::test]
+async fn known_limited_accounts_are_skipped_and_new_limits_roll_over() {
+    let mut log = TestLog::new("known_limited_accounts_are_skipped_and_new_limits_roll_over");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let known = ["known-1", "known-2", "known-3"];
+    let fresh = ["new-1", "new-2", "new-3", "new-4", "new-5"];
+    let mut all: Vec<&str> = known.iter().chain(fresh.iter()).copied().collect();
+    all.push("zz-free");
+    let setup = setup_with(work.path(), &provider, &all, "").await;
+    for name in known {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // An earlier request meets the limits of the three known accounts.
+    let mut first_accounts: Vec<&str> = known.to_vec();
+    first_accounts.push("zz-free");
+    let earlier = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("mixed-earlier", "claude", &first_accounts, &known, None),
+    )
+    .await;
+    log.check(
+        call(&proxy, &ca_pem, &earlier.auth()).await.status == 200,
+        "the earlier request is served",
+    );
+    let served = served_any(&mut provider);
+    log.check(
+        served == vec!["known-1", "known-2", "known-3", "zz-free"],
+        format!("the earlier request marked the known accounts limited: {served:?}"),
+    );
+
+    // Five more accounts now answer a usage limit for the first time.
+    for name in fresh {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let mut preferred: Vec<&str> = known.to_vec();
+    preferred.extend(fresh);
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("mixed", "claude", &all, &preferred, None),
+    )
+    .await;
+    log.check(
+        session.account() == "new-1",
+        format!(
+            "selection skips the known limited accounts: {}",
+            session.json
+        ),
+    );
+    let response = call(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!("mixed: {} via {served:?}", response.status));
+    log.check(
+        response.status == 200,
+        format!("the free account serves the request: {}", response.status),
+    );
+    log.check(
+        served == vec!["new-1", "new-2", "new-3", "new-4", "new-5", "zz-free"],
+        format!("the known limited accounts got no attempt, each new one one: {served:?}"),
+    );
+}
+
+/// Decision Q94 (FC8): when every account is limited, each receives one
+/// attempt and exactly one `429` reaches the agent, whose `Retry-After` is
+/// the earliest reset among them (the soonest a retry can be served), not
+/// the reset of the account that answered last.
+#[tokio::test]
+async fn every_account_limited_passes_one_429_with_the_earliest_reset() {
+    let mut log = TestLog::new("every_account_limited_passes_one_429_with_the_earliest_reset");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let names = ["all-1", "all-2", "all-3", "all-4", "all-5", "all-6"];
+    let setup = setup_with(work.path(), &provider, &names, "").await;
+    // The first account tried resets soonest; the last one latest.
+    for (index, name) in names.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            key_of(name),
+            (LimitShape::Anthropic, 3_600 * (index as u64 + 2)),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("all", "claude", &names, &names, None),
+    )
+    .await;
+    let asked_at = unix_now_secs();
+    let response = call(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    let retry = retry_after(&response);
+    log.line(format!(
+        "all limited: {} retry-after {retry:?} via {served:?}",
+        response.status
+    ));
+    log.check(response.status == 429, "the limit reaches the agent");
+    log.check(
+        served.len() == names.len() && attempts(&served).values().all(|count| *count == 1),
+        format!("every account received exactly one attempt: {served:?}"),
+    );
+    log.check(
+        retry.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the Retry-After names the earliest reset (about 7200 s): {retry:?}"),
+    );
+    // Claude Code shows this reset on a usage limit: it must agree.
+    let unified = numeric_header(&response, "anthropic-ratelimit-unified-reset");
+    log.check(
+        unified.is_some_and(|reset| (asked_at + 7_200..=asked_at + 7_200 + 5).contains(&reset)),
+        format!(
+            "anthropic-ratelimit-unified-reset names the earliest reset (about {}): {unified:?}",
+            asked_at + 7_200
+        ),
+    );
+}
+
+/// Decision Q94 for another provider: Codex accounts with OpenAI API keys
+/// whose usage limits arrive as OpenAI's structured `429` body roll over the
+/// same way — past five limited accounts to the free one, one attempt each —
+/// and with every account limited the agent gets one `429` naming the
+/// earliest reset.
+#[tokio::test]
+async fn openai_limits_roll_over_the_same_way() {
+    let mut log = TestLog::new("openai_limits_roll_over_the_same_way");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["oa-1", "oa-2", "oa-3", "oa-4", "oa-5"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("oa-zz-free");
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    setup.extra_args.extend([
+        "--route".to_string(),
+        provider.route_arg_for("api.openai.com"),
+    ]);
+    for name in &all {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Codex,
+                name,
+                serde_json::json!({ "OPENAI_API_KEY": openai_key_of(name) }),
+            )
+            .await;
+    }
+    for (index, name) in limited.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            openai_key_of(name),
+            (LimitShape::OpenAi, 7_200 + index as u64 * 600),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("oa-roll", "codex", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        session.account() == "oa-1",
+        format!("bound to the first preferred account: {}", session.json),
+    );
+    let response = call_openai(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!(
+        "openai roll-over: {} via {served:?}",
+        response.status
+    ));
+    log.check(
+        response.status == 200,
+        format!(
+            "the free account serves the request: {} {}",
+            response.status,
+            response.body_text()
+        ),
+    );
+    log.check(
+        served == vec!["oa-1", "oa-2", "oa-3", "oa-4", "oa-5", "oa-zz-free"],
+        format!("each limited account tried once, then the free one: {served:?}"),
+    );
+
+    // Now the free account is limited too, and resets latest of all: the
+    // earliest reset is oa-1's (about 7200 s), not the last answer's.
+    script
+        .lock()
+        .expect("script")
+        .limits
+        .insert(openai_key_of("oa-zz-free"), (LimitShape::OpenAi, 9_000));
+    let response = call_openai(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    let retry = retry_after(&response);
+    log.line(format!(
+        "openai all limited: {} retry-after {retry:?} via {served:?}",
+        response.status
+    ));
+    log.check(response.status == 429, "the limit reaches the agent");
+    log.check(
+        served == vec!["oa-zz-free"],
+        format!("the other accounts are known limited and cost no attempt: {served:?}"),
+    );
+    log.check(
+        retry.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the Retry-After names the earliest reset (about 7200 s): {retry:?}"),
+    );
+    // Codex shows the body's reset: it must agree too.
+    let resets_in = serde_json::from_str::<serde_json::Value>(&response.body_text())
+        .ok()
+        .and_then(|body| body["error"]["resets_in_seconds"].as_u64());
+    log.check(
+        resets_in.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the body's resets_in_seconds names the earliest reset: {resets_in:?}"),
+    );
+}
+
+/// Decision Q94 under concurrency: three sessions' requests roll over the
+/// same six limited accounts at once; each is served by the free account and
+/// no account receives more than one attempt per request. Afterwards the
+/// marks keep every request off the limited accounts: the sessions' next
+/// requests are sent straight to the free account, and a session whose hint
+/// names a limited account is bound to the free one (decision Q98).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_do_not_hammer_limited_accounts() {
+    let mut log = TestLog::new("concurrent_requests_do_not_hammer_limited_accounts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["con-1", "con-2", "con-3", "con-4", "con-5", "con-6"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("zz-free");
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &all,
+        "[credentials.selection]\nmax-concurrent-per-account = 8\n",
+    )
+    .await;
+    for name in limited {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let mut sessions = Vec::new();
+    for index in 0..3 {
+        let session = open(
+            &proxy,
+            &ca_pem,
+            ranked_session(&format!("burst-{index}"), "claude", &all, &limited, None),
+        )
+        .await;
+        log.check(
+            session.account() == "con-1",
+            format!("bound to the first preferred account: {}", session.json),
+        );
+        sessions.push(session);
+    }
+    let auths: Vec<String> = sessions.iter().map(Opened::auth).collect();
+    let responses =
+        futures::future::join_all(auths.iter().map(|auth| call(&proxy, &ca_pem, auth))).await;
+    let served = served_any(&mut provider);
+    let counts = attempts(&served);
+    log.line(format!("burst: {counts:?}"));
+    log.check(
+        responses.iter().all(|response| response.status == 200),
+        "every concurrent request is served by the free account",
+    );
+    log.check(
+        counts.get("zz-free") == Some(&3),
+        format!("the free account served each request once: {counts:?}"),
+    );
+    log.check(
+        limited
+            .iter()
+            .all(|name| counts.get(*name).copied().unwrap_or(0) <= sessions.len()),
+        format!("no limited account received more than one attempt per request: {counts:?}"),
+    );
+
+    // The marks keep later requests off the limited accounts.
+    for session in &sessions {
+        log.check(
+            call(&proxy, &ca_pem, &session.auth()).await.status == 200,
+            "the next request is served",
+        );
+    }
+    let hinted = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("burst-hinted", "claude", &all, &limited, Some("con-2")),
+    )
+    .await;
+    // Decision Q98: the hint is a preference that never binds a session to
+    // an account the limit book holds as limited while another is free.
+    log.check(
+        hinted.account() == "zz-free" && hinted.reason() == "policy",
+        format!(
+            "the hint does not bind the session to a limited account: {}",
+            hinted.json
+        ),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &hinted.auth()).await.status == 200,
+        "the hinted session's request is served",
+    );
+    let served = served_any(&mut provider);
+    log.check(
+        served == vec!["zz-free"; 4],
+        format!("later requests cost the limited accounts no attempt: {served:?}"),
+    );
+    log.check(
+        !events_of(&setup, &hinted.id()).contains("\"known_limited\""),
+        "bound to the free account, the session needs no switch before sending",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Limits and load shared across devices (decision Q86)
+// ---------------------------------------------------------------------------
+
+/// Write the limit view the custodian's sync leaves in the store: written
+/// `written_ago` before now, with `windows` and `load`.
+fn write_view(
+    setup: &ProxySetup,
+    written_ago: chrono::Duration,
+    windows: Vec<serde_json::Value>,
+    load: Vec<serde_json::Value>,
+) {
+    let view = serde_json::json!({
+        "format": "ah-account-limits-view/v1",
+        "written_at": (chrono::Utc::now() - written_ago).to_rfc3339(),
+        "windows": windows,
+        "load": load,
+    });
+    std::fs::write(
+        setup.credentials_dir.join("account-limits-view.json"),
+        serde_json::to_vec_pretty(&view).expect("view"),
+    )
+    .expect("write the limit view");
+}
+
+/// A `load` report of `sessions` live sessions of `account` by `reporter`,
+/// reported `ago` before now.
+fn load_report(
+    account: &str,
+    reporter: &str,
+    sessions: u32,
+    ago: chrono::Duration,
+) -> serde_json::Value {
+    serde_json::json!({
+        "account_id": format!("claude:{account}"),
+        "reporter": reporter,
+        "device_id": reporter,
+        "sessions": sessions,
+        "reported_at_ms": (chrono::Utc::now() - ago).timestamp_millis(),
+    })
+}
+
+/// A window of `account` the view shows limited until `reset_in` from now.
+fn limited_window(account: &str, reset_in: chrono::Duration) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    serde_json::json!({
+        "account_id": format!("claude:{account}"),
+        "window_kind": "rolling_5h",
+        "scope": "",
+        "status": "limited",
+        "used_percent": 100.0,
+        "reset_at_ms": (now + reset_in).timestamp_millis(),
+        "observed_at_ms": (now - chrono::Duration::minutes(1)).timestamp_millis(),
+        "device_id": "laptop-a",
+    })
+}
+
+/// Decision Q86 on the custodian's proxy, which reads the limit view the
+/// custodian's sync writes (and never opens the vault):
+///
+/// - **load counts every device**: two sessions laptop A runs on `alpha`
+///   with its own credential count against `max-concurrent-per-account = 2`,
+///   so new sessions go to `beta`; the proxy's own reports in the view are
+///   ignored in favour of its live count;
+/// - **a report older than 30 minutes counts zero**;
+/// - **a stale view** (older than 15 minutes) contributes no load;
+/// - **a limit any device met excludes the account** while its reset is to
+///   come, however old the view is, for new sessions and for the runtime
+///   switch, which never moves to it (the switch's alternates are ranked by
+///   the same selection; `account_limited_until` is unit-tested); once the
+///   reset passed, it is selected again;
+/// - no view: the proxy selects on its own book and load.
+#[tokio::test]
+async fn the_limit_view_shares_limits_and_load_across_devices() {
+    let mut log = TestLog::new("the_limit_view_shares_limits_and_load_across_devices");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta"],
+        "[credentials.selection]\nmax-concurrent-per-account = 2\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let mut counter = 0;
+    let mut next = |log: &mut TestLog| {
+        counter += 1;
+        let id = format!("view-{counter}");
+        log.line(format!("open {id}"));
+        id
+    };
+    let minutes = chrono::Duration::minutes;
+
+    // A fresh view: laptop A runs two sessions on alpha; the proxy's own
+    // (stale, in the view) report of five sessions on beta is ignored.
+    write_view(
+        &setup,
+        minutes(1),
+        Vec::new(),
+        vec![
+            load_report("alpha", "laptop-a", 2, minutes(2)),
+            load_report("beta", "proxy", 5, minutes(2)),
+        ],
+    );
+    let mut chosen = Vec::new();
+    for _ in 0..2 {
+        let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+        log.line(format!(
+            "{} {} {}",
+            answer.status,
+            answer.account(),
+            answer.reason()
+        ));
+        chosen.push((answer.account(), answer.reason()));
+    }
+    log.check(
+        chosen.iter().all(|(account, reason)| account == "beta" && reason == "policy"),
+        format!("alpha is at the cap with A's two sessions; beta takes both: {chosen:?}"),
+    );
+
+    // A's report is 31 minutes old: it counts zero, and alpha (no live
+    // session here) is chosen over beta (two live sessions here).
+    write_view(
+        &setup,
+        minutes(1),
+        Vec::new(),
+        vec![load_report("alpha", "laptop-a", 2, minutes(31))],
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha",
+        format!(
+            "an expired report counts zero: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // A stale view (20 minutes old) contributes no load: A's fresh report of
+    // eight sessions on beta does not move the choice to alpha's side.
+    write_view(
+        &setup,
+        minutes(20),
+        Vec::new(),
+        vec![load_report("beta", "laptop-a", 8, minutes(1))],
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha" && answer.reason() == "policy",
+        format!(
+            "alpha (one live session) and beta (two) are ranked on the proxy's own load: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // A limit laptop A met on alpha, in a week-old view: alpha is excluded
+    // while its reset is to come, whatever its load.
+    write_view(
+        &setup,
+        chrono::Duration::days(7),
+        vec![limited_window("alpha", minutes(30))],
+        Vec::new(),
+    );
+    for _ in 0..3 {
+        let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+        log.check(
+            answer.account() == "beta",
+            format!(
+                "a limited account is not selected: {} {}",
+                answer.account(),
+                answer.reason()
+            ),
+        );
+    }
+
+    // Its reset passed: alpha is selected again.
+    write_view(
+        &setup,
+        chrono::Duration::days(7),
+        vec![limited_window("alpha", minutes(-1))],
+        Vec::new(),
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha",
+        format!(
+            "after the reset alpha is selected again: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // No view: the proxy's own book and load decide (alpha has fewer live
+    // sessions than beta; both are at the cap).
+    std::fs::remove_file(setup.credentials_dir.join("account-limits-view.json")).expect("remove");
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.status == 201 && answer.account() == "alpha",
+        format!(
+            "without a view, the proxy's own load: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Account health (decision Q95)
+// ---------------------------------------------------------------------------
+
+/// Anthropic's answer to a key it does not accept.
+const AUTH_FAILURE_BODY: &str =
+    r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+
+/// A provider that answers `401` to the keys in the map while their count
+/// lasts (`u32::MAX`: always), and `200` otherwise.
+fn auth_failure_responder(script: Arc<Mutex<HashMap<String, u32>>>) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = request.header_values("x-api-key").concat();
+        let mut script = script.lock().expect("script");
+        match script.get_mut(&key) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining = remaining.saturating_sub(u32::from(*remaining != u32::MAX));
+                SimResponse {
+                    status: 401,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: AUTH_FAILURE_BODY.into(),
+                }
+            }
+            _ => SimResponse::ok(),
+        }
+    })
+}
+
+/// The proxy's health record of `account_id`, from the store's health file.
+fn health_record(setup: &ProxySetup, account_id: &str) -> Option<serde_json::Value> {
+    let path = setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE);
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    file["accounts"]
+        .as_array()?
+        .iter()
+        .find(|record| record["account_id"] == account_id)
+        .cloned()
+}
+
+/// The health file is written off the request path: wait for `matches`.
+async fn wait_for_health(
+    setup: &ProxySetup,
+    log: &mut TestLog,
+    account_id: &str,
+    what: &str,
+    matches: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        if let Some(record) = health_record(setup, account_id).filter(|record| matches(record)) {
+            log.line(format!("health of {account_id}: {record}"));
+            return record;
+        }
+        if std::time::Instant::now() > deadline {
+            log.fail(format!(
+                "{what}: health of {account_id} is {:?}",
+                health_record(setup, account_id)
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Decision Q95 (spec § Account health), against the real binary with its
+/// health clock moved by the test (`AH_ACCOUNT_HEALTH_TEST_CLOCK_OFFSET_FILE`,
+/// read only by the `test-support` build the tests spawn) instead of waiting
+/// minutes:
+///
+/// 1. a single `401` does not move the session: the request is detoured
+///    once to the alternate (the agent sees `200`), the session and its
+///    affinity stay on the account, which is only suspect; its next request
+///    succeeds there and heals it;
+/// 2. `401`s that persist past the 3-minute window (at +0, +2m and +3m10s on
+///    the health clock) mark the account unhealthy: the request that met
+///    the rule switches the session (`account_switched`, reason
+///    `account_unhealthy`), later requests cost the account no attempt, and
+///    a new session is not given it although it is the host's default;
+/// 3. the evidence (state, first `401`, count, window, class, second
+///    channel) is in the store's health file `ah credentials status` reads.
+#[tokio::test]
+async fn a_401_moves_sessions_only_when_it_persists() {
+    let mut log = TestLog::new("a_401_moves_sessions_only_when_it_persists");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), auth_failure_responder(script.clone())).await;
+    let clock = work.path().join("health-clock-offset-ms");
+    std::fs::write(&clock, "0").expect("write the clock offset");
+    // A cap of 4: the sessions this test opens never push the default
+    // account into the load fallback, so only health decides.
+    let mut setup = setup_with(
+        work.path(),
+        &provider,
+        &["main", "spare"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    setup.set_default_account("claude", "main");
+    setup.extra_env.push((
+        ah_credentials::account_health::TEST_CLOCK_OFFSET_FILE_ENV.to_string(),
+        clock.clone().into_os_string(),
+    ));
+    let proxy = setup.start(&mut log, "health").await;
+    let ca_pem = setup.ca_pem();
+    let minutes = |offset_ms: i64| std::fs::write(&clock, offset_ms.to_string()).expect("clock");
+
+    // ---- 1. one 401: detour, no switch, healed by the next success ----
+    let first = open(&proxy, &ca_pem, session("health-1")).await;
+    log.check(
+        first.account() == "main",
+        format!("bound to main: {}", first.json),
+    );
+    script.lock().expect("script").insert(key_of("main"), 1);
+    let response = call(&proxy, &ca_pem, &first.auth()).await;
+    log.check(
+        response.status == 200,
+        "the agent does not see the single 401",
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == ["main", "spare"],
+        format!("the request was detoured once to the alternate: {served:?}"),
+    );
+    let events = events_of(&setup, &first.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"account_suspect\"")
+            && events.contains("\"authentication_error\"")
+            && events.contains("\"request_detoured\"")
+            && !events.contains("\"account_switched\""),
+        "the account is suspect and the request detoured; the session did not switch",
+    );
+    let logged = logged_accounts(&setup, &mut log, &first.id(), 1).await;
+    log.check(
+        logged == ["spare"],
+        format!("the detoured request is logged against the account that served it: {logged:?}"),
+    );
+    wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "suspect after one 401",
+        |record| record["state"] == "suspect" && record["failures"] == 1,
+    )
+    .await;
+    let again = open(&proxy, &ca_pem, session("health-1")).await;
+    log.check(
+        again.account() == "main" && again.reason() == "session_affinity",
+        format!("the affinity stayed on main: {}", again.json),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &first.auth()).await.status == 200
+            && served_accounts(&mut provider) == ["main"],
+        "the session's next request is served by its own account",
+    );
+    let healed = wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "healed by a success",
+        |record| record["state"] == "healthy",
+    )
+    .await;
+    log.check(
+        healed["recovered"]["cause"] == "success",
+        format!("recovered by the successful answer: {healed}"),
+    );
+
+    // ---- 2. 401s persisting past the window: unhealthy, sessions move ----
+    script.lock().expect("script").insert(key_of("main"), u32::MAX);
+    let persistent = open(&proxy, &ca_pem, session("health-2")).await;
+    log.check(
+        persistent.account() == "main",
+        "the healed account is selected again",
+    );
+    for (offset, label) in [(0, "+0"), (2 * 60_000, "+2m")] {
+        minutes(offset);
+        let response = call(&proxy, &ca_pem, &persistent.auth()).await;
+        log.check(
+            response.status == 200 && served_accounts(&mut provider) == ["main", "spare"],
+            format!("{label}: the 401 is detoured, the session not moved"),
+        );
+        log.check(
+            !events_of(&setup, &persistent.id()).contains("\"account_switched\""),
+            format!("{label}: no switch while the 401s have not persisted"),
+        );
+    }
+    let suspect = wait_for_health(&setup, &mut log, "claude:main", "still suspect", |record| {
+        record["state"] == "suspect" && record["failures"] == 2
+    })
+    .await;
+    log.check(
+        suspect["second_channel"]["outcome"] == "unavailable",
+        format!("no account-page check here: the persistence rule alone applies: {suspect}"),
+    );
+    minutes(3 * 60_000 + 10_000);
+    let response = call(&proxy, &ca_pem, &persistent.auth()).await;
+    log.check(
+        response.status == 200,
+        "the request that met the rule is served",
+    );
+    log.check(
+        served_accounts(&mut provider) == ["main", "spare"],
+        "the account that met the rule got one attempt",
+    );
+    let events = events_of(&setup, &persistent.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
+        "the session switched because the account is unhealthy",
+    );
+    let unhealthy = wait_for_health(&setup, &mut log, "claude:main", "unhealthy", |record| {
+        record["state"] == "unhealthy"
+    })
+    .await;
+    log.check(
+        unhealthy["cause"] == "persisted"
+            && unhealthy["failures"] == 3
+            && unhealthy["window_ms"] == 180_000
+            && unhealthy["failure_class"] == "authentication_error",
+        format!("the evidence names the rule that marked it: {unhealthy}"),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &persistent.auth()).await.status == 200
+            && served_accounts(&mut provider) == ["spare"],
+        "the session's later requests cost the unhealthy account nothing",
+    );
+    let fresh = open(&proxy, &ca_pem, session("health-3")).await;
+    log.check(
+        fresh.account() == "spare",
+        format!(
+            "a new session is not given the unhealthy default: {}",
+            fresh.json
+        ),
+    );
+    let health_file =
+        std::fs::read_to_string(setup.credentials_dir.join("account-health.json")).expect("read");
+    log.check(
+        !health_file.contains("sk-ant-api03") && !health_file.contains("invalid x-api-key"),
+        "the health file holds no key and no provider message",
+    );
+}

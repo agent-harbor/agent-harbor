@@ -1728,6 +1728,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_succeeds_for_non_overlapping_edits() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1798,6 +1799,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_stops_and_preserves_state_on_conflict() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1880,6 +1882,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_from_manifest_reads_run_dir() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1930,6 +1933,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_is_noop_when_no_task_branches_recorded() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -1955,6 +1959,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_restores_original_branch_on_success() {
         // Bug G: pre-fix, `merge_review_branches` did `git switch -C
         // ah-review/<run-id>` and never switched back, leaving the user's
@@ -2023,6 +2028,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_succeeds_with_dirty_caller_checkout() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -2080,6 +2086,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn merge_review_branches_restores_original_branch_when_targets_empty() {
         // Even with no reviewer task branches (e.g. every reviewer failed
         // before producing commits), the user's checkout must not be
@@ -2114,6 +2121,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn auto_merge_policy_lands_coordinator_branch_on_original_branch() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -2181,6 +2189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn auto_merge_policy_treats_no_reviewer_branches_as_noop() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -2206,6 +2215,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_policy_pushes_no_branch_remote_patch_handoff_commit() {
         let log_path = write_test_log(
             "push-policy-no-branch-remote-patch-handoff",
@@ -2260,6 +2270,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_policy_does_not_push_clean_no_branch_review_with_preexisting_ahead_commit() {
         let log_path = write_test_log(
             "push-policy-clean-no-branch-preexisting-ahead",
@@ -2310,6 +2321,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_policy_pushes_after_auto_merge_to_configured_upstream() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -2448,14 +2460,18 @@ mod tests {
         run_git_sync(&submodule, &["fetch", "-q", "origin"]);
         let published_sub_sha = rev_parse_sync(&submodule, "HEAD");
 
-        fs::write(
-            repo.join(".gitmodules"),
-            format!(
-                "[submodule \"sub\"]\n\tpath = sub\n\turl = {}\n",
-                submodule_remote.display()
+        // Written by `git config`, which escapes the value as the config
+        // syntax requires: a Windows path's backslashes written raw are
+        // escape sequences git refuses ("bad config line").
+        for (key, value) in [
+            ("submodule.sub.path", "sub"),
+            (
+                "submodule.sub.url",
+                submodule_remote.to_str().expect("submodule remote path"),
             ),
-        )
-        .expect("write .gitmodules");
+        ] {
+            run_git_sync(&repo, &["config", "--file", ".gitmodules", key, value]);
+        }
         run_git_sync(&repo, &["add", ".gitmodules"]);
         record_gitlink(&repo, &published_sub_sha);
         run_git_sync(&repo, &["commit", "-qm", "add sub submodule"]);
@@ -2547,6 +2563,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn coordinator_merge_refuses_unpublished_submodule_gitlink() {
         let log_path = write_test_log(
             "coordinator-merge-unpublished-submodule-gitlink",
@@ -2628,6 +2645,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn coordinator_merge_refuses_missing_submodule_gitlink_object() {
         let log_path = write_test_log(
             "coordinator-merge-missing-submodule-gitlink-object",
@@ -2703,6 +2721,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn coordinator_merge_refuses_submodule_gitlink_without_initialized_clone() {
         let log_path = write_test_log(
             "coordinator-merge-uninitialized-submodule-gitlink",
@@ -2757,6 +2776,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn coordinator_merge_accepts_published_submodule_gitlink() {
         let log_path = write_test_log(
             "coordinator-merge-published-submodule-gitlink",
@@ -2811,6 +2831,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn coordinator_merge_accepts_reviewer_branch_without_submodule_gitlink_change() {
         let log_path = write_test_log(
             "coordinator-merge-no-submodule-gitlink-change",
@@ -2867,6 +2888,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_policy_refuses_unpublished_submodule_gitlink() {
         let log_path = write_test_log(
             "push-policy-unpublished-submodule-gitlink",
@@ -2926,6 +2948,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_policy_pushes_published_submodule_gitlink() {
         let log_path = write_test_log(
             "push-policy-published-submodule-gitlink",
@@ -2969,6 +2992,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gitlink_raw_parser_reports_only_new_submodule_gitlink_targets() {
         let log_path = write_test_log(
             "gitlink-raw-parser-new-targets-only",

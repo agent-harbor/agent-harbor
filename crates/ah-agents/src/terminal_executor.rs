@@ -50,6 +50,7 @@
 //!         session_socket_grace_period: Duration::from_secs(5),
 //!         pty_cols: 120,
 //!         pty_rows: 40,
+//!         ah_binary: None, // the first `ah` on PATH runs `ah sandbox`
 //!     };
 //!
 //!     let mut executor = TerminalCommandExecutor::new(config);
@@ -215,6 +216,14 @@ pub struct TerminalExecConfig {
 
     /// PTY rows (terminal height).
     pub pty_rows: u16,
+
+    /// The `ah` executable whose `ah sandbox` runs a sandboxed command.
+    ///
+    /// `None` resolves the first `ah` on `PATH` when the command is built. A
+    /// caller that must run a specific build (a test exercising the binary built
+    /// from its own checkout, not whichever `ah` the user installed) names it
+    /// here. Ignored when `sandbox_config` is `None`.
+    pub ah_binary: Option<PathBuf>,
 }
 
 impl Default for TerminalExecConfig {
@@ -227,6 +236,7 @@ impl Default for TerminalExecConfig {
             session_socket_grace_period: Duration::from_secs(5),
             pty_cols: 120,
             pty_rows: 40,
+            ah_binary: None,
         }
     }
 }
@@ -658,18 +668,24 @@ impl TerminalCommandExecutor {
             "Wrapping command for sandbox execution"
         );
 
-        // Find the `ah` binary path
-        // First try to find it via which, then fall back to assuming it's in PATH
-        let ah_binary = which::which("ah")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "ah".to_string());
+        // The configured `ah`, else the first one on PATH, else a bare `ah` the
+        // spawn resolves (and reports as not found).
+        let ah_binary = match &self.config.ah_binary {
+            Some(path) => path.to_string_lossy().to_string(),
+            None => which::which("ah")
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "ah".to_string()),
+        };
 
         // Build sandbox arguments
         // We add `--fs-snapshots disable` because the workspace is already prepared at the
         // agent session level. Per-command sandbox execution should only enforce network/process
         // isolation, not re-prepare workspace snapshots which is expensive and causes timeouts.
+        //
+        // The subcommand is the top-level `ah sandbox` (`specs/CLI/sandbox.md`);
+        // the hidden `ah agent sandbox` alias was removed in af473ca23, and an
+        // `ah` without it rejects the whole command line with exit code 2.
         let mut sandbox_args = vec![
-            "agent".to_string(),
             "sandbox".to_string(),
             "--type".to_string(),
             "local".to_string(),
@@ -1559,6 +1575,7 @@ pub(crate) mod retirement_test_support {
     /// at once unless the parent explicitly asked for it through
     /// [`WORKLOAD_FIXTURE_ENV`].
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore = "child-process fixture spawned by the terminal retirement tests"]
     fn terminal_workload_fixture() {
         if std::env::var_os(WORKLOAD_FIXTURE_ENV).is_none() {
@@ -1845,6 +1862,7 @@ mod tests {
     /// its id; bookkeeping alone cannot prove the kernel resource was released.
     /// @spec specs/Public/ACP.md#command-execution--terminals
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_release_confirms_process_and_socket_retirement() {
         let (_temp, mut executor) = retirement_executor("ahtr-");
         let mut workload =
@@ -1887,6 +1905,7 @@ mod tests {
     /// A release deadline is not cleanup completion and must preserve the SAME
     /// worker/terminal capability for a subsequent attempt (not a replacement).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_release_timeout_retains_owned_worker_for_retry() {
         let (_temp, mut executor) = retirement_executor("ahtr-");
         let mut workload = TerminalWorkload::start(&mut executor, "terminal-release-retry").await;
@@ -1930,6 +1949,7 @@ mod tests {
     /// `terminal/kill` stops the real command but, unlike `terminal/release`,
     /// keeps the id, its output and its exit status addressable afterwards.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_kill_retires_process_but_preserves_output_and_id() {
         let (_temp, mut executor) = retirement_executor("ahtr-");
         let mut workload = TerminalWorkload::start(&mut executor, "terminal-kill-retirement").await;
@@ -1984,6 +2004,7 @@ mod tests {
     /// shutdown handle. The pending stop must reach that SAME recorder when
     /// publication resumes; startup cancellation is not completed cleanup.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_create_cancellation_before_shutdown_publication() {
         let (_temp, mut executor) = retirement_executor("ahtc-");
         let reached = Arc::new(tokio::sync::Notify::new());
@@ -2067,6 +2088,7 @@ mod tests {
     /// `WindowsCommandSpawnError`, so on Unix that is *every* failing create.
     /// @spec specs/Public/ACP.md#command-execution--terminals
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_failed_start_without_cleanup_capability_leaves_no_terminal() {
         // Zero PTY columns are refused by `PassthroughRecorder::start` at its
         // very first statement — before a session socket, an AHR writer or a
@@ -2120,6 +2142,7 @@ mod tests {
     /// anything the create side can observe was established strictly before
     /// the report rather than merely soon after it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_failed_start_latches_before_reporting_readiness() {
         let temp = tempfile::Builder::new()
             .prefix("ahtl-")
@@ -2161,6 +2184,7 @@ mod tests {
     /// must stay a startup error without leaving an unreleasable terminal ID.
     #[cfg(windows)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_failed_spawn_releases_confirmed_empty_allocation() {
         let (_temp, mut executor) = retirement_executor("ahtf-");
         let command = format!("ah-nonexistent-fixture-{}.exe", Uuid::new_v4());
@@ -2257,6 +2281,7 @@ mod tests {
 
     /// Verifies default config has expected PTY size and limits.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_executor_config_default() {
         let config = TerminalExecConfig::default();
         assert_eq!(config.pty_cols, 120);
@@ -2267,6 +2292,7 @@ mod tests {
 
     /// Verifies executor creation with zero active count.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_executor_creation() {
         let config = TerminalExecConfig {
             session_socket_dir: std::env::temp_dir().join("test-sessions"),
@@ -2281,6 +2307,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_cwd_translates_client_workspace_paths() {
         let local_workspace = Path::new("/client/workspace");
 
@@ -2320,6 +2347,7 @@ mod tests {
 
     /// Verifies terminal handle running state tracking.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_handle_running_state() {
         let running = Arc::new(Mutex::new(true));
         let (_lifecycle_tx, lifecycle) = watch::channel(TerminalLifecycle::Starting);
@@ -2346,6 +2374,7 @@ mod tests {
     /// published shutdown handle and observe final status/statistics.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_kill_synchronizes_with_shutdown_handle_publication() {
         use std::io::Write as _;
         use std::task::Poll;
@@ -2474,6 +2503,7 @@ mod tests {
     /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_executor_exit_code_capture() {
         use std::fs;
 
@@ -2523,6 +2553,7 @@ mod tests {
     /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_executor_get_exit_status() {
         use std::fs;
 
@@ -2588,6 +2619,7 @@ mod tests {
     /// idempotent, while an unknown id is an explicit error.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn terminal_kill_confirms_completion_and_keeps_terminal_state() {
         use std::io::Write as _;
 
@@ -2707,6 +2739,7 @@ mod tests {
     /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_executor_no_sandbox_when_none() {
         // Test that commands execute without modification when sandbox_config is None
 
@@ -2769,6 +2802,7 @@ mod tests {
     /// passed to `execve` as one space-containing executable pathname.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_command_line_without_args_uses_shell_semantics() {
         let log_path = unique_terminal_executor_test_log("terminal-command-line-shell");
         let command = "printf 'alpha beta\\n' | tr ' ' '_'";
@@ -2827,6 +2861,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_no_config() {
         // Test that build_sandboxed_command returns original command when no sandbox config
         use tempfile::TempDir;
@@ -2854,6 +2889,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_with_config() {
         // Test that build_sandboxed_command wraps command when sandbox config is present
         use ah_config_types::sandbox::stable_test_sandbox_config;
@@ -2888,15 +2924,12 @@ mod tests {
             cmd
         );
 
-        // Args should contain sandbox subcommand and the original command
-        assert!(
-            args.contains(&"agent".to_string()),
-            "Args should contain 'agent': {:?}",
-            args
-        );
-        assert!(
-            args.contains(&"sandbox".to_string()),
-            "Args should contain 'sandbox': {:?}",
+        // The subcommand is the top-level `ah sandbox`; the retired
+        // `ah agent sandbox` spelling makes `ah` reject the command line.
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("sandbox"),
+            "Args should start with the `sandbox` subcommand: {:?}",
             args
         );
         assert!(
@@ -2923,8 +2956,28 @@ mod tests {
         );
     }
 
+    /// A configured `ah_binary` runs the sandbox, whatever `ah` is on PATH.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_sandboxed_command_uses_the_configured_ah_binary() {
+        use ah_config_types::sandbox::stable_test_sandbox_config;
+
+        let configured = PathBuf::from("/nonexistent/checkout/target/debug/ah");
+        let executor = TerminalCommandExecutor::new(TerminalExecConfig {
+            sandbox_config: Some(stable_test_sandbox_config()),
+            ah_binary: Some(configured.clone()),
+            ..Default::default()
+        });
+
+        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
+
+        assert_eq!(PathBuf::from(cmd), configured);
+        assert_eq!(args.first().map(String::as_str), Some("sandbox"));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_with_network_enabled() {
         // Test that network flag is passed when allow_network is true
         use ah_config_types::sandbox::stable_test_sandbox_config;
@@ -2958,6 +3011,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_with_rw_paths() {
         // Test that RW paths are passed correctly
         use ah_config_types::sandbox::stable_test_sandbox_config;
@@ -3001,6 +3055,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_with_cwd() {
         // Test that working directory is added as RW mount
         use ah_config_types::sandbox::stable_test_sandbox_config;
@@ -3033,6 +3088,7 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_build_sandboxed_command_non_linux_fallback() {
         // Test that on non-Linux platforms, sandbox config is ignored with a warning
         use ah_config_types::sandbox::stable_test_sandbox_config;

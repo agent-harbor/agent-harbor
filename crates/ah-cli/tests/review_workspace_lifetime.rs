@@ -190,7 +190,7 @@ fn review_run_dir(root: &Path, caller: &Path, reviewers: &[FixtureReviewer]) -> 
     // ground truth about what was destroyed.
     let invocations = root.join("workspace-cleanup-invocations.log");
     let fake_ah = root.join("workspace-releaser");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &fake_ah,
         format!(
             "#!/bin/sh\necho \"$@\" >> {}\nexit 0\n",
@@ -198,9 +198,6 @@ fn review_run_dir(root: &Path, caller: &Path, reviewers: &[FixtureReviewer]) -> 
         ),
     )
     .expect("write the fake ah");
-    let mut permissions = std::fs::metadata(&fake_ah).expect("stat the fake ah").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake_ah, permissions).expect("make the fake ah executable");
 
     let base = git(caller, &["rev-parse", "HEAD"]);
     let manifest = reviewers

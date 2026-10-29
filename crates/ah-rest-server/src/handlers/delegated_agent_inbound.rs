@@ -356,6 +356,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn synthesize_inbound_request_round_trips_through_json() {
         let req = SynthesizeInboundRequest {
             scope_key: "thread:mastodon:install-1:th-99".to_string(),
@@ -373,6 +374,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn synthesize_inbound_request_origin_defaults_to_scheduled_task() {
         let s = r#"{"scope_key":"k","inbound_payload":{}}"#;
         let req: SynthesizeInboundRequest = serde_json::from_str(s).unwrap();
@@ -380,6 +382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn synthesize_inbound_response_accepted_shape() {
         let body = SynthesizeInboundResponse::Accepted {
             session_id: "sess-1".to_string(),
@@ -392,6 +395,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn synthesize_inbound_response_rejected_shape() {
         let body = SynthesizeInboundResponse::Rejected {
             reason: "blocked_keyword".to_string(),

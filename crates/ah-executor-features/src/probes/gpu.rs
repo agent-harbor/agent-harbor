@@ -24,14 +24,12 @@ struct CudaInfo {
 
 async fn read_cuda_info() -> Option<CudaInfo> {
     use tokio::process::Command;
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,driver_version,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .await
-        .ok()?;
+    let mut command = Command::new("nvidia-smi");
+    command.args([
+        "--query-gpu=name,driver_version,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }
@@ -115,11 +113,9 @@ pub struct GpuRocmProbe;
 
 async fn read_rocm_info() -> Option<CudaInfo> {
     use tokio::process::Command;
-    let out = Command::new("rocm-smi")
-        .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
-        .output()
-        .await
-        .ok()?;
+    let mut command = Command::new("rocm-smi");
+    command.args(["--showproductname", "--showmeminfo", "vram", "--csv"]);
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }
@@ -155,11 +151,9 @@ async fn read_rocm_info() -> Option<CudaInfo> {
     }
 
     // Read driver version separately (best-effort)
-    let driver_out = Command::new("rocm-smi")
-        .args(["--showdriverversion", "--csv"])
-        .output()
-        .await
-        .ok();
+    let mut driver_command = Command::new("rocm-smi");
+    driver_command.args(["--showdriverversion", "--csv"]);
+    let driver_out = super::tool_output(driver_command, super::TOOL_COMMAND_TIMEOUT).await;
     let driver_version = driver_out.and_then(|o| {
         if !o.status.success() {
             return None;

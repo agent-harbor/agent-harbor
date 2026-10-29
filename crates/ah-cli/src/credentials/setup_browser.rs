@@ -1004,6 +1004,7 @@ mod tests {
 
     /// CM5 part A2: the production backend cannot be made to hide its window.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_production_setup_browser_refuses_hidden_mode() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-cli-test_production_setup_browser_refuses_hidden_mode-{}.log",
@@ -1164,6 +1165,7 @@ mod tests {
     /// numbers and strings, whatever the host concluded, and refuses a
     /// production window that fails them before anything is created.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_setup_browser_refuses_offscreen_window() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-cli-test_setup_browser_refuses_offscreen_window-{}.log",
@@ -1373,6 +1375,7 @@ mod tests {
     /// The trace of a setup call names its method and id, never its
     /// parameters (the full-request trace of other calls is bypassed).
     #[test]
+    #[serial_test::parallel(env)]
     fn setup_calls_trace_method_and_id_only() {
         let source = include_str!("../cloud_coding.rs");
         let untraced = source

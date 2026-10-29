@@ -773,6 +773,7 @@ mod tests {
     /// The registration is the only source of settings: the message text
     /// lands in `prompt` and nowhere else, whatever it says.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_message_text_is_only_the_prompt() {
         let settings = ConversationLaunch::from_registration(&registration(&[
             (EXECUTION_PROFILE_KEY, "triage"),
@@ -796,6 +797,7 @@ mod tests {
     /// Unknown approval values are autonomous; the legacy agent runs in its
     /// workspace in place.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_registrations_run_their_agent_in_place() {
         let settings = ConversationLaunch::from_registration(&registration(&[
             ("agent", "claude"),
@@ -814,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_message_is_keyed_by_its_platform_id_else_its_content() {
         let mut message: InboundMessage = serde_json::from_value(serde_json::json!({
             "channel_type": "telegram",
@@ -839,6 +842,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_reply_is_the_agents_text() {
         let events = vec![
             SessionEvent::log(
@@ -903,6 +907,7 @@ mod tests {
     /// that selected by channel type would post the other bot's reply
     /// through the wrong bot, and both would race to post each reply.)
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_delivery_answers_only_its_own_channels_dispatches() {
         const ORG: &str = "00000000-0000-0000-0000-000000000000";
         let dir = tempfile::tempdir().expect("tempdir");

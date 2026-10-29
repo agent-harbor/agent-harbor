@@ -303,6 +303,135 @@ impl OperationsConfig {
     }
 }
 
+impl OperationsConfig {
+    /// The registered workflow commands as an organization's executor
+    /// advertises them (`specs/Graph-Workflows.md`, "Operation executions on
+    /// an organization's executor"), each with its program's current digest.
+    /// A command whose program cannot be pinned is left out (and logged): an
+    /// executor never offers what it could not verify before running.
+    pub fn advertised_workflow_commands(
+        &self,
+    ) -> BTreeMap<String, ah_executor_control_proto::AdvertisedWorkflowCommand> {
+        let mut advertised = BTreeMap::new();
+        for (name, command) in &self.workflow_commands {
+            match program_digest(&command.program) {
+                Ok(digest) => {
+                    advertised.insert(
+                        name.clone(),
+                        ah_executor_control_proto::AdvertisedWorkflowCommand {
+                            digest,
+                            interpreter: command
+                                .interpreter
+                                .map(|interpreter| interpreter.as_str().to_string()),
+                            idempotent: command.idempotent,
+                            timeout_seconds: command.timeout.map(|timeout| timeout.as_secs()),
+                            input_schema: command.input_schema.clone(),
+                            output_schema: command.output_schema.clone(),
+                            description: command.description.clone(),
+                        },
+                    );
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        command = %name,
+                        %reason,
+                        "not advertising a workflow command whose program cannot be pinned"
+                    );
+                }
+            }
+        }
+        advertised
+    }
+
+    /// The `operations.program` capability (Executor-Enrollment §6.8) of an
+    /// executor that runs operation programs with this registry: its workflow
+    /// commands ([`Self::advertised_workflow_commands`]) and one
+    /// `<name>@<digest>` pin per command, which placement matches.
+    pub fn operation_program_feature(
+        &self,
+    ) -> ah_domain_types::executor_features::FeatureDescriptor {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+        };
+        use ah_executor_control_proto::{
+            OPERATION_PROGRAM_FEATURE_VERSION, WORKFLOW_COMMANDS_ATTRIBUTE,
+            WORKFLOW_PINS_ATTRIBUTE, workflow_pin,
+        };
+        let commands = self.advertised_workflow_commands();
+        let pins: Vec<Value> = commands
+            .iter()
+            .map(|(name, command)| Value::String(workflow_pin(name, &command.digest)))
+            .collect();
+        let mut attributes = BTreeMap::new();
+        attributes.insert(
+            WORKFLOW_COMMANDS_ATTRIBUTE.to_string(),
+            serde_json::to_value(&commands).unwrap_or_else(|_| json!({})),
+        );
+        attributes.insert(WORKFLOW_PINS_ATTRIBUTE.to_string(), Value::Array(pins));
+        FeatureDescriptor {
+            name: canonical::OPERATIONS_PROGRAM.clone(),
+            version: OPERATION_PROGRAM_FEATURE_VERSION.to_string(),
+            attributes,
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        }
+    }
+
+    /// An executor's own operation registry: the `[operations]` table of the
+    /// TOML file its enrollment names (`operations-config`). Only
+    /// `workflow-commands` belongs there — an executor performs no
+    /// integration actions and holds no wait-event buffer — so anything else
+    /// is refused rather than silently ignored.
+    pub fn executor_registry_from_toml_str(contents: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExecutorFile {
+            #[serde(default)]
+            operations: TomlOperationsConfig,
+        }
+        let file: ExecutorFile = toml::from_str(contents)
+            .map_err(|err| format!("the executor's operations configuration: {err}"))?;
+        let section = &file.operations;
+        if !section.integration_actions.is_empty()
+            || section.wait_event_retention_seconds.is_some()
+            || section.wait_event_buffer.is_some()
+            || section.execution_lease_seconds.is_some()
+            || section.progress_interval_millis.is_some()
+        {
+            return Err(
+                "an executor's [operations] registers only workflow-commands; integration \
+                 actions, wait-event settings, the execution lease and the progress interval \
+                 are the server's"
+                    .to_string(),
+            );
+        }
+        Self::from_toml(section)
+    }
+
+    /// [`Self::executor_registry_from_toml_str`] of the file at `path`.
+    pub fn load_executor_registry(path: &Path) -> Result<Self, String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|err| format!("read {}: {err}", path.display()))?;
+        Self::executor_registry_from_toml_str(&contents)
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+}
+
+/// The pin of workflow command `name` as an organization's executor
+/// advertised it.
+pub fn pin_advertised(
+    name: &str,
+    advertised: &ah_executor_control_proto::AdvertisedWorkflowCommand,
+) -> PinnedExecution {
+    PinnedExecution {
+        name: name.to_string(),
+        digest: advertised.digest.clone(),
+        interpreter: advertised.interpreter.clone(),
+        idempotent: advertised.idempotent,
+        output_schema: advertised.output_schema.clone(),
+    }
+}
+
 /// A registered name: what a request writes in `command`/`action`, so it uses
 /// the operation key alphabet minus the path separators.
 fn validate_name(section: &str, name: &str) -> Result<(), String> {
@@ -568,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_registry_parses_commands_actions_and_limits() {
         let config = parse(
             r#"
@@ -623,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn invalid_registrations_are_refused_whole() {
         for (bad, why) in [
             (
@@ -686,6 +817,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_command_pins_its_program_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("tool.sh");

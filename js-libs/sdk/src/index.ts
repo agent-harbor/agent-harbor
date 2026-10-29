@@ -6,6 +6,7 @@
 import {
   OPERATIONS_CONTRACT_VERSION,
   SCRIPT_INTERPRETERS,
+  WORKFLOW_GRAPH_SCHEMA_VERSION,
   inferScriptInterpreter,
   isContractErrorBody,
   isSettledOperationStatus,
@@ -25,8 +26,12 @@ import {
   type WaitEventList,
   type WaitEventRecord,
 } from './workflow-contract.js';
+import { bytesDigest } from './sha256.js';
+import type { GraphValidationContext } from './workflow-graph.js';
 
 export * from './workflow-contract.js';
+export * from './workflow-graph.js';
+export { bytesDigest, sha256Hex } from './sha256.js';
 
 export interface SdkCapabilities {
   version: string;
@@ -838,25 +843,94 @@ export interface DeliverWaitEventInput {
   payload?: unknown;
 }
 
+/** Why {@link readScriptAsset} refused to read an asset. */
+export type ScriptAssetErrorReason = 'outside_root' | 'unreadable';
+
+/** A script asset that could not be read from its asset root. */
+export class ScriptAssetError extends Error {
+  constructor(
+    message: string,
+    /** `outside_root`: the path, or a symlink on it, leads out of the root; `unreadable`: no such file, or an I/O error. */
+    readonly reason: ScriptAssetErrorReason,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = 'ScriptAssetError';
+  }
+}
+
+/**
+ * Read a script asset's bytes from under `assetRoot` (default: the current
+ * directory), never from outside it.
+ *
+ * `path` is joined to the root and then resolved with `realpath`, symlinks
+ * included, and the result must lie strictly inside the root's own real
+ * path: `../x`, an absolute path, or a symlink (anywhere on the path) whose
+ * target leaves the root is refused with {@link ScriptAssetError}
+ * (`outside_root`) instead of read. A lexical check is not enough, because a
+ * symlink inside the root can name any file on the machine, and the bytes
+ * read here are sent to a server and run on an executor.
+ *
+ * Node-only. The node modules are imported dynamically so the SDK module
+ * still loads in a browser bundle, where only inline assets can be used.
+ */
+export async function readScriptAsset(
+  path: string,
+  options: { assetRoot?: string } = {},
+): Promise<Uint8Array> {
+  const [{ readFile, realpath }, { resolve, sep }] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:path'),
+  ]);
+  const requestedRoot = resolve(options.assetRoot ?? process.cwd());
+  let root: string;
+  let location: string;
+  try {
+    root = await realpath(requestedRoot);
+    location = await realpath(resolve(root, path));
+  } catch (error) {
+    throw new ScriptAssetError(
+      `cannot read script asset '${path}' under ${requestedRoot}: ${error instanceof Error ? error.message : String(error)}`,
+      'unreadable',
+      { cause: error },
+    );
+  }
+  if (!location.startsWith(root.endsWith(sep) ? root : root + sep)) {
+    throw new ScriptAssetError(
+      `script asset '${path}' resolves to ${location}, outside its asset root ${root}`,
+      'outside_root',
+    );
+  }
+  try {
+    return await readFile(location);
+  } catch (error) {
+    throw new ScriptAssetError(
+      `cannot read script asset '${path}' (${location}): ${error instanceof Error ? error.message : String(error)}`,
+      'unreadable',
+      { cause: error },
+    );
+  }
+}
+
 /**
  * Pin a script asset from a file: read it, digest its bytes and settle its
  * interpreter, producing the {@link ScriptAsset} a `script` operation carries.
  *
- * `path` is resolved against `assetRoot` (default: the current directory) for
- * READING only; the asset records `path` exactly as given, because the server
- * treats it as descriptive identity and refuses anything that is not a plain
- * relative `/`-separated path. The interpreter is `options.interpreter` when
- * given, otherwise inferred from the extension (`.mjs`/`.js`/`.cjs` → node,
- * `.py` → python, `.sh`/`.bash` → bash); a path that implies none is refused
- * with an Error naming it, before anything is sent.
+ * `path` is read from under `assetRoot` (default: the current directory) by
+ * {@link readScriptAsset}, which refuses anything that resolves outside it;
+ * the asset records `path` exactly as given, because the server treats it as
+ * descriptive identity and refuses anything that is not a plain relative
+ * `/`-separated path. The interpreter is `options.interpreter` when given,
+ * otherwise inferred from the extension (`.mjs`/`.js`/`.cjs` → node, `.py` →
+ * python, `.sh`/`.bash` → bash); a path that implies none is refused with an
+ * Error naming it, before anything is read or sent.
  *
  * The file must be valid UTF-8: the digest is of its bytes, and the server
  * re-derives it from the UTF-8 encoding of `content`, so a lossy decode would
  * produce an asset the server refuses (`asset_unavailable`). A leading BOM is
  * kept for the same reason.
  *
- * Node-only. The node modules are imported dynamically so the SDK module
- * still loads in a browser bundle, where only inline assets can be used.
+ * Node-only, like {@link readScriptAsset}.
  */
 export async function pinScriptAsset(
   path: string,
@@ -875,21 +949,9 @@ export async function pinScriptAsset(
         `(known: ${SCRIPT_INTERPRETERS.join(', ')})`,
     );
   }
-  const [{ readFile }, { createHash }, { resolve }] = await Promise.all([
-    import('node:fs/promises'),
-    import('node:crypto'),
-    import('node:path'),
-  ]);
-  const location = resolve(options.assetRoot ?? process.cwd(), path);
-  let bytes: Uint8Array;
-  try {
-    bytes = await readFile(location);
-  } catch (error) {
-    throw new Error(
-      `cannot read script asset '${path}' (${location}): ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  const readOptions: { assetRoot?: string } = {};
+  if (options.assetRoot !== undefined) readOptions.assetRoot = options.assetRoot;
+  const bytes = await readScriptAsset(path, readOptions);
   let content: string;
   try {
     // `fatal` refuses invalid UTF-8 instead of substituting U+FFFD, and
@@ -897,10 +959,9 @@ export async function pinScriptAsset(
     // encoding is byte-for-byte the file and the digest below matches it.
     content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
-    throw new Error(`script asset '${path}' (${location}) is not valid UTF-8`, { cause: error });
+    throw new Error(`script asset '${path}' is not valid UTF-8`, { cause: error });
   }
-  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-  return { path, digest, interpreter, content };
+  return { path, digest: bytesDigest(bytes), interpreter, content };
 }
 
 /**
@@ -1003,6 +1064,35 @@ export class TaskOrchestrationSDK {
     }
     this.negotiated = contracts;
     return contracts;
+  }
+
+  /**
+   * Negotiate the workflow-graph contract: confirm the server reads the
+   * `schemaVersion` this SDK's graph builder writes, and return the context a
+   * definition must be validated against there — the node kinds and
+   * expression operators the server reads and its `graphNodes`/`graphDepth`
+   * limits ({@link validateWorkflowDefinition}).
+   *
+   * Throws {@link UnsupportedContract} against a server that does not read
+   * this schema version (or predates workflow graphs), before any definition
+   * is built for it.
+   */
+  async negotiateWorkflowGraph(): Promise<GraphValidationContext> {
+    const discovered = await this.discover();
+    const graph = discovered.contracts?.workflowGraph;
+    const versions = graph?.schemaVersions ?? [];
+    if (!graph || !versions.includes(WORKFLOW_GRAPH_SCHEMA_VERSION)) {
+      throw new UnsupportedContract(
+        `the server does not read workflow-graph schemaVersion ${WORKFLOW_GRAPH_SCHEMA_VERSION}` +
+          (versions.length > 0 ? ` (it reads ${versions.join(', ')})` : ' (it advertises none)'),
+        'unsupported_contract_version',
+        versions,
+      );
+    }
+    return {
+      contract: graph,
+      limits: { nodes: discovered.limits.graphNodes, depth: discovered.limits.graphDepth },
+    };
   }
 
   /**

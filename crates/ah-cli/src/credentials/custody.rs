@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Single-holder custody of rotating logins through the existing credential
-//! commands (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy
+//! commands (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy
 //! host, § Retiring the other copies, § Sync of held logins; decision Q18 as
 //! revised).
 //!
@@ -34,6 +34,10 @@ use std::path::PathBuf;
 use ah_credentials::custody::{self, CopyOwner, LoginCopy};
 use ah_credentials::held::{self, HeldFailure, HeldLoginShape, RefreshEndpoints, RefreshRequest};
 use ah_credentials::storage::{load_registry, lock_account_credentials, read_account_credentials};
+use ah_credentials::vault_account::handover::{
+    INTAKE_JOURNAL_FORMAT, IntakeJournal, IntakeStep, write_intake_journal,
+};
+use ah_credentials::vault_account::{CredentialEntry, CredentialStatus};
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CredentialsConfig, HolderRecord, RegistryVaultPayload,
 };
@@ -45,12 +49,15 @@ use serde_json::Value;
 use crate::credentials::vault_bridge;
 
 /// The CLI error code of a refused local use or push of a held login
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, Q23).
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, Q23).
 pub const CREDENTIAL_HELD_BY_LLM_PROXY: &str = "credential_held_by_llm_proxy";
 
 /// Whether holding is defined for logins of `agent` at all.
 pub fn holdable_agent(agent: AgentSoftware) -> bool {
-    matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok)
+    matches!(
+        agent,
+        AgentSoftware::Codex | AgentSoftware::Grok | AgentSoftware::Amp | AgentSoftware::Claude
+    )
 }
 
 /// Whether `payload` is a login the proxy can hold.
@@ -64,6 +71,9 @@ fn managed_home_relative(agent: AgentSoftware) -> Option<&'static str> {
     match agent {
         AgentSoftware::Codex => Some(".codex/auth.json"),
         AgentSoftware::Grok => Some(".grok/auth.json"),
+        AgentSoftware::Opencode => Some(".local/share/opencode/auth.json"),
+        AgentSoftware::Amp => Some(".local/share/amp/secrets.json"),
+        AgentSoftware::Claude => Some(".claude/.credentials.json"),
         _ => None,
     }
 }
@@ -76,7 +86,9 @@ pub fn managed_home_file(agent: AgentSoftware) -> Option<PathBuf> {
 }
 
 /// Every place a copy of an `agent` login may live on this host: the native
-/// files (`$CODEX_HOME`, `~/.codex`; Grok alike) and the AH-managed home.
+/// files (`$CODEX_HOME`, `~/.codex`; Grok alike; OpenCode's `auth.json` for
+/// both, decision Q39) and the AH-managed homes (the agent's own, and
+/// OpenCode's).
 pub fn copy_candidates(agent: AgentSoftware) -> Vec<(PathBuf, CopyOwner)> {
     let mut candidates: Vec<(PathBuf, CopyOwner)> =
         custody::native_login_files(agent, dirs::home_dir().as_deref())
@@ -85,6 +97,11 @@ pub fn copy_candidates(agent: AgentSoftware) -> Vec<(PathBuf, CopyOwner)> {
             .collect();
     if let Some(managed) = managed_home_file(agent) {
         candidates.push((managed, CopyOwner::AgentHarbor));
+    }
+    if matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok) {
+        if let Some(managed) = managed_home_file(AgentSoftware::Opencode) {
+            candidates.push((managed, CopyOwner::AgentHarbor));
+        }
     }
     candidates
 }
@@ -98,14 +115,25 @@ pub fn find_local_copies(agent: AgentSoftware, sha: &str) -> Vec<LoginCopy> {
 /// need no confirmation. Without a terminal, or when any file is declined,
 /// fails naming every native file and changing nothing.
 pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
+    let merged = custody::merge_copies(copies.iter().cloned());
     let native: Vec<&LoginCopy> =
-        copies.iter().filter(|copy| copy.owner == CopyOwner::Native).collect();
+        merged.iter().filter(|copy| copy.owner == CopyOwner::Native).collect();
     if native.is_empty() {
         return Ok(());
     }
     let list = native
         .iter()
-        .map(|copy| format!("  {}", copy.path.display()))
+        .map(|copy| {
+            if copy.entries.is_empty() {
+                format!("  {}", copy.path.display())
+            } else {
+                format!(
+                    "  {} (entries {})",
+                    copy.path.display(),
+                    copy.entries.join(", ")
+                )
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let advice = "Move them away by hand and run the command again, or run it on a terminal to \
@@ -120,12 +148,23 @@ pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
     }
     let stdin = std::io::stdin();
     for copy in native {
-        eprint!(
-            "{} holds another copy of this login. Move it to {}.{}<timestamp>? [y/N] ",
-            copy.path.display(),
-            copy.path.display(),
-            custody::RETIRED_BY_AH_SUFFIX
-        );
+        if copy.entries.is_empty() {
+            eprint!(
+                "{} holds another copy of this login. Move it to {}.{}<timestamp>? [y/N] ",
+                copy.path.display(),
+                copy.path.display(),
+                custody::RETIRED_BY_AH_SUFFIX
+            );
+        } else {
+            eprint!(
+                "{} holds another copy of this login (entries {}). Remove those entries, keeping \
+                 the file's other logins and the original file as {}.{}<timestamp>? [y/N] ",
+                copy.path.display(),
+                copy.entries.join(", "),
+                copy.path.display(),
+                custody::RETIRED_BY_AH_SUFFIX
+            );
+        }
         let _ = std::io::stderr().flush();
         let mut answer = String::new();
         stdin.lock().read_line(&mut answer).context("read the confirmation")?;
@@ -139,12 +178,16 @@ pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rename every copy (after [`confirm_native_copies`]). Returns `(from, to)`.
+/// Retire every copy (after [`confirm_native_copies`]), one file at a time
+/// ([`custody::merge_copies`]): a whole file is renamed; a file holding
+/// several logins (OpenCode's `auth.json`, Amp's `secrets.json`) keeps its
+/// other logins and its original is kept under the retired name
+/// ([`custody::retire_copy`]). Returns `(from, retired original)`.
 pub fn retire_copies(copies: &[LoginCopy]) -> Result<Vec<(PathBuf, PathBuf)>> {
-    copies
+    custody::merge_copies(copies.iter().cloned())
         .iter()
         .map(|copy| {
-            custody::retire_file(&copy.path, copy.owner)
+            custody::retire_copy(copy)
                 .map(|to| (copy.path.clone(), to))
                 .with_context(|| format!("retire {}", copy.path.display()))
         })
@@ -231,6 +274,7 @@ pub async fn take_custody(
     device: &str,
     copies: &[LoginCopy],
     vault_passphrase: Option<String>,
+    minted_by: ah_credentials::vault_account::MintedBy,
 ) -> Result<(Account, CustodyReport)> {
     let mut report = CustodyReport {
         retired: retire_copies(copies)?,
@@ -250,7 +294,38 @@ pub async fn take_custody(
             crate::credentials::vault_unlock::PromptPolicy::IfTerminal,
         ) {
             Ok(Some(_)) => {
-                report.tombstone = Some(write_tombstone(&mut vault, &held, holder)?);
+                // The login is recorded as a credential of the account
+                // (`serves = "llm-proxy"`, Q92), with the account entry
+                // derived from it, which replaces the account's vault
+                // object; the next push uploads both. A login the vault
+                // cannot record keeps the older release's holder tombstone,
+                // so no copy sealed for every device stays.
+                let id =
+                    crate::credentials::vault_bridge::registry_object_id(&held.name, &held.agent);
+                crate::credentials::vault_accounts::publish(
+                    &mut vault,
+                    config,
+                    None,
+                    &|candidate: &Account| {
+                        candidate.name == held.name && candidate.agent == held.agent
+                    },
+                    crate::credentials::vault_accounts::PublishOptions {
+                        relay: None,
+                        explicit_claims: false,
+                        minted_by: Some(minted_by),
+                    },
+                )
+                .await
+                .context("record the held login in the vault")?;
+                let recorded = crate::credentials::vault_bridge::open_payload(&mut vault, &id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|entry| entry.tombstone && entry.entry.is_some());
+                report.tombstone = Some(if recorded {
+                    id
+                } else {
+                    write_tombstone(&mut vault, &held, holder)?
+                });
                 vault.lock();
             }
             Ok(None) => {
@@ -507,22 +582,32 @@ pub async fn plan_handovers(
     Ok((plan, skipped))
 }
 
-/// Execute a confirmed plan: seal each handover object to `target`, replace
-/// the account object with a tombstone, retire every copy and the registry
-/// entry. Returns the account labels handed over.
+/// Execute a confirmed plan, one credential at a time, under the journal of
+/// `specs/Vault-Account-Registry.md` § Handover keeps one holder and a
+/// recoverable copy (decision Q72, per credential Q92): D2 write the
+/// handover journal, D3 retire the copies (the key file under the name the
+/// journal recorded first), D4 seal the handover object from the retired
+/// file and the credential entry `handover-pending` to `target`, D5 upload
+/// the handover object, then the entries (`client`; without one the push
+/// that follows uploads them). Returns the account labels handed over.
 pub async fn execute_handovers(
     vault: &mut Vault,
     config: &CredentialsConfig,
     plan: Vec<PlannedHandover>,
     target: &str,
-) -> Result<Vec<String>> {
+    client: Option<&ah_vault_sync_client::VaultSyncClient>,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, u64>)> {
+    use ah_credentials::vault_account::handover::{
+        HANDOVER_JOURNAL_FORMAT, HandoverJournal, HandoverStep, write_handover_journal,
+    };
     let mut done = Vec::new();
+    let mut uploaded_objects = std::collections::BTreeMap::new();
     for item in plan {
         let account = &item.account;
         let label = vault_bridge::account_label(&account.name, &account.agent);
         // A login this host holds (moving custody to another proxy host) may
         // have a refresh journal: recover it first, so the token that moves
-        // is the current one (`specs/Remote-LLM-Proxy.md` § How a login
+        // is the current one (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login
         // reaches the proxy host, "Moving custody"). A failure is not fatal
         // here: what matters is that no journal is left, checked under the
         // lock below.
@@ -553,27 +638,404 @@ pub async fn execute_handovers(
         }
         let payload = read_account_credentials(config, account, None).await.unwrap_or(item.payload);
         let sha = custody::refresh_token_sha256(account.agent, &payload).unwrap_or(item.sha);
-        let mut envelope = RegistryVaultPayload::from_account(account, payload, None);
-        envelope.account.status = AccountStatus::Active;
-        envelope.handover_to = Some(target.to_string());
-        vault
-            .seal_handover(
-                target,
-                &account.name,
-                account.agent.cli_arg(),
-                &envelope.to_bytes()?,
-            )
-            .with_context(|| format!("seal the handover of {label}"))?;
-        let holder = HolderRecord::new(target, sha);
-        write_tombstone(vault, account, holder.clone())?;
+        let identity = ah_credentials::vault_account::identity_of(account.agent, &payload);
+        // A store that is not a device of the vault keeps no journal: it records
+        // no credential, so nothing would ever close the journal; its handover
+        // is the older release's (the holder tombstone).
+        let device = held::this_host_device_id(config);
+        let journaled = device.is_some();
+        let device = device.unwrap_or_default();
+        let snapshot = crate::credentials::vault_accounts::read_snapshot(vault)?;
+        let credential_id = crate::credentials::vault_accounts::handover_credential_id(
+            &snapshot, account, &device, &sha,
+        );
+        let key_file = ah_credentials::storage::credential_file_path(
+            config,
+            &account.name,
+            &account.agent,
+            false,
+        )?;
+        let retired_key_file = custody::planned_retired_name(&key_file, CopyOwner::AgentHarbor)?;
+        let mut journal = HandoverJournal {
+            format: HANDOVER_JOURNAL_FORMAT.to_string(),
+            credential_id: credential_id.clone(),
+            target: target.to_string(),
+            started_at: chrono::Utc::now(),
+            refresh_token_sha256: sha.clone(),
+            step: HandoverStep::Started,
+            retired_key_file: retired_key_file
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string()),
+        };
+        // D2: the journal, before anything changes.
+        if journaled {
+            write_handover_journal(config, &account.name, account.agent, &journal).await?;
+        }
+        // D3: the copies retired, the key file under the recorded name.
+        let holder = HolderRecord::new(target, sha.clone());
         retire_copies(&item.copies)?;
-        custody::retire_account_while_locked(config, account, holder)
+        custody::retire_account_while_locked_as(config, account, holder.clone(), &retired_key_file)
             .await
             .with_context(|| format!("retire this device's copy of {label}"))?;
         drop(lock);
+        // D4: the handover object and the pending credential entry.
+        let objects = seal_handover_and_pending(
+            vault,
+            config,
+            account,
+            &payload,
+            target,
+            &credential_id,
+            &sha,
+            &identity,
+        )
+        .with_context(|| format!("seal the handover of {label}"))?;
+        journal.step = HandoverStep::Sealed;
+        if journaled {
+            write_handover_journal(config, &account.name, account.agent, &journal).await?;
+        }
+        // D5: the handover object, then the entries.
+        if let Some(client) = client {
+            let mut uploaded = ah_vault_sync_client::SyncReport::default();
+            if client.push_objects(vault, &objects, &mut uploaded).await.is_ok() {
+                let state = vault.read_sync_state()?;
+                for id in &objects {
+                    if let Some(object) = state.objects.get(id) {
+                        uploaded_objects.insert(id.clone(), object.version);
+                    }
+                }
+                journal.step = HandoverStep::Uploaded;
+                if journaled {
+                    write_handover_journal(config, &account.name, account.agent, &journal).await?;
+                }
+            }
+        }
         done.push(label);
     }
-    Ok(done)
+    Ok((done, uploaded_objects))
+}
+
+/// D4 of a handover: seal the handover object of `payload` to `target` and
+/// the credential entry `handover-pending` to it (with the account entry
+/// re-derived). Returns the object ids in upload order: the handover object
+/// first, then the entries.
+#[allow(clippy::too_many_arguments)]
+fn seal_handover_and_pending(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    account: &Account,
+    payload: &Value,
+    target: &str,
+    credential_id: &str,
+    sha: &str,
+    identity: &ah_credentials::vault_account::AccountIdentity,
+) -> Result<Vec<String>> {
+    let mut envelope = RegistryVaultPayload::from_account(account, payload.clone(), None);
+    envelope.account.status = AccountStatus::Active;
+    envelope.handover_to = Some(target.to_string());
+    let handover = vault
+        .seal_handover(
+            target,
+            &account.name,
+            account.agent.cli_arg(),
+            &envelope.to_bytes()?,
+        )
+        .context("seal the handover object")?;
+    let mut objects = vec![handover];
+    match crate::credentials::vault_accounts::record_handover_pending(
+        vault,
+        config,
+        account,
+        credential_id,
+        target,
+        sha,
+        identity,
+    )? {
+        Some(ids) => objects.extend(ids),
+        // A store that is not a device of the vault: the older release's
+        // holder tombstone, naming the target.
+        None => objects.push(write_tombstone(
+            vault,
+            account,
+            HolderRecord::new(target, sha),
+        )?),
+    }
+    Ok(objects)
+}
+
+/// What [`recover_journals`] did.
+#[derive(Debug, Default)]
+pub struct JournalRecovery {
+    /// Lines for the report.
+    pub lines: Vec<String>,
+    /// Objects uploaded at once, with their local version then.
+    pub uploaded: std::collections::BTreeMap<String, u64>,
+}
+
+/// Recover every handover and intake journal of this store (decision Q72's
+/// crash table, per credential): run at the start of every `push`, `pull`,
+/// `sync` and background pass, with the vault unlocked. `client`, when
+/// given, uploads what a recovery seals.
+pub async fn recover_journals(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    client: Option<&ah_vault_sync_client::VaultSyncClient>,
+) -> Result<JournalRecovery> {
+    use ah_credentials::vault_account::handover::{
+        HandoverRecovery, HandoverStep, IntakeRecovery, handover_recovery, intake_recovery,
+        journaled_accounts, read_handover_journal, read_intake_journal, remove_handover_journal,
+        remove_intake_journal, write_handover_journal,
+    };
+    let mut lines = Vec::new();
+    let mut uploaded_objects = std::collections::BTreeMap::new();
+    let Some(device) = held::this_host_device_id(config) else {
+        return Ok(JournalRecovery::default());
+    };
+    for (name, agent) in journaled_accounts(config) {
+        let label = vault_bridge::account_label(&name, &agent);
+        let snapshot = crate::credentials::vault_accounts::read_snapshot(vault)?;
+        if let Some(mut journal) = read_handover_journal(config, &name, agent).await? {
+            let key_file =
+                ah_credentials::storage::credential_file_path(config, &name, &agent, false)?;
+            let retired = journal
+                .retired_key_file
+                .as_deref()
+                .and_then(|file| key_file.parent().map(|dir| dir.join(file)));
+            let holder = snapshot
+                .credentials
+                .iter()
+                .find(|credential| {
+                    credential.account.agent == agent
+                        && credential.credential.id == journal.credential_id
+                })
+                .and_then(|credential| credential.holder.clone());
+            match handover_recovery(
+                &journal,
+                &device,
+                key_file.is_file(),
+                retired.as_ref().is_some_and(|path| path.is_file()),
+                holder.as_ref(),
+            ) {
+                HandoverRecovery::Drop => {
+                    remove_handover_journal(config, &name, agent).await?;
+                    lines.push(format!(
+                        "{label}: an interrupted handover had changed nothing; the next push \
+                         starts it over"
+                    ));
+                }
+                HandoverRecovery::Reseal { .. } => {
+                    let retired = retired.expect("a reseal names its retired file");
+                    let payload: Value = serde_json::from_slice(
+                        &tokio::fs::read(&retired)
+                            .await
+                            .with_context(|| format!("read {}", retired.display()))?,
+                    )
+                    .with_context(|| format!("parse {}", retired.display()))?;
+                    let registry = load_registry(config).await?;
+                    let account = registry
+                        .find_account_by_name_and_agent(&name, &agent)
+                        .cloned()
+                        .unwrap_or_else(|| Account::new(name.clone(), agent));
+                    let identity = ah_credentials::vault_account::identity_of(agent, &payload);
+                    let objects = seal_handover_and_pending(
+                        vault,
+                        config,
+                        &account,
+                        &payload,
+                        &journal.target,
+                        &journal.credential_id,
+                        &journal.refresh_token_sha256,
+                        &identity,
+                    )?;
+                    journal.step = HandoverStep::Sealed;
+                    write_handover_journal(config, &name, agent, &journal).await?;
+                    upload_and_mark(
+                        vault,
+                        config,
+                        client,
+                        &name,
+                        agent,
+                        &mut journal,
+                        &objects,
+                        &mut uploaded_objects,
+                    )
+                    .await?;
+                    lines.push(format!(
+                        "{label}: an interrupted handover was resealed from the retired copy and \
+                         uploaded"
+                    ));
+                }
+                HandoverRecovery::Upload => {
+                    let objects = vec![
+                        ah_vault::handover_object_id(&journal.target, &name, agent.cli_arg()),
+                        ah_credentials::vault_account::credential_entry_id(
+                            &name,
+                            agent,
+                            &journal.credential_id,
+                        ),
+                        vault_bridge::registry_object_id(&name, &agent),
+                    ];
+                    upload_and_mark(
+                        vault,
+                        config,
+                        client,
+                        &name,
+                        agent,
+                        &mut journal,
+                        &objects,
+                        &mut uploaded_objects,
+                    )
+                    .await?;
+                }
+                HandoverRecovery::Done => {
+                    remove_handover_journal(config, &name, agent).await?;
+                }
+                HandoverRecovery::Wait => {}
+                HandoverRecovery::Anomaly => lines.push(format!(
+                    "{label}: a handover journal names neither the key file nor its retired copy; \
+                     it is kept, and nothing is guessed about the login (`ah credentials list` \
+                     shows where the vault says it is)"
+                )),
+            }
+        }
+        if let Some(journal) = read_intake_journal(config, &name, agent).await? {
+            let holder = snapshot
+                .credentials
+                .iter()
+                .find(|credential| {
+                    credential.account.agent == agent
+                        && credential.credential.id == journal.credential_id
+                })
+                .and_then(|credential| credential.holder.clone());
+            let tombstoned = vault_bridge::is_tombstone_object(vault, &journal.object_id)
+                || !vault.read_sync_state()?.objects.contains_key(&journal.object_id);
+            match intake_recovery(&journal, &device, holder.as_ref(), tombstoned) {
+                IntakeRecovery::Reopen => {
+                    // T1: nothing was stored; the handover object is taken
+                    // again by this pass (or is gone).
+                    remove_intake_journal(config, &name, agent).await?;
+                }
+                IntakeRecovery::Publish => {
+                    let mut objects = publish_taken(vault, config, &name, agent).await?;
+                    if !vault_bridge::is_tombstone_object(vault, &journal.object_id)
+                        && vault.read_sync_state()?.objects.contains_key(&journal.object_id)
+                    {
+                        let registry = load_registry(config).await?;
+                        if let Some(held) = registry.find_account_by_name_and_agent(&name, &agent) {
+                            if let Some(record) = held.holder.clone() {
+                                let tombstone = RegistryVaultPayload::tombstone(held, record);
+                                vault
+                                    .seal_personal_with_id(
+                                        &journal.object_id,
+                                        &tombstone.to_bytes()?,
+                                    )
+                                    .context("replace the taken handover with a tombstone")?;
+                                objects.push(journal.object_id.clone());
+                            }
+                        }
+                    }
+                    if let Some(client) = client {
+                        let mut uploaded = ah_vault_sync_client::SyncReport::default();
+                        client.push_objects(vault, &objects, &mut uploaded).await?;
+                        let state = vault.read_sync_state()?;
+                        for id in &objects {
+                            if let Some(object) = state.objects.get(id) {
+                                uploaded_objects.insert(id.clone(), object.version);
+                            }
+                        }
+                        remove_intake_journal(config, &name, agent).await?;
+                    }
+                    lines.push(format!(
+                        "{label}: an interrupted intake is completed: this device holds it"
+                    ));
+                }
+                IntakeRecovery::Done => remove_intake_journal(config, &name, agent).await?,
+            }
+        }
+    }
+    Ok(JournalRecovery {
+        lines,
+        uploaded: uploaded_objects,
+    })
+}
+
+/// Upload `objects` (a handover's, in order) and mark the journal
+/// `uploaded`; without a client the push that follows uploads them.
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_mark(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    client: Option<&ah_vault_sync_client::VaultSyncClient>,
+    name: &str,
+    agent: AgentSoftware,
+    journal: &mut ah_credentials::vault_account::handover::HandoverJournal,
+    objects: &[String],
+    uploaded_objects: &mut std::collections::BTreeMap<String, u64>,
+) -> Result<()> {
+    let Some(client) = client else {
+        return Ok(());
+    };
+    let present: Vec<String> = {
+        let state = vault.read_sync_state()?;
+        objects.iter().filter(|id| state.objects.contains_key(*id)).cloned().collect()
+    };
+    // A run interrupted after the handover object was stored has nothing to
+    // put again for it (and could not resolve the conflict a second put
+    // meets: the object opens only on its target).
+    let present =
+        crate::credentials::sync::without_stored_handovers(client, vault, present).await?;
+    let mut uploaded = ah_vault_sync_client::SyncReport::default();
+    client.push_objects(vault, &present, &mut uploaded).await?;
+    let state = vault.read_sync_state()?;
+    for id in &present {
+        if let Some(object) = state.objects.get(id) {
+            uploaded_objects.insert(id.clone(), object.version);
+        }
+    }
+    journal.step = ah_credentials::vault_account::handover::HandoverStep::Uploaded;
+    ah_credentials::vault_account::handover::write_handover_journal(config, name, agent, journal)
+        .await?;
+    Ok(())
+}
+
+/// T3 of a handover: record the credential this device took as held here
+/// (`custody = "held"`, `since` now, `handover_from` kept), with its status
+/// object and the account entry. Returns the object ids sealed.
+async fn publish_taken(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+) -> Result<Vec<String>> {
+    let wanted = (name.to_string(), agent);
+    crate::credentials::vault_accounts::publish(
+        vault,
+        config,
+        None,
+        &|candidate: &Account| candidate.name == wanted.0 && candidate.agent == wanted.1,
+        crate::credentials::vault_accounts::PublishOptions {
+            relay: None,
+            explicit_claims: false,
+            minted_by: Some(ah_credentials::vault_account::MintedBy::Handover),
+        },
+    )
+    .await?;
+    let snapshot = crate::credentials::vault_accounts::read_snapshot(vault)?;
+    let mut objects: Vec<String> = snapshot
+        .credentials
+        .iter()
+        .filter(|credential| credential.account.name == name && credential.account.agent == agent)
+        .map(CredentialEntry::object_id)
+        .collect();
+    objects.extend(
+        snapshot
+            .statuses
+            .iter()
+            .filter(|status| status.account.name == name && status.account.agent == agent)
+            .map(CredentialStatus::object_id),
+    );
+    objects.push(vault_bridge::registry_object_id(name, &agent));
+    Ok(objects)
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +1076,7 @@ pub async fn apply_tombstone(
         for copy in find_local_copies(meta.agent, &holder.handed_over_refresh_token_sha256) {
             match copy.owner {
                 CopyOwner::AgentHarbor => {
-                    let to = custody::retire_file(&copy.path, copy.owner)?;
+                    let to = custody::retire_copy(&copy)?;
                     retired.push(format!("{label}: retired {}", to.display()));
                 }
                 CopyOwner::Native => warnings.push(format!(
@@ -658,6 +1120,54 @@ pub async fn take_handover(
     // replaced by a tombstone so it is not considered again.
     let registry = load_registry(config).await?;
     if let Some(current) = registry.find_account_by_name_and_agent(&meta.name, &meta.agent) {
+        // Another credential of the account is on this device already. This
+        // release keeps one credential of an account per device, at the
+        // account's key path (`specs/Vault-Account-Credentials.md`,
+        // implementation note 1 of phase 2): the handover is left untaken,
+        // never written over the other credential's key file, and the
+        // operator decides which one this device keeps.
+        let key_here = !current.is_metadata_entry()
+            && current.status != AccountStatus::Retired
+            && [false, true].iter().any(|encrypted| {
+                ah_credentials::storage::credential_file_path(
+                    config,
+                    &meta.name,
+                    &meta.agent,
+                    *encrypted,
+                )
+                .is_ok_and(|path| path.is_file())
+            });
+        if key_here {
+            let sha =
+                custody::refresh_token_sha256(meta.agent, &envelope.credential).unwrap_or_default();
+            if let crate::credentials::vault_accounts::HandoverRecord::Pending(credential_id) =
+                crate::credentials::vault_accounts::handover_record(
+                    vault, &meta.name, meta.agent, device, &sha,
+                )?
+            {
+                let own: Vec<&str> = current
+                    .credentials
+                    .iter()
+                    .filter(|credential| credential.key_path.is_some() && !credential.id.is_empty())
+                    .map(|credential| credential.id.as_str())
+                    .collect();
+                if !credential_id.is_empty()
+                    && !own.is_empty()
+                    && !own.contains(&credential_id.as_str())
+                {
+                    let label = vault_bridge::account_label(&meta.name, &meta.agent);
+                    return Ok(HandoverOutcome::Deferred {
+                        warning: format!(
+                            "{id}: this device already holds another credential of {label}, and \
+                             this release keeps one credential of an account per device; the \
+                             handover of credential {credential_id} is not taken (nothing was \
+                             overwritten). Remove one of the two (`ah credentials remove \
+                             {label}/<credential>`) and pull again"
+                        ),
+                    });
+                }
+            }
+        }
         if current.status != AccountStatus::Retired && held::is_held_by(current, Some(device)) {
             let holder = current.holder.clone().expect("a held account has a holder record");
             let tombstone = RegistryVaultPayload::tombstone(current, holder);
@@ -679,6 +1189,37 @@ pub async fn take_handover(
     account.status = AccountStatus::Active;
     let sha = custody::refresh_token_sha256(meta.agent, &envelope.credential)
         .context("the handed-over login is not a Codex ChatGPT or Grok OIDC login")?;
+    // The vault's record of this handover (Q92): the credential entry the
+    // handing device wrote, pending to this device. An entry of this model
+    // without it is not acted on yet (the handing device uploads it next);
+    // a handover from an older release has none and is taken as before.
+    let label = vault_bridge::account_label(&meta.name, &meta.agent);
+    let credential_id = match crate::credentials::vault_accounts::handover_record(
+        vault, &meta.name, meta.agent, device, &sha,
+    )? {
+        crate::credentials::vault_accounts::HandoverRecord::Pending(credential_id) => credential_id,
+        crate::credentials::vault_accounts::HandoverRecord::Legacy => String::new(),
+        crate::credentials::vault_accounts::HandoverRecord::NotYet => {
+            return Ok(HandoverOutcome::Deferred {
+                warning: format!(
+                    "{id}: the credential entry of this handover of {label} has not reached this \
+                     device yet; a later pull takes it"
+                ),
+            });
+        }
+    };
+    // T1: the intake journal, before anything is stored.
+    let mut intake = IntakeJournal {
+        format: INTAKE_JOURNAL_FORMAT.to_string(),
+        object_id: id.to_string(),
+        credential_id: credential_id.clone(),
+        handover_from: String::new(),
+        refresh_token_sha256: sha.clone(),
+        step: IntakeStep::Opened,
+    };
+    write_intake_journal(config, &meta.name, meta.agent, &intake).await?;
+    // T2: this device's other copies retired; the key file and the holder
+    // record written. From here the proxy serves it.
     let copies: Vec<LoginCopy> = find_local_copies(meta.agent, &sha)
         .into_iter()
         .filter(|copy| copy.owner == CopyOwner::AgentHarbor)
@@ -687,15 +1228,44 @@ pub async fn take_handover(
         retired: retire_copies(&copies)?,
         ..Default::default()
     };
+    if !credential_id.is_empty() {
+        account.credentials = vec![ah_credentials::vault_account::LocalCredential {
+            id: credential_id.clone(),
+            key_path: Some(format!("keys/{}/{}.json", meta.name, meta.agent.cli_arg())),
+            in_vault: true,
+            ..Default::default()
+        }];
+    }
     let held = custody::commit_custody(config, account, &envelope.credential, device).await?;
+    intake.step = IntakeStep::Stored;
+    write_intake_journal(config, &meta.name, meta.agent, &intake).await?;
+    // T3: the credential entry `held` here (its `since` now, `handover_from`
+    // kept) and a tombstone over the handover object.
+    let mut upload = publish_taken(vault, config, &meta.name, meta.agent).await?;
+    let recorded = vault_bridge::open_payload(
+        vault,
+        &vault_bridge::registry_object_id(&meta.name, &meta.agent),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|entry| entry.tombstone && entry.entry.is_some());
     let holder = held.holder.clone().expect("custody writes a holder record");
     let tombstone = RegistryVaultPayload::tombstone(&held, holder.clone());
-    let bytes = tombstone.to_bytes()?;
-    let account_id = write_tombstone(vault, &held, holder)?;
+    let account_id = if recorded {
+        vault_bridge::registry_object_id(&meta.name, &meta.agent)
+    } else {
+        // The vault could not record it: the older release's holder
+        // tombstone keeps every device from materializing it.
+        write_tombstone(vault, &held, holder)?
+    };
     vault
-        .seal_personal_with_id(id, &bytes)
+        .seal_personal_with_id(id, &tombstone.to_bytes()?)
         .context("replace the handover with a tombstone")?;
-    report.tombstone = Some(account_id.clone());
+    upload.retain(|object| *object != account_id);
+    upload.push(account_id.clone());
+    upload.push(id.to_string());
+    report.tombstone = Some(account_id);
+    // T4: one refresh through the refresh journal.
     let endpoints = custody_refresh_endpoints()?;
     if let Err(failure) = held::refresh_held_login(
         config,
@@ -712,9 +1282,19 @@ pub async fn take_handover(
     }
     Ok(HandoverOutcome::Taken {
         account: Box::new(held),
-        upload: vec![account_id, id.to_string()],
+        upload,
         report: Box::new(report),
     })
+}
+
+/// Remove the intake journals of the handovers taken, once their entries
+/// and tombstones are uploaded (Q72, T3).
+pub async fn finish_intakes(config: &CredentialsConfig, taken: &[(String, AgentSoftware)]) {
+    for (name, agent) in taken {
+        let _ =
+            ah_credentials::vault_account::handover::remove_intake_journal(config, name, *agent)
+                .await;
+    }
 }
 
 /// What [`take_handover`] did with a handover object.
@@ -724,7 +1304,7 @@ pub enum HandoverOutcome {
     Taken {
         /// The held account.
         account: Box<Account>,
-        /// The objects to upload at once (the two tombstones).
+        /// The objects to upload at once (the entries and the tombstones).
         upload: Vec<String>,
         /// What custody did.
         report: Box<CustodyReport>,
@@ -736,6 +1316,12 @@ pub enum HandoverOutcome {
         warning: String,
         /// The objects to upload at once (the handover's tombstone).
         upload: Vec<String>,
+    },
+    /// Not taken yet: the vault records the account in the two-level model,
+    /// but the credential entry pending to this device has not reached it.
+    Deferred {
+        /// Why, for the pull report.
+        warning: String,
     },
 }
 
@@ -763,10 +1349,12 @@ mod tests {
                 state: LlmProxyHeldState::Ok,
                 state_changed_at: Utc::now(),
             }],
+            custodian: None,
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_accounts_of_another_vault_are_never_matched() {
         let reg = registration("aa", "dev-proxy");
         let same = ProxyCustody::from_registration(&reg, Some("aa"), Some("dev-me"), |_| true);

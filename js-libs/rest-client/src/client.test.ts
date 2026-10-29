@@ -1222,7 +1222,107 @@ describe('ApiClient account limits', () => {
     ]);
   });
 
-  it('subscribes to the three account limits events and parses their data', () => {
+  it('reads one window history with the REST query names (AL18)', async () => {
+    const history = {
+      now_ms: 5,
+      account_id: 'claude:work-a',
+      window_kind: 'weekly',
+      scope: '',
+      limit: 2,
+      truncated: true,
+      rows: [],
+    };
+    const fetchMock = jsonFetch(history);
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(
+      await client.getAccountLimitHistory('claude:work-a', {
+        window_kind: 'weekly',
+        scope: 'opus',
+        since_ms: 1,
+        until_ms: 9,
+        before_observation_id: '01JAAAAAAAAAAAAAAAAAAAAAAA',
+        limit: 2,
+      }),
+    ).toEqual(history);
+    await client.getAccountLimitHistory('claude:work-a', { window_kind: 'rolling_5h' });
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    const log = writeTestLog('account-limit-history-urls', urls.join('\n'));
+    expect(urls, testLogHint(log)).toEqual([
+      'http://example.test/api/v1/account-limits/claude%3Awork-a/history?window_kind=weekly&scope=opus&since_ms=1&until_ms=9&before_observation_id=01JAAAAAAAAAAAAAAAAAAAAAAA&limit=2',
+      'http://example.test/api/v1/account-limits/claude%3Awork-a/history?window_kind=rolling_5h',
+    ]);
+  });
+
+  it('posts a manual refresh with the WebUI header and returns accepted or refused', async () => {
+    const replies = [
+      { status: 202, body: { refresh_id: 'r-1', accounts: ['claude:work-a'] } },
+      { status: 409, body: { reason: 'backoff', until_ms: 1_800_000_300_000 } },
+      { status: 202, body: { refresh_id: 'r-2', accounts: [], skipped: [] } },
+    ];
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      const reply = replies.shift();
+      return {
+        ok: reply!.status < 300,
+        status: reply!.status,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(reply!.body),
+      };
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const accepted = await client.refreshAccountLimits('claude:work-a');
+    const refused = await client.refreshAccountLimits('claude:work-a');
+    const all = await client.refreshAccountLimits(undefined, {
+      collectors: ['anthropic.oauth_usage'],
+    });
+
+    expect(accepted).toEqual({
+      status: 'accepted',
+      accepted: { refresh_id: 'r-1', accounts: ['claude:work-a'] },
+    });
+    expect(refused).toEqual({
+      status: 'refused',
+      refused: { reason: 'backoff', until_ms: 1_800_000_300_000 },
+    });
+    expect(all.status).toBe('accepted');
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url,
+      method: (init as RequestInit).method,
+      requestedWith: new Headers((init as RequestInit).headers).get('x-ah-requested-with'),
+      body: (init as RequestInit).body,
+    }));
+    const log = writeTestLog('account-limits-refresh', JSON.stringify(calls, null, 2));
+    expect(calls, testLogHint(log)).toEqual([
+      {
+        url: 'http://example.test/api/v1/account-limits/claude%3Awork-a/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{}',
+      },
+      {
+        url: 'http://example.test/api/v1/account-limits/claude%3Awork-a/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{}',
+      },
+      {
+        url: 'http://example.test/api/v1/account-limits/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{"collectors":["anthropic.oauth_usage"]}',
+      },
+    ]);
+  });
+
+  it('subscribes to the account limits events and parses their data', () => {
     globalThis.EventSource = TestEventSource as unknown as typeof EventSource;
     const client = new ApiClient({ baseUrl: 'http://example.test/api/v1' });
     const received: unknown[] = [];
@@ -1238,7 +1338,15 @@ describe('ApiClient account limits', () => {
         ([type, handler]) => [type, handler] as [string, (event: MessageEvent<string>) => void],
       ),
     );
-    expect([...handlers.keys()]).toEqual(['snapshot', 'window_updated', 'credentials_updated']);
+    expect([...handlers.keys()]).toEqual([
+      'snapshot',
+      'window_updated',
+      'credentials_updated',
+      'refresh_started',
+      'refresh_finished',
+      'refresh_recorded',
+      'sync_status',
+    ]);
 
     handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
     handlers.get('window_updated')?.({

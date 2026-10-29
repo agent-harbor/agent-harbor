@@ -171,6 +171,8 @@ async fn create_task(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let task = client.create_task(&request).await?;

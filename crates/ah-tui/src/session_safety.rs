@@ -47,7 +47,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use ah_agents::safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV;
+#[cfg(unix)]
+use ah_agents::safety_permission_prompt::{PermissionPromptServer, serve_unix};
 use ah_command_trace_proto::exec_veto::{EXEC_VETO_ENV, veto_enabled_by};
 use ah_command_trace_server::exec_policy::{
     RemovalPolicy, SessionPolicyInputs, session_writable_roots,
@@ -122,6 +127,53 @@ pub struct SessionSafety {
     /// The verdict this process measured, once it has. Handed to the gate
     /// directly rather than read back from the session's record.
     measured_veto: Option<SelfTestOutcome>,
+    /// Where the headless surface's host-side gate listens, when this
+    /// session was given a path for it.
+    headless_socket: Option<PathBuf>,
+    /// The running host-side gate, once [`Self::serve_headless_gate`] has
+    /// started it. Held so it is stopped when the session ends.
+    #[cfg(unix)]
+    headless_gate: Option<HeadlessGate>,
+}
+
+/// The host-side half of the headless surface, while it runs.
+///
+/// `specs/Agent-Safety-Prompts.md` § "The headless surface cannot be a server
+/// inside the sandbox": the party that answers a headless safety prompt has to
+/// be outside the sandbox, because the evidence it reads lives at a path the
+/// sandboxed agent must never learn. This is that party, for one recorded
+/// session: the SAME gate the interactive question pipe asks
+/// ([`SessionSafety::gate`]), served over a Unix socket instead of over a
+/// screen.
+///
+/// What runs inside the sandbox is a relay that copies bytes
+/// (`ah-agents/src/bin/safety_permission_prompt_relay.rs`), and the only thing
+/// it is told is this socket's path. Knowing where to ask is not knowing how
+/// to answer.
+#[cfg(unix)]
+struct HeadlessGate {
+    /// Set when the session ends, so the serving loop stops between
+    /// connections.
+    stop: Arc<AtomicBool>,
+    /// The socket, so the drop can unblock `accept` and remove the file.
+    socket: PathBuf,
+    /// The serving thread.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for HeadlessGate {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // `accept` blocks, so the loop needs one more connection to notice
+        // the flag. A connection that is immediately closed is served as an
+        // empty session and asks nothing.
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
 }
 
 impl SessionSafety {
@@ -135,6 +187,26 @@ impl SessionSafety {
         args: &RecordArgs,
         workspace_root: Option<&Path>,
         socket: &Path,
+    ) -> Option<Self> {
+        Self::prepare_with_headless_socket(args, workspace_root, socket, None)
+    }
+
+    /// As [`Self::prepare`], plus the path the headless surface's host-side
+    /// gate should listen on.
+    ///
+    /// The caller allocates it rather than this function, because the socket
+    /// has to live in a directory whose whole pathname fits the portable
+    /// `sun_path` budget and whose lifetime the caller owns — the same rule
+    /// and the same allocator the session's other endpoints use
+    /// (`ah_core::task_manager_wire::ScopedSocketPath`). A session given no
+    /// path simply has no headless surface: its interactive one is
+    /// unaffected, and a `--print` agent gets no permission-prompt host, so
+    /// Claude Code denies what it would otherwise have asked about.
+    pub fn prepare_with_headless_socket(
+        args: &RecordArgs,
+        workspace_root: Option<&Path>,
+        socket: &Path,
+        headless_socket: Option<&Path>,
     ) -> Option<Self> {
         let categories = args.auto_answer.clone().unwrap_or_default();
         let wants_safety_prompts = safety_prompts_enabled(&categories);
@@ -253,11 +325,11 @@ impl SessionSafety {
             workspace_root,
             tmpdir_for_child(&args.env_vars).as_deref(),
             &scratch_dirs(args, &state_dir),
-            &tool_caches(&args.env_vars),
+            &tool_caches(args),
         );
         let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
             workspace_root,
-            sandbox_home: child_home(&args.env_vars).as_deref(),
+            sandbox_home: agent_home(args).as_deref(),
             writable_roots: &writable_roots,
             canary: Some(self_test.canary()),
         });
@@ -278,6 +350,9 @@ impl SessionSafety {
             socket: socket.to_path_buf(),
             self_test,
             measured_veto: None,
+            headless_socket: headless_socket.map(Path::to_path_buf),
+            #[cfg(unix)]
+            headless_gate: None,
         })
     }
 
@@ -314,7 +389,107 @@ impl SessionSafety {
         // the pin most is exactly the one with no reroute — a routable
         // `SHELL` with an ambient `CLAUDE_CODE_SHELL=/bin/zsh` beside it.
         env.extend(self.shell_routing.agent_env());
+        // The headless surface's transport. Unlike the state directory above,
+        // this one is meant to reach INSIDE the sandbox: it is one of the four
+        // names `ah_cli::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS` admits,
+        // and the socket's directory crosses read-only as one of the launch's
+        // IPC endpoint directories. That is safe for the same reason the trace socket is —
+        // the thing on the other end decides, and the thing inside can only
+        // ask.
+        //
+        // `AH_SESSION_STATE_DIR` is in this list too and is NOT in that
+        // allowlist, which is the point: the agent's launcher strips it, and
+        // the relay inside the sandbox therefore cannot name the directory the
+        // gate reads.
+        if let Some(socket) = &self.headless_socket {
+            env.push((
+                PERMISSION_PROMPT_SOCKET_ENV.to_string(),
+                socket.display().to_string(),
+            ));
+        }
         env
+    }
+
+    /// Start the headless surface's host-side gate, if this session was given
+    /// a socket for it.
+    ///
+    /// Called **after** [`Self::run_self_test`], because the gate the server
+    /// answers under has to carry the verdict this process measured: a server
+    /// started before the measurement would fall back to reading the record,
+    /// which is exactly what § "Who may write the evidence" says not to rely
+    /// on when the measuring process is right here.
+    ///
+    /// Failing to bind is not fatal and not an acceptance: the session goes on
+    /// without a headless host, and a `--print` agent's surviving prompt is
+    /// denied by Claude Code rather than answered by anyone.
+    ///
+    /// Off Unix there is no gate to start: the transport is a Unix socket
+    /// (see `safety_permission_prompt_relay`), so a headless agent's
+    /// safety prompts are denied, as when binding fails.
+    #[cfg(not(unix))]
+    pub fn serve_headless_gate(&mut self) {
+        if let Some(socket) = &self.headless_socket {
+            warn!(
+                socket = %socket.display(),
+                "this platform has no host-side safety-prompt gate (it serves a Unix \
+                 socket); a headless agent gets no permission-prompt host and its safety \
+                 prompts are denied"
+            );
+        }
+    }
+
+    /// See the off-Unix variant above for the platform scope.
+    #[cfg(unix)]
+    pub fn serve_headless_gate(&mut self) {
+        let Some(socket) = self.headless_socket.clone() else {
+            return;
+        };
+        if self.headless_gate.is_some() {
+            return;
+        }
+        let listener = match std::os::unix::net::UnixListener::bind(&socket) {
+            Ok(listener) => listener,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    socket = %socket.display(),
+                    "could not start this session's host-side safety-prompt gate; a headless \
+                     agent gets no permission-prompt host and its safety prompts are denied"
+                );
+                return;
+            }
+        };
+        let server = PermissionPromptServer::new(self.gate());
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("ah-safety-prompt-gate".to_string())
+                .spawn(move || {
+                    serve_unix(&server, &listener, &|| stop.load(Ordering::Relaxed));
+                })
+        };
+        match thread {
+            Ok(thread) => {
+                info!(
+                    socket = %socket.display(),
+                    "serving this session's safety-prompt gate for a headless agent"
+                );
+                self.headless_gate = Some(HeadlessGate {
+                    stop,
+                    socket,
+                    thread: Some(thread),
+                });
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not spawn the host-side safety-prompt gate's thread; a headless \
+                     agent gets no permission-prompt host"
+                );
+                let _ = std::fs::remove_file(&socket);
+            }
+        }
     }
 
     /// Run the canary through the agent's own shell and environment, and
@@ -462,18 +637,28 @@ fn child_path(env_vars: &[String]) -> Option<std::ffi::OsString> {
         .or_else(|| std::env::var_os("PATH"))
 }
 
-/// The home the session's agent is presented, as far as the recorder can
-/// tell: an explicit child `HOME`, else the recorder's own.
+/// The home the session's agent is really presented, in the order of how
+/// much the recorder can trust each answer:
 ///
-/// An agent launcher that provisions an isolated home of its own presents a
-/// different one, and the recorder cannot see it — which is the gap
-/// `RemovalPolicy::for_session`'s documentation names. Protecting the home we
-/// can see is strictly better than protecting none, and the launcher's own
-/// home is covered by the writable-root rule in either case: a removal
-/// outside every writable root is denied whether or not it is a home.
-fn child_home(env_vars: &[String]) -> Option<PathBuf> {
-    child_env_value(env_vars, "HOME")
-        .or_else(|| child_env_value(env_vars, "USERPROFILE"))
+/// 1. [`RecordArgs::agent_home`] — the home the LAUNCHER resolved, which is
+///    the only answer that is right for a launcher provisioning an isolated
+///    home inside its own launch (`AgentLaunchConfig::uses_isolated_home`);
+/// 2. the recorded child's own `HOME` / `USERPROFILE`, which is right
+///    whenever the launcher is told the home with `--env HOME=...`;
+/// 3. the recorder's own, which is right for a session that shares it.
+///
+/// Before milestone S4 added (1), an isolated home was protected only by the
+/// writable-root rule — a removal outside every writable root is denied
+/// whether or not it is a home — rather than as a critical path with its own
+/// [`ah_command_trace_server::exec_policy::Criticality::Home`]. The
+/// difference is visible when the isolated home is *inside* a writable root,
+/// which is exactly what a launcher that binds it read-write arranges.
+fn agent_home(args: &RecordArgs) -> Option<PathBuf> {
+    args.agent_home
+        .clone()
+        .filter(|home| !home.trim().is_empty())
+        .or_else(|| child_env_value(&args.env_vars, "HOME"))
+        .or_else(|| child_env_value(&args.env_vars, "USERPROFILE"))
         .or_else(|| std::env::var("HOME").ok())
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
@@ -502,8 +687,9 @@ fn scratch_dirs(args: &RecordArgs, state_dir: &Path) -> Vec<PathBuf> {
 /// table rather than a second copy of it
 /// (`sandbox_fs::policy::default_tool_cache_dirs`), so the veto and the
 /// sandbox cannot drift about which caches a session is granted.
-fn tool_caches(env_vars: &[String]) -> Vec<PathBuf> {
-    let Some(home) = child_home(env_vars) else {
+fn tool_caches(args: &RecordArgs) -> Vec<PathBuf> {
+    let env_vars = &args.env_vars;
+    let Some(home) = agent_home(args) else {
         return Vec::new();
     };
     let lookup = |key: &str| child_env_value(env_vars, key).or_else(|| std::env::var(key).ok());
@@ -551,6 +737,39 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
+    }
+
+    /// Milestone S4 (d): the home the LAUNCHER resolved outranks what the
+    /// recorded child's environment names, and both outrank the recorder's
+    /// own. Without this, a launcher that provisions an isolated home inside
+    /// its own launch has that home protected only by the writable-root rule.
+    #[test]
+    fn the_launchers_resolved_home_is_the_one_the_policy_protects() {
+        let mut args = args_with(&["HOME=/home/recorded-child"], None);
+        assert_eq!(
+            agent_home(&args),
+            Some(PathBuf::from("/home/recorded-child")),
+            "without the launcher's answer, the child's own environment wins"
+        );
+        args.agent_home = Some("/var/lib/ah/agents/claude".to_string());
+        assert_eq!(
+            agent_home(&args),
+            Some(PathBuf::from("/var/lib/ah/agents/claude")),
+            "the launcher's resolved home must outrank the child's environment"
+        );
+        // A blank or relative answer is no answer: it falls through rather
+        // than protecting a path the policy cannot resolve.
+        args.agent_home = Some("   ".to_string());
+        assert_eq!(
+            agent_home(&args),
+            Some(PathBuf::from("/home/recorded-child"))
+        );
+        args.agent_home = Some("agents/claude".to_string());
+        assert_eq!(
+            agent_home(&args),
+            None,
+            "a relative home is refused outright rather than resolved against something"
+        );
     }
 
     fn args_with(

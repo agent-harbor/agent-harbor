@@ -1156,41 +1156,10 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
     let legacy_doc: toml::Table = legacy_text
         .parse()
         .with_context(|| format!("cannot parse {}", from.display()))?;
-    let mut target_doc: toml::Table = match std::fs::read_to_string(&target) {
-        Ok(text) => text.parse().with_context(|| format!("cannot parse {}", target.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", target.display()));
-        }
-    };
 
-    let mut imported = Vec::new();
-    let mut conflicts = Vec::new();
-    merge_legacy_table(
-        &mut target_doc,
-        &legacy_doc,
-        "",
-        &mut imported,
-        &mut conflicts,
-    );
-    if !conflicts.is_empty() {
-        bail!(
-            "not imported: {} already sets {} to a different value. Resolve the conflict by \
-             hand, then import again.",
-            target.display(),
-            conflicts.join(", ")
-        );
-    }
-    let rendered = toml::to_string_pretty(&target_doc)?;
-    if let Err(faults) =
-        config_core::loader::parse_layer(&rendered, config_core::Scope::WorkspaceFile)
-    {
-        bail!(
-            "the merged workspace file would not be a valid configuration layer — {}",
-            config_core::LayerFault::join(&faults)
-        );
-    }
-
+    // Checked against the resolution every `ah` command loads.
+    let pins = crate::config::load_config(None, None, None)?.provenance;
+    let imported = apply_legacy_import(&target, &legacy_doc, &pins, &from, dry_run)?;
     if dry_run {
         println!(
             "Would import {} key(s) from {} into {} (workspace-file scope): {}",
@@ -1201,7 +1170,6 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
         );
         return Ok(());
     }
-    crate::config_commands::write_text_atomically(&target, &rendered)?;
     std::fs::rename(&from, &renamed).with_context(|| {
         format!(
             "imported into {}, but could not rename {} to {}; rename it by hand",
@@ -1221,34 +1189,143 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
     Ok(())
 }
 
-/// Merge `source` into `target` leaf by leaf, recording each dotted key added
-/// and each key `target` already sets to a different value. Tables merge;
-/// everything else — arrays included — is a leaf, as in the configuration merge.
+/// Refuse an import that would move a value a pin bound below the
+/// workspace-file scope (a system pin, say) covers: the merge would discard it
+/// there, so the settings would silently stop applying
+/// (`specs/Configuration.md` §"Admin-enforced values"). Every such key is
+/// named with its pin, as the conflicts are, and nothing is written.
+fn refuse_pinned_imports(
+    pins: &config_core::provenance::Provenance,
+    imported: &[String],
+    from: &Path,
+) -> anyhow::Result<()> {
+    let refused: Vec<String> = imported
+        .iter()
+        .filter_map(|key| {
+            pins.refuse_pinned_write(
+                "import",
+                config_core::provenance::loaded_key(key),
+                config_core::Scope::WorkspaceFile,
+            )
+            .err()
+        })
+        .map(|refusal| refusal.to_string())
+        .collect();
+    if !refused.is_empty() {
+        bail!(
+            "not imported: {}. The admin-enforced values are in effect; remove those settings \
+             from {} and import again.",
+            refused.join("; "),
+            from.display()
+        );
+    }
+    Ok(())
+}
+
+/// Add the keys of `legacy_doc` that the workspace file at `target` does not set
+/// yet, and return their dotted names; `dry_run` computes them without
+/// writing. A key the file sets to a different value refuses the import, and
+/// so does a key a pin bound below the workspace-file scope covers
+/// ([`refuse_pinned_imports`], against `pins`).
+///
+/// The import is a patch of the workspace file (Self-Hosted-Fleet M9,
+/// `specs/Configuration.md` "Writing configuration files"): the keys are added
+/// to its format-preserving document, so its comments and formatting survive,
+/// and the patch is committed through the compare-and-swap writer, re-made on
+/// the file as it is at commit time. `imported` is recorded on every run of the
+/// patch, so it describes the committed one. The pin refusal is part of the
+/// patch too: every application — a retry after a conflict, and the dry run —
+/// refuses a pinned key before anything is rendered, so none is ever written.
+fn apply_legacy_import(
+    target: &Path,
+    legacy_doc: &toml::Table,
+    pins: &config_core::provenance::Provenance,
+    from: &Path,
+    dry_run: bool,
+) -> anyhow::Result<Vec<String>> {
+    let imported = std::cell::RefCell::new(Vec::<String>::new());
+    let patch = |base: &str| -> anyhow::Result<String> {
+        let mut target_doc: toml::Table = if base.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            base.parse().with_context(|| format!("cannot parse {}", target.display()))?
+        };
+        let mut document = config_core::writer::parse_config_document(base, target)?;
+        let mut added = Vec::new();
+        let mut conflicts = Vec::new();
+        merge_legacy_table(&mut target_doc, legacy_doc, &[], &mut added, &mut conflicts);
+        if !conflicts.is_empty() {
+            bail!(
+                "not imported: {} already sets {} to a different value. Resolve the conflict by \
+                 hand, then import again.",
+                target.display(),
+                conflicts.join(", ")
+            );
+        }
+        let added_keys: Vec<String> =
+            added.iter().map(|(segments, _)| segments.join(".")).collect();
+        refuse_pinned_imports(pins, &added_keys, from)?;
+        for (segments, value) in &added {
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            config_core::writer::set_item_at(&mut document, &segments, value)?;
+        }
+        let rendered = document.to_string();
+        if let Err(faults) =
+            config_core::loader::parse_layer(&rendered, config_core::Scope::WorkspaceFile)
+        {
+            bail!(
+                "the merged workspace file would not be a valid configuration layer — {}",
+                config_core::LayerFault::join(&faults)
+            );
+        }
+        *imported.borrow_mut() = added_keys;
+        Ok(rendered)
+    };
+    if dry_run {
+        let base = match std::fs::read_to_string(target) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", target.display()));
+            }
+        };
+        patch(&base)?;
+    } else {
+        config_core::writer::commit_patch_cas(
+            target,
+            &patch,
+            &config_core::writer::CasOptions::default(),
+        )?;
+    }
+    Ok(imported.into_inner())
+}
+
+/// Merge `source` into `target` leaf by leaf, recording each key added (its
+/// path and value, for the patch to apply) and each dotted key `target` already
+/// sets to a different value. Tables merge; everything else — arrays included —
+/// is a leaf, as in the configuration merge.
 fn merge_legacy_table(
     target: &mut toml::Table,
     source: &toml::Table,
-    prefix: &str,
-    imported: &mut Vec<String>,
+    prefix: &[String],
+    imported: &mut Vec<(Vec<String>, toml::Value)>,
     conflicts: &mut Vec<String>,
 ) {
     for (key, value) in source {
-        let dotted = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let mut path = prefix.to_vec();
+        path.push(key.clone());
         match (target.get_mut(key), value) {
             (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
-                merge_legacy_table(existing, incoming, &dotted, imported, conflicts);
+                merge_legacy_table(existing, incoming, &path, imported, conflicts);
             }
             (Some(existing), incoming) => {
                 if existing != incoming {
-                    conflicts.push(dotted);
+                    conflicts.push(path.join("."));
                 }
             }
             (None, incoming) => {
                 target.insert(key.clone(), incoming.clone());
-                imported.push(dotted);
+                imported.push((path, incoming.clone()));
             }
         }
     }
@@ -1294,8 +1371,139 @@ mod tests {
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
+
+    /// `ah workspace import-legacy-config` refuses to move a value a pin bound
+    /// below the workspace-file scope covers — a whole imported table under a
+    /// pinned key, a `[general]` key by its loaded name — naming each pin, and
+    /// lets everything else through (a pin of the workspace file itself binds
+    /// only the scopes above it).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_import_under_a_lower_pin_is_refused_naming_the_pin() {
+        let mut pins = Provenance::default();
+        pins.pinned_by.insert("ui_broker.mode".to_owned(), Scope::System);
+        pins.pinned_by.insert("theme".to_owned(), Scope::DbTeam);
+        pins.pinned_by.insert("editor".to_owned(), Scope::WorkspaceFile);
+        let from = Path::new("legacy.toml");
+
+        let error = refuse_pinned_imports(
+            &pins,
+            &[
+                "ui_broker".to_owned(),
+                "general.theme".to_owned(),
+                "editor".to_owned(),
+            ],
+            from,
+        )
+        .expect_err("refused under the pins");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "not imported: Cannot import 'ui_broker' in workspace-file scope: it is enforced \
+                 by the system scope's pin on 'ui_broker.mode', which a workspace-file value \
+                 cannot override; Cannot import 'theme' in workspace-file scope: it is enforced \
+                 by the db-team scope's pin on 'theme', which a workspace-file value cannot \
+                 override. The admin-enforced values are in effect; remove those settings from \
+                 {} and import again.",
+                from.display()
+            )
+        );
+        refuse_pinned_imports(&pins, &["editor".to_owned(), "repo.name".to_owned()], from)
+            .expect("unpinned keys and the file's own pin import");
+    }
+
+    /// The pin refusal is part of the import's compare-and-swap patch: the dry
+    /// run and the commit both refuse a key a system pin covers, and the
+    /// workspace file is left byte for byte; with the pin gone the same import
+    /// is made.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_import_patch_refuses_a_pinned_key_in_the_dry_run_and_the_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(".agents").join("workspace.toml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let seed = "# the team workspace\neditor = \"mine\" # keep\n";
+        std::fs::write(&target, seed).unwrap();
+        let legacy: toml::Table = "[ui_broker]\nmode = \"full\"\n".parse().unwrap();
+        let from = dir.path().join(".ah").join("config.toml");
+        let mut pins = Provenance::default();
+        pins.pinned_by.insert("ui_broker".to_owned(), Scope::System);
+
+        for dry_run in [true, false] {
+            let error = apply_legacy_import(&target, &legacy, &pins, &from, dry_run)
+                .expect_err("refused under the pin");
+            assert!(
+                error.to_string().starts_with(
+                    "not imported: Cannot import 'ui_broker' in workspace-file scope: it is \
+                     enforced by the system scope's pin on 'ui_broker'"
+                ),
+                "dry run {dry_run}: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                seed,
+                "dry run {dry_run}: nothing is written"
+            );
+        }
+
+        let imported = apply_legacy_import(&target, &legacy, &Provenance::default(), &from, false)
+            .expect("imported without the pin");
+        assert_eq!(imported, vec!["ui_broker".to_string()]);
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            text.contains("editor = \"mine\" # keep") && text.contains("mode = \"full\""),
+            "{text}"
+        );
+    }
     use std::io::Write;
     use std::process::Command;
+
+    /// Self-Hosted-Fleet M9: `ah workspace import-legacy-config` adds the
+    /// legacy keys as a format-preserving patch committed through the
+    /// compare-and-swap writer. The workspace file's comments and other keys
+    /// survive, an edit an editor makes inside the race window is kept, and a
+    /// dry run writes nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_legacy_import_keeps_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(".agents").join("workspace.toml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let seed = "# the team workspace\neditor = \"mine\" # keep\n";
+        std::fs::write(&target, seed).unwrap();
+        let legacy: toml::Table = "editor = \"mine\"\nui = \"tui\"\n".parse().unwrap();
+
+        let no_pins = config_core::provenance::Provenance::default();
+        let from = dir.path().join(".ah").join("config.toml");
+        let dry = apply_legacy_import(&target, &legacy, &no_pins, &from, true).expect("dry run");
+        assert_eq!(dry, vec!["ui".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            seed,
+            "a dry run writes nothing"
+        );
+
+        let imported = config_core::writer::test_hooks::with_external_edit_before_publish(
+            |path| {
+                let mut text = std::fs::read_to_string(path).unwrap();
+                text.push_str("# added in an editor\n");
+                std::fs::write(path, text).unwrap();
+            },
+            || apply_legacy_import(&target, &legacy, &no_pins, &from, false),
+        )
+        .expect("import");
+        assert_eq!(imported, vec!["ui".to_string()]);
+        let text = std::fs::read_to_string(&target).unwrap();
+        for kept in [
+            "# the team workspace",
+            "editor = \"mine\" # keep",
+            "# added in an editor",
+        ] {
+            assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+        }
+        let parsed: toml::Value = text.parse().unwrap();
+        assert_eq!(parsed["ui"].as_str(), Some("tui"), "{text}");
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -1366,6 +1574,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn apply_delta_file_to_workspace_applies_tracked_dirty_change() {
         let mut log = TestLog::new("tracked-dirty-change");
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1425,6 +1634,7 @@ mod tests {
     /// enrollment commands refuse it and `ah workspace show` does not ask it;
     /// a server the user named (flag, user configuration) is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_server_named_by_the_checkout_is_recognized() {
         let config: crate::config::Config =
             serde_json::from_value(serde_json::json!({"remote-server": "http://repo.example"}))
