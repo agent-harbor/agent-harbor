@@ -285,8 +285,16 @@ async fn test_session_commands_resolve_catalog_server() -> Result<()> {
 
     let list = user.run_ah(&["session", "list", "--server", SERVER_NAME], &mut log)?;
     let listed = String::from_utf8_lossy(&list.stdout);
+    // The id column is the short form of the id: a prefix the verbs accept.
+    let lists = |id: &str| {
+        listed.lines().any(|line| {
+            line.split('\t')
+                .next()
+                .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+        })
+    };
     ensure!(
-        list.status.success() && listed.contains(&session_id) && listed.contains(&started_id),
+        list.status.success() && lists(&session_id) && lists(&started_id),
         "session list --server must list the catalog server's sessions: {listed} {}; {}",
         stderr_of(&list),
         log.context()

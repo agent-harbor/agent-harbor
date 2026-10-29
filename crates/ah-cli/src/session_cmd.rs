@@ -1096,8 +1096,11 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for session in response.items {
-                    write_stdout_line(format_session_list_row(&session))?;
+                // The ids of the whole page, so each row's short id is
+                // unambiguous among the rows the user sees.
+                let listed: Vec<&str> = response.items.iter().map(|s| s.id.as_str()).collect();
+                for session in &response.items {
+                    write_stdout_line(format_session_list_row(session, &listed))?;
                 }
                 Ok(())
             }
@@ -4848,10 +4851,15 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
 /// The outcome is there so a coordinator can triage twenty sessions from this
 /// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
 /// "How the result reaches the parent").
-fn format_session_list_row(session: &Session) -> String {
+///
+/// The id column is the short form of the id ([`listed_session_id`]) so what
+/// the list prints can be typed back into any `ah session` verb; `listed` is
+/// the ids of the same listing, which keeps that short form unambiguous among
+/// the rows shown. `--json` carries the full id.
+fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
         "{}\t{}{}{}",
-        session.id,
+        listed_session_id(&session.id, listed),
         session.status,
         session
             .activity
@@ -4863,6 +4871,52 @@ fn format_session_list_row(session: &Session) -> String {
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default()
     )
+}
+
+/// The id `ah session list` prints for `id` when the listing holds `listed`:
+/// the shortest head of a UUID-shaped id, at least as long as the eight
+/// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+/// prefixes"), that the prefix resolver turns back into exactly `id` against
+/// the listed ids. A child id (`<uuid>.<suffix>`) keeps its whole suffix after
+/// the shortened parent, which is the segment-wise form the resolver accepts.
+///
+/// An id of any other shape (`ses_1`, a branch name) is printed in full: the
+/// eight-character short form is a convention for UUIDs, and nothing says a
+/// head of a branch name means anything to the reader.
+///
+/// The resolver itself ([`match_session_id`]) is the oracle, so the printed id
+/// round-trips by construction: every `ah session` verb resolves it to this
+/// session as long as the candidates it consults are these. The id's own
+/// presence among the candidates is guaranteed here, so a caller need not
+/// include it in `listed`. A prefix is never cut after a `-`, and the full id
+/// is the fallback (an exact match always wins), so the loop terminates.
+fn listed_session_id(id: &str, listed: &[&str]) -> String {
+    use crate::session_id_resolve::{is_full_session_id, match_session_id, short_session_id};
+
+    if !is_full_session_id(id) {
+        return id.to_string();
+    }
+    // `is_full_session_id` guarantees an ASCII head, so byte offsets are
+    // character offsets.
+    let (head, suffix) = match id.split_once('.') {
+        Some((head, suffix)) => (head, Some(suffix)),
+        None => (id, None),
+    };
+    let candidates = || listed.iter().copied().chain(std::iter::once(id));
+    let mut end = short_session_id(head).len();
+    while end < head.len() {
+        let abbreviated = match suffix {
+            Some(suffix) => format!("{}.{suffix}", &head[..end]),
+            None => head[..end].to_string(),
+        };
+        if !head[..end].ends_with('-')
+            && match_session_id(&abbreviated, candidates()).ok().flatten().as_deref() == Some(id)
+        {
+            return abbreviated;
+        }
+        end += 1;
+    }
+    id.to_string()
 }
 
 /// The words for a session that awaits input, or `None` when it does not:
@@ -5595,16 +5649,105 @@ mod tests {
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
-            !format_session_list_row(&session).contains("outcome"),
+            !format_session_list_row(&session, &[]).contains("outcome"),
             "{}",
-            format_session_list_row(&session)
+            format_session_list_row(&session, &[])
         );
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
-            format_session_list_row(&session),
+            format_session_list_row(&session, &[]),
             "demo-repo/feature\trunning\toutcome: partial"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// `ah session list` prints an id a reader can type back: the eight
+    /// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+    /// prefixes"), extended only as far as the listing itself needs to keep
+    /// it unambiguous, with a child's suffix kept whole. Each printed id is a
+    /// prefix of its full id, resolves to exactly that session against the
+    /// listing, and the full id stays on the `--json` path and in
+    /// `ah session show`. An id that is not a UUID is printed in full.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_short_ids_that_round_trip_within_the_listing() {
+        use crate::session_id_resolve::match_session_id;
+
+        let ids = [
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47",
+            // Shares its first eight characters with the one above.
+            "a7342e21-ffff-4000-8000-000000000000",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.corner-cases",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.correctness",
+            "22996810-0b1c-4d2e-8f3a-5b6c7d8e9f00",
+            "demo-repo/feature",
+        ];
+        let sessions: Vec<Session> = ids
+            .iter()
+            .map(|id| {
+                let mut session = sample_session();
+                session.id = id.to_string();
+                session
+            })
+            .collect();
+        let listed: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let printed: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                let row = format_session_list_row(session, &listed);
+                row.split('\t').next().expect("the row has an id column").to_string()
+            })
+            .collect();
+
+        assert_eq!(
+            printed,
+            [
+                "a7342e21-6",
+                "a7342e21-f",
+                "a7342e21.corner-cases",
+                "a7342e21.correctness",
+                "22996810",
+                "demo-repo/feature",
+            ]
+        );
+        for (short, full) in printed.iter().zip(ids) {
+            assert!(
+                full.starts_with(short.split('.').next().unwrap()),
+                "{short} / {full}"
+            );
+            assert_eq!(
+                match_session_id(short, listed.iter().copied()),
+                Ok(Some(full.to_string())),
+                "{short} must resolve to {full} against the listing"
+            );
+        }
+        let mut unique = printed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            printed.len(),
+            "short ids collide: {printed:?}"
+        );
+
+        // The machine path is untouched: `--json` serialises the response as
+        // the server sent it, full ids included.
+        let response = ah_rest_api_contract::SessionListResponse {
+            items: sessions,
+            next_page: None,
+            total: None,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        let json_ids: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(json_ids, ids);
+        assert!(
+            format_session_detail(&response.items[0]).contains(&format!("ID:        {}\n", ids[0]))
+        );
     }
 
     /// `ah session list` and `ah session show` print one status vocabulary:
@@ -5634,7 +5777,7 @@ mod tests {
         ] {
             let mut session = sample_session();
             session.status = status.clone();
-            let row = format_session_list_row(&session);
+            let row = format_session_list_row(&session, &[]);
             let listed = row.split('\t').nth(1).expect("the row has a status column");
             let detail = format_session_detail(&session);
             let shown = detail
@@ -5670,7 +5813,7 @@ mod tests {
             session.activity.awaiting_input = true;
             session.activity.awaiting_input_source = Some(source.to_string());
 
-            let row = format_session_list_row(&session);
+            let row = format_session_list_row(&session, &[]);
             let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
             assert_eq!(listed, phrase, "{row}");
 
@@ -5703,7 +5846,7 @@ mod tests {
 
         // A session that does not await input says nothing about it in either.
         let session = sample_session();
-        assert!(!format_session_list_row(&session).contains("awaiting input"));
+        assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("Awaiting input:"));
     }
