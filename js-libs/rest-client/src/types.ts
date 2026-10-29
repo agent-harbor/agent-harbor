@@ -6470,7 +6470,7 @@ export interface LoginProvidersResponse {
  * Rust `CreateAccountRequest`.
  */
 export interface CreateAccountRequest {
-  /** The provider (`minimax`, `kimi`, `zai`). */
+  /** The provider (`kimi`, `kimi-platform`, `zai`, `minimax`). */
   provider: string;
   /** The method (`api_key`); the provider's preferred one when absent. */
   method?: string;
@@ -8249,7 +8249,7 @@ export interface AccountLimitRefusedRequest {
  * `AccountSubscriptionView`.
  */
 export interface AccountSubscriptionView {
-  /** The family (`grok`, `cursor`, `google`, `moonshot`, `zai`, `minimax`). */
+  /** The family (`grok`, `cursor`, `google`, `moonshot` (the Kimi API Platform), `zai`, `minimax`). */
   family: string;
   /** The tier's canonical id when the model knows it (`x.premium_plus`). */
   tier?: string;

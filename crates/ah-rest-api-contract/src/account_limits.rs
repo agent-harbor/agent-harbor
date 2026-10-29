@@ -276,8 +276,8 @@ pub struct AccountLimitRefusedRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AccountSubscriptionView {
-    /// The subscription family (`grok`, `cursor`, `google`, `moonshot`,
-    /// `zai`, `minimax`).
+    /// The subscription family (`grok`, `cursor`, `google`, `moonshot` — the
+    /// Kimi API Platform — `zai`, `minimax`).
     pub family: String,
     /// The tier's canonical id in the subscription model's vocabulary
     /// (`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`

@@ -973,7 +973,15 @@ fn canonical_provider(provider: &str) -> &'static str {
         "grok" | "xai" => "grok",
         // Coding-plan providers (specs/Account-Onboarding.md §"Provider
         // catalog"); `moonshotai` and `zai-coding-plan` are models.dev ids.
-        "kimi" | "moonshot" | "moonshotai" => "kimi",
+        //
+        // Moonshot's two products are two providers: `kimi` is the Kimi Code
+        // membership (keys from the Kimi Code console, used against
+        // `api.kimi.ai/coding`) and `kimi-platform` is the pay-as-you-go
+        // Kimi API Platform (keys from `platform.moonshot.ai`). `moonshot`
+        // and the models.dev id `moonshotai` name the platform, which is
+        // what they have always meant here.
+        "kimi" | "kimi-code" | "kimicode" => "kimi",
+        "kimi-platform" | "moonshot" | "moonshotai" | "kimi-api" => "kimi-platform",
         "zai" | "z.ai" | "glm" | "zai-coding-plan" => "zai",
         "minimax" => "minimax",
         _ => "unknown",
@@ -1105,16 +1113,18 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
         // Coding plans are key-first (specs/Subscription-Model.md §"Coding-plan
         // providers"): the account was created through a Google sign-in this
         // product never automates, so there is no sign-in grant to offer.
-        "kimi" | "zai" | "minimax" => LoginCapabilitiesResponse {
+        "kimi" | "kimi-platform" | "zai" | "minimax" => LoginCapabilitiesResponse {
             provider: key.into(),
             display_name: match key {
-                "kimi" => "Kimi",
+                "kimi" => "Kimi Code",
+                "kimi-platform" => "Kimi API Platform",
                 "zai" => "Z.ai GLM",
                 _ => "MiniMax",
             }
             .into(),
             benefits: bullets(&[match key {
-                "kimi" => "Kimi Code coding plan",
+                "kimi" => "Kimi Code membership",
+                "kimi-platform" => "Kimi API pay-as-you-go",
                 "zai" => "GLM Coding Plan",
                 _ => "MiniMax Token Plan",
             }]),
@@ -1168,7 +1178,15 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
 /// canonical key `login_capabilities_for` serves a method for
 /// (specs/Account-Onboarding.md §"Provider catalog").
 pub const CATALOG_PROVIDERS: &[&str] = &[
-    "claude", "chatgpt", "gemini", "cursor", "grok", "kimi", "zai", "minimax",
+    "claude",
+    "chatgpt",
+    "gemini",
+    "cursor",
+    "grok",
+    "kimi",
+    "kimi-platform",
+    "zai",
+    "minimax",
 ];
 
 /// The provider listing (`GET /api/v1/login-capabilities`), from the same
@@ -1265,8 +1283,15 @@ mod login_capabilities_tests {
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
         assert_eq!(login_capabilities_for("google").provider, "gemini");
         assert_eq!(login_capabilities_for("xai").provider, "grok");
-        assert_eq!(login_capabilities_for("moonshotai").provider, "kimi");
-        assert_eq!(login_capabilities_for("Moonshot").provider, "kimi");
+        // `moonshot` and the models.dev `moonshotai` name the pay-as-you-go
+        // platform; `kimi` is the Kimi Code membership.
+        assert_eq!(
+            login_capabilities_for("moonshotai").provider,
+            "kimi-platform"
+        );
+        assert_eq!(login_capabilities_for("Moonshot").provider, "kimi-platform");
+        assert_eq!(login_capabilities_for("kimi").provider, "kimi");
+        assert_eq!(login_capabilities_for("kimi-code").provider, "kimi");
         assert_eq!(login_capabilities_for("glm").provider, "zai");
         assert_eq!(login_capabilities_for("zai-coding-plan").provider, "zai");
         assert_eq!(login_capabilities_for("MiniMax").provider, "minimax");
@@ -1279,14 +1304,22 @@ mod login_capabilities_tests {
     #[serial_test::parallel(env)]
     fn descriptors_carry_onboarding_methods() {
         for p in [
-            "chatgpt", "claude", "cursor", "grok", "gemini", "kimi", "zai", "minimax",
+            "chatgpt",
+            "claude",
+            "cursor",
+            "grok",
+            "gemini",
+            "kimi",
+            "kimi-platform",
+            "zai",
+            "minimax",
         ] {
             assert!(
                 !login_capabilities_for(p).onboarding_methods.is_empty(),
                 "{p} descriptor has no onboarding methods"
             );
         }
-        for p in ["kimi", "zai", "minimax"] {
+        for p in ["kimi", "kimi-platform", "zai", "minimax"] {
             let caps = login_capabilities_for(p);
             assert!(!caps.keep_signed_in.available);
             assert!(caps.notice.is_some());

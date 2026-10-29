@@ -1934,7 +1934,16 @@ provider key `deepseek`, `moonshotai` or `zai-coding-plan` (then `zai`), read
 for the collectors only; the China platforms' entries (`moonshotai-cn`,
 `zhipuai*`) are separate accounts on other origins and are not read, and an
 OpenCode account is read through the first of its OpenRouter, DeepSeek, Kimi
-and Z.ai keys only. The coverage table
+and Z.ai keys only.
+
+The **Kimi Code membership**'s member, `kimi-code`
+(Account-Onboarding.md §"Moonshot's two Kimi products"), is deliberately not
+read. `moonshot.balance` is the Kimi _API Platform_'s endpoint and refuses a
+membership key with 401, which would be recorded as a signed-out account
+about an account that is healthy. Moonshot publishes no usage endpoint for
+the membership, so such an account resolves to `LimitProvider::Unknown` and
+its row reads "no limit source" — which is also what the AL30 guidance row
+explains — until one is documented. The coverage table
 decides an unregistrable agent as `no_limit_source` (`NotARegistryAccount`).
 
 An OpenCode account's row names its limit provider only once a window is

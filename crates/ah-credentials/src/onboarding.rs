@@ -5,18 +5,27 @@
 //! (`specs/Account-Onboarding.md` §"Probe-then-seal", milestone OB3).
 //!
 //! The library behind `ah accounts add <provider>` for the coding-plan
-//! providers (Kimi, Z.ai GLM, MiniMax), whose durable credential is a
-//! dashboard-minted API key (`specs/Subscription-Model.md` §"Coding-plan
-//! providers"). One call ([`onboard_key`]):
+//! providers (the Kimi Code membership, the Kimi API Platform, Z.ai GLM and
+//! MiniMax), whose durable credential is a dashboard-minted API key
+//! (`specs/Subscription-Model.md` §"Coding-plan providers"). One call
+//! ([`onboard_key`]):
 //!
 //! 1. checks the submission against the plan's recipe (the key, then every
 //!    required companion such as MiniMax's `group_id`) and refuses a missing
 //!    field **before any request**, naming the dashboard to mint it from;
 //! 2. refuses a label already holding a different key unless the caller asks
 //!    to replace it, and is a no-op (`changed: false`) for the same key;
-//! 3. **probes** the provider once with the key, through the provider's
-//!    Rank-2 limit collector (`ah_account_limits::api_collectors`), so the
-//!    endpoint, the auth header and the parser have one implementation;
+//! 3. **probes** the provider once with the key, at the endpoint that plan's
+//!    key is for:
+//!    * a plan with a usage endpoint of its own is probed through its Rank-2
+//!      limit collector (`ah_account_limits::api_collectors`), so the
+//!      endpoint, the auth header and the parser have one implementation;
+//!    * a plan without one (the Kimi Code membership) is probed by the
+//!      Anthropic-compatible key check against its own
+//!      `ANTHROPIC_BASE_URL` (`ah_account_limits::key_check`). It is never
+//!      probed against another product of the same vendor: a Kimi Code key
+//!      sent to the Kimi API Platform's balance endpoint comes back 401, and
+//!      refusing a valid membership key is the bug this split fixes;
 //! 4. seals the key only if the provider accepted it: as an OpenCode account
 //!    payload keyed by the models.dev provider id, the shape the collectors
 //!    already read (`crate::account_limits::account_ref`).
@@ -33,13 +42,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ah_account_limits::{
-    AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
-    CollectedLimits, LimitProvider, MinimaxRemainsCollector, MoonshotBalanceCollector,
-    WindowStatus, ZaiQuotaLimitCollector, model::CredentialKindFact,
+    AccountHeaders, AccountLimitCollector, AccountRef, AnthropicCompatibleKeyCheck, CollectContext,
+    CollectError, CollectedLimits, LimitProvider, MinimaxRemainsCollector,
+    MoonshotBalanceCollector, WindowStatus, ZaiQuotaLimitCollector, model::CredentialKindFact,
 };
 use ah_domain_types::AgentSoftware;
 use ah_subscriptions::ProviderFamily;
-use ah_subscriptions::coding_plan::{CodingPlanRecipe, recipe_for, validate_companions};
+use ah_subscriptions::coding_plan::{
+    CodingPlanRecipe, KIMI_CODE_KEY_CHECK_MODEL, recipe_for, validate_companions,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::Serialize;
@@ -50,11 +61,27 @@ use crate::registry::AccountRegistry;
 use crate::types::{Account, AccountStatus};
 
 /// The coding-plan providers `ah accounts add` onboards with a pasted key.
+///
+/// Moonshot sells **two** products whose keys look alike and are not
+/// interchangeable, so each is its own plan here
+/// (`specs/Account-Onboarding.md` §"Provider catalog"):
+///
+/// * [`KeyPlan::Kimi`] — the Kimi Code membership, the coding-plan
+///   subscription, minted in the Kimi Code console;
+/// * [`KeyPlan::KimiPlatform`] — the Kimi API Platform, pay-as-you-go,
+///   minted at `platform.moonshot.ai`.
+///
+/// Each provider's own endpoints refuse the other's key with 401, which is
+/// why they can never share one plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyPlan {
-    /// Kimi Code (Moonshot).
+    /// The Kimi Code membership (`kimi`): Anthropic-compatible against
+    /// `api.kimi.ai/coding`, no usage endpoint.
     Kimi,
+    /// The Kimi API Platform (`kimi-platform`, also spelled `moonshot`):
+    /// pay-as-you-go, with a prepaid balance to read.
+    KimiPlatform,
     /// Z.ai GLM Coding Plan.
     Zai,
     /// MiniMax Token Plan (key plus `group_id`).
@@ -63,13 +90,22 @@ pub enum KeyPlan {
 
 impl KeyPlan {
     /// Every plan.
-    pub const ALL: [KeyPlan; 3] = [KeyPlan::Kimi, KeyPlan::Zai, KeyPlan::Minimax];
+    pub const ALL: [KeyPlan; 4] = [
+        KeyPlan::Kimi,
+        KeyPlan::KimiPlatform,
+        KeyPlan::Zai,
+        KeyPlan::Minimax,
+    ];
 
-    /// The plan of a canonical descriptor provider key (`kimi`, `zai`,
-    /// `minimax`, as `GET /api/v1/login-capabilities/{provider}` names them).
+    /// The plan of a canonical descriptor provider key (`kimi`,
+    /// `kimi-platform`, `zai`, `minimax`, as `GET
+    /// /api/v1/login-capabilities/{provider}` names them). The server's
+    /// `canonical_provider` folds the aliases (`moonshot`, `moonshotai`, …)
+    /// onto these before this is called.
     pub fn from_provider(key: &str) -> Option<Self> {
         match key {
             "kimi" => Some(KeyPlan::Kimi),
+            "kimi-platform" => Some(KeyPlan::KimiPlatform),
             "zai" => Some(KeyPlan::Zai),
             "minimax" => Some(KeyPlan::Minimax),
             _ => None,
@@ -80,34 +116,49 @@ impl KeyPlan {
     pub fn provider(self) -> &'static str {
         match self {
             KeyPlan::Kimi => "kimi",
+            KeyPlan::KimiPlatform => "kimi-platform",
             KeyPlan::Zai => "zai",
             KeyPlan::Minimax => "minimax",
         }
     }
 
-    /// The OpenCode `auth.json` member the key is sealed under: the models.dev
-    /// provider id, which `account_ref_for` reads for the collectors.
+    /// The OpenCode `auth.json` member the key is sealed under.
+    ///
+    /// For the three plans a limit collector reads it is the models.dev
+    /// provider id that `account_ref_for` looks for. The Kimi Code
+    /// membership has no models.dev id and no collector, so it has a member
+    /// of its own, `kimi-code`, which `OPENCODE_COLLECTOR_KEYS` deliberately
+    /// does **not** list: the only Kimi collector reads the platform's
+    /// balance on `api.moonshot.ai`, which refuses a membership key.
     pub fn opencode_member(self) -> &'static str {
         match self {
-            KeyPlan::Kimi => "moonshotai",
+            KeyPlan::Kimi => "kimi-code",
+            KeyPlan::KimiPlatform => "moonshotai",
             KeyPlan::Zai => "zai-coding-plan",
             KeyPlan::Minimax => "minimax",
         }
     }
 
-    /// The limit provider whose collector probes the key.
+    /// The limit provider the sealed key resolves to.
+    ///
+    /// [`LimitProvider::Unknown`] for the Kimi Code membership: Moonshot
+    /// publishes no usage endpoint for it, so no source can report its
+    /// quota and the dashboard says "no limit source" rather than guessing.
     pub fn limit_provider(self) -> LimitProvider {
         match self {
-            KeyPlan::Kimi => LimitProvider::Moonshot,
+            KeyPlan::Kimi => LimitProvider::Unknown,
+            KeyPlan::KimiPlatform => LimitProvider::Moonshot,
             KeyPlan::Zai => LimitProvider::Zai,
             KeyPlan::Minimax => LimitProvider::Minimax,
         }
     }
 
-    /// The plan's recipe: companions and dashboards.
+    /// The plan's recipe: companions, dashboards, the usage endpoint and the
+    /// Anthropic-compatible base.
     pub fn recipe(self) -> &'static CodingPlanRecipe {
         let family = match self {
-            KeyPlan::Kimi => ProviderFamily::Moonshot,
+            KeyPlan::Kimi => ProviderFamily::KimiCode,
+            KeyPlan::KimiPlatform => ProviderFamily::Moonshot,
             KeyPlan::Zai => ProviderFamily::Zai,
             KeyPlan::Minimax => ProviderFamily::MiniMax,
         };
@@ -117,6 +168,20 @@ impl KeyPlan {
     /// The dashboard where the key is minted (re-mint and upgrade guidance).
     pub fn dashboard(self) -> &'static str {
         self.recipe().dashboard_urls.first().copied().unwrap_or_default()
+    }
+
+    /// The header the plan's own documentation presents its key in, and how
+    /// the probe therefore sends it.
+    ///
+    /// The Kimi products document `ANTHROPIC_API_KEY`, which an Anthropic
+    /// client sends as `x-api-key`. The two with a usage endpoint of their
+    /// own document `Authorization: Bearer`, which is what their collectors
+    /// send ([`ah_account_limits::api_collectors`]).
+    fn key_header(self, key: &str) -> (String, String) {
+        match self {
+            KeyPlan::Kimi => ("x-api-key".to_string(), key.to_string()),
+            _ => ("authorization".to_string(), format!("Bearer {key}")),
+        }
     }
 }
 
@@ -264,8 +329,9 @@ pub trait KeyProbe: Send + Sync {
     ) -> Result<CollectedLimits, CollectError>;
 }
 
-/// The production probe: the plan's Rank-2 collector against the provider's
-/// origin, or against `base_url` (a test fixture).
+/// The production probe: the plan's Rank-2 collector, or its
+/// Anthropic-compatible key check, against the provider's own origin — or
+/// against `base_url` (a test fixture) for every plan.
 #[derive(Clone, Debug, Default)]
 pub struct CollectorProbe {
     base_url: Option<String>,
@@ -296,7 +362,19 @@ impl KeyProbe for CollectorProbe {
     ) -> Result<CollectedLimits, CollectError> {
         let base = self.base_url.as_deref();
         match plan {
+            // The membership has no usage endpoint: the key is checked on
+            // the Messages API it is minted for, at its own base URL.
             KeyPlan::Kimi => {
+                let api = plan
+                    .recipe()
+                    .anthropic_api
+                    .expect("the Kimi Code recipe declares its Anthropic-compatible base");
+                let base = base.unwrap_or(api.base_url);
+                AnthropicCompatibleKeyCheck::new(base, KIMI_CODE_KEY_CHECK_MODEL)
+                    .check(account, ctx)
+                    .await
+            }
+            KeyPlan::KimiPlatform => {
                 let collector = base
                     .map(MoonshotBalanceCollector::with_base_url)
                     .unwrap_or_else(MoonshotBalanceCollector::for_daemon);
@@ -451,10 +529,7 @@ pub async fn onboard_key_with(
             account_name: label.clone(),
             limit_provider: plan.limit_provider(),
             credential_kind: Some(CredentialKindFact::StaticKey),
-            headers: AccountHeaders::new([(
-                "authorization".to_string(),
-                format!("Bearer {}", submission.api_key.trim()),
-            )]),
+            headers: AccountHeaders::new([plan.key_header(submission.api_key.trim())]),
             access_expires_at_ms: None,
             oauth_scopes: None,
             google_cloud_project: None,
@@ -627,7 +702,7 @@ mod tests {
             ));
             let error = onboard_key(
                 &config,
-                &submission(KeyPlan::Kimi, "kimi", &[]),
+                &submission(KeyPlan::KimiPlatform, "kimi-platform", &[]),
                 &fixture.probe,
                 NOW_MS,
             )
@@ -845,5 +920,187 @@ mod tests {
             assert!(!plan.opencode_member().is_empty());
         }
         assert_eq!(KeyPlan::from_provider("claude"), None);
+
+        // Moonshot's two products never share a member, a provider key or a
+        // console: one key in one of them must not be read as the other.
+        assert_ne!(
+            KeyPlan::Kimi.opencode_member(),
+            KeyPlan::KimiPlatform.opencode_member()
+        );
+        assert_ne!(KeyPlan::Kimi.dashboard(), KeyPlan::KimiPlatform.dashboard());
+        assert_eq!(KeyPlan::Kimi.opencode_member(), "kimi-code");
+        assert_eq!(KeyPlan::KimiPlatform.opencode_member(), "moonshotai");
+    }
+
+    /// OB7: a Kimi Code membership key is checked on the Messages API of its
+    /// own base URL — one minimal request — and is **never** sent to the
+    /// Kimi API Platform's balance endpoint, which refuses it with 401.
+    /// This is the regression: the membership key the operator holds used to
+    /// be reported invalid because it was probed at `platform.moonshot.ai`.
+    #[tokio::test]
+    async fn a_kimi_code_membership_key_is_checked_on_its_own_messages_api() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let sub = submission(KeyPlan::Kimi, "kimi", &[]);
+
+        let outcome = onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
+        assert!(outcome.changed);
+        assert_eq!(outcome.account_id, "opencode:kimi");
+        // The membership publishes no usage endpoint, so nothing is read.
+        assert_eq!(
+            outcome.probe,
+            ProbeStatus::Verified {
+                windows: 0,
+                limits_known: false
+            }
+        );
+        assert_eq!(
+            fixture.state.usage_calls().get("moonshot"),
+            None,
+            "the membership key must never reach the platform's balance endpoint"
+        );
+
+        // One minimal Messages request: one token, one message, the plan's
+        // own model id, and the API version.
+        let requests = fixture.state.messages_requests();
+        assert_eq!(requests.len(), 1, "exactly one check");
+        assert_eq!(requests[0].max_tokens, Some(1));
+        assert_eq!(requests[0].model.as_deref(), Some("kimi-for-coding"));
+        assert_eq!(requests[0].messages, Some(1));
+        assert_eq!(requests[0].anthropic_version.as_deref(), Some("2023-06-01"));
+        assert_no_key(&serde_json::to_string(&outcome).expect("json"));
+
+        // Sealed under its own member, which no limit collector reads.
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("kimi", &AgentSoftware::Opencode)
+            .await
+            .expect("registered");
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["kimi-code"]["key"], KEY);
+        assert!(stored.get("moonshotai").is_none());
+    }
+
+    /// The membership key is presented as `x-api-key`, the header its own
+    /// documentation gives (`ANTHROPIC_API_KEY`), and a 401 there refuses the
+    /// import naming the Kimi Code console — not Moonshot's platform.
+    #[tokio::test]
+    async fn a_refused_membership_key_names_the_kimi_code_console() {
+        use ah_cred_test_server::inference::{InferenceReply, InferenceScript};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        fixture.state.set_inference_script(InferenceScript {
+            by_credential: [(
+                KEY.to_string(),
+                InferenceReply {
+                    status: 401,
+                    headers: Vec::new(),
+                    account: Some("kimi-code".into()),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            default_reply: None,
+        });
+
+        let error = onboard_key(
+            &config,
+            &submission(KeyPlan::Kimi, "kimi", &[]),
+            &fixture.probe,
+            NOW_MS,
+        )
+        .await
+        .expect_err("refused");
+        assert!(
+            matches!(error, OnboardError::KeyRefused { .. }),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("https://www.kimi.com/code/console"), "{text}");
+        assert!(
+            !text.contains("moonshot"),
+            "a membership key is not re-minted at the platform: {text}"
+        );
+        assert_no_key(&text);
+        // The fixture answered the key it was scripted for, which is how it
+        // knows the check presented it (as `x-api-key`).
+        assert_eq!(
+            fixture.state.inference_calls().get("kimi-code").copied(),
+            Some(1)
+        );
+
+        let registry = AccountRegistry::new(config);
+        registry.load().await.expect("registry");
+        assert!(registry.all_accounts().await.is_empty(), "nothing sealed");
+    }
+
+    /// A gateway that validates the request after authenticating it (a model
+    /// id this tier does not serve) has still accepted the key: a 400 must
+    /// not throw a valid membership key away.
+    #[tokio::test]
+    async fn a_validated_but_rejected_request_still_proves_the_key() {
+        use ah_cred_test_server::inference::{InferenceReply, InferenceScript};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        fixture.state.set_inference_script(InferenceScript {
+            by_credential: BTreeMap::new(),
+            default_reply: Some(InferenceReply {
+                status: 400,
+                headers: Vec::new(),
+                account: None,
+            }),
+        });
+
+        let outcome = onboard_key(
+            &config,
+            &submission(KeyPlan::Kimi, "kimi", &[]),
+            &fixture.probe,
+            NOW_MS,
+        )
+        .await
+        .expect("a 400 is not a refusal of the key");
+        assert!(outcome.changed);
+    }
+
+    /// The pay-as-you-go platform keeps its balance endpoint: its key is
+    /// sealed where the `moonshot.balance` collector reads it, with the
+    /// limit provider `moonshot`, and no Messages request is made.
+    #[tokio::test]
+    async fn a_kimi_platform_key_is_checked_on_the_balance_endpoint() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let sub = submission(KeyPlan::KimiPlatform, "kimi-platform", &[]);
+
+        let outcome = onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
+        assert_eq!(fixture.calls("moonshot"), 1, "one balance read");
+        assert!(
+            fixture.state.messages_requests().is_empty(),
+            "a platform key spends no inference"
+        );
+        assert!(matches!(outcome.probe, ProbeStatus::Verified { .. }));
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("kimi-platform", &AgentSoftware::Opencode)
+            .await
+            .expect("registered");
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["moonshotai"]["key"], KEY);
+        let reference = crate::account_limits::account_ref::account_ref_for(&config, &account)
+            .await
+            .expect("a collector reference");
+        assert_eq!(reference.limit_provider, LimitProvider::Moonshot);
     }
 }

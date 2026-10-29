@@ -69,6 +69,7 @@ pub mod coverage;
 pub mod exercise;
 pub mod freshness;
 pub mod headers;
+pub mod key_check;
 pub mod merge;
 pub mod model;
 pub mod pacing;
@@ -92,6 +93,7 @@ pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
     CollectedLimits, CollectorId, CollectorRank, HttpStatusClass, RefusedRequest,
 };
+pub use key_check::{AnthropicCompatibleKeyCheck, KeyVerdict, verdict_for_status};
 pub use probe::{ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector};
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,

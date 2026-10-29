@@ -12,7 +12,8 @@
 //! * `custody` is computed from the credential kind through
 //!   [`CredentialKind::scope`], the same function the storage path uses, so the
 //!   descriptor can never promise a custody the vault will not honor;
-//! * the coding-plan methods (Kimi, Z.ai, MiniMax) are built from
+//! * the coding-plan methods (Kimi Code, the Kimi API Platform, Z.ai,
+//!   MiniMax) are built from
 //!   [`ah_subscriptions::coding_plan::recipe_for`], so the companion fields and
 //!   the dashboard URLs have one source.
 
@@ -180,7 +181,12 @@ pub(super) fn onboarding_methods_for(key: &str) -> Vec<OnboardingMethod> {
             preferred: true,
             ..browser_session()
         }],
-        "kimi" => coding_plan_methods(ProviderFamily::Moonshot),
+        // Moonshot's two products (specs/Account-Onboarding.md §"Provider
+        // catalog"): the Kimi Code membership and the pay-as-you-go Kimi API
+        // Platform. Each recipe carries its own console URL, so the key form
+        // sends the operator to the right place to mint from.
+        "kimi" => coding_plan_methods(ProviderFamily::KimiCode),
+        "kimi-platform" => coding_plan_methods(ProviderFamily::Moonshot),
         "zai" => coding_plan_methods(ProviderFamily::Zai),
         "minimax" => coding_plan_methods(ProviderFamily::MiniMax),
         _ => vec![],
@@ -299,7 +305,15 @@ mod tests {
 
     /// Every provider key the catalog serves.
     const KEYS: &[&str] = &[
-        "claude", "chatgpt", "gemini", "cursor", "grok", "kimi", "zai", "minimax",
+        "claude",
+        "chatgpt",
+        "gemini",
+        "cursor",
+        "grok",
+        "kimi",
+        "kimi-platform",
+        "zai",
+        "minimax",
     ];
 
     /// The inverse of [`contract_credential_kind`], to recompute custody from
@@ -349,7 +363,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn coding_plans_are_key_first_static_keys_with_secret_key_field() {
-        for key in ["kimi", "zai", "minimax"] {
+        for key in ["kimi", "kimi-platform", "zai", "minimax"] {
             let methods = onboarding_methods_for(key);
             assert_eq!(
                 methods.len(),
@@ -385,7 +399,49 @@ mod tests {
         );
         // Kimi and Z.ai need only the key.
         assert_eq!(onboarding_methods_for("kimi")[0].fields.len(), 1);
+        assert_eq!(onboarding_methods_for("kimi-platform")[0].fields.len(), 1);
         assert_eq!(onboarding_methods_for("zai")[0].fields.len(), 1);
+    }
+
+    /// Moonshot's two products are two providers, each pointing at its own
+    /// console. Sending an operator with a Kimi Code membership key to
+    /// `platform.moonshot.ai` (or the reverse) is how the key gets refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_two_kimi_providers_point_at_their_own_consoles() {
+        let membership = onboarding_methods_for("kimi");
+        let platform = onboarding_methods_for("kimi-platform");
+        assert_eq!(
+            membership[0].help_url.as_deref(),
+            Some("https://www.kimi.com/code/console")
+        );
+        assert_eq!(
+            platform[0].help_url.as_deref(),
+            Some("https://platform.moonshot.ai")
+        );
+        assert_eq!(
+            membership[0].fields[0].help_url.as_deref(),
+            membership[0].help_url.as_deref(),
+            "the key field points where the method does"
+        );
+
+        // And each submits as its own plan, so each is probed at its own
+        // endpoint.
+        let plan = |provider: &str| {
+            key_submission(
+                &super::super::login_capabilities_for(provider),
+                None,
+                None,
+                fields(&[("api_key", "OB7MARKER-key")]),
+                true,
+                false,
+            )
+            .expect("a submission")
+            .plan
+        };
+        assert_eq!(plan("kimi"), KeyPlan::Kimi);
+        assert_eq!(plan("moonshot"), KeyPlan::KimiPlatform);
+        assert_ne!(plan("kimi"), plan("kimi-platform"));
     }
 
     fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

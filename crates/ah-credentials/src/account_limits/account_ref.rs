@@ -191,6 +191,18 @@ fn gemini_oauth_headers(
 ///   account's `group_id` beside the key (specs/Account-Onboarding.md
 ///   §"Provider catalog"); the collector does not send it.
 ///
+/// The Kimi Code membership's member, `kimi-code`, is deliberately **not**
+/// here. Moonshot sells two products: the membership (keys from the Kimi
+/// Code console, used against `api.kimi.ai/coding`) and the pay-as-you-go
+/// Kimi API Platform (`moonshotai` above, `api.moonshot.ai`). The only Kimi
+/// collector reads the platform's balance, and it refuses a membership key
+/// with 401 — which would be recorded as a signed-out account, about an
+/// account that is perfectly healthy. The membership publishes no usage
+/// endpoint, so a membership account resolves to
+/// [`ah_account_limits::LimitProvider::Unknown`] and the dashboard shows "no
+/// limit source" until Moonshot documents one. Adding `kimi-code` to this
+/// table would reintroduce that false signal.
+///
 /// `provider_headers`' OpenCode mapping presents OpenAI, Anthropic, Google
 /// and Copilot credentials and none of these; the mapping is the
 /// collectors' and is not added there, so the proxy is unchanged (as

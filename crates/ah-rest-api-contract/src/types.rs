@@ -10891,7 +10891,8 @@ pub struct LoginProvidersResponse {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CreateAccountRequest {
-    /// The provider (`minimax`, `kimi`, `zai`; aliases as the descriptor accepts).
+    /// The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the
+    /// descriptor accepts).
     pub provider: String,
     /// The method (`api_key`); the provider's preferred one when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

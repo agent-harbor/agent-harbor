@@ -28,7 +28,15 @@ pub enum ProviderFamily {
     Meta,
     /// Google (Gemini CLI, Code Assist, Antigravity, AI plans).
     Google,
-    /// Moonshot AI's Kimi Code coding plan (`CredentialFamily::Moonshot`).
+    /// Moonshot AI's **Kimi Code membership**: the coding-plan subscription
+    /// whose keys are minted in the Kimi Code console and used against the
+    /// Anthropic-compatible `api.kimi.ai/coding` (overseas) or
+    /// `api.kimi.com/coding` (China).
+    KimiCode,
+    /// Moonshot AI's **Kimi API Platform**, the pay-as-you-go developer
+    /// product (`platform.moonshot.ai`, `CredentialFamily::Moonshot`): a
+    /// prepaid balance, not a subscription plan. Distinct from
+    /// [`Self::KimiCode`]: a key of one is refused by the other's endpoints.
     Moonshot,
     /// Z.ai's GLM Coding Plan (`CredentialFamily::Zai`).
     Zai,
@@ -44,7 +52,8 @@ impl Vocabulary for ProviderFamily {
         (Self::Muse, &["muse"]),
         (Self::Meta, &["meta"]),
         (Self::Google, &["google"]),
-        (Self::Moonshot, &["moonshot", "kimi"]),
+        (Self::KimiCode, &["kimi-code", "kimi"]),
+        (Self::Moonshot, &["moonshot", "kimi-platform", "moonshotai"]),
         (Self::Zai, &["zai", "z.ai", "glm"]),
         (Self::MiniMax, &["minimax"]),
     ];
@@ -426,7 +435,7 @@ mod tests {
     fn token_plan_families_classify_from_their_provider_names() {
         assert_eq!(
             Classified::<ProviderFamily>::from_raw("Kimi"),
-            Classified::Known(ProviderFamily::Moonshot)
+            Classified::Known(ProviderFamily::KimiCode)
         );
         assert_eq!(
             Classified::<ProviderFamily>::from_raw("z.ai"),

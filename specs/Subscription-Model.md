@@ -42,7 +42,8 @@ Until the owner of that campaign accepts a row, this spec's milestones do not ch
 ## Definitions
 
 - **Provider family.** The vendor product line a subscription belongs to: `x`, `grok`, `cursor`,
-  `muse`, `meta`, `google`, `moonshot` (Kimi), `zai` (GLM), `minimax`. A family is not an `AgentSoftware`: one X subscription spans the `x`
+  `muse`, `meta`, `google`, `kimi-code` (the Kimi Code membership), `moonshot` (the Kimi API
+  Platform), `zai` (GLM), `minimax`. A family is not an `AgentSoftware`: one X subscription spans the `x`
   family and surfaces owned by two agents (`grok`, `cursor`).
 - **Surface.** One place a subscription is honoured: a web app (`grok.com`), an agent CLI surface
   (`cursor`), or a display surface (`X Premium+` as a badge). X's own model calls these
@@ -154,28 +155,42 @@ account; live confirmation happens on an operator workstation only (see Verifica
 
 ## Coding-plan providers (key-first)
 
-Moonshot (Kimi Code), Z.ai (GLM Coding Plan) and MiniMax (Token Plan) are modelled **key-first**. The
-operator created all three accounts by Login with Google in one browser profile. That login is not a
-portable credential, and this spec never automates it (see the AUP note in the brief).
+Moonshot (the Kimi Code membership and, separately, the Kimi API Platform), Z.ai (GLM Coding Plan)
+and MiniMax (Token Plan) are modelled **key-first**. The operator created all three accounts by
+Login with Google in one browser profile. That login is not a portable credential, and this spec
+never automates it (see the AUP note in the brief).
+
+**Moonshot is two products, not one.** The Kimi Code membership (`ProviderFamily::KimiCode`) is the
+coding-plan subscription: keys from the Kimi Code console, used Anthropic-compatibly against
+`api.kimi.ai/coding` (China: `api.kimi.com/coding`). The Kimi API Platform
+(`ProviderFamily::Moonshot`, aliases `moonshot` and `moonshotai`) is pay-as-you-go against a prepaid
+balance: keys from `platform.moonshot.ai`, base `api.moonshot.ai/anthropic`. Each product's
+endpoints refuse the other's key with 401, so each has its own recipe, console and probe
+(Account-Onboarding.md §"Moonshot's two Kimi products").
 
 - **Durable credential: `StaticKey`.** A dashboard-minted API key, sealed to HMS. It is long-lived and
   portable, with no browser or device binding. Each plan's `recipe_for` entry in
   `crates/ah-subscriptions/src/coding_plan.rs` sets `primary = StaticKey`, enforced by a test.
 - **Companion fields.** MiniMax needs its API key **and** a `group_id`. A key without the group is
-  refused, and the refusal names the dashboard to re-mint from. Kimi and Z.ai need only the key.
+  refused, and the refusal names the dashboard to re-mint from. Both Kimi products and Z.ai need
+  only the key.
 - **Web session: fallback only (`OAuthSession`, Rank 4).** Used only if the key path fails, and then
   only the operator's own first-party app cookies. The Google login is never replayed or automated.
 - **Dashboard URLs** are recorded per plan for re-mint and upgrade guidance. They come from the brief
   and are not yet verified against a live account. The URLs are:
 
-| Plan                   | Key                                                   | Companion             | Dashboard (re-mint / upgrade)                  | Usage probe                         |
-| ---------------------- | ----------------------------------------------------- | --------------------- | ---------------------------------------------- | ----------------------------------- |
-| Kimi Code (Moonshot)   | `MOONSHOT_API_KEY` (Anthropic-compatible base URL)    | none                  | `platform.moonshot.ai`, `platform.moonshot.cn` | none declared: "unknown, key valid" |
-| GLM Coding Plan (Z.ai) | Anthropic-compatible key (`ANTHROPIC_BASE_URL` style) | none                  | `z.ai`, `open.bigmodel.cn`                     | none declared: "unknown, key valid" |
-| MiniMax Token Plan     | API key                                               | `group_id` (required) | `platform.minimax.io`, `api.minimax.chat`      | `token_plan/remains`                |
+| Plan                     | Key                                                     | Companion             | Dashboard (re-mint / upgrade)                  | Usage probe                                |
+| ------------------------ | ------------------------------------------------------- | --------------------- | ---------------------------------------------- | ------------------------------------------ |
+| Kimi Code membership     | `ANTHROPIC_API_KEY` against `api.kimi.ai/coding`        | none                  | `www.kimi.com/code/console`                    | none declared: checked on its Messages API |
+| Kimi API Platform (PAYG) | `ANTHROPIC_API_KEY` against `api.moonshot.ai/anthropic` | none                  | `platform.moonshot.ai`, `platform.moonshot.cn` | `v1/users/me/balance`                      |
+| GLM Coding Plan (Z.ai)   | Anthropic-compatible key (`ANTHROPIC_BASE_URL` style)   | none                  | `z.ai`, `open.bigmodel.cn`                     | `api/monitor/usage/quota/limit`            |
+| MiniMax Token Plan       | API key                                                 | `group_id` (required) | `platform.minimax.io`, `api.minimax.chat`      | `token_plan/remains`                       |
 
-- **Unknown usage is not failure.** A plan with no declared probe reports its limit as unknown while
-  its key remains valid. The account is not marked failed.
+- **Unknown usage is not failure.** A plan with no declared usage endpoint reports its limit as
+  unknown while its key remains valid. The account is not marked failed. Such a plan is still
+  checked before its key is stored, against the Anthropic-compatible API the key is for
+  (Account-Onboarding.md §"Probe-then-seal"): every recipe declares a usage endpoint or that base,
+  which a test holds.
 - **Unknown plan and tier strings are preserved verbatim** (`Classified`), as for the X and Grok
   families.
 - **Upgrade guidance.** When a key is refused or a response stops parsing, the user sees the plan's

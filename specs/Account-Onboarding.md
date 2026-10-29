@@ -110,20 +110,40 @@ response. A field that is not secret (MiniMax's `group_id`) is an identifier and
 
 The canonical keys and the aliases the descriptor accepts:
 
-| Key       | Aliases                          | Methods (preferred first)        |
-| --------- | -------------------------------- | -------------------------------- |
-| `claude`  | `anthropic`                      | `setup_token`, `browser_session` |
-| `chatgpt` | `openai`, `codex`                | `cli_login`, `browser_session`   |
-| `gemini`  | `google`                         | `cli_login`, `browser_session`   |
-| `cursor`  |                                  | `api_key`, `browser_session`     |
-| `grok`    | `xai`                            | `browser_session`                |
-| `kimi`    | `moonshot`, `moonshotai`         | `api_key`                        |
-| `zai`     | `glm`, `z.ai`, `zai-coding-plan` | `api_key`                        |
-| `minimax` |                                  | `api_key` (key + `group_id`)     |
+| Key             | Aliases                             | Methods (preferred first)        |
+| --------------- | ----------------------------------- | -------------------------------- |
+| `claude`        | `anthropic`                         | `setup_token`, `browser_session` |
+| `chatgpt`       | `openai`, `codex`                   | `cli_login`, `browser_session`   |
+| `gemini`        | `google`                            | `cli_login`, `browser_session`   |
+| `cursor`        |                                     | `api_key`, `browser_session`     |
+| `grok`          | `xai`                               | `browser_session`                |
+| `kimi`          | `kimi-code`                         | `api_key`                        |
+| `kimi-platform` | `moonshot`, `moonshotai`,`kimi-api` | `api_key`                        |
+| `zai`           | `glm`, `z.ai`, `zai-coding-plan`    | `api_key`                        |
+| `minimax`       |                                     | `api_key` (key + `group_id`)     |
+
+### Moonshot's two Kimi products
+
+Moonshot sells two things whose keys look alike, are minted in different places and are refused by
+each other's endpoints. They are **two providers** here, because one recipe cannot describe both:
+
+| Provider        | Product                 | Key minted at                       | Anthropic-compatible base (overseas / China)                              | Usage source                                    |
+| --------------- | ----------------------- | ----------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------- |
+| `kimi`          | Kimi Code membership    | `https://www.kimi.com/code/console` | `https://api.kimi.ai/coding` / `https://api.kimi.com/coding`              | none published                                  |
+| `kimi-platform` | Kimi API Platform, PAYG | `https://platform.moonshot.ai`      | `https://api.moonshot.ai/anthropic` / `https://api.moonshot.cn/anthropic` | `GET /v1/users/me/balance` (`moonshot.balance`) |
+
+The membership **is** the coding-plan subscription; the platform is pay-as-you-go against a prepaid
+balance. `moonshot` and the models.dev id `moonshotai` name the platform, which is what they have
+always meant in this codebase, so no stored account changes meaning.
+
+Each is probed where its own key is used (see "Probe-then-seal"). Probing the membership at the
+platform's balance endpoint returns 401 and reports a healthy key as invalid; that was the defect
+this split fixes.
 
 Kimi, Z.ai and MiniMax are **providers, not agents**. They are not added to `AgentSoftware`, which
 enumerates coding-agent binaries. Their keys are sealed as an **OpenCode** account payload keyed by
-models.dev provider id (`moonshotai`, `zai-coding-plan`, `minimax`), the shape
+models.dev provider id (`moonshotai`, `zai-coding-plan`, `minimax`) — and, for the Kimi Code
+membership, which models.dev does not list, by the member `kimi-code` — the shape
 `crates/ah-credentials/src/account_limits/account_ref.rs` already reads for the AL20 collectors:
 
 ```json
@@ -174,16 +194,40 @@ Non-key methods (`setup_token`, `cli_login`, `browser_session`) dispatch to the 
 
 ## Probe-then-seal
 
-Before sealing, `add` probes the provider with the supplied credential. The probe is **a one-shot run
-of the provider's Rank-2 collector** (`crates/ah-account-limits/src/api_collectors.rs`) rather than a
-second client, so the endpoints, the auth headers and the parsers have one implementation.
+Before sealing, `add` probes the provider with the supplied credential, **at the endpoint that
+provider's key is for**. A plan with a usage endpoint of its own is probed by **a one-shot run of its
+Rank-2 collector** (`crates/ah-account-limits/src/api_collectors.rs`) rather than a second client, so
+the endpoints, the auth headers and the parsers have one implementation.
 
-| Provider   | Probe                                                                                | Status                                               |
-| ---------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| Kimi       | `GET https://api.moonshot.ai/v1/users/me/balance` (collector `moonshot.balance`)     | existing collector                                   |
-| Z.ai       | `zai.quota_limit`                                                                    | existing collector                                   |
-| MiniMax    | `GET …/coding_plan/remains` with the key and `GroupId` (collector `minimax.remains`) | UNVERIFIED: shape from MiniMax docs, no live payload |
-| Cursor key | the Cursor collector                                                                 | existing collector                                   |
+A plan with no usage endpoint is probed by the **Anthropic-compatible key check**
+(`crates/ah-account-limits/src/key_check.rs`): one minimal Messages request — `max_tokens` 1, a
+one-character prompt, the plan's own model id — to the plan's own `ANTHROPIC_BASE_URL`. Like the
+setup-token probe it spends a trace of model quota, so it is deliberately not a collector and the
+limits scheduler can never run it.
+
+A key is **never** probed against another product of the same vendor.
+
+| Provider        | Probe                                                                                | Status                                                                          |
+| --------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `kimi`          | `POST https://api.kimi.ai/coding/v1/messages`, model `kimi-for-coding` (key check)   | UNVERIFIED on the wire: base, model and header from Moonshot's Claude Code docs |
+| `kimi-platform` | `GET https://api.moonshot.ai/v1/users/me/balance` (collector `moonshot.balance`)     | existing collector                                                              |
+| Z.ai            | `zai.quota_limit`                                                                    | existing collector                                                              |
+| MiniMax         | `GET …/coding_plan/remains` with the key and `GroupId` (collector `minimax.remains`) | UNVERIFIED: shape from MiniMax docs, no live payload                            |
+| Cursor key      | the Cursor collector                                                                 | existing collector                                                              |
+
+The key check reads the status alone, and only a refusal of the credential stops the import:
+
+| Status             | Verdict                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| 2xx, 429           | accepted (a 429 means the gateway recognised the key well enough to meter it)                                             |
+| 400, 422           | accepted — validation happens after authentication, so a model id this tier does not serve must not throw a good key away |
+| 401, 403           | **refused**; nothing is sealed                                                                                            |
+| 404, 405           | no Messages API at this base URL: inconclusive, nothing is sealed                                                         |
+| 5xx, anything else | inconclusive, nothing is sealed                                                                                           |
+
+The Kimi keys are presented as `x-api-key`, the header their own documentation gives
+(`ANTHROPIC_API_KEY`); the plans with a usage endpoint present `Authorization: Bearer`, as their
+collectors do.
 
 The outcome decides what happens:
 
@@ -241,15 +285,16 @@ probe-then-seal table above has one implementation.
 
 ## Milestones
 
-| ID  | Deliverable                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                       |
-| --- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OB0 | This spec                                                                                                                     | Spec committed                                                                                                                                                                                                                                |
-| OB1 | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                    |
-| OB2 | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29 | That milestone's tests                                                                                                                                                                                                                        |
-| OB3 | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret |
-| OB4 | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                             |
-| OB5 | `POST /api/v1/accounts`                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                     |
-| OB6 | WebUI api-key control, de-hardcoded provider list                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                               |
+| ID  | Deliverable                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| OB0 | This spec                                                                                                                     | Spec committed                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| OB1 | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                                                                                                                                                                                                                                   |
+| OB2 | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29 | That milestone's tests                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| OB3 | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret                                                                                                                                                                                                                |
+| OB4 | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                                                                                                                                                                                                                                            |
+| OB5 | `POST /api/v1/accounts`                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                                                                                                                                                                                                                                    |
+| OB6 | WebUI api-key control, de-hardcoded provider list                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                                                                                                                                                                                                                                              |
+| OB7 | Moonshot's two Kimi products as two providers, with the Anthropic-compatible key check                                        | Recipe tests (the two products share no origin or console; every recipe can check a key); key-check verdict and request-shape tests; onboarding tests on a loopback provider: a membership key is checked on its own Messages API and never reaches the platform's balance endpoint, a 401 there names the Kimi Code console, a 400 still proves the key, a platform key still reads the balance; the descriptor's two providers point at their own consoles |
 
 ### Status
 
@@ -298,11 +343,27 @@ probe-then-seal table above has one implementation.
   methods keep the existing sign-in flow. Tests: the view model (listing and fallback, form from
   fields, defensive kinds, request shape, outcome text) and the component (submit once, verdict,
   key cleared and absent from the DOM, missing field refused before sending, refusal shown).
-- **NEEDS-LIVE (operator workstation).** Whether a Kimi Code key is accepted by the Kimi
-  platform's balance endpoint (`api.moonshot.ai`) is unconfirmed: if the coding-plan key is
-  served only by the coding endpoint, the probe would refuse a valid key, and `--no-probe` is the
-  workaround until the probe targets the right endpoint. The MiniMax probe inherits AL29's open
-  questions (origin, `GroupId`, how a refused key answers).
+- **OB7** implemented (2026-10-29): Moonshot's two products are two providers, `kimi` (the Kimi
+  Code membership) and `kimi-platform` (the pay-as-you-go Kimi API Platform, aliases `moonshot` and
+  `moonshotai`), each with its own recipe, console URL, Anthropic-compatible base and probe. The
+  membership is checked by the new Anthropic-compatible key check against
+  `api.kimi.ai/coding/v1/messages`; the platform keeps `moonshot.balance`. The membership's key is
+  sealed under the OpenCode member `kimi-code`, which the collector key table deliberately does not
+  list, so the platform's balance collector can never be run against a membership key and report a
+  healthy account as signed out. A coding-plan member is never presented through
+  `provider_headers`: it is Anthropic-_compatible_, not Anthropic, and a guard test holds that.
+- **NEEDS-LIVE (operator workstation).** The membership probe is unverified on the wire: the base
+  URL `https://api.kimi.ai/coding`, the model id `kimi-for-coding` and the `x-api-key` header all
+  come from Moonshot's own Claude Code integration docs, not from a recorded response. If the
+  gateway wants `Authorization: Bearer` (the `ANTHROPIC_AUTH_TOKEN` shape) instead, the check will
+  read 401 and refuse a valid key; `--no-probe` is the workaround, and the fix is one line in
+  `KeyPlan::key_header`. The MiniMax probe inherits AL29's open questions (origin, `GroupId`, how a
+  refused key answers).
+- **Later milestone.** The Kimi Code membership has no readable limits: Moonshot publishes no usage
+  endpoint for it, so such an account resolves to `LimitProvider::Unknown` and the dashboard shows
+  "no limit source". Presenting either Kimi key through the proxy at agent launch needs a provider
+  of its own in the proxy's injection rules and in RAR's `allowed-providers` vocabulary, both owned
+  by the credential-acquisition campaign; it is recorded here as a proposal to that campaign.
 
 ## Verification
 
