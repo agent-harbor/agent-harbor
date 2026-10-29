@@ -417,7 +417,8 @@ pub async fn launch(
     // the session, so the `jti` is chosen first.
     let jti = uuid::Uuid::new_v4().to_string();
     let session_id = launch_session_id(&req.vm_name, &jti);
-    let scope = vm_session_bootstrap_scope(&req.vm_name, &org_id, project_id.clone(), &session_id);
+    let scope =
+        vm_session_bootstrap_scope(&req.vm_name, &org_id, project_id.clone(), &session_id, None);
     let minted = match service.token_issuer.mint_with_jti(scope, jti) {
         Ok(m) => m,
         Err(e) => {
@@ -1464,8 +1465,9 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
     }
 }
 
-/// The bootstrap scope `/vm-sessions/launch` mints a per-session VM's token
-/// with.
+/// The bootstrap scope a per-session VM's token is minted with, by
+/// `/vm-sessions/launch` and by the in-process LR2 path
+/// (`ah_cli::agent::vm_provisioning::stage_for_vm`).
 ///
 /// The VM is a session instance: it runs the one session `session_id` and
 /// holds its own SVID inside it, so the identity is **session-scoped**
@@ -1473,11 +1475,15 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
 /// nothing but that session's work, renewed only while the session is live,
 /// and revoked at teardown. It belongs to no person (Fleet Connect M1
 /// §2.4.5) and to no team (OT5).
+///
+/// `lease_id` is the session's `session_instance` lease
+/// (Durable-Execution-State-and-HA §2) when one is known; `None` otherwise.
 pub fn vm_session_bootstrap_scope(
     vm_name: &str,
     org_id: &str,
     project_id: Option<String>,
     session_id: &str,
+    lease_id: Option<String>,
 ) -> BootstrapTokenScope {
     BootstrapTokenScope {
         owner_user_id: None,
@@ -1487,14 +1493,17 @@ pub fn vm_session_bootstrap_scope(
         project_id,
         session: Some(ah_local_db::SvidSessionScope {
             session_id: session_id.to_string(),
-            lease_id: None,
+            lease_id,
         }),
         feature_set_hint: vec![],
         expires_at: None,
     }
 }
 
-fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
+/// The session id of a per-session VM launch: derived from the VM name and
+/// the bootstrap token's `jti`, so it is unique per launch even when a VM
+/// name is reused, and known before the token (which names it) is minted.
+pub fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
     let mut vm_component = String::with_capacity(vm_name.len());
     for ch in vm_name.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
