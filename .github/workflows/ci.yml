@@ -1716,10 +1716,45 @@ jobs:
       # archive ships reprobuild's sources (`repro_interface_artifacts`);
       # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
       - name: Install the pinned repro CLI
+        id: repro-cli
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
           repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The pin above is INERT on a runner that already ships `repro`: the
+      # action documents `repro-version` as "ignored ... when a `repro` is
+      # already on PATH", and these runners are persistent, so the baked-in
+      # CLI wins and the comment's "setup-dev-env reuses the pinned release"
+      # does not hold. That is not cosmetic. Measured:
+      #
+      #   v0.2.3 (what this job pins)  -> EnvelopeVersion 20
+      #   0.2.17 (what the runner ran) -> EnvelopeVersion 29
+      #
+      # An interface fingerprint is hashed over a VERSION-GATED payload, so
+      # the same `claude-code` interface hashes f002b7ee under 20 and
+      # 31fbc6e0 under 29. Every fingerprint the llm-agent catalog publishes
+      # was computed under 20, which is why all three shards died in the step
+      # below on "interface mismatch: expected f002b7ee, active 31fbc6e0"
+      # after ~16 minutes -- over a pin that is CORRECT.
+      #
+      # So assert the thing the action exposes `install-source` for: it
+      # documents that output as "useful for asserting in CI that a given
+      # runner class is actually being served by a prebuilt binary". `path`
+      # means the pin did nothing. Failing here costs seconds and names the
+      # cause; failing below costs 16 minutes per shard and names a hash.
+      - name: The pinned repro CLI is the one that will run
+        shell: bash
+        env:
+          INSTALL_SOURCE: ${{ steps.repro-cli.outputs.install-source }}
+        run: |
+          set -euo pipefail
+          echo "install-source: ${INSTALL_SOURCE:-<unset>}"
+          repro --version 2>&1 | head -1 || true
+          if [ "${INSTALL_SOURCE:-}" = "path" ]; then
+            echo "::error::The repro-version pin was IGNORED: a repro CLI was already on this runner's PATH, so the CLI that runs is whatever the image carries, not v0.2.3. Interface fingerprints are hashed over a version-gated payload, so a newer CLI recomputes every fingerprint the llm-agent catalog publishes, and setup-dev-env then refuses a contribution whose pin is correct. Fix the runner image (drop the baked-in repro) or re-pin the catalog and the workspace revision together -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
+            exit 1
+          fi
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev

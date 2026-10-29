@@ -280,3 +280,86 @@
    fingerprint is computed differently" from "the comparison is fed the wrong
    interface". Until that is read, the Windows gate is blocked on reprobuild and
    not on anything in this repository.
+
+* 2026-10-29: SOLVED, and one of yesterday's eliminations was wrong
+
+  :PROPERTIES:
+  :recorded: 2026-10-29
+  :observed_in: PR #663, run 40825415863 (windows-x64 1/3, job 123287832457)
+  :END:
+
+  The diagnostic step added for this answered it on its first run. The runner
+  prints:
+
+  #+begin_example
+  revision 3987e1925bd04423652744b4203b58f265c957f6
+  -- the fingerprint it publishes for claude-code --
+  55:  interfaceFingerprint "f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8"
+  repro 0.2.17
+  extractor artifact: absent: the extractor failed before writing it
+  #+end_example
+
+  *=repro 0.2.17=.* This job pins =repro-version: v0.2.3=. The pin is INERT:
+  =setup-reprobuild= documents =repro-version= as "ignored ... when a =repro=
+  is already on PATH", and these Windows runners are persistent, so the CLI
+  baked into the image wins. The step comment's reasoning -- "setup-reprobuild
+  is a no-op when =repro= is already on PATH, so installing the pinned release
+  first makes setup-dev-env reuse it" -- holds only on a clean runner.
+
+** The correction
+
+   Yesterday's note eliminated "envelope-version drift" because
+   =EnvelopeVersion= is =20= under both v0.2.3 and 0.2.6. That measurement was
+   right and the conclusion was wrong: *both versions I compared were ones the
+   runner never ran.*
+
+   | reprobuild                    | EnvelopeVersion | `claude-code` fingerprint |
+   |-------------------------------+-----------------+---------------------------|
+   | v0.2.3 (what this job pins)   |              20 | =f002b7ee= (= the pin)    |
+   | 0.2.6 (what my shell had)     |              20 | =f002b7ee= (= the pin)    |
+   | *0.2.17 (what the runner ran)* |          *29* | *=31fbc6e0=*              |
+
+   =interfaceFingerprint= hashes =encodeInterfacePayload(value, version,
+   forFingerprint = true)= at =EnvelopeVersion=, and that payload is
+   version-gated (v12 added =publicResources=, v13
+   =provisioningContributions=, v14 =runtimeToolUses=, ...). So the SAME
+   unchanged interface hashes differently under 20 and 29. Reproduced by
+   compiling agent-harbor's own =repro.nim= against each tag and printing
+   =canonicalPackageInterfaceFingerprint=: 0.2.17 prints exactly the
+   =31fbc6e0= the runner reports.
+
+   It is not one package. The catalog's own tool under 0.2.17 recomputes *all
+   ten* published fingerprints -- =amp= becomes =b0852ba8=, =codex=
+   =fa936c46=, and so on. Every pin the catalog publishes was computed under
+   envelope 20.
+
+** So the pin was never the defect
+
+   =f002b7ee= is correct *for the reprobuild the catalog was pinned against*.
+   The defect is that a published cross-repo fingerprint silently rebinds on
+   an envelope bump, with no version recorded beside it, and the catalog has
+   no CI to notice. Bumping the literal would only move the breakage to
+   whichever consumer runs a different CLI.
+
+** What would actually fix the gate
+
+   Note first that re-pinning the catalog alone CANNOT fix this runner: it
+   syncs catalog revision =3987e192= (2026-09-23), chosen "(explicit)" by the
+   workspace metadata, and reprobuild says in the same breath that "the lock
+   does not pin this repo". A new catalog commit is not consulted.
+
+   1. *Drop the baked-in =repro= from the Windows runner image* so the
+      existing =repro-version: v0.2.3= pin takes effect. Then envelope 20 is
+      what runs and the committed pins match as they stand. One host change,
+      no repository change, and it is what the pin was written to do -- the
+      action's own words for it are "pin this to make a consumer's CI
+      reproducible across reprobuild releases".
+   2. Or regenerate the catalog's ten pins under the newer CLI *and* move the
+      workspace metadata's explicit revision to that commit, together. Both
+      live outside this repository, and it re-breaks on the next envelope bump
+      unless the fingerprint carries its envelope version.
+
+   (1) is the smaller and the aligned one. Until a host change lands, the new
+   =The pinned repro CLI is the one that will run= step fails this job in
+   seconds with the cause named, instead of 16 minutes later with a hash --
+   `install-source == path` is exactly what the action exposes that output for.
