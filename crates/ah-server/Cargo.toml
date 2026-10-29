@@ -18,6 +18,7 @@ test-support = ["dep:sysinfo"]
 # Federated-Remote-Daemon M1: the upstream connection pool reads the
 # `[servers.<name>]` catalog entries.
 ah-config-types = { workspace = true }
+ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
@@ -31,10 +32,16 @@ ah-rest-server = { workspace = true }
 ah-vault-sync-client = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+# Self-Hosted-Fleet M20: the daemon serves its sessions to every connected
+# server (`direct_upstream`): the REST handlers it answers the reverse stream
+# from, the reverse stream's base64 input, and the device-id header.
+axum = { version = "0.7", features = ["tokio", "json"] }
+base64 = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 futures-util = "0.3"
+reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sysinfo = { workspace = true, optional = true }

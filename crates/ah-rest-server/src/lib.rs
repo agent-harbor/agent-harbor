@@ -45,6 +45,7 @@ pub mod conversation_export;
 pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
+pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;

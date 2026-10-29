@@ -418,6 +418,7 @@ impl RestHarness {
             share_meter: None,
             grantee_sso_gate: None,
             switch_os,
+            daemon_channels: Default::default(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

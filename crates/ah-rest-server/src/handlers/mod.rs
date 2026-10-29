@@ -34,6 +34,7 @@ pub mod delegated_agent_quotas;
 pub mod delegated_agent_sessions;
 pub mod delegated_agents;
 pub mod delta;
+pub mod direct_sessions;
 pub mod drafts;
 pub mod editor_support;
 pub mod email_oauth;

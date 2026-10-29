@@ -1291,6 +1291,15 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Self-Hosted-Fleet M20: each test starts one or two real `ah server start`
+# hubs (migrating a fresh database), a launching daemon and a fake agent, and
+# restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
+# right at the default profile's 60 s termination, and wait on bounded polls
+# (180 s each) of their own.
+filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and

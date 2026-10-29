@@ -591,6 +591,12 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// * `session_prompt_snapshots`: the assembled prompt of each session.
 ///
+/// Direct sessions' origins (Auto-Daemonization.md § AHR streaming upstream;
+/// migration `20261029000100_direct_sessions`), whose registration route is
+/// served by single-user servers only:
+///
+/// * `direct_sessions`: the device each direct session was registered from.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -598,7 +604,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 19] = [
+const UNSERVED_TENANT_TABLES: [&str; 20] = [
     "agents",
     "runtimes",
     "operations",
@@ -618,6 +624,7 @@ const UNSERVED_TENANT_TABLES: [&str; 19] = [
     "account_limit_sync_devices",
     "cache_gap_samples",
     "session_prompt_snapshots",
+    "direct_sessions",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

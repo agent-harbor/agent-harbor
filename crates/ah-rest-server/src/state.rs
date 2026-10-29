@@ -3289,6 +3289,12 @@ pub struct AppState {
     /// (reads NO headers); a test that needs a specific authority injects a
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+
+    /// The reverse streams of the local daemons connected to this server, and
+    /// the attach and diff requests sent down them
+    /// (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;
+    /// `GET /api/v1/daemon-channel`).
+    pub daemon_channels: Arc<crate::daemon_channel::DaemonChannels>,
 }
 
 /// Default branch-maintenance service used when no database is available.

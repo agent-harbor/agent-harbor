@@ -11,6 +11,7 @@
 
 pub mod adaptive_stream;
 pub mod client;
+pub mod direct_upstream;
 pub mod lifecycle;
 pub mod lifecycle_sync;
 pub mod paths;

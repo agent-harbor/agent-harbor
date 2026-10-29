@@ -87,6 +87,11 @@ pub struct RecordingAggregator {
     /// (what `/pty` and `/terminal` stream). See
     /// [`Self::with_prompt_subscriber_controller`].
     prompt_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+    /// Self-Hosted-Fleet M20: told of every session that registers here and
+    /// of every event it writes, so the session is registered with and
+    /// streamed to every connected server ([`crate::direct_upstream`]). It
+    /// never blocks the write.
+    direct_upstream: Option<crate::direct_upstream::DirectUpstream>,
 }
 
 struct RecordingAggregatorInner {
@@ -242,6 +247,7 @@ impl RecordingAggregator {
                 startup_reconciliation_candidates,
             }),
             prompt_controller: None,
+            direct_upstream: None,
         }
     }
 
@@ -261,6 +267,18 @@ impl RecordingAggregator {
         controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
     ) -> Self {
         self.prompt_controller = controller;
+        self
+    }
+
+    /// Register every session of this aggregator with every connected server
+    /// and stream its events there (Self-Hosted-Fleet M20,
+    /// `specs/Auto-Daemonization.md` § AHR streaming upstream).
+    #[must_use]
+    pub fn with_direct_upstream(
+        mut self,
+        upstream: Option<crate::direct_upstream::DirectUpstream>,
+    ) -> Self {
+        self.direct_upstream = upstream;
         self
     }
 
@@ -299,7 +317,13 @@ impl RecordingAggregator {
             if !grace.is_zero() {
                 tokio::time::sleep(grace).await;
             }
-            let marked = this.reconcile_stale_recordings_on_startup();
+            // Self-Hosted-Fleet M20: a direct session registered here runs on
+            // another machine and its recording is that machine's upload, record
+            // for record. It has no recorder on this daemon by design, so it is
+            // never "stale" here, and a status event written into it would
+            // take the sequence number of the origin's next record.
+            let uploaded = this.direct_session_ids().await;
+            let marked = this.mark_stale_recordings_stopped_except(&uploaded);
             if marked > 0 {
                 tracing::info!(
                     marked,
@@ -459,6 +483,9 @@ impl RecordingAggregator {
         self.initialize_session_cursor(&session_id, claimed_last_seq);
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
+        if let Some(upstream) = self.direct_upstream.as_ref() {
+            upstream.session_started(&session_id);
+        }
 
         debug!(
             session_id = %session_id,
@@ -489,6 +516,9 @@ impl RecordingAggregator {
         // reconnect (M9) and continue streaming for the same session.
         self.inner.registry.flush_session(&session_id);
         self.sync_recordings_index(&session_id).await;
+        if let Some(upstream) = self.direct_upstream.as_ref() {
+            upstream.session_disconnected(&session_id);
+        }
         self.schedule_disconnected_recorder_marker(
             &session_id,
             connection_generation,
@@ -743,9 +773,26 @@ impl RecordingAggregator {
     }
 
     fn mark_stale_recordings_stopped(&self) -> usize {
+        self.mark_stale_recordings_stopped_except(&HashSet::new())
+    }
+
+    /// The direct sessions this daemon's database holds (sessions another
+    /// machine registered and uploads; `ah_local_db::DirectSessions`). Empty
+    /// without a database, or when it cannot be read.
+    async fn direct_session_ids(&self) -> HashSet<String> {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return HashSet::new();
+        };
+        ah_local_db::DirectSessions::all_session_ids(&index.pool)
+            .await
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
         let mut marked = 0;
         for session_id in &self.inner.startup_reconciliation_candidates {
-            if self.session_has_active_connection(session_id) {
+            if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
             }
 
@@ -1197,6 +1244,9 @@ impl RecordingAggregator {
         match self.inner.registry.write_event(session_id, event, idx) {
             Ok(()) => {
                 let acknowledged_seq = self.increment_session_event_count(session_id);
+                if let Some(upstream) = self.direct_upstream.as_ref() {
+                    upstream.events_written(session_id);
+                }
                 self.spawn_recordings_index_ack_update(session_id, acknowledged_seq);
             }
             Err(err) => {
