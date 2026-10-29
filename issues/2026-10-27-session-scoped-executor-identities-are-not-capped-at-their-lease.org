@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (follow-up of Batch K1)
+  :status: open (follow-up of Batch K1; gaps 1 and 2 addressed by Batch K2a, the cap itself is K2b)
   :recorded: 2026-10-27
   :observed_in: agent-harbor @ e45b16b9b (agents) plus Batch K1 (uncommitted), by design review
   :area: crates/ah-rest-server/src/handlers/vm_sessions.rs (vm_session_bootstrap_scope), crates/ah-rest-server/src/handlers/executor_enrollment.rs (issue_scoped_svid, rotate_svid_for_identity), crates/ah-cli/src/agent/vm_provisioning.rs (stage_for_vm), crates/ah-cli/src/server/enrollment_pool.rs (renewable_identity)
@@ -54,3 +54,50 @@
   session it provisions. Whether non-redeemed SVIDs must be renewable is
   not specified; K3 (CSR and key rotation) is the natural place to decide
   it.
+
+* Progress
+
+** Batch K2a (2026-10-28)
+
+   - Gap 2 is closed: =vm_provisioning::stage_for_vm= mints a
+     session-scoped token, built by the same
+     =vm_sessions::vm_session_bootstrap_scope= as =/vm-sessions/launch=
+     (a caller's session, or one derived from the VM name and the =jti=
+     exactly as the route derives it). Regression test:
+     =ah-cli= =agent::vm_provisioning::tests::stage_for_vm_mints_a_session_scoped_token=.
+   - Gap 1 is closed where a lease exists: =/vm-sessions/launch= asks the
+     launcher to reserve the session's instance lease *before* it mints the
+     token (=VmSessionLauncher::reserve_instance_lease=). The cloud launcher
+     commits the =creating= intent of =lease-<bootstrap jti>= there
+     (Durable-Execution-State-and-HA §2 I1), the token carries the lease id,
+     and the redemption records it in =issued_svids.lease_id=. The create op
+     reuses the reserved intent, and a reservation torn down before its
+     launch never gets a resource. Tart and devcontainer launches keep no
+     lease, so their =lease_id= stays empty. Regression tests:
+     =ah-rest-server= =vm_session_launch=
+     =rest_endpoint_names_the_reserved_instance_lease_in_the_token_and_the_svid=
+     and =rest_endpoint_boots_nothing_when_the_instance_lease_cannot_be_recorded=;
+     =ah-cli= =cloud_vm_session_launcher_m2=
+     =a_reserved_instance_lease_is_committed_before_the_token_and_reused_by_the_launch=
+     and =a_torn_down_reservation_never_gets_a_resource=.
+   - Still open: the cap. The owner decided on 2026-10-28 (decision D5,
+     Executor-Enrollment §3.1.1) that a =session_instance= lease gets a hard
+     deadline, its start plus the maximum session lifetime (24 hours by
+     default, operator-overridable), and that a session-scoped SVID's
+     =not_after= is the earlier of the one-hour lifetime and that deadline.
+     =instance_leases= has no deadline column yet; that and the cap are
+     Batch K2b.
+   - Observed while doing it, not changed: the cloud launcher records the
+     lease's =session_id= as the launch's VM name, not the session id
+     =/vm-sessions/launch= derives (=vm-session-<vm>-<jti>=), and the
+     operations worker names the substrate resource after that column. The
+     issuance binds the SVID to the real session and to the lease by id, so
+     K2b's deadline should key on the lease id, not on the lease's
+     =session_id=.
+   - Also not changed: the operations worker does not re-read the lease's
+     goal before a create, so a teardown that lands between a launch's
+     reservation check and the worker's claim still gets its resource
+     created and then deleted (the pre-existing window between enqueue and
+     claim; K2a refuses a launch whose reservation was already released).
+   - Gap 3 (renewing SVIDs the daemon did not redeem) is unchanged and stays
+     with K3.

@@ -127,7 +127,11 @@ Field rules:
   field is omitted and the in-guest enroller fetches the cloud-native
   identity proof at first boot. When `method = jwt_token`, the token
   MUST be a single-use JWT scoped to `(server_url, vm_id, tenant_id,
-project_id, jti)` with `token_expires_at` ≤ 15 min from issuance.
+project_id, jti)` with `token_expires_at` ≤ 15 min from issuance. A
+  per-session VM's token is also scoped to its session (`scope = "session"`,
+  `session_id`) and, when its launcher keeps one, to its `session_instance`
+  lease (`lease_id`), whose intent is committed before the token is minted
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 - `enrollment.server_tls_pin_sha256` pins the server's TLS leaf-cert
   SHA-256; the in-guest enroller validates the server cert against
   this pin BEFORE sending the enrollment token. Defends against an
