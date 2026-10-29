@@ -872,6 +872,7 @@ async fn run() -> Result<()> {
             Ok(()) => Ok(()),
         },
         Some(Commands::Accounts(args)) => args.run(&config_result).await,
+        Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,

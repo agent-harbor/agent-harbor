@@ -197,6 +197,27 @@ pub fn filter_candidates(
     (admitted, excluded)
 }
 
+/// The account-policy layers of configuration documents, lowest precedence
+/// first, each with its scope: `[credentials.account-policy]` of every
+/// layer that has one (FP3). A malformed table fails with the layer named,
+/// as `AccountPolicyResolution::from_layers` does, so a broken layer never
+/// silently contributes no restriction.
+pub fn layers_from_documents<'a>(
+    documents: impl IntoIterator<Item = (ScopeRef, &'a serde_json::Value)>,
+) -> Result<Vec<AccountPolicyLayer>, String> {
+    let [credentials, table] = ah_config_types::account_policy::ACCOUNT_POLICY_PATH;
+    let mut layers = Vec::new();
+    for (scope, document) in documents {
+        let Some(value) = document.get(credentials).and_then(|section| section.get(table)) else {
+            continue;
+        };
+        let policies: AccountPolicyTable = serde_json::from_value(value.clone())
+            .map_err(|error| format!("{scope}: [credentials.account-policy]: {error}"))?;
+        layers.push(AccountPolicyLayer { scope, policies });
+    }
+    Ok(layers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +515,137 @@ mod tests {
                 .prop_map(|(agent, label)| account(agent, label)),
             0..6,
         )
+    }
+
+    /// The operator's first policy (`specs/Fleet-Account-Repo-Policy.md`
+    /// §"Concrete first policy", acceptance case): every Grok account (gmail
+    /// SuperGrok Heavy, metacraft X Premium+, schellingpoint) and the three
+    /// Chinese coding-plan accounts (MiniMax, Kimi, Z.ai GLM) restricted to
+    /// `classification = open-source`, authored once at the org layer. Each
+    /// is selectable only in an open-source repository and excluded, with
+    /// its reason, from personal, proprietary and unclassified ones; other
+    /// accounts are untouched; metacraft's universal-X subscription restricts
+    /// its Cursor surface too, because the bare label names both agents'
+    /// accounts. Classification is the trusted attribute here; deriving it
+    /// from public remote visibility is FP2.
+    #[test]
+    fn acceptance_grok_and_chinese_coding_plans_are_open_source_only() {
+        let org = serde_json::json!({"credentials": {"account-policy": {
+            "gmail": {"allowed-classifications": ["open-source"]},
+            "metacraft": {"allowed-classifications": ["open-source"]},
+            "schellingpoint": {"allowed-classifications": ["open-source"]},
+            "minimax": {"allowed-classifications": ["open-source"]},
+            "kimi": {"allowed-classifications": ["open-source"]},
+            "zai": {"allowed-classifications": ["open-source"]}
+        }}});
+        let user = serde_json::json!({});
+        let layers = layers_from_documents([
+            (ScopeRef::new("db-org", ConfigScopeTier::Configured), &org),
+            (ScopeRef::new("user", ConfigScopeTier::Configured), &user),
+        ])
+        .expect("layers");
+        assert_eq!(layers.len(), 1, "only the org layer holds a policy");
+
+        let restricted = [
+            account("grok", "gmail"),
+            account("grok", "metacraft"),
+            account("cursor", "metacraft"),
+            account("grok", "schellingpoint"),
+            account("opencode", "minimax"),
+            account("opencode", "kimi"),
+            account("opencode", "zai"),
+        ];
+        let others = [account("claude", "work"), account("codex", "personal")];
+        let candidates: Vec<ConfiguredAccount> =
+            restricted.iter().chain(others.iter()).cloned().collect();
+
+        let open_source = repo("github.com/acme/oss", Some("open-source"), None, &[]);
+        let (admitted, excluded) =
+            filter_candidates(candidates.clone(), &denied_accounts(&layers, &open_source));
+        assert_eq!(
+            admitted, candidates,
+            "every account is selectable in open source"
+        );
+        assert!(excluded.is_empty());
+
+        for (subject, reason) in [
+            (
+                repo("github.com/me/home", Some("personal"), None, &[]),
+                ExclusionReason::ClassificationNotAllowed,
+            ),
+            (
+                repo("github.com/corp/app", Some("proprietary"), None, &[]),
+                ExclusionReason::ClassificationNotAllowed,
+            ),
+            (
+                repo("git.internal/new", None, None, &[]),
+                ExclusionReason::RepoUnclassified,
+            ),
+        ] {
+            let (admitted, excluded) =
+                filter_candidates(candidates.clone(), &denied_accounts(&layers, &subject));
+            assert_eq!(
+                admitted,
+                others.to_vec(),
+                "{}: only the others remain",
+                subject.repo_id
+            );
+            assert_eq!(excluded.len(), restricted.len(), "{}", subject.repo_id);
+            for (account, denial) in &excluded {
+                assert!(restricted.contains(account), "{}", account.qualified());
+                assert_eq!(
+                    denial.reason,
+                    reason,
+                    "{} in {}",
+                    account.qualified(),
+                    subject.repo_id
+                );
+                assert_eq!(
+                    denial.scope.tag, "db-org",
+                    "authored once, at the org layer"
+                );
+            }
+        }
+    }
+
+    /// FP3: the org restriction survives a permissive user layer and an
+    /// in-tree layer that try to lift it; they can only add restrictions.
+    #[test]
+    fn acceptance_policy_cannot_be_lifted_by_a_higher_layer() {
+        let org = serde_json::json!({"credentials": {"account-policy": {
+            "kimi": {"allowed-classifications": ["open-source"]}
+        }}});
+        let user = serde_json::json!({"credentials": {"account-policy": {
+            "kimi": {"allowed-classifications": ["open-source", "personal", "proprietary"]}
+        }}});
+        let in_tree = serde_json::json!({"credentials": {"account-policy": {
+            "kimi": {"allowed-classifications": ["proprietary"]}
+        }}});
+        let layers = layers_from_documents([
+            (ScopeRef::new("db-org", ConfigScopeTier::Configured), &org),
+            (ScopeRef::new("user", ConfigScopeTier::Configured), &user),
+            (ScopeRef::new("repo", ConfigScopeTier::Untrusted), &in_tree),
+        ])
+        .expect("layers");
+        let kimi = vec![account("opencode", "kimi")];
+        let proprietary = repo("corp", Some("proprietary"), None, &[]);
+        let (admitted, excluded) =
+            filter_candidates(kimi.clone(), &denied_accounts(&layers, &proprietary));
+        assert!(admitted.is_empty(), "the org's restriction stands");
+        assert_eq!(excluded[0].1.scope.tag, "db-org");
+        // And the in-tree layer narrows the open-source admission away too.
+        let oss = repo("oss", Some("open-source"), None, &[]);
+        let (admitted, excluded) = filter_candidates(kimi, &denied_accounts(&layers, &oss));
+        assert!(admitted.is_empty());
+        assert_eq!(excluded[0].1.scope.tag, "repo");
+
+        let broken = serde_json::json!({"credentials": {"account-policy": {"kimi": {"only": []}}}});
+        let error = layers_from_documents([(
+            ScopeRef::new("db-org", ConfigScopeTier::Configured),
+            &broken,
+        )])
+        .expect_err("malformed");
+        assert!(error.starts_with("db-org"), "{error}");
     }
 
     proptest! {

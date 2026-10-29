@@ -1,7 +1,7 @@
 ---
 title: Fleet Account↔Repository-Class Policy — Account-Centric Sugar over RAR
-status: Draft
-last_updated: 2026-10-28
+status: Approved (operator, 2026-10-31)
+last_updated: 2026-10-31
 ---
 
 # Fleet Account↔Repository-Class Policy — Account-Centric Sugar over RAR
@@ -25,6 +25,11 @@ widen any access RAR already denies. Mechanism proposals that change the RAR sch
 
 ## Coordination status
 
+- **Operator approval, 2026-10-31.** The operator approved this spec and cleared FP3, which adds
+  the P1 stored form to the configuration schema and registers it with the policy floor. Those two
+  pieces sit in the RAR owner's code. They are recorded below as a proposal for that owner to
+  adopt or reshape ([Proposal to the RAR owner](#proposal-to-the-rar-owner-fp3)); RAR2's text
+  is still theirs to write.
 - Owner of [Credentials-Management.md](Credentials-Management.md) and RAR1–RAR6: the
   credential-acquisition campaign. **This spec does not edit that file.** The operator's brief asked
   for a new section there. This document is a separate spec so the owner's text stays as they wrote
@@ -262,8 +267,60 @@ FP1 and FP2 do not need the RAR owner's answer for their pure parts. FP3 and lat
 `RepoMatchSubject` (trusted attributes only), its comparison rules (organization without regard
 to case), and the `allowed-accounts` token grammar (`ConfiguredAccount::matches_token`). Property
 tests cover INV-1 (filtering never admits a non-candidate; an added layer never widens) and the
-classification equation. Nothing calls it yet: wiring into resolution waits for FP3 and the RAR
-owner's P2 text.
+classification equation.
+
+FP3 is implemented (2026-10-31) for this device's layers.
+
+- **Schema.** `CredentialsConfig.account_policy` (`[credentials.account-policy]`).
+- **Floor keys.** Five templated security-critical keys,
+  `credentials.account-policy.*.{allowed-classifications, allowed-organizations, allowed-tags,
+allowed-repos, denied-repos}`, matched by `account_policy_key` from `classify_key`.
+- **Resolution.** `AccountPolicyResolution::from_layers` folds every layer through `narrow_layer`
+  as narrow-only, with provenance.
+- **Store.** `config_core::account_policy_store`: idempotent compare-and-swap writes, refusing an
+  empty policy and a label that is not a policy token.
+- **CLI.** `ah policy account <label> set|clear --scope <S>` and `ah policy show --scope <S>`.
+  `--scope` is required with no default, and `--json` is accepted.
+- **Scopes.** Only `user` is writable. `org`, `team`, `workspace` and `repo` are refused with
+  their reason, because they are HMS database layers (FP4).
+
+**Acceptance case (hermetic).** `acceptance_grok_and_chinese_coding_plans_are_open_source_only`
+authors the operator's first policy as a `db-org` layer document. Every Grok account and the
+MiniMax, Kimi and Z.ai accounts are then selectable only in an open-source repository. They are
+excluded from personal, proprietary and unclassified ones with `classification_not_allowed` or
+`repo_unclassified`, and the excluding layer is named. Other accounts are untouched, and the
+metacraft universal-X subscription's Cursor surface is restricted with its Grok surface.
+`acceptance_policy_cannot_be_lifted_by_a_higher_layer` shows that a permissive user layer and an
+in-tree layer cannot lift the org restriction. A mutation admitting unclassified repositories
+fails both acceptance tests' guards.
+
+Still to come:
+
+- authoring that layer fleet-wide from the CLI (FP4);
+- deriving `open-source` from public remote visibility (FP2);
+- wiring the denied set into the launch and proxy selection sites (P2, after the RAR owner's
+  RAR2 text);
+- `resolve --explain` provenance (FP5);
+- `ah accounts add --only` (Account-Onboarding OB4), which writes through the same store.
+
+### Proposal to the RAR owner (FP3)
+
+The credential-acquisition campaign owns the policy floor and RAR. FP3 added the following to
+their code, as a proposal to adopt or reshape:
+
+1. **`CredentialsConfig.account_policy`** in `crates/ah-config-types/src/credential_storage.rs`:
+   the P1 table, typed as `AccountPolicyTable`, with unknown dimensions refused.
+2. **Five floor keys** in `crates/ah-config-types/src/policy_floor.rs`:
+   - the four `allowed-*` dimensions as `Monotonicity::Intersection { agent_qualified_tokens:
+false }`;
+   - `denied-repos` as `Monotonicity::GrowIsTightening`;
+   - all five with `AbsentFloor::LowerScopeStands` and `GrantFloor::LatticeOnly`;
+   - the closed-key-set test updated from 61 to 66 keys.
+3. **The narrow-only fold.** `AccountPolicyResolution::from_layers` passes `may_widen = false` for
+   every layer, trusted ones included. The usual `GrowIsTightening` rule would let a may-widen
+   layer replace a lower layer's `denied-repos`, so a user file could drop an org's denials.
+   Account policy only ever narrows (P2, INV-1), so no layer may lift another's restriction. If
+   the owner prefers a dedicated `Monotonicity::Union` lattice, the fold would use it instead.
 
 ## Open questions
 

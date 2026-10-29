@@ -85,6 +85,7 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
@@ -423,6 +424,9 @@ pub enum Commands {
     /// Add, list, show and remove provider accounts: the one front door over
     /// `ah credentials` (`specs/Account-Onboarding.md`).
     Accounts(accounts::AccountsArgs),
+    /// Account-centric repository policy: which repositories an account may
+    /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
+    Policy(policy::PolicyArgs),
     /// Manage Extensions — named bundles of skills + MCP servers + plugins and
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
@@ -912,6 +916,7 @@ impl Cli {
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
             Some(Commands::Accounts(_)) => {}
+            Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}

@@ -7,6 +7,7 @@
 //! extracting configuration from various sources (files, environment variables, CLI flags).
 //! All operations work on serde_json::Value for field-agnostic processing.
 
+pub mod account_policy_store;
 pub mod enforcement;
 pub mod env;
 pub mod extract;
