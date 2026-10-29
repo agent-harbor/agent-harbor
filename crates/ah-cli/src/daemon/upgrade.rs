@@ -17,7 +17,7 @@
 //! commit record that keeps the coordinator from killing a committed
 //! successor.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,10 @@ pub(crate) const DEFAULT_UPGRADE_DRAIN_TIMEOUT: Duration = Duration::from_secs(4
 /// Seconds a committed successor waits for the predecessor to drain.
 pub(crate) const UPGRADE_DRAIN_TIMEOUT_ENV: &str = "AH_DAEMON_UPGRADE_DRAIN_TIMEOUT_SECS";
 
+/// Publishes the activation pointer for the successor's installed version.
+/// Called once, when the coordinator first sees the successor commit.
+pub(crate) type PublishOnCommit<'a> = &'a dyn Fn() -> Result<()>;
+
 pub(crate) struct ActivationSuccessor<'a> {
     pub runtime_root: &'a Path,
     pub daemon_bin: &'a Path,
@@ -73,6 +77,11 @@ pub(crate) struct ActivationSuccessor<'a> {
     pub pid_file_path: &'a Path,
     pub existing: &'a DaemonPidFile,
     pub control_sock_override: Option<&'a Path>,
+    /// Publish the activation pointer at commit (see
+    /// [`wait_for_activation_successor_ready`]). `None` leaves the pointer
+    /// alone, as the rollback to a previous generation does: it restored the
+    /// pointer itself before spawning.
+    pub publish_on_commit: Option<PublishOnCommit<'a>>,
 }
 
 pub(crate) fn spawn_activation_successor(
@@ -82,8 +91,13 @@ pub(crate) fn spawn_activation_successor(
         .control_sock_override
         .map(Path::to_path_buf)
         .unwrap_or_else(|| successor.existing.control_sock.clone());
+    // The successor logs where an auto-spawned daemon logs, so an operator
+    // who is told to follow its progress has one known file to open.
+    let log_file = successor_log_path();
     let mut cmd = StdCommand::new(successor.daemon_bin);
-    cmd.arg("server")
+    cmd.arg("--log-file")
+        .arg(&log_file)
+        .arg("server")
         .arg("start")
         .arg("--no-access-point-loop")
         .arg("--daemon-child")
@@ -164,10 +178,101 @@ pub(crate) fn spawn_activation_successor(
     wait_for_activation_successor_ready(
         &mut child,
         waiter,
-        successor.pid_file_path,
-        successor.existing.pid,
-        ActivationBudgets::from_env(),
+        SuccessorWait {
+            pid_file_path: successor.pid_file_path,
+            old_pid: successor.existing.pid,
+            budgets: ActivationBudgets::from_env(),
+            installed_version_dir: successor.runtime_root,
+            log_file: &log_file,
+            publish_on_commit: successor.publish_on_commit,
+        },
     )
+}
+
+/// The log file a hot-upgrade successor writes: the one auto-spawned daemons
+/// write (`rest_cli::local_daemon_ensure_options` passes the same
+/// `--log-file`).
+fn successor_log_path() -> PathBuf {
+    let path = ah_logging::get_standard_log_path_for_component("daemon");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    path
+}
+
+/// What the coordinator has done with the activation pointer.
+///
+/// Once the successor commits, the predecessor is shutting down and no
+/// released build resumes serving, so the activation belongs to the successor
+/// whether or not it has finished starting (`specs/Daemon-Hot-Upgrades.md`
+/// § _Current implementation: signal-based hand-over_, step 2). The pointer is
+/// therefore published at commit: a coordinator that gives up waiting, or is
+/// interrupted, can no longer leave the running daemon and the pointer naming
+/// different versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PointerAtCommit {
+    /// Not committed yet, or nothing to publish: the pointer still names the
+    /// previous version.
+    Unchanged,
+    /// Published when the successor committed: the pointer names the
+    /// successor's installed version.
+    Published,
+    /// Publishing at commit failed; the pointer still names the previous
+    /// version.
+    Failed(String),
+}
+
+impl PointerAtCommit {
+    fn publish(hook: Option<PublishOnCommit<'_>>, successor_pid: u32) -> Self {
+        let Some(publish) = hook else {
+            return Self::Unchanged;
+        };
+        match publish() {
+            Ok(()) => {
+                info!(
+                    successor_pid,
+                    "published the activation pointer for the committed successor"
+                );
+                Self::Published
+            }
+            Err(err) => {
+                warn!(
+                    successor_pid,
+                    error = %format!("{err:#}"),
+                    "could not publish the activation pointer at commit; retrying after the takeover"
+                );
+                Self::Failed(format!("{err:#}"))
+            }
+        }
+    }
+
+    fn describe(&self, installed_version_dir: &Path) -> String {
+        match self {
+            Self::Unchanged => "the activation pointer was not changed".to_string(),
+            Self::Published => format!(
+                "the activation pointer already names {} (published when the successor committed)",
+                installed_version_dir.display()
+            ),
+            Self::Failed(err) => format!(
+                "publishing the activation pointer for {} at commit failed ({err}), so it still names the previous version; rerun the activation once a daemon serves",
+                installed_version_dir.display()
+            ),
+        }
+    }
+}
+
+/// Everything [`wait_for_activation_successor_ready`] needs besides the child
+/// and its readiness channel.
+pub(crate) struct SuccessorWait<'a> {
+    pub pid_file_path: &'a Path,
+    pub old_pid: u32,
+    pub budgets: ActivationBudgets,
+    /// The successor's installed version, named in reports.
+    pub installed_version_dir: &'a Path,
+    /// Where the successor logs, named in reports.
+    pub log_file: &'a Path,
+    /// Publishes the activation pointer once the successor has committed.
+    pub publish_on_commit: Option<PublishOnCommit<'a>>,
 }
 
 /// Budgets the coordinator applies while waiting for a successor.
@@ -203,14 +308,27 @@ impl ActivationBudgets {
 /// How often the coordinator logs that it is still waiting.
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Wait for the successor `child` to take over the PID file.
+///
+/// Before the successor commits, the coordinator may abort it at the prepare
+/// deadline (the predecessor was never signalled). Once it is seen to commit,
+/// the activation pointer is published (`wait.publish_on_commit`) and the
+/// successor is never killed; reaching the takeover backstop is reported with
+/// the state the operator is actually in.
 pub(crate) fn wait_for_activation_successor_ready(
     child: &mut std::process::Child,
     mut readiness: Option<ReadinessWaiter>,
-    pid_file_path: &Path,
-    old_pid: u32,
-    budgets: ActivationBudgets,
+    wait: SuccessorWait<'_>,
 ) -> Result<DaemonPidFile> {
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
+    let SuccessorWait {
+        pid_file_path,
+        old_pid,
+        budgets,
+        installed_version_dir,
+        log_file,
+        publish_on_commit,
+    } = wait;
     let successor_pid = child.id();
     let started = Instant::now();
     let prepare_deadline = started + budgets.prepare;
@@ -219,6 +337,7 @@ pub(crate) fn wait_for_activation_successor_ready(
     // Set once we know the predecessor has been (or may have been) asked to
     // drain; from then on the successor is never killed.
     let mut committed = false;
+    let mut pointer = PointerAtCommit::Unchanged;
     loop {
         // (1) Crash detection. Authoritative for every successor on every OS,
         //     including a successor too old to signal readiness and the Windows
@@ -234,18 +353,26 @@ pub(crate) fn wait_for_activation_successor_ready(
                 || committed
                 || predecessor_released(pid_file_path, old_pid);
             if after_commit {
+                // The predecessor is gone or going either way, so the
+                // activation is the successor's even though it failed.
+                if pointer == PointerAtCommit::Unchanged {
+                    pointer = PointerAtCommit::publish(publish_on_commit, successor_pid);
+                }
                 bail!(
-                    "successor daemon pid {successor_pid} exited with status {status} after predecessor daemon pid {old_pid} was told to drain, before taking over {} ({}); {}",
+                    "successor daemon pid {successor_pid} exited with status {status} after predecessor daemon pid {old_pid} was told to drain, before taking over {} ({}); {}; {}; its log is {}",
                     pid_file_path.display(),
                     describe_record(record.as_ref()),
-                    describe_daemon_state(pid_file_path, old_pid)
+                    describe_daemon_state(pid_file_path, old_pid),
+                    pointer.describe(installed_version_dir),
+                    log_file.display()
                 );
             }
             bail!(
-                "successor daemon pid {successor_pid} exited with status {status} before taking over {} ({}); the predecessor was never signalled: {}",
+                "successor daemon pid {successor_pid} exited with status {status} before taking over {} ({}); the predecessor was never signalled: {}; its log is {}",
                 pid_file_path.display(),
                 describe_record(record.as_ref()),
-                describe_daemon_state(pid_file_path, old_pid)
+                describe_daemon_state(pid_file_path, old_pid),
+                log_file.display()
             );
         }
 
@@ -288,17 +415,29 @@ pub(crate) fn wait_for_activation_successor_ready(
             } else if now >= prepare_deadline {
                 committed = abort_or_continue(child, pid_file_path, old_pid, budgets.prepare)?;
             }
+            if committed {
+                // The point of no return has passed: the activation is the
+                // successor's from now on, whether or not this coordinator is
+                // still waiting when it finishes starting.
+                pointer = PointerAtCommit::publish(publish_on_commit, successor_pid);
+            }
         }
         if committed && now >= takeover_deadline {
             // Never kill a committed successor: the predecessor is already
             // shutting down, so killing it would leave no daemon at all. It
             // keeps running and finishes the takeover on its own.
             bail!(
-                "successor daemon pid {successor_pid} committed the hand-over but did not take over {} within {:?} ({}); it was left running to finish the takeover and the activation pointer was not changed; {}",
-                pid_file_path.display(),
-                budgets.takeover,
-                describe_record(successor_record(pid_file_path, successor_pid, old_pid).as_ref()),
-                describe_daemon_state(pid_file_path, old_pid)
+                "{}",
+                describe_committed_successor_still_starting(&CommittedSuccessor {
+                    pid_file_path,
+                    successor_pid,
+                    old_pid,
+                    waited: budgets.takeover,
+                    record: successor_record(pid_file_path, successor_pid, old_pid).as_ref(),
+                    pointer: &pointer,
+                    installed_version_dir,
+                    log_file,
+                })
             );
         }
         if now >= next_report {
@@ -399,28 +538,108 @@ fn predecessor_released(pid_file_path: &Path, old_pid: u32) -> bool {
 
 /// One sentence on who, if anyone, is serving now — for error reports after a
 /// failed hand-over.
+///
+/// It never says that no daemon is running while one holds the instance lock:
+/// a daemon that is starting (or shutting down) holds the lock without a PID
+/// file, and clients wait for it rather than start a second one
+/// (`ah_server::client`, `Auto-Daemonization.md` § _PID file_).
 pub(crate) fn describe_daemon_state(pid_file_path: &Path, old_pid: u32) -> String {
     let current = read_pid_file_opt(pid_file_path).ok().flatten();
-    match current {
-        Some(current) if process_running(current.pid) => {
-            if current.pid == old_pid {
-                format!(
-                    "predecessor daemon pid {old_pid} still owns the PID file {}",
-                    pid_file_path.display()
-                )
-            } else {
-                format!(
-                    "the PID file {} names running daemon pid {}",
-                    pid_file_path.display(),
-                    current.pid
-                )
-            }
-        }
-        _ if process_running(old_pid) => format!(
-            "predecessor daemon pid {old_pid} is still running without a PID file (it is shutting down and exits within its drain deadline); the next `ah` command starts a fresh daemon"
-        ),
-        _ => "no daemon is running; the next `ah` command starts a fresh daemon".to_string(),
+    if let Some(current) = current.filter(|current| process_running(current.pid)) {
+        return if current.pid == old_pid {
+            format!(
+                "predecessor daemon pid {old_pid} still owns the PID file {}",
+                pid_file_path.display()
+            )
+        } else {
+            format!(
+                "the PID file {} names running daemon pid {}",
+                pid_file_path.display(),
+                current.pid
+            )
+        };
     }
+    let predecessor = if process_running(old_pid) {
+        format!("predecessor daemon pid {old_pid} is still running (shutting down); ")
+    } else {
+        String::new()
+    };
+    if ah_server::pidfile::daemon_instance_running(pid_file_path) {
+        return format!(
+            "{predecessor}no daemon is serving yet, but a daemon process holds the instance lock {} without a PID file (it is starting or shutting down), so `ah` commands wait for it (each up to {:?}, then fail) and never start a second daemon beside it",
+            ah_server::pidfile::instance_lock_path(pid_file_path).display(),
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        );
+    }
+    if predecessor.is_empty() {
+        "no daemon is running; the next `ah` command starts a fresh daemon".to_string()
+    } else {
+        format!(
+            "{predecessor}it has released its PID file and instance lock and exits within its drain deadline; the next `ah` command starts a fresh daemon"
+        )
+    }
+}
+
+/// A committed successor the coordinator stopped waiting for.
+pub(crate) struct CommittedSuccessor<'a> {
+    pub pid_file_path: &'a Path,
+    pub successor_pid: u32,
+    pub old_pid: u32,
+    pub waited: Duration,
+    pub record: Option<&'a super::handover::HandoverRecord>,
+    pub pointer: &'a PointerAtCommit,
+    pub installed_version_dir: &'a Path,
+    pub log_file: &'a Path,
+}
+
+/// The report for a committed successor that has not taken over within the
+/// coordinator's backstop. The successor is left running (it is the only
+/// daemon that can serve now), so the report says so, names the step it is
+/// in, who holds the instance lock, where the activation pointer stands, and
+/// what the operator can do.
+pub(crate) fn describe_committed_successor_still_starting(s: &CommittedSuccessor<'_>) -> String {
+    let CommittedSuccessor {
+        pid_file_path,
+        successor_pid,
+        old_pid,
+        waited,
+        record,
+        pointer,
+        installed_version_dir,
+        log_file,
+    } = *s;
+    if !process_running(successor_pid) {
+        // It exited between the liveness check and this report.
+        return format!(
+            "successor daemon pid {successor_pid} committed the hand-over but exited without taking over {} ({}); {}; {}; its log is {}",
+            pid_file_path.display(),
+            describe_record(record),
+            describe_daemon_state(pid_file_path, old_pid),
+            pointer.describe(installed_version_dir),
+            log_file.display()
+        );
+    }
+    let predecessor = if process_running(old_pid) {
+        format!("predecessor daemon pid {old_pid} is still shutting down")
+    } else {
+        format!("predecessor daemon pid {old_pid} has exited")
+    };
+    let lock = if ah_server::pidfile::daemon_instance_running(pid_file_path) {
+        format!(
+            "no daemon is serving yet; the instance lock {} is held, so `ah` commands wait for the successor (each up to {:?}, then fail) and never start a second daemon beside it",
+            ah_server::pidfile::instance_lock_path(pid_file_path).display(),
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        )
+    } else {
+        "no daemon is serving yet and the successor has not taken the instance lock (it is still waiting for the predecessor)".to_string()
+    };
+    format!(
+        "successor daemon pid {successor_pid} committed the hand-over and is still running, but has not published {} after {waited:?} ({}). It was left running to finish the takeover: {predecessor}; {lock}; {}. Follow its progress in {} or with `ah health`; if it never finishes, stop pid {successor_pid} and the next `ah` command starts a fresh daemon",
+        pid_file_path.display(),
+        describe_record(record),
+        pointer.describe(installed_version_dir),
+        log_file.display()
+    )
 }
 
 /// Running and not merely awaiting reaping.

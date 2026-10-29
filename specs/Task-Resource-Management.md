@@ -218,9 +218,10 @@ Each row is a way an actor or substrate can fail, and how the model contains it.
 A control loop closes the gap between each intent row's **desired** terminal
 state and its **observed** state. It runs:
 
-- **on startup** — every server replica, and every local daemon, reconciles
-  before serving new work, so durable state is re-established after a crash,
-  upgrade, or reboot; and
+- **on startup** — every server replica, and every local daemon, reconciles as
+  it starts, so durable state is re-established after a crash, upgrade, or
+  reboot (a local daemon runs these passes in the background and does not hold
+  its readiness for them, see § 7); and
 - **periodically**, and on an explicit "state unknown, reconcile now" signal
   from an adapter.
 
@@ -257,7 +258,7 @@ query answers the same question in a fraction of the time.
 responsibility, not a readiness one.** A scoped pass still produces the correct
 `matched` and `unmatched` sets — it asked about precisely those rows — but it
 cannot produce the _unknown_ set. So the daemon runs one **full** pass in the
-background immediately after it becomes ready, and every periodic pass
+background immediately after the startup passes, and every periodic pass
 thereafter is full. This does not weaken the quarantine guard: an unknown
 resource is **never** destroyed on first sighting (see the next paragraph — it
 must persist across `≥ 2` scans and meet a minimum age), so moving the first
@@ -516,15 +517,29 @@ Providers today: **Cloud VM adapters** (per
   the providers' `recover()` escalations (e.g. the gated FSKit reset). The same
   R1–R3 invariants and reaper semantics apply; only the substrate and the
   inventory command differ.
-- **The daemon publishes its PID file only after the startup passes complete**,
-  so those passes are on its readiness path and their cost is its startup
-  latency. They therefore run against the **ledger-scoped** inventory described
+- **The daemon does not hold its PID file for the startup passes.** They do
+  work per ledger row (an existence probe for every intent whose handle is
+  down, a lease renewal through the privileged daemon for every live ZFS
+  closure, re-establishment, reaps), each a substrate command whose latency on
+  a loaded pool is far above its idle cost. Awaited before the PID file, a busy
+  host with a large ledger kept its daemon unreachable for more than ten
+  minutes (issue
+  [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+  The daemon therefore starts them in a background task as it starts and
+  publishes its PID file without waiting; the order inside that task is
+  unchanged (startup re-establishment, startup reconcile, cleanup-candidate
+  publish, then the background full pass and the periodic loop), so the passes
+  never overlap one another. Serving meanwhile is safe for the same reason the
+  periodic pass may run while the daemon serves: a new launch commits its own
+  intent first, a resumed session re-mounts its branch on demand, and nothing
+  is reaped without the ledger and inventory evidence the pass collects. The
+  startup passes still run against the **ledger-scoped** inventory described
   in §4: for ZFS, one `zfs list` naming the active intents' datasets and
   snapshots instead of a whole-pool enumeration. A named target that does not
   exist is the normal answer (`zfs list` exits non-zero and still prints the
   rows that do exist); only a real control-plane diagnostic fails the query.
-  The first **full** enumeration runs in the background immediately after
-  readiness.
+  The first **full** enumeration follows the startup passes in the same
+  background task.
 
 ### Hosted ledger ownership
 

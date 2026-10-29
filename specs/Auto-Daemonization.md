@@ -334,6 +334,29 @@ they never delete the PID file or sockets of a daemon holding it, never spawn a 
 one beside it, and after asking an unreachable daemon to stop they confirm it is gone
 (lock released, pid exited) before replacing it — or fail, naming the PID file.
 
+#### Startup: what the PID file waits for
+
+The PID file is the daemon's readiness signal: clients that find the instance lock
+held but no PID file wait for one (up to the discovery timeout, 120 s) rather than
+start a second daemon. So the daemon awaits, between taking the lock and writing
+the PID file, only what accepting connections needs: opening (and migrating) its
+database, building the REST stack, constructing the task manager, binding the
+sockets. Work that scales with the host's history — per-session, per-recording or
+per-ledger-row passes such as the local resource reconciler's startup passes
+([Task-Resource-Management.md](Task-Resource-Management.md) § 7) and the
+recordings-index backfill — runs in background tasks started at the same point and
+is not awaited. On a busy host those passes issue several substrate commands per
+ledger row and took longer than ten minutes, during which the daemon was
+unreachable (issue
+[2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+
+Every startup step is named in the daemon log as it finishes, with its duration
+(`daemon startup step finished step=...`), and a step that takes 5 s or more is
+logged as a warning. A hot-upgrade successor also writes the step it is in as the
+`detail` of its `starting` hand-over record, so the coordinator's progress lines
+and its reports name it
+([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
+
 ### Sockets and ports
 
 - **Control socket** (`control_sock`): a per-user UDS dedicated to

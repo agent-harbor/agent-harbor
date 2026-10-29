@@ -1,0 +1,210 @@
+#+TITLE: A hot-upgrade successor stays in "starting" for over ten minutes on a busy host, and the activation report contradicts itself
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-10-29, on agents after 850beef7f)
+  :recorded: 2026-10-29
+  :observed_in: activate-installed-version on a busy fleet host, successor a release build of 35467432b
+  :area: crates/ah-cli/src/daemon/upgrade.rs (wait_for_activation_successor_ready, describe_daemon_state), crates/ah-cli/src/daemon/activate.rs (activation pointer publication), crates/ah-cli/src/daemon/runtime.rs (cold start before the PID file), crates/ah-fs-snapshots/src/reestablish.rs (spawn_local_reconciler)
+  :related: [[file:2026-10-28-hot-upgrade-handover-times-out-under-load.org][2026-10-28-hot-upgrade-handover-times-out-under-load]]
+  :END:
+
+* Observed
+
+  On the busiest fleet host (about 60 tmux windows, many sessions) the fleet
+  manager ran =ah server activate-installed-version= with a release build of
+  =35467432b=, which carries the committed hand-over protocol of the related
+  issue. It printed:
+
+  #+begin_example
+  successor daemon pid <successor> committed the hand-over but did not take over server.pid
+  within 600s (last phase starting); it was left running to finish the takeover and the
+  activation pointer was not changed; no daemon is running; the next ah command starts a
+  fresh daemon
+  #+end_example
+
+  The successor pid was still running afterwards.
+
+* Defect A: the report contradicts itself, and the pointer and the daemon can disagree
+
+** What the code meant
+
+   At the backstop (=upgrade.rs:290-300= at 850beef7f) the coordinator
+   appended =describe_daemon_state= (=upgrade.rs:402-424=), which looked only
+   at the PID file and the predecessor pid. The successor had not written the
+   PID file yet and the predecessor had exited, so it fell through to
+   =upgrade.rs:422=, "no daemon is running; the next `ah` command starts a
+   fresh daemon". Both halves were false:
+
+   - A daemon *was* running: the successor, which takes the instance lock
+     before its cold start (=runtime.rs= Phase 3/4 of the successor path) and
+     keeps it. Nothing was *serving* yet.
+   - The next =ah= command does not start a fresh daemon. A client that finds
+     the instance lock held and no PID file waits for the holder up to the
+     discovery timeout (120 s) and then fails with "a daemon holds ... but
+     publishes no PID file; refusing to start a second daemon beside it"
+     (=crates/ah-server/src/client.rs:342-360=). So two daemons cannot race,
+     and nothing hangs forever, but every =ah= command in that window waits
+     120 s and fails; once the successor writes its PID file they connect to
+     it.
+
+** The pointer
+
+   The coordinator published the activation pointer (=current.json=) only
+   after =spawn_activation_successor= returned with a takeover
+   (=activate.rs:361-377= at 850beef7f). At the backstop it returned an error,
+   so the pointer kept naming the old version while the committed successor
+   went on to take over: the running daemon and the pointer disagreed. That is
+   not cosmetic: new processes resolve the current installed version from the
+   pointer (Daemon-Hot-Upgrades.md § Nix), =cleanup-installed-version= refuses
+   only the version the pointer names, and the next activation captures the
+   wrong version as the "previous" one it would roll back to.
+
+** Fix
+
+   - Commit makes the activation the successor's: the predecessor has been
+     told to drain and no released build resumes serving. The coordinator now
+     publishes the pointer as soon as it sees the commit
+     (=PointerAtCommit::publish= in =upgrade.rs=, the =publish_on_commit= hook
+     passed by =activate.rs=), and again after the takeover (idempotent, with
+     the existing restore-and-roll-back on failure). A coordinator that stops
+     at its backstop, or is interrupted, can no longer leave them
+     inconsistent. Before commit the pointer is untouched, as before.
+   - =describe_daemon_state= never says that no daemon is running while the
+     instance lock is held; it says that a daemon holds it without a PID file
+     and that =ah= commands wait for it.
+   - The backstop report (=describe_committed_successor_still_starting=) says
+     the successor is still running and left to finish, names its hand-over
+     phase *and startup step*, whether the predecessor has exited, that no
+     daemon serves yet and the lock is held, where the activation pointer
+     stands, where the successor's log is, and what to do: follow it in the log
+     or with =ah health=; if it never finishes, stop it and the next =ah=
+     command starts a fresh daemon. The command still exits non-zero.
+   - The successor is spawned with =--log-file <daemon.log>= (the file
+     auto-spawned daemons write) so the report can name its log. It used to
+     write =acp-access-point.log= by default.
+   - Spec: [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]]
+     § _Current implementation: signal-based hand-over_, steps 4 to 6, and the
+     Nix activation contract.
+
+* Defect B: the successor's cold start blocked on per-ledger-row substrate work
+
+** What the daemon does before the PID file
+
+   Between taking the instance lock and writing the PID file
+   (=runtime.rs:2692= at 850beef7f) =run_unified_server= awaited, among the
+   steps needed to serve, the local resource reconciler's startup passes:
+   =spawn_local_reconciler(...).await= (=runtime.rs:1032-1039=), which runs
+   the M4 re-establishment pass, the M3 reconcile pass and the M10
+   cleanup-candidate publish before returning
+   (=crates/ah-fs-snapshots/src/reestablish.rs:456-500=). Each does work per
+   active ledger row (=resource_intents=, one or more per session branch):
+
+   - M4: for every =running= intent whose handle is not up, a durable-data
+     probe (=reestablish.rs:218=), which for ZFS is one synchronous
+     =zfs list -H -o name <name>= per candidate name, up to three
+     (=zfs_identity.rs:1575-1630=, =exact_resource_exists= at 581); then either
+     a re-establishment plus a fresh inventory (=reestablish.rs:247=) or a
+     reap with a second inventory and a second probe (=reestablish.rs:278=).
+   - M3: for every matched live ZFS closure, a lease renewal through the
+     privileged daemon (=zfs set= of the lease properties) inside a fenced
+     database transaction (=reconciler.rs:812=), then reaps.
+
+   Each of those is a ZFS control-plane command. Idle, a named =zfs list=
+   costs about 10 ms on a development host; on a loaded pool they queue behind
+   the pool's transaction-group syncs and the other daemons' scans (the code's
+   own comment at =zfs_identity.rs:1155-1180= notes full scans of "minutes").
+   So the cold start was O(ledger rows x substrate latency), and none of it is
+   needed to accept connections.
+
+** Measured
+
+   Fixtures in a private state root (=HOME=, =AH_HOME=, XDG directories and
+   sockets redirected; debug build of 850beef7f; one host, idle):
+
+   | fixture                                                      | baseline PID file after | fixed PID file after |
+   |--------------------------------------------------------------+-------------------------+----------------------|
+   | empty state, FS reconciler off                               | 0.88 s                  |                      |
+   | 400 recorded sessions (recordings + DB rows), reconciler off | 0.89 s                  |                      |
+   | reconciler on, 0 ledger rows, fake =zfs= at 50 ms per call   | 1.11 s                  | 0.76 s               |
+   | same, 100 running ZFS intents                                | 32.4 s (406 =zfs= calls) | 0.80 s              |
+   | same, 400 running ZFS intents                                | 110.8 s (1609 calls)    | 0.99 s               |
+
+   Sessions, recordings and their database rows do not move startup at all;
+   the ledger does, linearly, at about four substrate calls per row before the
+   PID file. With the fix the same calls happen after the PID file. The fake
+   =zfs= reports every named dataset absent and an empty pool, so the fixture
+   exercises the probe-and-reap path; a host whose rows are live pays lease
+   renewals (=zfs set=) instead, which are slower than a =zfs list=.
+
+   Not measured on the affected host itself: its ledger size, its pool's
+   per-command latency, and the successor's log were not available here. The
+   successor of =35467432b= wrote its log to =acp-access-point.log= in the
+   standard log directory; the timestamps of "Task-Resource-Management
+   M3/M4/M10 ... complete" against its first line would confirm that this pass
+   is what kept it in =starting=. No other step on the readiness path scales
+   with sessions (each step is now logged with its duration, see below).
+
+** Fix
+
+   - =spawn_local_resource_reconciler= (=runtime.rs=) starts the reconciler in
+     a background task: database open, startup passes, background full pass
+     and periodic loop, in the same order, so the passes never overlap. The PID
+     file no longer waits for it. Serving meanwhile is safe for the reason the
+     periodic pass already runs while serving.
+   - Granular startup reporting: =crates/ah-cli/src/daemon/startup_progress.rs=
+     names every step between the instance lock and the PID file, logs each
+     with its duration (a warning at 5 s or more), and for a committed
+     hot-upgrade successor writes the step into the =starting= hand-over
+     record's =detail=, so "last phase starting" now reads e.g. "last phase
+     starting (startup step: cloud-lease reconciler startup pass (began 3s
+     into startup))".
+   - Specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+     § _Startup: what the PID file waits for_;
+     [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]
+     § 4 and § 7.
+
+* Regression tests
+
+  =crates/ah-cli/tests/daemon_hot_upgrade_handover.rs=:
+
+  - =committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_activation=:
+    the successor commits, then stalls in startup past a 6 s backstop. The
+    report must say it is still running, name the startup step, say the lock
+    is held and the pointer already names N+1, and must not say "no daemon is
+    running" or "activation pointer was not changed"; the pointer must name N+1
+    right away, and the successor must then take over. Reverting =upgrade.rs=
+    and =activate.rs= reproduces the fleet message verbatim ("...the activation
+    pointer was not changed; no daemon is running; the next `ah` command starts
+    a fresh daemon") and fails the test.
+  - =successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation=:
+    120 ledger rows on a fake substrate at 0.1 s per call (about 50 s of
+    startup passes); the hand-over must complete within 40 s and a ledger
+    target must still be probed after the takeover. It completes in about
+    5 s; with =runtime.rs= reverted it took 56 s and failed.
+  - Unit tests in =startup_progress.rs=: steps reach the hand-over record until
+    =finish=, and nothing overwrites =serving= afterwards.
+
+* Guidance for the affected host
+
+  - The successor it reported was left running and, given the measurements
+    above, most likely finished its startup passes and took over afterwards.
+    Check with =ah health= or the PID file. Its activation pointer was not
+    published (the build predates this fix), so =current.json= may still name
+    the previous version while the new one serves.
+  - Rerun the activation once a build with this fix is installed: with the
+    daemon serving it hands over again, and this time the successor publishes
+    its PID file in seconds and the pointer is published at commit. Rerunning
+    it with =35467432b= itself would repeat the long =starting= phase, though a
+    shorter one, since the first successor's passes already settled most of
+    the ledger.
+
+* Still open
+
+  - The other awaited startup passes (the cloud-lease reconciler's startup
+    pass, the sandbox-job manager's leftover-job reconcile) scale with cloud
+    leases and sandbox jobs, not sessions, and stay on the readiness path; the
+    new step log shows their cost if that ever matters.
+  - The activation still exits non-zero at the backstop while the successor
+    keeps starting. A distinct exit status for "committed, still starting"
+    would let a fleet manager tell it from a failure without parsing text.
