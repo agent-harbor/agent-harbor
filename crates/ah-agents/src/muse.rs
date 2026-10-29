@@ -2179,9 +2179,25 @@ done
             "{command}"
         );
         assert!(!command.contains("AH_UNRELATED"), "{command}");
+        // Parsed, not compared as text. `serde_json` emits object keys in
+        // insertion order when its `preserve_order` feature is enabled and
+        // sorted otherwise, and Cargo unifies features across the packages a
+        // build selects -- this workspace's lockfile resolves `indexmap` under
+        // `serde_json`, so a whole-workspace build turns it on and a narrower
+        // one need not. The same assertion therefore passed under
+        // `-p ah-agents` and failed in the broad shard, on key order alone.
+        // Muse parses this value, so neither order is more correct; only the
+        // string comparison made the test depend on which shard ran it.
+        let override_arg = MuseAgent::snapshot_hooks_config_override("snap");
+        let (setting, value) =
+            override_arg.split_once('=').expect("the override is a `key=value` setting");
+        assert_eq!(setting, "hooks.PostToolUse");
         assert_eq!(
-            MuseAgent::snapshot_hooks_config_override("snap"),
-            r#"hooks.PostToolUse=[{"hooks":[{"command":"snap || true","type":"command"}],"matcher":".*"}]"#
+            serde_json::from_str::<serde_json::Value>(value).expect("the override's value is JSON"),
+            serde_json::json!([{
+                "matcher": ".*",
+                "hooks": [{ "type": "command", "command": "snap || true" }]
+            }])
         );
     }
 
