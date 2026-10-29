@@ -9,6 +9,7 @@
 //! is therefore built so that an unfamiliar value is kept verbatim rather than
 //! dropped or defaulted.
 
+pub mod account_plan;
 pub mod classified;
 pub mod coding_plan;
 pub mod model;

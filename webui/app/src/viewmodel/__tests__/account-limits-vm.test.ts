@@ -30,6 +30,7 @@ import type {
 
 import {
   accountGuidance,
+  toSubscriptionModel,
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
@@ -2369,5 +2370,76 @@ describe('account-limits view model tells the user what to do about an account (
     expect(
       accountGuidance(account('gemini:k', { limit_provider: 'google-api', no_limit_source: true })),
     ).toBeNull();
+  });
+});
+
+// =============================================================================
+// AL31: plans read by the subscription model
+// =============================================================================
+
+describe('account-limits view model shows the plan as the subscription model reads it (AL31)', () => {
+  it('names a known tier, keeps an unknown one verbatim and marked, and drops nothing', () => {
+    expect(
+      toSubscriptionModel({ family: 'grok', tier: 'x.premium_plus', raw_tier: 'X Premium+' }),
+    ).toMatchObject({ label: 'Grok · X Premium+', tierUnknown: false });
+    expect(toSubscriptionModel({ family: 'minimax', raw_tier: 'Plus' })).toMatchObject({
+      label: 'MiniMax · Plus (unrecognized)',
+      tierLabel: 'Plus',
+      tierUnknown: true,
+    });
+    expect(toSubscriptionModel({ family: 'cursor' })).toMatchObject({
+      label: 'Cursor',
+      tierLabel: null,
+      tierUnknown: false,
+    });
+    expect(toSubscriptionModel(undefined)).toBeNull();
+    // A family a newer server names is shown as sent.
+    expect(toSubscriptionModel({ family: 'newco', raw_tier: 'gold' })?.label).toBe(
+      'newco · gold (unrecognized)',
+    );
+    expect(
+      toSubscriptionModel({ family: 'x', tier: 'x.premium_plus', surfaces: ['grok', 'cursor'] })
+        ?.surfaceLabels,
+    ).toEqual(['Grok', 'Cursor']);
+  });
+
+  it('carries the view on the card and replaces it from a credentials update', () => {
+    const grok = account('grok:gmail', {
+      limit_provider: 'xai',
+      plan_tier: 'SuperGrok Heavy',
+      subscription: { family: 'grok', tier: 'SuperGrok Heavy', raw_tier: 'SuperGrok Heavy' },
+    });
+    expect(toAccountCardModel(grok, NOW).subscription?.label).toBe('Grok · SuperGrok Heavy');
+    expect(toAccountCardModel(account('claude:work'), NOW).subscription).toBeNull();
+
+    const state = stateFromList({ accounts: [grok], now_ms: NOW } as AccountLimitsList, NOW);
+    const { state: updated } = applyCredentialsUpdated(
+      state,
+      {
+        account_id: 'grok:gmail',
+        signed_in: 'signed_in',
+        plan_tier: 'X Premium+',
+        subscription: { family: 'grok', tier: 'x.premium_plus', raw_tier: 'X Premium+' },
+        availability: grok.availability,
+        credentials: [],
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(updated.accounts[0]?.subscription?.tier).toBe('x.premium_plus');
+    // An update from a server that predates AL31 drops the stale view.
+    const { state: older } = applyCredentialsUpdated(
+      updated,
+      {
+        account_id: 'grok:gmail',
+        signed_in: 'signed_in',
+        plan_tier: 'X Premium+',
+        availability: grok.availability,
+        credentials: [],
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(older.accounts[0]?.subscription).toBeUndefined();
   });
 });

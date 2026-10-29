@@ -52,6 +52,7 @@ import type {
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
   AccountLimitsSyncStatus,
+  AccountSubscriptionView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -223,9 +224,14 @@ export function applyCredentialsUpdated(
 ): UpdateResult {
   const index = state.accounts.findIndex(account => account.account_id === update.account_id);
   if (index < 0) return { state, applied: false };
-  // The summary is replaced with the event's; an event without one (a
-  // server that predates AL4b) drops it rather than keeping a stale one.
-  const { credential_summary: _stale, ...account } = state.accounts[index]!;
+  // The summary and the subscription view are replaced with the event's; an
+  // event without one (a server that predates AL4b or AL31) drops it rather
+  // than keeping a stale one.
+  const {
+    credential_summary: _stale,
+    subscription: _staleSubscription,
+    ...account
+  } = state.accounts[index]!;
   const accounts = state.accounts.slice();
   accounts[index] = {
     ...account,
@@ -234,6 +240,7 @@ export function applyCredentialsUpdated(
     availability: update.availability,
     credentials: update.credentials,
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
+    ...(update.subscription ? { subscription: update.subscription } : {}),
   };
   return {
     state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
@@ -1161,6 +1168,8 @@ export interface AccountCardModel {
   provider: string;
   providerLabel: string;
   planTier: string | null;
+  /** The plan as the subscription model reads it (AL31), or `null`. */
+  subscription: SubscriptionModel | null;
   availability: AvailabilityModel;
   /** The provider exposes no limits: a state, not an error. */
   noLimitSource: boolean;
@@ -1802,6 +1811,66 @@ export function accountGuidance(account: AccountLimits): AccountGuidanceModel | 
   return null;
 }
 
+/** An account's plan as the subscription model reads it (AL31). */
+export interface SubscriptionModel {
+  /** The family's display name (`Grok`, `MiniMax`). */
+  familyLabel: string;
+  /**
+   * The tier to show: the known tier's display name, else the provider's own
+   * string verbatim; `null` when no tier was stated.
+   */
+  tierLabel: string | null;
+  /** Whether the tier is one the model does not know (shown as stated). */
+  tierUnknown: boolean;
+  /** The surfaces one subscription entitles (`Grok`, `Cursor`); empty until observed. */
+  surfaceLabels: string[];
+  /** `Grok · X Premium+`, or `Grok · Plus (unrecognized)`. */
+  label: string;
+}
+
+const FAMILY_LABELS: Record<string, string> = {
+  x: 'X',
+  grok: 'Grok',
+  cursor: 'Cursor',
+  muse: 'Muse',
+  meta: 'Meta AI',
+  google: 'Google',
+  moonshot: 'Kimi',
+  zai: 'Z.ai GLM',
+  minimax: 'MiniMax',
+};
+
+/** Display names of the tiers the subscription model knows, by canonical id. */
+const TIER_LABELS: Record<string, string> = {
+  'SuperGrok Heavy': 'SuperGrok Heavy',
+  'x.premium': 'X Premium',
+  'x.premium_plus': 'X Premium+',
+};
+
+/**
+ * The card's view of `subscription`: known tiers by display name, unknown
+ * ones verbatim and marked, never dropped (Subscription-Model rule).
+ */
+export function toSubscriptionModel(
+  subscription: AccountSubscriptionView | undefined,
+): SubscriptionModel | null {
+  if (!subscription) return null;
+  const familyLabel = FAMILY_LABELS[subscription.family] ?? subscription.family;
+  const known = subscription.tier ? (TIER_LABELS[subscription.tier] ?? subscription.tier) : null;
+  const tierLabel = known ?? subscription.raw_tier ?? null;
+  const tierUnknown = known === null && tierLabel !== null;
+  const surfaceLabels = (subscription.surfaces ?? []).map(s => FAMILY_LABELS[s] ?? s);
+  const tierPart =
+    tierLabel === null ? '' : ` · ${tierLabel}${tierUnknown ? ' (unrecognized)' : ''}`;
+  return {
+    familyLabel,
+    tierLabel,
+    tierUnknown,
+    surfaceLabels,
+    label: `${familyLabel}${tierPart}`,
+  };
+}
+
 /** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
 export interface RefreshAttemptModel {
   collector: string;
@@ -1929,6 +1998,7 @@ export function toAccountCardModel(
     provider: account.limit_provider,
     providerLabel: providerLabel(account.limit_provider),
     planTier: account.plan_tier,
+    subscription: toSubscriptionModel(account.subscription),
     availability: toAvailabilityModel(account, nowMs),
     noLimitSource: account.no_limit_source,
     noObservations: !account.no_limit_source && account.windows.length === 0,

@@ -7355,6 +7355,45 @@
     refused credential and one with a drifted collector show their notes, and
     that dismissing one keeps it hidden after a reload.
 
+** AL31: Plans read by the subscription model
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL28
+   :external_prereqs: specs/Subscription-Model.md SM1 (the model crate); SM2 for surfaces
+   :complexity: small
+   :END:
+
+*** Goal
+    Give each account a structured plan beside the free-form =plan_tier=:
+    the subscription family, a known tier by canonical id, an unknown one
+    verbatim, and the surfaces one subscription entitles. Accepted when a
+    known tier renders by name, an unknown one verbatim and marked, and the
+    view survives credential updates.
+
+*** Status
+    Partially completed (2026-10-31). The family, tier and raw tier are
+    served and rendered; the surfaces wait for Subscription-Model SM2 (the
+    Grok =/rest/subscriptions= adapter and its recorded fixtures).
+
+*** Deliverables
+    - =ah_subscriptions::account_plan= (=family_for_limit_provider=,
+      =plan_view=); =AccountSubscriptionView= on =AccountLimits= and
+      =AccountCredentialsUpdated= (optional, additive; OpenAPI regenerated);
+      the server's =subscription_view=.
+    - The WebUI's =toSubscriptionModel= and the row's =Family · Tier= label
+      (an unknown tier marked "unrecognized"), the SSE update replacing or
+      dropping the view.
+
+*** Verification
+    - =ah-subscriptions= (30 of 30), =ah-rest-server=
+      =the_subscription_view_names_known_tiers_and_keeps_unknown_ones=, the
+      view model and dashboard tests (125 of 125 with the page test).
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's dashboard, check the Grok accounts' tiers
+    (SuperGrok Heavy, X Premium+) and that an unrecognized plan shows as
+    stated.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

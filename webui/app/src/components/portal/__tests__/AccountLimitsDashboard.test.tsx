@@ -735,3 +735,31 @@ describe('AccountLimitsDashboard guidance (G3)', () => {
     expect(screen.queryByTestId('account-limits-guidance-opencode-drifted')).toBeNull();
   });
 });
+
+describe('AccountLimitsDashboard subscription label (AL31)', () => {
+  it('shows the plan as the subscription model reads it, an unknown tier marked', () => {
+    const accounts = [
+      account('grok:gmail', {
+        limit_provider: 'xai',
+        plan_tier: 'SuperGrok Heavy',
+        subscription: { family: 'grok', tier: 'SuperGrok Heavy', raw_tier: 'SuperGrok Heavy' },
+      }),
+      account('opencode:mm', {
+        limit_provider: 'minimax',
+        plan_tier: 'Plus',
+        subscription: { family: 'minimax', raw_tier: 'Plus' },
+      }),
+      account('claude:work', { plan_tier: 'max' }),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
+    expect(screen.getByTestId('account-limits-subscription-grok-gmail').textContent).toContain(
+      'Grok · SuperGrok Heavy',
+    );
+    const unknown = screen.getByTestId('account-limits-subscription-opencode-mm');
+    expect(unknown.textContent).toContain('MiniMax · Plus (unrecognized)');
+    expect(unknown.getAttribute('data-tier-unknown')).toBe('true');
+    // Without a subscription view, the raw plan still shows.
+    expect(screen.queryByTestId('account-limits-subscription-claude-work')).toBeNull();
+    expect(screen.getByTestId('account-limits-row-claude-work').textContent).toContain('max');
+  });
+});

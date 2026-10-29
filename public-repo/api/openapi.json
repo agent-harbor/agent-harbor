@@ -264,6 +264,17 @@
           "signed_in": {
             "type": "string",
             "description": "The account's signed-in state after the change."
+          },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "The account's subscription view after the change (AL31); omitted by a\nserver that predates it."
+              }
+            ]
           }
         }
       },
@@ -1229,6 +1240,17 @@
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
           },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "`plan_tier` read by the subscription model (AL31); absent for a\nprovider without a modelled subscription family, and from a server\nthat predates it."
+              }
+            ]
+          },
           "vault_credentials": {
             "type": "array",
             "items": {
@@ -1891,6 +1913,40 @@
               "null"
             ],
             "description": "The windows a reset clears, as the provider names them\n(`five_hour`, `five_hour,seven_day`); `null` when it does not say."
+          }
+        }
+      },
+      "AccountSubscriptionView": {
+        "type": "object",
+        "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
+        "required": [
+          "family"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "description": "The subscription family (`grok`, `cursor`, `google`, `moonshot`,\n`zai`, `minimax`)."
+          },
+          "raw_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier exactly as the provider stated it; kept even when unknown."
+          },
+          "surfaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The surfaces this one subscription entitles (`grok`, `cursor`), when\nobserved; empty until the subscriptions adapter reads them."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
           }
         }
       },

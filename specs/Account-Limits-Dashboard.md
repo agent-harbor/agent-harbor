@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL30 in
+> **Status:** ☐ Planned. Milestones AL1-AL31 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -3722,6 +3722,29 @@ window, label, confirmed, stale, age, source}`, or `null` when the provider or a
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
 
+#### Plans and subscriptions
+
+Milestone AL31. `plan_tier` is the free-form plan string an account's credential facts state. It
+cannot say which subscription family a plan belongs to or whether the tier is one Agent Harbor
+knows. Each account (and each `credentials_updated` event) therefore also carries `subscription`,
+the plan as the subscription model ([Subscription-Model.md](Subscription-Model.md)) reads it.
+`plan_tier` stays for older clients.
+
+- **`family`**: the subscription family of the account's limit provider
+  (`ah_subscriptions::account_plan`): `xai` → `grok`, `cursor` → `cursor`, `google-code-assist` →
+  `google`, `moonshot` → `moonshot`, `zai` → `zai`, `minimax` → `minimax`. A provider billed per
+  token (an API key) has no subscription and no `subscription` object.
+- **`tier`**: the tier's canonical id in the model's vocabulary (`x.premium_plus`,
+  `SuperGrok Heavy`) when it is known; clients map it to a display name.
+- **`raw_tier`**: the plan exactly as stated, kept even when unknown. An unknown tier is shown
+  verbatim and marked "unrecognized", never dropped.
+- **`surfaces`**: the surfaces one subscription entitles (one universal-X subscription backing
+  both Grok and Cursor). It is empty until the Grok subscriptions adapter (Subscription-Model SM2)
+  reads them from `/rest/subscriptions`; the WebUI then shows the shared subscription on each
+  surface's row.
+
+The dashboard row shows `Family · Tier` in place of the bare plan string when the view is present.
+
 #### Upgrade and re-authentication guidance
 
 Milestone AL30. The signals that an account needs the user (a refused credential, a collector's
@@ -4137,7 +4160,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL30 in
+All of this document is planned work. Milestones AL1-AL31 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -4215,6 +4238,14 @@ The dashboard's order and density (milestone AL28):
   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)). `ah
 credentials status` keeps its own `--sort` (availability, provider); ordering it by the score
   is not part of AL28.
+
+Plans read by the subscription model (milestone AL31):
+
+- ⚠ **`subscription` on accounts and credential updates (AL31).** Implemented (2026-10-31); see
+  [Plans and subscriptions](#plans-and-subscriptions). Rust (`plan_view`, `subscription_view`)
+  and WebUI (`toSubscriptionModel`, the row label) tests pass. Pending: the shared-subscription
+  surfaces, which wait for Subscription-Model SM2 and its recorded fixtures from the operator
+  workstation.
 
 User-facing guidance (milestone AL30):
 

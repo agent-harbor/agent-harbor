@@ -692,6 +692,7 @@ export type {
   AccountLimitCollector,
   AccountLimitRefusedRequest,
   AccountLimits,
+  AccountSubscriptionView,
   AccountCredentialSummary,
   AccountRefreshing,
   AccountRefreshAttempt,

@@ -8244,6 +8244,21 @@ export interface AccountLimitRefusedRequest {
 }
 
 /** One account's limits. */
+/**
+ * An account's plan read by the subscription model (AL31). Mirrors the Rust
+ * `AccountSubscriptionView`.
+ */
+export interface AccountSubscriptionView {
+  /** The family (`grok`, `cursor`, `google`, `moonshot`, `zai`, `minimax`). */
+  family: string;
+  /** The tier's canonical id when the model knows it (`x.premium_plus`). */
+  tier?: string;
+  /** The tier exactly as the provider stated it, kept even when unknown. */
+  raw_tier?: string;
+  /** The surfaces one subscription entitles, when observed. */
+  surfaces?: string[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
@@ -8251,6 +8266,8 @@ export interface AccountLimits {
   name: string;
   limit_provider: string;
   plan_tier: string | null;
+  /** `plan_tier` read by the subscription model (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   signed_in: string;
   availability: AccountAvailability;
   windows: AccountLimitWindow[];
@@ -8558,6 +8575,8 @@ export interface AccountCredentialsUpdated {
   account_id: string;
   signed_in: string;
   plan_tier: string | null;
+  /** The subscription view after the change (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   availability: AccountAvailability;
   credentials: AccountCredentialFacts[];
   /** AL4b; absent from servers that predate it. */

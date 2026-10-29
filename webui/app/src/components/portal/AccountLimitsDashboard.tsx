@@ -998,7 +998,27 @@ function AccountRow(props: {
                   {props.card.agent}
                 </span>
                 {props.card.providerLabel}
-                <Show when={props.card.planTier}> · {props.card.planTier}</Show>
+                {/* AL31: the plan as the subscription model reads it (an
+                    unknown tier verbatim and marked), else the raw plan. */}
+                <Show
+                  when={props.card.subscription}
+                  fallback={<Show when={props.card.planTier}> · {props.card.planTier}</Show>}
+                >
+                  {subscription => (
+                    <span
+                      data-testid={`account-limits-subscription-${testId()}`}
+                      data-tier-unknown={subscription().tierUnknown ? 'true' : undefined}
+                      title={
+                        subscription().surfaceLabels.length > 0
+                          ? `One subscription for: ${subscription().surfaceLabels.join(', ')}`
+                          : undefined
+                      }
+                    >
+                      {' '}
+                      · {subscription().label}
+                    </span>
+                  )}
+                </Show>
               </span>
             </span>
             <span class="ml-auto md:hidden">

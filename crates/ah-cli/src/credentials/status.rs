@@ -2899,6 +2899,7 @@ mod tests {
             name: "work-a".into(),
             limit_provider: "anthropic".into(),
             plan_tier: Some("max".into()),
+            subscription: None,
             signed_in: "signed_in".into(),
             availability: AccountAvailability {
                 state: "now".into(),
@@ -4111,6 +4112,7 @@ claude:work-a
             account_id: "claude:work-a".into(),
             signed_in: "signed_in".into(),
             plan_tier: None,
+            subscription: None,
             availability: list.accounts[0].availability.clone(),
             credentials: vec![key.clone()],
             credential_summary: None,
