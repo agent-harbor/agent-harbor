@@ -341,7 +341,7 @@ simulated providers these tests share.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q99) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q100) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **What the device's agent sees.**
 

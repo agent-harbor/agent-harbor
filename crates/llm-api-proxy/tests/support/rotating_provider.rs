@@ -1409,6 +1409,29 @@ impl RotatingProviderSim {
                 state.serial += 1;
                 (200, "text/event-stream", responses_sse(state.serial))
             }
+            // grok's main loop runs on chat completions for a model its
+            // catalog lists without a Responses backend (grok 1.0.70 with
+            // the simulated `/v1/models`); a generic JSON answer would make
+            // it retry an "empty response" for minutes.
+            200 if style == Style::Grok
+                && method == "POST"
+                && path.ends_with("/chat/completions") =>
+            {
+                state.serial += 1;
+                (200, "text/event-stream", chat_completions_sse(state.serial))
+            }
+            // xAI's tokenizer (`POST /v1/tokenize-text`), which grok calls
+            // for its context snapshot: one token per call is enough.
+            200 if style == Style::Grok && method == "POST" && path.ends_with("/tokenize-text") => {
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "token_ids": [{ "token_id": 1, "string_token": "x", "token_bytes": [120] }],
+                    })
+                    .to_string(),
+                )
+            }
             // Claude Code's profile lookup, as Anthropic answers it for a
             // Max plan (non-personal fake values).
             200 if style == Style::Claude && method == "GET" && path == "/api/oauth/profile" => (
@@ -1613,6 +1636,35 @@ fn responses_sse(serial: usize) -> String {
         out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
     }
     out
+}
+
+/// A minimal OpenAI chat-completions SSE stream for answer number `serial`:
+/// the assistant role, one content delta, a `stop` chunk with usage and the
+/// `[DONE]` sentinel
+/// (<https://platform.openai.com/docs/api-reference/chat-streaming>).
+fn chat_completions_sse(serial: usize) -> String {
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        let mut chunk = serde_json::json!({
+            "id": format!("chatcmpl-sim-{serial}"),
+            "object": "chat.completion.chunk",
+            "created": chrono::Utc::now().timestamp(),
+            "model": "sim-model",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+        });
+        if finish.is_some() {
+            chunk["usage"] = serde_json::json!({ "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 });
+        }
+        format!("data: {chunk}\n\n")
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            serde_json::json!({ "role": "assistant", "content": "" }),
+            None
+        ),
+        chunk(serde_json::json!({ "content": SIM_ANSWER_TEXT }), None),
+        chunk(serde_json::json!({}), Some("stop")),
+    )
 }
 
 /// Forward a Cloud Code request to `backend` (plain HTTP) without its
