@@ -129,6 +129,22 @@ impl RemoteLlmProxyLaunch {
         self.selected.as_ref().map(|(account, _)| account.as_str())
     }
 
+    /// The OpenCode provider whose models the session must run (decision
+    /// Q106): the provider of the placeholder login of the capture session
+    /// this launch opened, or of the one it joins (as [`prepare_relay`] will
+    /// find it). `None` when the launch serves another agent, when the
+    /// session carries no OpenCode login (a provider API key, which comes
+    /// without a descriptor), or before a session is opened.
+    pub fn opencode_session_provider(&self) -> Option<String> {
+        if self.served_agent != AgentSoftware::Opencode || self.bridge.is_some() {
+            return None;
+        }
+        session_opencode_provider(
+            self.proxy.url.origin(),
+            self.opened.clone().or_else(joined_capture_session),
+        )
+    }
+
     /// The agent whose provider traffic the launch carries, and whose
     /// account the proxy host selects: for the ACP client, the bridged agent
     /// (decision Q96), otherwise the launched agent.
@@ -1221,6 +1237,17 @@ async fn credential_shim_for_launch(
             None
         }
     }
+}
+
+/// The OpenCode provider of `session`'s placeholder login (decision Q106),
+/// when `session` is a capture session on the proxy at `url` (the check
+/// [`prepare_relay`] makes before joining it) and its descriptor names a
+/// login OpenCode uses. A malformed descriptor names none here;
+/// [`prepare_relay`] refuses it when the relay is prepared.
+fn session_opencode_provider(url: &str, session: Option<RecordedLlmProxy>) -> Option<String> {
+    let session = session.filter(|session| session.url == url)?;
+    let descriptor: PlaceholderDescriptor = serde_json::from_value(session.placeholder?).ok()?;
+    descriptor.opencode_provider().map(str::to_string)
 }
 
 /// Obtain the verified CA, the device token and a capture session for
@@ -2333,6 +2360,52 @@ mod tests {
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
         }
+    }
+
+    /// Q106: the provider a remote-mode OpenCode's model is chosen for comes
+    /// from the placeholder login of the capture session the launch opened
+    /// or joins on the same proxy: `openai` for a held ChatGPT (Codex) login,
+    /// `xai` for a held SuperGrok (grok) login, the gateway of a Zen key;
+    /// none for a session on another proxy, without a descriptor (a provider
+    /// API key) or with one OpenCode cannot use.
+    #[test]
+    fn opencode_provider_follows_the_sessions_placeholder_login() {
+        let url = "https://proxy.example.com:18443";
+        let session = |url: &str, placeholder: Option<serde_json::Value>| {
+            Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-1".to_string(),
+                placeholder,
+            })
+        };
+        let codex = serde_json::json!({"shape": "codex-chatgpt", "account_id": "acct"});
+        let grok = serde_json::json!({
+            "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "fake"
+        });
+        let zen = serde_json::json!({"shape": "opencode-key", "provider": "opencode"});
+        let agy = serde_json::json!({"shape": "agy-google", "auth_method": "consumer"});
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(codex.clone()))).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(grok))).as_deref(),
+            Some("xai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(zen))).as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(agy))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, session(url, None)), None);
+        assert_eq!(
+            session_opencode_provider(url, session("https://other.example.com", Some(codex))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, None), None);
     }
 
     #[test]

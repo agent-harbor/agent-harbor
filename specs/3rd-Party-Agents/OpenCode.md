@@ -272,6 +272,13 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   ChatGPT and SuperGrok tokens on `chatgpt.com` and `api.x.ai`. OpenCode's own refresh of a
   placeholder (`POST auth.openai.com/oauth/token` or `auth.x.ai/oauth2/token`, form-encoded) is
   answered by the proxy and never reaches the provider.
+- The device's OpenCode runs a model of the placeholder login's provider
+  (decision Q106 of [Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md#decisions)):
+  an explicit `--model` (Agent Harbor's, or after `--`) stands, and so does a
+  configured or recent model already on that provider; otherwise the launch
+  passes `--model openai/<policy model>` for a held ChatGPT login (`xai/…` for
+  SuperGrok). Without it a fresh OpenCode configuration picks an OpenCode Zen
+  model, which the proxy does not present the account on.
 - Verified with the real OpenCode 1.19.0 on Linux (`held_login_remote_launch_e2e.rs`): a turn on a
   held ChatGPT login with a forced placeholder refresh, and a turn on a Zen key. Hermetic runs set
   `OPENCODE_DISABLE_MODELS_FETCH`, `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_LSP_DOWNLOAD`

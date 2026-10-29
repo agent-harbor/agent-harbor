@@ -854,6 +854,58 @@ async fn launch_as(
     sandboxed_under: Option<&HostNames>,
     log: &mut TestLog,
 ) -> Launch {
+    launch_with(
+        device,
+        agent,
+        account,
+        binary,
+        run,
+        extra_env,
+        agent_args,
+        sandboxed_under,
+        LaunchOptions::default(),
+        log,
+    )
+    .await
+}
+
+/// How [`launch_with`] departs from the usual test launch.
+struct LaunchOptions {
+    /// Pass the test's fixed `--model` for agents that get one (OpenCode,
+    /// agy, Copilot CLI). Off, the launch chooses the model itself.
+    test_model: bool,
+    /// The provider keys the operator has exported ([`OPERATOR_KEYS`]).
+    operator_keys: &'static [(&'static str, &'static str)],
+    /// Launch as `ai --ah-lite` does: the direct launcher with
+    /// `--home-isolation host`, the caller's HOME being the device's scratch
+    /// one (`_AH_TEST_HOME`).
+    host_home: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            test_model: true,
+            operator_keys: OPERATOR_KEYS,
+            host_home: false,
+        }
+    }
+}
+
+/// [`launch_as`] with `options`.
+#[allow(clippy::too_many_arguments)]
+async fn launch_with(
+    device: &Device,
+    agent: &str,
+    account: &str,
+    binary: &Path,
+    run: &str,
+    extra_env: &[(&str, &str)],
+    agent_args: &[&str],
+    sandboxed_under: Option<&HostNames>,
+    options: LaunchOptions,
+    log: &mut TestLog,
+) -> Launch {
     let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
     let mut command = match sandboxed_under {
         Some(names) => names.command(ah),
@@ -931,6 +983,17 @@ async fn launch_as(
     } else if sandboxed_under.is_some() {
         // The default launch: `ah <agent>` sandboxes by default on Linux.
         command.arg(agent).args(["--fs-snapshots", "disable"]);
+    } else if options.host_home {
+        // `ai --ah-lite`: the direct launcher on the caller's own HOME, which
+        // is the device's scratch HOME (`_AH_TEST_HOME`, below), never the
+        // real one of the user running the tests.
+        command.arg(agent).args([
+            "--no-sandbox",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+        ]);
     } else if agent_args.is_empty() {
         command.args(["agent", "start", "--agent", agent]);
     } else {
@@ -957,6 +1020,7 @@ async fn launch_as(
         // agy selects its model from the Cloud Code catalog; the test
         // server lists its deterministic fixture model.
         .args(match (agent, account) {
+            _ if !options.test_model => &[][..],
             ("agy", _) => &["--model", "agent-harbor-test"][..],
             // OpenCode on a held ChatGPT login runs an `openai/` model (its
             // ChatGPT plugin rewrites the request to chatgpt.com); on a Zen
@@ -971,15 +1035,17 @@ async fn launch_as(
         })
         // Only `ah agent start` takes `--session-id` and `--prompt`; the
         // direct launcher takes the prompt as its positional argument.
-        .args(if sandboxed_under.is_none() && !passes_agent_args {
-            vec![
-                "--session-id".to_string(),
-                format!("ses-held-login-{run}"),
-                "--prompt".to_string(),
-            ]
-        } else {
-            Vec::new()
-        })
+        .args(
+            if sandboxed_under.is_none() && !passes_agent_args && !options.host_home {
+                vec![
+                    "--session-id".to_string(),
+                    format!("ses-held-login-{run}"),
+                    "--prompt".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+        )
         .arg("Reply with one short sentence.")
         .args(if passes_agent_args {
             &["--"][..]
@@ -1027,8 +1093,11 @@ async fn launch_as(
     if agent == "agy" {
         command.env("AH_ANTIGRAVITY_BINARY", binary);
     }
-    for (name, value) in OPERATOR_KEYS {
+    for (name, value) in options.operator_keys {
         command.env(name, value);
+    }
+    if options.host_home {
+        command.env("_AH_TEST_HOME", &device.home);
     }
     for (name, value) in extra_env {
         command.env(name, value);
@@ -3246,6 +3315,148 @@ async fn e2e_real_opencode_runs_on_a_held_chatgpt_login_and_its_refresh_never_re
         ],
         &format!("{}\n{}", launched.stdout, launched.stderr),
     );
+}
+
+/// The operator keys of a host that exports no OpenAI key (the fleet's
+/// macOS host of UXFIX 8): Agent Harbor's environment-keyed OpenCode model
+/// policy then names no model.
+const OPERATOR_KEYS_WITHOUT_OPENAI: &[(&str, &str)] = &[
+    ("CODEX_API_KEY", "sk-fake-operator-exported-codex-key"),
+    ("XAI_API_KEY", "xai-fake-operator-exported-key"),
+];
+
+/// UXFIX 8 / decision Q106: the real OpenCode, launched in remote mode on a
+/// held ChatGPT login with no `--model` and no OpenAI key exported, runs
+/// Agent Harbor's `openai/` policy model, and its turn reaches the simulated
+/// ChatGPT backend with the held login; nothing reaches the OpenCode Zen
+/// gateway (`opencode.ai`), where the proxy does not present the account.
+/// Two devices:
+///
+/// - a **fresh configuration** (empty scratch HOME and XDG directories);
+/// - launched as `ai --ah-lite` does (`--home-isolation host`, the caller's
+///   HOME being the scratch one through `_AH_TEST_HOME`), where the
+///   operator's OpenCode configuration and state choose an **OpenCode Zen
+///   model** (`opencode.json` `model`, `model.json` recents). Agent Harbor
+///   used to leave a configured model alone, and the proxy refused the
+///   turn on `opencode.ai`.
+///
+/// Both assert the pinned model in OpenCode's output. In this hermetic run
+/// (bundled model catalogue) OpenCode's own default on the fresh device is
+/// an `openai` model, which the proxy would accept, so the output check is
+/// what fails there without Q106.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_on_a_fresh_configuration_runs_the_held_chatgpt_logins_provider() {
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_on_a_fresh_configuration");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let policy_model = ah_domain_types::model_defaults::provider_model("openai");
+
+    for (run, zen_recent) in [("opencode-fresh", false), ("opencode-zen-host-home", true)] {
+        let device = Device::new(&server, &proxy);
+        log.check(
+            files_under(&[&device.home, &device.state])
+                .iter()
+                .all(|file| !file.to_string_lossy().contains("opencode")),
+            format!("{run}: the device starts with no OpenCode configuration or state"),
+        );
+        if zen_recent {
+            // OpenCode's TUI state, where the launch's OpenCode reads it
+            // (`XDG_STATE_HOME`) and where a managed home copies it from.
+            let recents = r#"{"recent":[{"providerID":"opencode","modelID":"big-pickle"}],"favorite":[],"variant":{}}"#;
+            for dir in [
+                device.state.join("opencode"),
+                device.home.join(".local/state/opencode"),
+            ] {
+                std::fs::create_dir_all(&dir).expect("state dir");
+                std::fs::write(dir.join("model.json"), recents).expect("model.json");
+            }
+            // And OpenCode's global configuration choosing it.
+            let config = device.home.join(".config/opencode");
+            std::fs::create_dir_all(&config).expect("config dir");
+            std::fs::write(
+                config.join("opencode.json"),
+                r#"{"$schema":"https://opencode.ai/config.json","model":"opencode/big-pickle"}"#,
+            )
+            .expect("opencode.json");
+        }
+        let inferences_before = sim.inferences().len();
+        let launched = launch_with(
+            &device,
+            "opencode",
+            HELD_CODEX,
+            &opencode,
+            run,
+            OPENCODE_HERMETIC_ENV,
+            &[],
+            None,
+            LaunchOptions {
+                test_model: false,
+                operator_keys: OPERATOR_KEYS_WITHOUT_OPENAI,
+                host_home: zen_recent,
+            },
+            &mut log,
+        )
+        .await;
+        log_records(&mut log, &sim, &proxy);
+        let gateway = sim.gateway_requests();
+        log.check(
+            launched.status.success(),
+            format!(
+                "{run}: the real opencode launch succeeded ({})",
+                launched.status
+            ),
+        );
+        log.check(
+            launched.stdout.contains(SIM_ANSWER_TEXT),
+            format!("{run}: opencode printed the simulated model's answer"),
+        );
+        log.check(
+            // OpenCode names the session's model in its header on stderr.
+            launched.stderr.contains(&format!("\u{b7} {policy_model}\n")),
+            format!("{run}: opencode ran Agent Harbor's openai/{policy_model}"),
+        );
+        log.check(
+            sim.inferences().iter().skip(inferences_before).any(|record| {
+                record.method == "POST"
+                    && record.path == "/backend-api/codex/responses"
+                    && record.status == 200
+                    && record.chatgpt_account_id.as_deref()
+                        == Some(rotating_provider::CHATGPT_ACCOUNT_ID)
+            }),
+            format!(
+                "{run}: opencode's model request reached chatgpt.com/backend-api/codex with the \
+                 held login"
+            ),
+        );
+        log.check(
+            gateway.is_empty(),
+            format!(
+                "{run}: nothing reached the OpenCode Zen gateway: {:?}",
+                gateway
+                    .iter()
+                    .map(|record| format!("{} {} {}", record.method, record.path, record.status))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        log.check(
+            !launched.stdout.contains("is not presented to")
+                && !launched.stderr.contains("is not presented to"),
+            format!("{run}: the proxy refused no request for another provider"),
+        );
+        let tunnelled = locally_tunnelled_hosts(&launched);
+        log.line(format!("{run}: refused local tunnels: {tunnelled:?}"));
+        log.check(
+            !tunnelled.iter().any(|host| opencode_login_host(host)),
+            format!("{run}: no host that carries the login was tunnelled around the proxy"),
+        );
+    }
 }
 
 /// G5 (2): the real OpenCode, launched in remote mode on an OpenCode Zen key

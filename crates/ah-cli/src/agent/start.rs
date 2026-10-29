@@ -12195,6 +12195,28 @@ impl AgentStartArgs {
         }
     }
 
+    /// The model Agent Harbor chooses for `agent` when none was given
+    /// explicitly (`specs/Configuration.md` §"Quality-first model defaults").
+    ///
+    /// A remote-mode OpenCode whose capture session already carries the
+    /// selected account's login runs a model of that login's provider
+    /// (decision Q106): the proxy presents the account on that provider's
+    /// hosts only, and OpenCode's own default on a fresh configuration is an
+    /// OpenCode Zen model, which the proxy refuses. Every other launch takes
+    /// [`ah_agents::native_policy_model`].
+    fn policy_model(&self, agent: AgentSoftware, config: &AgentLaunchConfig) -> Option<String> {
+        if agent == AgentSoftware::Opencode {
+            if let Some(provider) = self
+                .remote_llm_proxy
+                .as_ref()
+                .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)
+            {
+                return ah_agents::opencode_model_for_provider(config, &provider);
+            }
+        }
+        ah_agents::native_policy_model(agent, config)
+    }
+
     /// Build AgentLaunchConfig from command line arguments
     ///
     /// If resolved_credentials contains an Account, credentials are copied from
@@ -12765,7 +12787,7 @@ impl AgentStartArgs {
                 );
             }
         } else if let Some(model) =
-            explicit_model.or_else(|| ah_agents::native_policy_model(agent_software, &config))
+            explicit_model.or_else(|| self.policy_model(agent_software, &config))
         {
             config = config.model(model);
         }

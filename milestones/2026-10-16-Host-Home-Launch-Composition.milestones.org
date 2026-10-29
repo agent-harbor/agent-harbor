@@ -2960,3 +2960,118 @@
       budget bounds the delays, not the attempts' durations.
     - [ ] A recorded launch prepares in two processes (the recorder's and the
       inner launch), each with its own budget.
+
+** HL21: A remote-mode OpenCode runs a model of the account the proxy selected (UXFIX 8, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL17
+   :complexity: small
+   :END:
+
+   Reported from FC4: on the macOS fleet host (release pin 54db4b6ed,
+   enrolled remote), =ai --ah-lite -p hi opencode= failed with a =502= after
+   116 s. The proxy had selected a held Codex (ChatGPT) login for OpenCode
+   (Q39), but OpenCode ran a model of its OpenCode Zen gateway, and the proxy
+   refused it there: "account codex-… is not presented to opencode.ai". The
+   same launch passed on Linux. No new flag, subcommand or environment
+   variable of Agent Harbor's.
+
+   Root cause. The device hands OpenCode the placeholder login in
+   =OPENCODE_AUTH_CONTENT= (G5), which makes the =openai= provider usable but
+   chooses no model. Agent Harbor's model policy for OpenCode
+   (=native_policy_model=) ran in =build_agent_config=, before the session's
+   login was known. It left any model the operator's OpenCode configured or
+   remembered to OpenCode, and otherwise named =openai/<policy model>= only
+   when =OPENAI_API_KEY= was exported, a variable a held-login launch then
+   removes from OpenCode's environment. OpenCode 1.19 itself takes its
+   configured =model=, else the first usable =model.json= recent, else a
+   model of the first usable provider in its catalogue order, and its Zen
+   provider is usable without a key. A host-home launch reads the operator's
+   own OpenCode files, so the outcome depended on them and on the
+   environment, not on the platform: OpenCode reads the same XDG paths on
+   macOS. Reproduced with the real OpenCode 1.19.4 through the proxy test
+   harness: =--home-isolation host= with an =opencode.json= choosing
+   =opencode/big-pickle= ran "build · big-pickle" and failed with "Proxy
+   refused to open a tunnel: 502 Bad Gateway". The passing Linux hosts
+   presumably had no such choice, or an exported OpenAI key. The 116 s is
+   OpenCode retrying the =502= silently until the one-shot silence watchdog
+   (HL12) stops it.
+
+   What the spec prescribes. Q39 makes a held ChatGPT or SuperGrok login a
+   provider-level family and says nothing about the model. Decision Q106
+   (specs/Remote-LLM-Proxy-Held-Logins.md § Decisions, indexed in
+   Remote-LLM-Proxy.md, summarised in 3rd-Party-Agents/OpenCode.md) adds: a
+   remote-mode OpenCode whose capture session carries a placeholder login
+   runs a model of that login's provider (=openai= for a held ChatGPT login,
+   =xai= for SuperGrok, the gateway's for an OpenCode key). An explicit
+   model stands (Agent Harbor's =--model=, or =--model= / =-m= after =--=),
+   and so does the model OpenCode would choose itself when it is already on
+   that provider (configured =model= in =OPENCODE_CONFIG_CONTENT=, the
+   project's =opencode.json(c)=, =OPENCODE_CONFIG= or the global files, else
+   the first usable recent). Otherwise the launch passes
+   =--model <provider>/<policy model>=; the gateways and Copilot have no
+   policy model and keep OpenCode's choice. Nothing is written to
+   OpenCode's configuration.
+
+*** Deliverables
+    - [X] =PlaceholderDescriptor::opencode_provider= (=ah-credentials=): the
+      provider a login is filed under in =OPENCODE_AUTH_CONTENT=.
+    - [X] =RemoteLlmProxyLaunch::opencode_session_provider=: the provider of
+      the capture session the launch opened, or joins, on the same proxy.
+    - [X] =AgentStartArgs::policy_model= (=start.rs=): for OpenCode with that
+      provider, =ah_agents::opencode_model_for_provider=; every other launch
+      keeps =native_policy_model=. Explicit models are handled before it, as
+      before.
+    - [X] =ah_agents::opencode_model_for_provider= (=native_model_policy.rs=):
+      platform-independent, reads only the launch's arguments, environment
+      and OpenCode's files (JSONC comments and trailing commas accepted).
+    - [X] Specs: Q106 (Remote-LLM-Proxy-Held-Logins.md, Remote-LLM-Proxy.md
+      index, 3rd-Party-Agents/OpenCode.md).
+
+*** Verification
+    - test_name: e2e_real_opencode_on_a_fresh_configuration_runs_the_held_chatgpt_logins_provider
+      description: The real OpenCode 1.19.4 in remote mode (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated ChatGPT backend) on a held Codex login, with no =--model= and no exported =OPENAI_API_KEY=. Two devices: a fresh configuration (empty scratch HOME and XDG directories, =ah agent start=), and =ah opencode --no-sandbox --fs-snapshots disable --home-isolation host= on a scratch =_AH_TEST_HOME= whose =opencode.json= and =model.json= choose =opencode/big-pickle=. Each run shows "· <openai policy model>" in OpenCode's header, completes its turn on =chatgpt.com/backend-api/codex= with the held login's account id, and sends nothing to the Zen gateway.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-29 (OpenCode 1.19.4, =AH_OPENCODE_BINARY=). Mutation, with =policy_model= reduced to =native_policy_model=: the host-home device runs "build · big-pickle" and fails with "Proxy refused to open a tunnel: 502 Bad Gateway" (the macOS symptom); the fresh device runs OpenCode's own =openai/gpt-5.6-terra-fast=, which the bundled catalogue offers first, and fails the header check. Linux-only, like the other real-OpenCode runs; macOS is covered by the unit tests below
+    - test_name: opencode_on_a_fresh_configuration_runs_the_selected_accounts_provider
+      description: Not platform-gated. A fresh isolated or host home gets =openai/<policy>= for =openai=, =xai/<policy>= for =xai=, nothing for the gateways and Copilot.
+      file: crates/ah-agents/src/native_model_policy.rs
+      status: passing 2026-10-29
+    - test_name: opencode_keeps_a_native_model_only_on_the_selected_provider
+      description: Not platform-gated. A configured or recent model stays only when it is on the selected provider, with the precedence OpenCode applies (inline content over the project's file over the global JSONC file; a Zen recent before an OpenAI one is replaced, an unusable provider's recent skipped); =XDG_CONFIG_HOME= / =XDG_STATE_HOME= move the files read for a host-home launch.
+      file: crates/ah-agents/src/native_model_policy.rs
+      status: passing 2026-10-29
+    - test_name: opencode_jsonc_is_parsed
+      description: OpenCode's JSONC: comments outside strings and trailing commas.
+      file: crates/ah-agents/src/native_model_policy.rs
+      status: passing 2026-10-29
+    - test_name: opencode_provider_is_the_provider_of_the_opencode_login
+      description: The provider is the only key of the placeholder's =OPENCODE_AUTH_CONTENT= for every descriptor shape, and none for a login OpenCode cannot use.
+      file: crates/ah-credentials/src/held_placeholder.rs
+      status: passing 2026-10-29
+    - test_name: opencode_provider_follows_the_sessions_placeholder_login
+      description: The session's provider comes from its placeholder login; a session on another proxy or without a descriptor names none.
+      file: crates/ah-cli/src/agent/remote_llm_proxy.rs
+      status: passing 2026-10-29
+    - test_name: e2e_real_opencode_runs_on_a_zen_key_account
+      description: (existing, explicit =--model opencode/gpt-5.5=)
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: failing with OpenCode 1.19.4, identically on the unmodified baseline (479b6724e06), so not caused by this change (the model is explicit). OpenCode 1.19.4 sends Zen turns to =opencode.ai/inference/openai/v1/responses=, which the proxy's path allowlist refuses ("this request … is not one of them and was not forwarded"); the test was written for 1.19.0's =/zen/v1/=
+
+*** Key Source Files
+    - crates/ah-agents/src/native_model_policy.rs - =opencode_model_for_provider=.
+    - crates/ah-credentials/src/held_placeholder.rs - =opencode_provider=.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - The session's provider.
+    - crates/ah-cli/src/agent/start.rs - =policy_model=.
+
+*** Outstanding Tasks
+    - [ ] Verify on the macOS fleet host (=ai --ah-lite -p hi opencode=).
+    - [ ] An OpenCode account that is a provider API key carries no
+      placeholder descriptor, so the device does not learn its provider and
+      the environment-keyed policy still applies; the capture session could
+      name it.
+    - [ ] The proxy's refusal of another provider's host is a =502=, which
+      OpenCode retries silently until the 120 s watchdog; answering it as a
+      final =4xx= OpenCode reports at once is not decided.
+    - [ ] OpenCode 1.19.4's Zen path =/inference/openai/v1/responses= is not
+      on the proxy's =opencode.ai= allowlist (see the Zen-key run above).
