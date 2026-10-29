@@ -198,7 +198,7 @@ async fn class2_records_claude_does_not_write_are_not_recognized() {
     assert!(!holds_recognized_records(&AgentType::ClaudeCode, &events));
     assert!(
         !holds_recognized_records(&AgentType::Codex, &events),
-        "no other agent's vocabulary is pinned yet"
+        "the Claude parser's events of another agent's records are not Codex's"
     );
 }
 
@@ -225,6 +225,194 @@ async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
         !holds_recognized_records(&AgentType::ClaudeCode, &[]),
         "no records at all is not a recognized session"
     );
+}
+
+// --- FSA8: sessions that never got a prompt ---------------------------------
+
+/// The records Codex writes for a session that recorded its initial context
+/// and never got a prompt (FSA8 dry run: 1,863 rollouts of `cli_version`
+/// 0.0.0, a build from source, each of exactly these three records): the
+/// `session_meta` header, then two `user`-role messages that are both
+/// injected context, the `# AGENTS.md instructions` fragment and the
+/// `<environment_context>` block. Neither is a prompt
+/// (`docs/research/Codex-Session-File-Format.md`, "Injected user messages").
+fn codex_no_prompt_records() -> Vec<serde_json::Value> {
+    let time = "2026-10-01T10:00:00.000Z";
+    let message = |text: &str| {
+        json!({"timestamp": time, "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": text}]}})
+    };
+    vec![
+        json!({"timestamp": time, "type": "session_meta",
+               "payload": {"id": "00000000-0000-4000-8000-0000000000c1", "timestamp": time,
+                           "cwd": "/work/project", "originator": "codex_cli_rs",
+                           "cli_version": "0.0.0", "source": "unknown",
+                           "model_provider": "openai", "instructions": "base instructions",
+                           "git": {"commit_hash": "0000000",
+                                   "repository_url": "https://example.invalid/repo.git"}}}),
+        message(
+            "# AGENTS.md instructions for /work/project\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+        ),
+        message(
+            "<environment_context>\n  <cwd>/work/project</cwd>\n  <approval_policy>never</approval_policy>\n  <sandbox_mode>danger-full-access</sandbox_mode>\n  <network_access>enabled</network_access>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+    ]
+}
+
+/// FSA8: a Codex session that never got a prompt is an empty session, not a
+/// file of the wrong kind. Its injected context projects to no event, so the
+/// read yields only the header, and the header and the injected messages are
+/// all records Codex writes.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_codex_session_without_a_prompt_is_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("rollout-no-prompt.jsonl");
+    write_jsonl(&path, &codex_no_prompt_records());
+
+    let events = read_all(CodexSessionWatcher::new(path)).await;
+
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(
+        holds_recognized_records(&AgentType::Codex, &events),
+        "the records are Codex's own: {events:?}"
+    );
+}
+
+/// The negative controls: a Codex rollout with a record of a type Codex is
+/// not known to write is still suspect, and so is one without its
+/// `session_meta` header, which is what says the file is a Codex session.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_codex_records_without_a_header_or_with_an_unknown_one_are_not_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+
+    let unknown = dir.path().join("rollout-unknown.jsonl");
+    let mut records = codex_no_prompt_records();
+    records.push(
+        json!({"timestamp": "2026-10-01T10:00:01.000Z", "type": "fsa8_future_record",
+                        "payload": {"marker": "x"}}),
+    );
+    write_jsonl(&unknown, &records);
+    let events = read_all(CodexSessionWatcher::new(unknown)).await;
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(!holds_recognized_records(&AgentType::Codex, &events));
+
+    let headless = dir.path().join("rollout-headless.jsonl");
+    write_jsonl(&headless, &codex_no_prompt_records()[1..]);
+    let events = read_all(CodexSessionWatcher::new(headless)).await;
+    assert!(!holds_recognized_records(&AgentType::Codex, &events));
+}
+
+/// A record of the user's input is never one of Codex's non-conversational
+/// records, even when it projects to no event (the UI copy of a prompt, a
+/// prompt of images only), while each record of a session without a prompt
+/// is one.
+#[test]
+fn fsa8_codex_user_input_is_not_a_non_conversational_record() {
+    for record in codex_no_prompt_records() {
+        assert!(
+            CodexSessionWatcher::is_non_conversational_record(&record),
+            "{record}"
+        );
+        assert!(
+            !CodexSessionWatcher::carries_user_input(&record),
+            "{record}"
+        );
+    }
+    let user = |content: serde_json::Value| {
+        json!({"type": "response_item",
+               "payload": {"type": "message", "role": "user", "content": content}})
+    };
+    for record in [
+        json!({"type": "event_msg",
+               "payload": {"type": "user_message", "message": "Open the PR."}}),
+        json!({"type": "event_msg", "payload": {"type": "user_message", "message": ""}}),
+        user(json!([{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])),
+        user(json!([
+            {"type": "input_text", "text": "<environment_context>\n</environment_context>"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+        ])),
+        json!({"type": "message", "role": "user", "content": "Open the PR."}),
+    ] {
+        assert!(CodexSessionWatcher::carries_user_input(&record), "{record}");
+        assert!(
+            !CodexSessionWatcher::is_non_conversational_record(&record),
+            "{record}"
+        );
+    }
+}
+
+/// The record envelope of a Muse `session.jsonl` (`docs/research/Muse-Session-File-Format.md`).
+fn muse_record(sequence: u64, payload_type: &str, payload: serde_json::Value) -> serde_json::Value {
+    json!({"schema_version": 1, "id": format!("rec-{sequence}"), "sequence": sequence,
+           "record_type": "event", "payload_type": payload_type, "payload_schema_version": 1,
+           "payload": payload, "durability": "durable", "causation_id": null,
+           "recorded_at": 1_790_000_000_000_u64 + sequence,
+           "stream": {"kind": "session", "id": "00000000-0000-4000-8000-0000000000d1"}})
+}
+
+/// The records Muse writes for a session opened, named and closed without a
+/// turn (FSA8 dry run: one such session, structure only): metadata, session
+/// lifecycle, the session-name command and task telemetry, each a record the
+/// reader knows and converts to nothing, and no `run` event.
+fn muse_no_turn_records() -> Vec<serde_json::Value> {
+    vec![
+        muse_record(
+            1,
+            "runtime.session.metadata",
+            json!({"kind": "metadata", "record": {"workspace_root": "/work/project",
+                                                          "provider_id": "p"}}),
+        ),
+        muse_record(
+            2,
+            "runtime.session.route_facts",
+            json!({"kind": "route_facts"}),
+        ),
+        muse_record(
+            3,
+            "session.opened.observed",
+            json!({"kind": "session_opened"}),
+        ),
+        muse_record(
+            4,
+            "runtime.session",
+            json!({"kind": "agent_tree_initialized"}),
+        ),
+        muse_record(
+            5,
+            "runtime.command_intake.session_name.received",
+            json!({"kind": "command_intake"}),
+        ),
+        muse_record(6, "runtime.session.task", json!({"state": "proposed"})),
+        muse_record(7, "session.name.changed", json!({"name": "synthetic-name"})),
+        muse_record(8, "session.end", json!({"kind": "session_end"})),
+    ]
+}
+
+/// FSA8: a Muse session that never ran a turn yields only its header, and
+/// is an empty session; one with a record the reader does not know is not.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_muse_session_without_a_turn_is_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("session.jsonl");
+    write_jsonl(&path, &muse_no_turn_records());
+    let events = read_all(super::MuseSessionWatcher::new(path)).await;
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(
+        holds_recognized_records(&AgentType::Muse, &events),
+        "the records are Muse's own: {events:?}"
+    );
+
+    let unknown = dir.path().join("unknown/session.jsonl");
+    std::fs::create_dir_all(unknown.parent().expect("parent")).expect("mkdir");
+    let mut records = muse_no_turn_records();
+    records.push(muse_record(9, "fsa8.future.record", json!({})));
+    write_jsonl(&unknown, &records);
+    let events = read_all(super::MuseSessionWatcher::new(unknown)).await;
+    assert!(!holds_recognized_records(&AgentType::Muse, &events));
 }
 
 // --- Class 3: Claude Code sub-agent transcripts ------------------------------

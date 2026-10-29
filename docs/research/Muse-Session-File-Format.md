@@ -233,6 +233,14 @@ and the active tool set), `context_block_diagnostic`, `context_block_updated`
 - `empty-content`: a `started` run event without a prompt, an
   `assistant_message_committed` without text.
 
+A session opened and closed without a turn (seen once in the FSA8 dry run:
+session metadata, the two permission records, `session.opened.observed`,
+`agent_tree_initialized`, the session-name command, `runtime.session.task`
+records, `session.name.changed` and `session.end`, and no `run` event) yields
+only its header. Because every record either has a reason above or becomes
+an `Unknown` event, such a log is an empty session
+(Native-Session-Migration.md R2), and the import excludes it as `empty`.
+
 ### Approvals
 
 Captured with the mock (scripted `bash` call, `exec --approval-mode untrusted`,

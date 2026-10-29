@@ -63,7 +63,9 @@ use self::throttle::RateLimiter;
 use crate::rest_cli::{print_json, write_stdout};
 use crate::session_file_audit::discovery::{self, PlanContext, QUIET_PERIOD, StoreLocations};
 use crate::session_file_cmd::SessionFileAgent;
-use crate::session_import::{CONVERTER_VERSION, ConvertedSession, convert_planned_session};
+use crate::session_import::{
+    CONVERTER_VERSION, ConvertedSession, EmptySession, convert_planned_session,
+};
 
 /// The schema name of the `--json` report.
 pub const REPORT_SCHEMA: &str = "ah.session-import-upload.v1";
@@ -129,7 +131,10 @@ pub enum SessionAction {
     WouldUpload,
     /// Left out by an exclusion of §3.
     Excluded,
-    /// The converter refused it (no conversation, not a session file).
+    /// The converter refused it: no conversation and records the agent is
+    /// not known to write (not a session file), or a conversion that never
+    /// finished. A session with nothing to import is [`Self::Excluded`] as
+    /// `empty` instead.
     Unconvertible,
     /// The server refused it, or could not be reached.
     Failed,
@@ -634,6 +639,12 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
     context.state.lock().await.end_conversion(&key);
     let converted = match converted {
         Ok(converted) => converted,
+        // A session with nothing to import (Native-Session-Migration.md R2)
+        // is no converter failure: it is excluded as `empty`, as the audit
+        // and discovery count it.
+        Err(error) if error.downcast_ref::<EmptySession>().is_some() => {
+            return job.result(SessionAction::Excluded, Some("empty".to_string()));
+        }
         Err(error) => {
             return job.result(SessionAction::Unconvertible, Some(first_line(&error)));
         }

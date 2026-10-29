@@ -70,7 +70,7 @@ use crate::session_file_cmd::{
     NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
     read_native_session, reads_jsonl,
 };
-use crate::session_import::{convert_native_read, write_frames_to_ahr};
+use crate::session_import::{EmptySession, convert_native_read, write_frames_to_ahr};
 
 /// One session to audit: a file, or one session of a SQLite store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +561,10 @@ pub(crate) async fn audit_session(
             ahr_expected,
             ahr_events,
         },
+        // The conversion found only the agent's own non-conversational
+        // records (a Muse session's header, say, which the read passed on as
+        // its session information): an empty session, as for the upload.
+        Err(error) if error.downcast_ref::<EmptySession>().is_some() => SessionOutcome::Empty,
         Err(error) => SessionOutcome::ConversionFailed {
             class: error_class(&error),
         },

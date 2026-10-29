@@ -114,12 +114,13 @@ use ah_agents::agy_session::source as agy_source;
 use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_identity::{self, SourceIdentity};
 use ah_agents::session_watchers::claude_code::is_claude_record_type;
-use ah_agents::session_watchers::codex::CodexSessionEventParser;
+use ah_agents::session_watchers::codex::{CodexSessionEventParser, CodexSessionWatcher};
 use ah_agents::session_watchers::gemini::{GeminiRecord, GeminiRecordReader};
 use ah_agents::session_watchers::store_records;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, CopilotSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
     OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
+    holds_recognized_records,
 };
 use ah_core::{SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL};
 use ah_recorder::format::{RecAgentEvent, Record, session_event_kind_tag};
@@ -336,7 +337,47 @@ pub struct ConvertedSession {
     /// the registration carries (`specs/Fleet-Session-Archive.md` §3
     /// "Native-file check").
     pub covered: CoveredBytes,
+    /// Every native record is one the agent's format is known to write
+    /// (`specs/Native-Session-Migration.md` R2): set only for a format whose
+    /// record vocabulary is pinned (Claude Code, Codex, Muse), and for a
+    /// store session whose store holds no record of it. A conversion with no
+    /// conversation event and this set is an [`EmptySession`], not a refusal
+    /// of the wrong file.
+    pub recognized_records_only: bool,
 }
+
+/// The refusal of a session with nothing to import: its records are all the
+/// agent's own non-conversational ones (the injected context of a Codex
+/// session that never got a prompt, a Claude Code transcript of state
+/// records, a Muse session opened and closed without a turn), or its store
+/// holds no record of it (an AntiGravity trajectory with no step). R2 of
+/// `specs/Native-Session-Migration.md` calls it an empty session: no failure,
+/// and nothing to convert. `ah session import --upload` reports it
+/// `excluded` with the reason `empty` (`specs/Fleet-Session-Archive.md` §3
+/// "Exclusions"); the audit counts it `empty`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptySession {
+    pub agent: SessionFileAgent,
+    pub path: PathBuf,
+    /// The native records read, none of them conversation.
+    pub native_records: u64,
+}
+
+impl std::fmt::Display for EmptySession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "parsed no conversation events from {}: an empty {} session ({} native records, all \
+             the agent's own records of a session without conversation); there is nothing to \
+             import",
+            self.path.display(),
+            self.agent.as_str(),
+            self.native_records
+        )
+    }
+}
+
+impl std::error::Error for EmptySession {}
 
 /// The _covered bytes_ of a converted session (`specs/Fleet-Session-Archive.md`
 /// §3 "Native-file check"): a JSONL session file up to and including its last
@@ -531,6 +572,14 @@ fn require_conversation_events(
     path: &Path,
 ) -> Result<ConvertedSession> {
     if converted.stats.mapped_events == 0 {
+        if converted.recognized_records_only {
+            return Err(EmptySession {
+                agent,
+                path: path.to_path_buf(),
+                native_records: converted.stats.native_records,
+            }
+            .into());
+        }
         bail!(
             "parsed no conversation events from {} as a {} session ({} native records, all \
              carried raw); is this the right file and --agent?",
@@ -763,6 +812,16 @@ struct FrameBuilder {
     /// Problems the conversion went on past (a frame cut down to
     /// [`MAX_FRAME_PAYLOAD_BYTES`]).
     warnings: Vec<String>,
+    /// Records carried raw because the converter does not know them (not
+    /// JSON, an unknown type, a shape the parser rejects), less those the
+    /// format carries raw by design ([`RecordProjection::carried_by_design`]).
+    unrecognized_records: u64,
+    /// Records of the user's input that mapped to no event
+    /// ([`RecordProjection::unconverted_input`]): a session holding one is
+    /// never empty.
+    unconverted_inputs: u64,
+    /// Records that projected to a session header (a Codex `session_meta`).
+    session_headers: u64,
 }
 
 impl FrameBuilder {
@@ -799,6 +858,9 @@ impl FrameBuilder {
             tool_names: HashMap::new(),
             header_pending: Some(extension),
             warnings: Vec::new(),
+            unrecognized_records: 0,
+            unconverted_inputs: 0,
+            session_headers: 0,
         }
     }
 
@@ -853,9 +915,22 @@ impl FrameBuilder {
             None if mapped == 0 => Some(RawRecordReason::NoSessionEvent),
             None => None,
         };
+        if projection.names_session {
+            self.session_headers += 1;
+        }
+        if mapped == 0 && projection.unconverted_input {
+            self.unconverted_inputs += 1;
+        }
         if let Some(reason) = reason {
             if reason == RawRecordReason::NotJson {
                 self.stats.unparseable_records += 1;
+            }
+            if matches!(
+                reason,
+                RawRecordReason::NotJson | RawRecordReason::NotUnderstood
+            ) && !projection.carried_by_design
+            {
+                self.unrecognized_records += 1;
             }
             let mut extension = Map::new();
             extension.insert("record".into(), json!(NATIVE_RECORD));
@@ -1046,6 +1121,7 @@ impl FrameBuilder {
             stats: self.stats,
             warnings: self.warnings,
             covered: CoveredBytes::default(),
+            recognized_records_only: false,
         }
     }
 }
@@ -1410,7 +1486,19 @@ fn convert_lines(header: &ImportHeader, format: RecordFormat, bytes: &[u8]) -> C
         let (timestamp, projection) = project_record(&mut context, format, line_offset, text);
         builder.push_record(timestamp, projection);
     }
-    builder.finish(header, ConversionMode::Lines, true)
+    let recognized_records_only = builder.unrecognized_records == 0
+        && builder.unconverted_inputs == 0
+        && match format {
+            RecordFormat::ClaudeCode { .. } => builder.stats.native_records > 0,
+            // A Codex rollout says what it is in its `session_meta` header,
+            // as `holds_recognized_records` requires of a read.
+            RecordFormat::Codex => builder.session_headers > 0,
+            // No other line format's record vocabulary is pinned yet.
+            _ => false,
+        };
+    let mut converted = builder.finish(header, ConversionMode::Lines, true);
+    converted.recognized_records_only = recognized_records_only;
+    converted
 }
 
 /// Convert the session `session_id` (else the most recently updated one) of
@@ -1493,6 +1581,9 @@ fn convert_store(
     builder.stats.covered_bytes = offset;
     let mut converted = builder.finish(&header, ConversionMode::StoreRecords, false);
     converted.warnings = warnings;
+    // The store was read and holds the session, with no record of it: an
+    // AntiGravity conversation whose trajectory never got a step.
+    converted.recognized_records_only = records.is_empty();
     let mut covered = Vec::with_capacity(usize::try_from(offset).unwrap_or_default());
     for record in &records {
         covered.extend_from_slice(record.as_bytes());
@@ -1519,6 +1610,19 @@ struct RecordProjection {
     record_type: Option<String>,
     /// The native record, verbatim.
     raw_text: String,
+    /// The record projected to a session header.
+    names_session: bool,
+    /// The parser hands the record on only as an `Unknown` event on purpose
+    /// (a Codex `task_complete`, say): the format writes it, and the
+    /// converter carries it raw by design, so it does not make the file
+    /// suspect (Native-Session-Migration.md R2, "Records not converted by
+    /// design").
+    carried_by_design: bool,
+    /// The record holds the user's input though the parser projects it to
+    /// no event (a Codex prompt of images only, or the UI copy of a prompt
+    /// whose `response_item` is missing): a prompt the conversion lost, so
+    /// the session is not empty (Native-Session-Migration.md R2).
+    unconverted_input: bool,
 }
 
 impl RecordProjection {
@@ -1531,6 +1635,9 @@ impl RecordProjection {
             raw_reason: None,
             record_type: None,
             raw_text: raw_text.to_string(),
+            names_session: false,
+            carried_by_design: false,
+            unconverted_input: false,
         }
     }
 
@@ -1548,6 +1655,7 @@ impl RecordProjection {
                 metadata,
             } = entry
             {
+                self.names_session = true;
                 let fields = &mut self.fields;
                 fields.native_session_id =
                     Some(session_id.trim().to_string()).filter(|id| !id.is_empty());
@@ -2062,7 +2170,15 @@ fn project_codex_line(
     projection.take_events(events);
     if rejected {
         projection.raw_reason = Some(RawRecordReason::NotUnderstood);
+    } else if !projection.understood {
+        // Only a record handed on as `Unknown` is asked, so a conversion
+        // projects each of the others once.
+        projection.carried_by_design = CodexSessionWatcher::carried_reason(value).is_some();
     }
+    // Counted only when the record maps to no event (`push_record`). Asked
+    // of every record, as a header the parser held may have been released
+    // onto this one: the check is a few field reads.
+    projection.unconverted_input = CodexSessionWatcher::carries_user_input(value);
     let payload = value.get("payload");
     // The shared parser reads a tool output only when it is a string; an
     // output object (older rollouts write `{"content": …}`) would map to an
@@ -2165,6 +2281,10 @@ fn convert_watcher_read(session: &NativeSessionRead, origin_host: String) -> Con
         covered.push(b'\n');
     }
     converted.covered = CoveredBytes(covered);
+    // The reader's own R2 test: every record it handed on is one the agent
+    // writes (a Muse session that never ran a turn holds only its header).
+    converted.recognized_records_only =
+        holds_recognized_records(&session.source_agent.to_agent_type(), &session.events);
     converted
 }
 

@@ -5660,6 +5660,73 @@ the archived resume).
   description: Run on every host after the backfill; reports nothing left to import
   status: pending
 
+*** Implementation Details
+*2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
+(=ah session import --upload --dry-run --all --server hms --json=) of the
+binary built from =1f8f0a1f350= reported 1,872 sessions =unconvertible=, all
+"parsed no conversation events". Structure only:
+- *Codex, 1,863:* exactly three records each: =session_meta=
+  (=cli_version= 0.0.0, a build from source; =source= =unknown=;
+  =originator= =codex_cli_rs=), then two =response_item= =user= messages
+  that are both injected context, the =# AGENTS.md instructions= …
+  =</INSTRUCTIONS>= fragment and an =<environment_context>= block. No
+  =turn_context=, no =event_msg=: a session that recorded its initial
+  context and never got a prompt (2026-09: 31, 2026-10: 1,832). The two
+  messages are not user input (Codex-Session-File-Format.md, "Injected user
+  messages"); since the injected-context rules they project to no event,
+  so the rollout has no conversation at all.
+- *Claude Code, 7:* only =mode=, =permission-mode=, =system=
+  (=informational=, =local_command=), =file-history-snapshot=, =cost-state=
+  and =last-prompt= records (4 to 8 per file).
+- *Muse, 1:* the session metadata, permission, lifecycle, session-name,
+  task-telemetry and =session.end= records, and no =run= event: the reader
+  hands on only the header.
+- *AntiGravity, 1:* a =conversations/<id>.db= trajectory store with its
+  =trajectory_meta= row and zero =steps= (its =-wal= is empty).
+
+One cause covers all four: R2 of Native-Session-Migration.md calls a session
+of the agent's own non-conversational records an /empty session/, and the
+reader the audit uses followed it for Claude Code, but the upload's
+converter (=require_conversation_events=) refused every zero-event
+conversion as the wrong file. The fix: the converter now tells an empty
+session from a foreign file (=ConvertedSession::recognized_records_only=, the
+=EmptySession= error), with Codex's vocabulary pinned beside Claude Code's
+(=CodexSessionWatcher::is_non_conversational_record=; the rollout must hold
+its =session_meta=, and a by-design =Unknown= record such as =task_complete=
+counts) and Muse's (only its header); a store session with no record is
+empty too. =ah session import --upload= reports such a session =excluded=
+=empty=; the audit counts a conversion that finds one =empty=. A file with
+a record its agent is not known to write is still refused, and so is a
+Codex rollout that holds the user's input in a record that converts to no
+event (an =event_msg/user_message= without its =response_item=, a prompt of
+images only: =CodexSessionWatcher::carries_user_input=), so that no prompt is
+ever counted =empty=.
+
+| dry run              | would-upload | excluded |  of which =empty= | unconvertible |
+|----------------------+--------------+----------+------------------+---------------|
+| before (=1f8f0a1f350=) |        2,169 |       79 |                0 |         1,872 |
+| after                |        2,169 |    1,951 |            1,872 |             0 |
+
+=left_out= is unchanged (22,867 =empty= from discovery, 3 =active=, 34
+=not-a-session=). =CONVERTER_VERSION= stays 1: no session that converted
+before converts differently (the frames are unchanged; only refusals
+became exclusions). Tests: =fsa8_*= in =session_import_fidelity= and
+=one_shot_tests=, =a_session_with_nothing_to_import_is_excluded_as_empty=
+in =session_import_upload=.
+
+*FSA6's =a_killed_run_resumes_without_duplicating_events= timed out.* It
+took about 70 s on this host at =1f8f0a1f350= (the code of FSA6's landing
+=9130914bb00=; only a milestone note lies between them): it passes under
+=--profile single= (600 s, the =just test-rust-package*= recipes, 69.75 s
+here) and is killed under the default profile (60 s plus 10 s grace), which
+=just test-rust= and CI use. Not load and not a merged change: the import's
+fault injection ended the run with =std::process::abort()=, and the host's
+piped =core_pattern= (systemd-coredump, =core_pipe_limit= 16) keeps an
+aborted process until the helper has stored and symbolized its core, which
+for the 650 MB debug =ah= took 63-85 s of CPU per dump in the journal since
+2026-10-27. The fault now ends the process with =SIGKILL=, which is what it
+simulates and which dumps no core, and the test asserts that signal.
+
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:
 :status: planned

@@ -711,6 +711,23 @@ for each session file:
   - Paths listed in `[import] exclude` (Configuration.md): a path and
     everything under it, or a glob pattern over the whole path. An excluded
     file is never read.
+  - Sessions with nothing to import: every record is the agent's own
+    non-conversational one, or the store holds no record of the session
+    (an _empty session_, Native-Session-Migration.md R2). A Codex session
+    that never got a prompt is one: its rollout holds the `session_meta`
+    header and the injected `AGENTS.md` instructions and environment
+    context, which are model input, not a prompt. So are a Claude Code
+    transcript of state records, a Muse session opened and closed without a
+    turn, and an AntiGravity trajectory with no step. Its records describe
+    no conversation, and an imported session with no event would only add
+    an untitled, unsearchable row, so it is not imported. It is excluded
+    with the reason `empty`, which the audit and discovery use for the same
+    sessions, and never reported `unconvertible`, which is kept for files
+    the converter refuses. It is judged by the conversion on every run
+    that takes it in scope (no state is kept for it), so a session that
+    later gets a prompt is imported by the next run. (FSA8: the first
+    fleet dry run reported 1,872 such sessions `unconvertible` on one
+    host, 1,863 of them Codex.)
 
 - **Bulk import** (`ah session import --upload`, FSA6).
   - **Steps.** One run:
@@ -721,9 +738,10 @@ for each session file:
        ledger lists by path;
     3. skips without a request a session whose per-file state says the server
        holds it as it is now (Native-file check above);
-    4. converts every other session, and leaves out Agent Harbor's own test
-       sessions (judged from the covered records and the working directory the
-       conversion or the store row found) and sessions the ledger lists by id;
+    4. converts every other session, and leaves out empty sessions (as
+       `empty`, from the conversion), Agent Harbor's own test sessions (judged
+       from the covered records and the working directory the conversion or
+       the store row found) and sessions the ledger lists by id;
     5. registers it and follows the action: `verify` registers again with
        `native_prefix`; `created` and `reimport` upload every frame; `append`
        and `unchanged` upload the frames past `acknowledged_seq` (for
@@ -1432,9 +1450,12 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     as Goose's `sessions.db` is, and so are Zed's `threads.db` and its
     legacy LMDB store, one session per thread; a draft conversation, a CLI
     `store.db` without a message, a Copilot Chat session with no request, and
-    a Zed thread or text thread without a message are `empty`. The
-    audit does not apply the "recorded by Agent Harbor" rules; the upload
-    does (§3 "Bulk import").
+    a Zed thread or text thread without a message are `empty`. So is a
+    session whose read or conversion finds only the agent's own
+    non-conversational records, or a store session with no record
+    (Native-Session-Migration.md R2), as the upload excludes it (§3
+    "Exclusions"). The audit does not apply the "recorded by Agent Harbor"
+    rules; the upload does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
