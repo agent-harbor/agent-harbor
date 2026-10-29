@@ -348,11 +348,13 @@ fn wait_for_exit(guard: &Guard, wake: Option<libc::c_int>, deadline: Instant) {
         // hides processes while every other assertion in the test passes.
         // Watching a pidfd already in hand costs one descriptor and is
         // bounded by the same deadline.
-        let living = match walk::probe(*pid) {
-            walk::Probe::Live(stat) => stat.start == *start && !stat.zombie,
-            walk::Probe::Gone => false,
-            walk::Probe::Hidden | walk::Probe::Unknown => true,
-        };
+        // One rule, `Probe::exited`, shared with `Guard::members_have_exited`
+        // and `Guard::survivors`: a member is watched unless it is KNOWN to
+        // have exited. Deciding it here a second time is how this read
+        // `Hidden` as "watch it forever" while the completion check read the
+        // same `Hidden` as "never done" -- two halves of one answer, each
+        // conservative, together a guaranteed `term_grace + kill_grace`.
+        let living = !walk::probe(*pid).exited(*pid, *start);
         if !living {
             // SAFETY: the descriptor opened above.
             unsafe { libc::close(fd) };

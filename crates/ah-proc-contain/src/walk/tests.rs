@@ -1933,3 +1933,59 @@ fn a_tree_signal_sender_is_a_pid_above_init() {
         Ok(())
     });
 }
+
+/// A state this user may not read is not an exit, and a PID the kernel does
+/// not have is one.
+///
+/// `Probe::exited` answers from `/proc` where `/proc` answers, and from
+/// `kill(pid, 0)` where it does not -- the one existence check a `hidepid`
+/// `/proc` leaves. Reading `Hidden` as "possibly alive" outright is what let a
+/// teardown on such a host never conclude: `Guard::members_have_exited` could
+/// not hold, `Retirement` ran to `abandon_at`, and processes that had exited
+/// at once were reported as survivors one `term_grace + kill_grace` later
+/// (25.001242198s against a 15 s + 10 s budget on a runner whose `/proc` is
+/// restricted, with every other assertion passing).
+///
+/// Neither branch can be exercised by restricting this host's `/proc`, so the
+/// two verdicts are put to `Probe` directly.
+#[test]
+#[serial_test::parallel(process_state)]
+fn an_unreadable_state_is_an_exit_only_when_the_pid_is_gone() {
+    // SAFETY: plain syscall.
+    let own = unsafe { libc::getpid() };
+    for probe in [Probe::Hidden, Probe::Unknown] {
+        assert!(
+            !probe.exited(own, 0),
+            "{probe:?} for a PID the kernel still has must not read as an exit"
+        );
+    }
+
+    // Downwards from the highest PID a default `pid_max` allows, so the search
+    // starts where PIDs are least likely to be in use and never signals
+    // anything: `pid_is_absent` only ever asks `kill(pid, 0)`.
+    let absent = (2..=0x7fff)
+        .rev()
+        .find(|pid| pid_is_absent(*pid))
+        .expect("some PID below pid_max is unused");
+    for probe in [Probe::Hidden, Probe::Unknown] {
+        assert!(
+            probe.exited(absent, 0),
+            "{probe:?} for PID {absent}, which `kill(pid, 0)` reports gone, is an exit"
+        );
+    }
+
+    // The readable verdicts keep their meanings: gone is an exit, a live
+    // process with the identity asked for is not, and a zombie or a reused PID
+    // is.
+    assert!(Probe::Gone.exited(own, 0));
+    let live = |start, zombie| {
+        Probe::Live(Stat {
+            ppid: 1,
+            start,
+            zombie,
+        })
+    };
+    assert!(!live(7, false).exited(own, 7));
+    assert!(live(8, false).exited(own, 7), "a reused PID is an exit");
+    assert!(live(7, true).exited(own, 7), "a zombie is an exit");
+}
