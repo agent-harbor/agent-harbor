@@ -2709,6 +2709,30 @@ pub struct CreateTaskRequest {
     )]
     pub execution_profile: Option<crate::execution_profiles::LaunchExecutionProfile>,
 
+    /// The tools the session's agent CLI may use, and nothing else
+    /// (`specs/REST-Service/API.md` § "Per-task tool allow-list").
+    ///
+    /// `None` (the field omitted) keeps the launch as it always was: the
+    /// launcher starts the agent CLI with its permission prompts bypassed, so
+    /// the agent holds every tool its CLI has. `Some(list)` starts it with
+    /// exactly `list`: each entry is a tool name or a permission rule in the
+    /// agent CLI's own vocabulary (for Claude Code a built-in tool such as
+    /// `Read`, a path-scoped rule such as `Edit(./report/**)`, or an MCP tool
+    /// `mcp__<server>__<tool>`), the prompts are NOT bypassed, and a call the
+    /// list does not allow is refused without asking anyone. An empty list
+    /// allows no tool at all.
+    ///
+    /// Only agents whose launcher maps the list onto the CLI's own allow-list
+    /// accept it (today `claude`); a task that sets it for any other agent is
+    /// refused with `400` rather than run with more authority than it asked
+    /// for.
+    #[serde(
+        rename = "allowedTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
+
     /// The priority of the sessions this task creates
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     ///
@@ -3000,6 +3024,18 @@ pub struct Session {
     /// - Goose: `OPENAI_HOST`, `OPENAI_API_KEY`
     #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
     pub llm_provider: Option<LlmProviderConfig>,
+    /// The per-task tool allow-list this session's agent CLI was launched
+    /// with (`CreateTaskRequest::allowed_tools`), as the server applies it.
+    ///
+    /// Absent when the task set none: the agent then holds every tool of its
+    /// CLI. Reported so a dispatcher can read back the authority a session
+    /// actually runs under rather than the one it meant to request.
+    #[serde(
+        rename = "allowedTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
     pub status: SessionStatus,
     /// Wall-clock time the session record was created.
     ///

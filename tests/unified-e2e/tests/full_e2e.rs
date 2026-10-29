@@ -221,6 +221,7 @@ async fn create_task(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = rest_client
@@ -432,6 +433,7 @@ async fn create_task_with_parent(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = rest_client
@@ -1081,6 +1083,7 @@ async fn create_agent_harbor_task(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = rest_client

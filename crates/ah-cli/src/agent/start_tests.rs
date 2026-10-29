@@ -8145,6 +8145,8 @@ async fn test_mcp_config_tilde_expansion() {
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -8288,6 +8290,8 @@ async fn test_mcp_config_absolute_path() {
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -11548,6 +11552,8 @@ fn vm_orch_test_args(
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     }
 }
 
@@ -16855,4 +16861,57 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
         "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
          reachable by name"
     );
+}
+
+/// `--allowed-tools` takes one JSON array; anything else is a usage error and
+/// never "no list" (which would launch the agent with every tool).
+#[test]
+fn allowed_tools_parse_as_one_json_array_or_are_refused() {
+    assert_eq!(
+        parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
+        vec!["Read".to_string(), "Edit(./report/**)".to_string()]
+    );
+    assert_eq!(
+        parse_allowed_tools("[]").expect("the empty list").0,
+        Vec::<String>::new()
+    );
+    for bad in ["Read", r#"{"a":1}"#, r#"["Read", ""]"#, r#"[1]"#, ""] {
+        assert!(parse_allowed_tools(bad).is_err(), "{bad:?} was accepted");
+    }
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--allowed-tools",
+            r#"["Read","Grep"]"#,
+            "--read-only-workspace",
+        ],
+    );
+    assert_eq!(
+        args.allowed_tools.map(|list| list.0),
+        Some(vec!["Read".to_string(), "Grep".to_string()])
+    );
+    assert!(args.read_only_workspace);
+}
+
+/// A sandboxed agent reaches a provider on the host's loopback at the slirp
+/// host address; any other endpoint is unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
+    let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
+    assert_eq!(
+        sandbox_reachable_llm_api("http://127.0.0.1:4100/"),
+        format!("http://{host}:4100/")
+    );
+    assert_eq!(
+        sandbox_reachable_llm_api("http://localhost:4100/v1"),
+        format!("http://{host}:4100/v1")
+    );
+    for unchanged in [
+        "https://api.anthropic.com/",
+        "http://127.0.0.1/",
+        "not a url",
+    ] {
+        assert_eq!(sandbox_reachable_llm_api(unchanged), unchanged);
+    }
 }

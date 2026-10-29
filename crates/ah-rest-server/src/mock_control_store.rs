@@ -327,6 +327,7 @@ impl SessionStore for MockControlSessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 // Create a broadcast channel for this session so subscribers
@@ -812,6 +813,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                allowed_tools: None,
             },
             logs: Vec::new(),
             events: Vec::new(),

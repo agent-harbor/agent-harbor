@@ -129,6 +129,20 @@ To bypass Claude Code's initial onboarding and authentication prompts (essential
 
 **Note:** The `--dangerously-skip-permissions` flag should only be used in controlled testing environments, as it allows Claude to execute file operations without user confirmation.
 
+**A launch with a tool allow-list does not bypass permissions.** When a task
+sets `allowedTools` ([REST-Service/API.md](../REST-Service/API.md), "Per-task
+tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
+`--dangerously-skip-permissions` and starts Claude Code with `--tools <the
+built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
+Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
+the process `--settings` document with `"defaultMode": "dontAsk"`,
+`--permission-mode dontAsk` and `--setting-sources ""`. The last one matters: allow
+rules from every settings source are merged, so without it a user-level
+`permissions.allow` of `Write` let a session bounded to `Edit(./report/**)` write
+outside `report/` (measured with Claude Code 2.1.310). Passthrough options that
+could widen the list are refused (`ClaudeToolAllowList` in
+`crates/ah-agents/src/claude.rs`).
+
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
 Claude Code does not provide an official checkpointing mechanism that restores both chat and filesystem state to a specific moment in time. There is no built‑in facility to create file‑system snapshots or to roll back workspace changes via a checkpoint identifier.

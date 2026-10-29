@@ -2758,6 +2758,7 @@ impl RestClient {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

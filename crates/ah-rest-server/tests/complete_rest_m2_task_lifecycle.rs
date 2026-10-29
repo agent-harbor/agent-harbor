@@ -511,6 +511,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 

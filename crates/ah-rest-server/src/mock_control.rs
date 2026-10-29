@@ -1584,6 +1584,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 

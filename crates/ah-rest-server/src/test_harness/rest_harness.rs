@@ -524,6 +524,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 

@@ -5397,6 +5397,7 @@ mod tests {
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 

@@ -918,6 +918,7 @@ where
             )),
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // Make the API call

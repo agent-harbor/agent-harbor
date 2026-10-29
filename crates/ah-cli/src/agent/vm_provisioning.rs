@@ -302,6 +302,8 @@ impl AgentStartArgs {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: false,
+            allowed_tools: None,
+            read_only_workspace: false,
             model: None,
             codex_model: None,
             copilot_model: None,

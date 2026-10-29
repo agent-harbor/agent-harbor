@@ -661,6 +661,17 @@ fn remote_rest_create_task_request_for_session(
             session.id
         );
     }
+    // A tool allow-list is not forwarded: a target server that predates the
+    // field drops it without an error (`CreateTaskRequest` denies no unknown
+    // field) and would run the agent with every tool, and this hop cannot tell
+    // which kind of server it reaches. Refused like a launch envelope.
+    if session.allowed_tools.is_some() {
+        anyhow::bail!(
+            "session {} runs under a tool allow-list (allowedTools), which this delegation \
+             cannot be sure the remote executor enforces; refusing to delegate it",
+            session.id
+        );
+    }
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -730,6 +741,7 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        allowed_tools: None,
     })
 }
 
@@ -1009,7 +1021,67 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
     args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
         sandbox_config,
     ));
+    args.extend(sandbox_posture_cli_args(session, sandbox_config));
     args
+}
+
+/// The sandbox posture a session's task asked for, as launcher flags: the
+/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`) and a
+/// read-only workspace (`--read-only-workspace`).
+///
+/// `ah agent start` and the direct launchers (`ah claude`, …) accept them;
+/// `ah acp client` does not, so an ACP session gets none, as before (the
+/// server refuses `read-only-workspace` for one at task creation,
+/// `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
+/// task's `mode` and `rw-paths` were stored on the session and never reached
+/// the sandbox, so every launcher session ran in the dynamic posture whatever
+/// the task said (`specs/REST-Service/API.md` documents both keys).
+fn sandbox_posture_cli_args(
+    session: &Session,
+    config: &ah_rest_api_contract::SandboxConfig,
+) -> Vec<String> {
+    if session_launches_through_acp(session) {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    if config.mode == Some(ah_rest_api_contract::SandboxMode::Static) {
+        args.push("--sandbox-mode".to_string());
+        args.push("static".to_string());
+    }
+    for path in &config.rw_paths {
+        args.push("--mount-rw".to_string());
+        args.push(path.clone());
+    }
+    if config.read_only_workspace == Some(true) {
+        args.push("--read-only-workspace".to_string());
+    }
+    args
+}
+
+/// Whether a session's agent is launched as `ah acp client`, whose flag
+/// surface has no sandbox posture.
+fn session_launches_through_acp(session: &Session) -> bool {
+    session.agent.acp_stdio_launch_command.is_some()
+        || session.agent.agent.software == AgentSoftware::Acp
+}
+
+/// The launcher flag that carries a session's tool allow-list
+/// (`CreateTaskRequest::allowed_tools`), or nothing when the task set none.
+///
+/// The list travels as one JSON array so that an entry holding a comma, a
+/// space or parentheses (a path-scoped rule such as `Edit(./report/**)`)
+/// reaches the launcher exactly as the caller wrote it, and an EMPTY list
+/// (no tool at all) is still a flag rather than an absent one. Shared by a
+/// session's first launch and its relaunch after a dormant continuation, so a
+/// relaunch cannot come back with every tool of the CLI.
+fn allowed_tools_cli_args(session: &Session) -> Vec<String> {
+    match &session.allowed_tools {
+        None => Vec::new(),
+        Some(tools) => vec![
+            "--allowed-tools".to_string(),
+            serde_json::to_string(tools).expect("a list of strings serializes"),
+        ],
+    }
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -3599,7 +3671,13 @@ impl TaskExecutor {
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
-        let mut extra_cli_args = envelope.args;
+        // The relaunch runs under the same sandbox and tool allow-list as the
+        // first launch (`start_task_inner`); before the sandbox flags were
+        // rendered here too, a relaunched direct-launcher session kept the
+        // `--no-sandbox` baseline and ran on the host.
+        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session);
+        extra_cli_args.extend(envelope.args);
+        extra_cli_args.extend(allowed_tools_cli_args(&session.session));
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -5127,6 +5205,7 @@ impl TaskExecutor {
         // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
         // have sandbox enabled by default and use --no-sandbox to disable.
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
+        extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         let mut env_vars = self.agent_env_overrides.clone();
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
@@ -13071,6 +13150,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13201,6 +13281,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13394,6 +13475,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13595,6 +13677,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13708,6 +13791,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -15414,6 +15498,52 @@ mod tests {
         })
     }
 
+    /// A relaunch keeps the session's sandbox and tool allow-list: the flags
+    /// are rendered from the stored session exactly as on its first launch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        let tools = vec!["Read".to_string(), "Edit(//srv/report/**)".to_string()];
+        request.allowed_tools = Some(tools.clone());
+        request.sandbox = Some(SandboxConfig {
+            mode: Some(ah_rest_api_contract::SandboxMode::Static),
+            read_only_workspace: Some(true),
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+        let id = store.create_session(&request).await?.pop().expect("session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::ClaudeCode,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/session.jsonl".into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let inputs = executor.resumed_launch_inputs(&id, &config).await?;
+        let args = &inputs.extra_cli_args;
+        let value_of =
+            |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+        assert_eq!(
+            value_of("--allowed-tools"),
+            Some(serde_json::to_string(&tools)?),
+            "the relaunch carries the list: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "__enable_sandbox"),
+            "the sandbox is on: {args:?}"
+        );
+        assert_eq!(value_of("--sandbox-mode").as_deref(), Some("static"));
+        assert!(
+            args.iter().any(|arg| arg == "--read-only-workspace"),
+            "{args:?}"
+        );
+        assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+        Ok(())
+    }
+
     /// A relaunch delivers the pending queued turn as its prompt, in the
     /// session's own output mode: a non-interactive session takes the turn
     /// and exits as its first launch did (`codex exec resume <uuid> -` with
@@ -15683,6 +15813,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -15955,6 +16086,69 @@ mod tests {
         assert_eq!(client_args.common.allow_vms, Some(false));
         assert_eq!(client_args.common.allow_kvm, Some(false));
 
+        Ok(())
+    }
+
+    /// A task's tool allow-list and its sandbox posture (`mode`, `rw-paths`,
+    /// `read-only-workspace`) survive the session store and reach the `ah
+    /// claude` launcher as flags it parses into exactly what the task asked
+    /// for. Before this, `mode` and `rw-paths` were stored and never emitted,
+    /// so every launcher session ran in the dynamic posture.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        let tools = vec![
+            "Read".to_string(),
+            "Edit(//srv/report/**)".to_string(),
+            "mcp__codetracer__trace_info".to_string(),
+        ];
+        request.allowed_tools = Some(tools.clone());
+        request.sandbox = Some(SandboxConfig {
+            mode: Some(ah_rest_api_contract::SandboxMode::Static),
+            rw_paths: vec!["/srv/report".to_string()],
+            read_only_workspace: Some(true),
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+        assert_eq!(session.session.allowed_tools.as_ref(), Some(&tools));
+
+        let mut args = sandbox_extra_cli_args_for_session(&session.session);
+        args.extend(allowed_tools_cli_args(&session.session));
+        assert_eq!(args.first().map(String::as_str), Some("__enable_sandbox"));
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.extend(args.iter().filter(|arg| *arg != "__enable_sandbox").cloned());
+        cli_args.push("the prompt".to_string());
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
+        assert_eq!(
+            claude.common.sandbox_mode,
+            Some(ah_cli::sandbox::SandboxModeArg::Static)
+        );
+        assert_eq!(
+            claude.common.mount_rw,
+            vec![std::path::PathBuf::from("/srv/report")]
+        );
+        assert!(claude.common.read_only_workspace);
+
+        // No list and the default posture: no flags, as before.
+        let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let plain = session_store.get_session(&plain).await?.expect("session should exist");
+        assert!(allowed_tools_cli_args(&plain.session).is_empty());
         Ok(())
     }
 
@@ -19743,6 +19937,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // Create a session (mimicking what the REST handler does).
@@ -19956,6 +20151,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -21331,6 +21527,18 @@ mod tests {
             .is_err(),
             "a session under a launch envelope must not be delegated"
         );
+        // Nor is a session under a tool allow-list: the target may drop the
+        // field and run the agent with every tool.
+        let mut allow_listed = internal.session.clone();
+        allow_listed.allowed_tools = Some(vec!["Read".to_string()]);
+        let refused = remote_rest_create_task_request_for_session(
+            &allow_listed,
+            &target_workspace_identity,
+            None,
+            false,
+        )
+        .expect_err("a session under a tool allow-list must not be delegated");
+        assert!(refused.to_string().contains("tool allow-list"), "{refused}");
         assert!(
             server_default_delegation.llm_provider.is_none(),
             "server-owned placeholder provenance must not cross a public REST hop; the target server injects its own operator default"

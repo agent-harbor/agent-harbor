@@ -915,9 +915,13 @@ Notes:
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
   - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `read-only-workspace`: `true` binds the session's workspace read-only onto itself, sealed after the writable areas are opened, so nothing the agent runs can change it; `rw-paths` outside it stay writable. For a session that reads a repository and only reports (an investigation): with `mode: "static"` the agent then writes only to its `rw-paths`, the private `/tmp` and its own managed home. Linux sandbox only (`ah agent start --read-only-workspace` refuses a launch without it); refused with `400` for an agent launched over ACP, whose launcher carries no sandbox posture.
+  - How the posture reaches the agent: `mode`, each `rw-paths` entry and `read-only-workspace` are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said.
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
   - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
   - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
+
+- `allowedTools` (optional): the **per-task tool allow-list**. See [Per-task tool allow-list](#per-task-tool-allow-list) below.
 
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
@@ -1067,6 +1071,70 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Workspace baselines (clean clone, clean build, dirty capture) are managed as **starting points** with a dedicated lifecycle, storage backend, and cost-based selection policy. See [Session-Starting-Points.md](../Session-Starting-Points.md) for the full design, including the three starting-point types, environment models (ephemeral vs long-lived), and the cost model used to pick among cached baselines.
    - The REST surface for managing starting points lives at `/api/v1/starting-points/*` (see [Starting Points](#starting-points)). On task creation the server resolves an appropriate starting point — either a pre-existing one matching the requested repo + commit + build flavour, or a fresh one created on demand — and provisions the task workspace from it.
    - The cache is global across all repositories managed by the server with per-repository quotas; LRU eviction keeps the cache within configured disk limits. Snapshots are keyed by `(repoUrl, baseCommit, kind)` where `kind` is one of `clean-clone`, `clean-build`, or `dirty` (per [Session-Starting-Points §Starting Point Types](../Session-Starting-Points.md#starting-point-types)).
+
+#### Per-task tool allow-list
+
+`allowedTools` bounds what the session's agent CLI may do, independently of the
+sandbox. It is an array of strings in the agent CLI's own vocabulary.
+
+- **Absent** (the default): the launch is as it always was. The launcher starts
+  the agent CLI with its permission prompts bypassed (for Claude Code,
+  `--dangerously-skip-permissions`), so the agent holds every tool its CLI has
+  and the sandbox is the only bound.
+- **Present**: the agent CLI runs with exactly these tools, its prompts are NOT
+  bypassed, and a call the list does not allow is refused without asking
+  anyone. `[]` allows no tool at all.
+- **Supported agents**: an agent whose launcher maps the list onto the CLI's own
+  allow-list (`AgentSoftware::supports_tool_allow_list`; today `claude`). A
+  task that sets `allowedTools` for any other agent, or names no agent, or has a
+  blank entry, is refused with `400` before any row exists: a list that was
+  accepted and then ignored would run the agent with every tool while the
+  caller believed it bounded.
+- **Where it is refused**: only this server's own native launch carries the
+  list to the agent, so a task is refused with `400` when it would be launched
+  somewhere that does not: a session placed on an enrolled executor (hosted or
+  single-user placement; `PullRpcRequest::ExecuteAgent` has no field for it),
+  and a `task_executor.engine` other than `native` (an orchestrated task
+  starts its sub-sessions itself). A session under a list is not delegated to
+  a remote REST executor (a target that predates the field would drop it), and
+  a continuation of one is not launched on an executor
+  (`POST /sessions/{id}/continuations/launch`); a continuation registered after
+  it already ran is a record and launches nothing.
+- **Work it spawns stays under it**: an SDK sub-session (`POST
+  /tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
+  cannot enforce it is refused; a branch or fork of a session inherits its
+  parent's list and is refused onto an executor or to an agent that cannot
+  enforce it; an SDK `ask`, whose fan-out runs agents the list does not bound,
+  is refused for a task under a list. A dormant session's relaunch renders the
+  same sandbox and list flags as its first launch.
+- **The session reports it**: `GET /api/v1/sessions/{id}` carries
+  `allowedTools` as the server applies it, so a dispatcher can read back the
+  authority the session runs under. It survives admission (the request rebuilt
+  from an execution profile keeps it; a profile cannot set or widen it) and a
+  dormant session's relaunch.
+
+For **Claude Code** an entry is a built-in tool name (`Read`, `Grep`, `Glob`,
+`Bash`, …), a permission rule `Tool(specifier)` (`Edit(./report/**)`,
+`Edit(//srv/report/**)` for an absolute path), or an MCP tool
+`mcp__<server>__<tool>`. The launcher maps the list onto three Claude Code
+options at once, because none of them alone bounds a session
+([Claude Code permissions](https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions)):
+
+| Claude Code option | Set to | Why |
+| --- | --- | --- |
+| `--tools` | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all |
+| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules) |
+| `--permission-mode dontAsk` | | a call no rule allows is refused, never prompted |
+| `--setting-sources ""` | | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
+
+Operator passthrough after `--` that could widen the list
+(`--dangerously-skip-permissions`, `--permission-mode`, `--allowedTools`,
+`--tools`, `--settings`, `--setting-sources`, `--add-dir`, `--mcp-config`, …)
+is refused. Measured with Claude Code 2.1.310 against a real `ah server` and a
+scripted model: with `["Read","Grep","Glob","Edit(//<report dir>/**)"]` and a writable
+workspace, a scripted model's `Write` outside the report directory and into
+the workspace was refused, `Bash` answered "No such tool available", and the
+report was written.
 
 #### List Tasks
 
@@ -1237,6 +1305,7 @@ Each session object includes:
 - `forkedFrom`: (optional) Durable fork point for snapshot-backed session branches.
 - `agentharborfsBranchId`: (optional) AgentHarborFS branch backing this session's writable fork workspace.
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
+- `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions

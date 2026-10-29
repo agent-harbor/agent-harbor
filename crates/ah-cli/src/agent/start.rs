@@ -2291,6 +2291,44 @@ fn llm_endpoint_host_loopback_ports(
     ports
 }
 
+/// The `--llm-api` endpoint as a sandboxed agent must dial it.
+///
+/// Inside the sandbox's network namespace `127.0.0.1` is the sandbox's own
+/// loopback, so a provider on the HOST's loopback (the REST server's own LLM
+/// API proxy for a task's `llmProvider`, or a local provider) is reachable only
+/// at [`sandbox_core::SLIRP_HOST_ADDR`], and only for a port the launch names
+/// as a host-loopback exception ([`llm_endpoint_host_loopback_ports`], which
+/// reads the endpoint this returns). A loopback `http`/`https` URL with an
+/// explicit port is rewritten to that address; any other URL is returned
+/// unchanged. Before this a sandboxed task with a local `llmProvider` dialled
+/// its own empty loopback and never reached its model (measured at
+/// agent-harbor f9d303ac3).
+#[cfg(target_os = "linux")]
+fn sandbox_reachable_llm_api(api: &str) -> String {
+    let Ok(mut url) = url::Url::parse(api.trim()) else {
+        return api.to_string();
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !loopback || url.port().is_none() || !matches!(url.scheme(), "http" | "https") {
+        return api.to_string();
+    }
+    if url.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).is_err() {
+        return api.to_string();
+    }
+    url.to_string()
+}
+
+/// Off Linux the sandbox has no separate network namespace to cross.
+#[cfg(not(target_os = "linux"))]
+fn sandbox_reachable_llm_api(api: &str) -> String {
+    api.to_string()
+}
+
 /// How a sandboxed session reaches the daemon with its capability token
 /// (SDS5, `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
 /// implemented").
@@ -3159,6 +3197,17 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub allow_web_search: bool,
 
+    /// Run the agent CLI with exactly these tools, as a JSON array of the
+    /// CLI's own tool names and permission rules (`'["Read","Grep"]'`).
+    ///
+    /// The agent's permission prompts are then NOT bypassed: a call the list
+    /// does not allow is refused without asking. `[]` allows no tool. Only an
+    /// agent whose launcher enforces the list accepts it (today `claude`);
+    /// any other agent refuses to start. The REST server passes a task's
+    /// `allowedTools` here (`specs/REST-Service/API.md`).
+    #[arg(long = "allowed-tools", value_name = "JSON", value_parser = parse_allowed_tools)]
+    pub allowed_tools: Option<AllowedToolsArg>,
+
     /// Model to use for the agent (can be overridden by agent-specific flags)
     #[arg(long)]
     pub model: Option<String>,
@@ -3194,6 +3243,14 @@ pub struct AgentStartArgs {
     /// Paths to promote to copy-on-write overlays
     #[arg(long)]
     pub overlay: Vec<PathBuf>,
+
+    /// Mount the workspace read-only inside the sandbox (bound read-only onto
+    /// itself after the writable areas are opened), so the agent changes
+    /// nothing in it; `--mount-rw` paths outside it stay writable. Needs
+    /// `--sandbox`. The REST server passes a task's
+    /// `sandbox.read-only-workspace` here.
+    #[arg(long = "read-only-workspace")]
+    pub read_only_workspace: bool,
 
     /// Custom prompt text to pass to the agent (overrides task/session prompt)
     #[arg(long, value_name = "TEXT")]
@@ -4002,6 +4059,27 @@ fn prepared_request_capture_output_dir(
         )
     })?;
     Ok(Some(out_dir))
+}
+
+/// The parsed `--allowed-tools` list. A newtype because clap reads an
+/// `Option<Vec<T>>` field as a repeatable option of `T`; this is ONE value, a
+/// JSON array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedToolsArg(pub Vec<String>);
+
+/// Parse `--allowed-tools`: a JSON array of non-empty strings.
+///
+/// A malformed list is a usage error, never "no list": treating it as absent
+/// would launch the agent with every tool of its CLI.
+pub fn parse_allowed_tools(s: &str) -> Result<AllowedToolsArg, String> {
+    let tools: Vec<String> = serde_json::from_str(s)
+        .map_err(|error| format!("--allowed-tools must be a JSON array of tool names: {error}"))?;
+    if let Some(blank) = tools.iter().find(|tool| tool.trim().is_empty()) {
+        return Err(format!(
+            "--allowed-tools entries must be non-empty tool names (got {blank:?})"
+        ));
+    }
+    Ok(AllowedToolsArg(tools))
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
@@ -7440,6 +7518,7 @@ impl AgentStartArgs {
             )),
             sub_session_launch: None,
             priority: Some(priority),
+            allowed_tools: None,
         })
     }
 
@@ -9658,6 +9737,15 @@ impl AgentStartArgs {
                 if let Some((_, scratch)) = &safety_preflight {
                     extended_mount_rw.push(scratch.clone());
                 }
+                // `--read-only-workspace`: the workspace joins the paths bound
+                // read-only onto themselves. Those binds are sealed after the
+                // writable areas are re-opened, so the workspace's own
+                // read-write bind does not re-open it, while `--mount-rw`
+                // paths outside it stay writable.
+                let mut read_only_paths = self.directory_exposure.read_only.clone();
+                if self.read_only_workspace {
+                    read_only_paths.push(config.working_dir.clone());
+                }
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -9670,7 +9758,7 @@ impl AgentStartArgs {
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
-                    &self.directory_exposure.read_only,
+                    &read_only_paths,
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
@@ -12200,9 +12288,15 @@ impl AgentStartArgs {
         // Set interactive mode based on --non-interactive flag
         config = config.interactive(!self.non_interactive);
 
-        // Set API server if provided (will be overridden if using proxy)
+        // Set API server if provided (will be overridden if using proxy).
+        // A sandboxed launch reaches a loopback endpoint at the slirp host
+        // address (`sandbox_reachable_llm_api`).
         if let Some(api) = &self.llm_api {
-            config = config.api_server(api.clone());
+            config = config.api_server(if self.sandbox {
+                sandbox_reachable_llm_api(api)
+            } else {
+                api.clone()
+            });
         }
 
         // Set API key if provided (will be overridden if using proxy)
@@ -12221,6 +12315,31 @@ impl AgentStartArgs {
             // verbatim while the base-URL pinning above stays in force. See
             // `ah_agents::llm_credentials`.
             config = config.placeholder_api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
+        }
+
+        // A SANDBOXED launch at a custom endpoint carries the endpoint's key the
+        // launch was given. The sandbox clears the inherited environment down
+        // to an allow-list that holds no credential
+        // (`sandbox_parent_env_is_allowed`), and an inherited key
+        // is applied at the command boundary only when it is CONFIGURED
+        // (`llm_credentials::apply_credential_role_to_command`). So a key the
+        // REST server exported for a task's `llmProvider`, which an
+        // unsandboxed launch inherits, never reached a sandboxed agent:
+        // Claude Code answered "Not logged in" without sending a request
+        // (measured at agent-harbor f9d303ac3 with a task sandbox and a local
+        // provider). The key is the one the operator exported for this agent
+        // (its credential role's own variable), promoted to the configured
+        // credential for the endpoint the launch names, so it crosses as a
+        // command variable; nothing else from the parent does.
+        if self.sandbox && self.llm_api.is_some() && self.llm_api_key.is_none() {
+            if let Some(key) =
+                ah_agents::llm_credentials::credential_roles(agent_software.cli_arg())
+                    .iter()
+                    .flat_map(|role| role.vars.iter())
+                    .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+            {
+                config = config.api_key(key);
+            }
         }
 
         // Set working directory
@@ -12431,6 +12550,32 @@ impl AgentStartArgs {
         //if self.sandbox {
         config = config.unrestricted(true);
         //}
+
+        // The per-task tool allow-list. Applied after `unrestricted`, which the
+        // agent launchers ignore when a list is set, and refused for an agent
+        // whose launcher does not map it: a list that reached an agent which
+        // ignores it would leave the agent holding every tool of its CLI while
+        // the caller believed it bounded (`AgentSoftware::supports_tool_allow_list`).
+        // `--read-only-workspace` is enforced by the Linux sandbox alone; a
+        // launch that has none would run with a writable workspace.
+        if self.read_only_workspace && (!self.sandbox || !cfg!(target_os = "linux")) {
+            anyhow::bail!(
+                "--read-only-workspace needs the Linux sandbox (--sandbox); without it the \
+                 workspace would stay writable"
+            );
+        }
+        if let Some(AllowedToolsArg(tools)) = &self.allowed_tools {
+            if !agent_software.supports_tool_allow_list() {
+                anyhow::bail!(
+                    "--allowed-tools is not supported for agent '{}': its launcher cannot \
+                     enforce a tool allow-list, and running it with every tool would ignore \
+                     the list ({} tool(s) requested)",
+                    agent_software.cli_arg(),
+                    tools.len()
+                );
+            }
+            config = config.allowed_tools(Some(tools.clone()));
+        }
 
         // Enable web search if requested
         if self.allow_web_search {
