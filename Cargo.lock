@@ -3296,6 +3296,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-rest-api-contract",
  "ah-safety-harness",
+ "ah-vault-crypto",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",

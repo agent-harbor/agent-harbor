@@ -15,6 +15,7 @@ pub mod branch_workspaces;
 pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
+pub mod chat_history_lock;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;

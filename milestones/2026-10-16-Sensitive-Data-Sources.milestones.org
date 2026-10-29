@@ -420,22 +420,68 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] History passphrase (Argon2id) wraps the history key for =human-access = "locked"=. Unlock and lock commands in the CLI and UIs, and auto-lock on idle.
-- [ ] X25519 recipient key per history database. While locked, writes (backfill, =ah ask= capture) are sealed to it and spooled in =daemon.sqlite=, then applied on unlock.
-- [ ] The recorder seals =.ahr= recordings to the recipient key (the =AHRE= envelope with a recipient), with transparent reading of legacy =AHRC= files.
+- [-] History passphrase (Argon2id) wraps the history key for =human-access = "locked"=. Unlock and lock commands in the CLI and UIs, and auto-lock on idle. — *Library core done + tested on Linux.* =crates/ah-local-db/src/chat_history_lock.rs=: =lock_history_key= wraps the history master key under a single-secret Argon2id KEK (=ah_vault_crypto::kdf::derive_passphrase_kek=, new; stretches the passphrase with the 2SKD's own =argon2id_stretch= then one HKDF pass under a history-specific label), and =unlock= recovers it, failing closed under a wrong passphrase (the key-committing =envelope::wrap_dek=/=unwrap_dek= rejects it, so no key material is produced). =IdleLock= is the auto-lock-on-idle timer (clock injected as an =Instant= so it is testable without sleeping; a zero timeout disables it). =rewrap_with_new_passphrase= changes the passphrase. The lock state persists as an owner-only =history-lock.json= (=secret_file::create_secret_file=, =0600=). *Outstanding (daemon/CLI/UI seam, as SDS3 deferred):* =ah chat-history lock=/=unlock= CLI commands, the daemon holding/wiping the in-memory key and running the live idle timer, and the WebUI/Electron/TUI lock controls.
+- [-] X25519 recipient key per history database. While locked, writes (backfill, =ah ask= capture) are sealed to it and spooled in =daemon.sqlite=, then applied on unlock. — *Library core done + tested on Linux.* Each lock mints an X25519 recipient keypair: the public key is stored in the clear in =history-lock.json= and the private key is wrapped under the history key (recovered only by =unlock=). =crates/ah-local-db/src/history/ingest_spool.rs= seals a write to the recipient public key (=ah_vault_crypto::wrap::seal_to_recipient=, new: a fresh per-write DEK seals the JSON under the key-committing AEAD and the DEK is wrapped to the recipient) into the =history_ingest_spool= table of =daemon.sqlite=, holding no plaintext routing columns; =drain_and_apply= unseals with the recovered private key and upserts into =Fts5HistoryStore=, deleting each row only after it applies, and fails closed (leaving the row) on a blob it cannot open. *Outstanding (daemon seam):* the running daemon routing locked writes to the spool and draining on unlock, and migrating the self-provisioned spool table into the embedded migration set.
+- [-] The recorder seals =.ahr= recordings to the recipient key (the =AHRE= envelope with a recipient), with transparent reading of legacy =AHRC= files. — *Envelope + reader dispatch done + tested on Linux.* =crates/ah-recorder/src/recording_seal.rs=: =seal_recording= wraps an =AHRC= block stream in an =AHRE\x01= envelope sealed to the recipient public key (=wrap::seal_to_recipient=); =unseal_recording= / =open_recording= dispatch on the first four bytes — =AHRE= is unsealed with the recipient private key (fails closed without it or under a wrong key), =AHRC= (or empty) is passed through unchanged so legacy recordings replay without migration. =AhrReader= is now generic over its byte source (default =BufReader<File>=; =from_reader= serves the unsealed in-memory stream) so both paths share every reader method. *Outstanding (recorder seam):* wiring a recipient into the live PTY writer so new recordings are sealed on write.
 
 *** Verification
 
 - test_name: test_locked_history_spools_writes_and_applies_on_unlock
-  description: With history locked, a backfill write is spooled, is unreadable without the passphrase, and appears in search after unlock.
-  status: pending
+  file: crates/ah-local-db/tests/sds4_lock_spool.rs
+  description: With history locked, a backfill write is sealed to the recipient and spooled in daemon.sqlite, the spool blob (and the daemon.sqlite bytes) never contain the plaintext body, a wrong passphrase does not unlock, and after unlock the drained conversation is found by search (a non-corpus term matches nothing).
+  status: passing on Linux 2026-10-29
+  falsifying_mutation: Forcing =derive_passphrase_kek= to ignore its passphrase (=argon2id_stretch(b"")=) made the wrong-passphrase assertion fail here and in =chat_history_lock::tests::wrong_passphrase_fails_closed_with_no_key_material=. (Applied 2026-10-29; reverted.)
+- test_name: draining_with_the_wrong_recipient_fails_closed_and_keeps_the_row
+  file: crates/ah-local-db/tests/sds4_lock_spool.rs
+  description: A spool drain with an unrelated recipient key fails closed and leaves the sealed row in place rather than dropping queued content.
+  status: passing on Linux 2026-10-29
+- test_name: chat_history_lock unit tests
+  file: crates/ah-local-db/src/chat_history_lock.rs
+  description: lock/unlock round-trips the history key and recipient; a wrong passphrase fails closed with no key material; the wrapped blobs are not the plaintext key; rewrap changes only the passphrase; the state JSON round-trips and rejects a bad version; the idle lock locks at the timeout and activity (never out-of-order) resets it; save/load is owner-only (0600).
+  status: passing on Linux 2026-10-29 (7 tests)
+- test_name: ah_vault_crypto kdf + wrap unit tests
+  file: crates/ah-vault-crypto/src/kdf.rs, crates/ah-vault-crypto/src/wrap.rs
+  description: the single-secret passphrase KEK is stable, param-bound, changes with the passphrase/cost/salt and is domain-separated from the 2SKD RUK; seal_to_recipient/open_sealed round-trip a payload, and a wrong recipient, a wrong AAD or any tampered byte fail closed.
+  status: passing on Linux 2026-10-29 (whole crate: 17 tests)
+  falsifying_mutation: see test_locked_history_spools_writes_and_applies_on_unlock (the KDF mutation falsifies the wrong-passphrase refusal that these KEK tests underpin).
+- test_name: recording_seal unit tests
+  file: crates/ah-recorder/src/recording_seal.rs
+  description: an AHRE recording seals to the recipient (the reader exposes the event bytes from a legacy AHRC file but the sealed file cannot be opened without the key, and a wrong/absent recipient fails closed), unseals to exactly the original AHRC stream, and a legacy AHRC file reads through the same reader unchanged.
+  status: passing on Linux 2026-10-29 (2 tests)
+
+*** Implementation Details
+
+- SDS4 builds on SDS3's landed key-custody/store *library*, not on SDS3's deferred live-daemon seam, so it is implemented as library core + tests exactly as SDS3/SDS13 were. The passphrase wrap sits over the SDS1/SDS3 master/history key (=ChatHistoryKeyHierarchy=, =load_or_provision_keychain_master_key=); the spool lives in =daemon.sqlite= beside SDS3's daemon-key entry; the recorder envelope sits beside SDS3's symmetric chat-history =AHRE= (=chat_history::encrypt_ahr_archive=) and shares the "dispatch on magic, pass legacy through" contract while sealing to a recipient key instead of a per-session DEK.
+- No hand-rolled crypto: everything reuses =ah-vault-crypto=. Two small, documented primitives were added there — =kdf::derive_passphrase_kek= (single-secret Argon2id KEK; the spec accepts that a same-user process can guess the passphrase offline, so a second stored secret would only mislead, and the new HKDF label =AH/chat-history/passphrase-kek/v1= domain-separates it from the vault RUK) and =wrap::seal_to_recipient=/=open_sealed= (libsodium sealed-box over an arbitrary payload, the recipient-keyed sibling of =wrap_to_recipient= which seals only keys). Both are covered by new unit tests with non-vacuous fail-closed cases.
+- The spool stores only =id=, =created_at= and the opaque sealed blob — no title, body, participant or conversation id in the clear — so a reader of =daemon.sqlite= learns only how many writes are pending and roughly how large/when, the residual leakage the spec accepts. The at-rest test scans the sealed blob and =daemon.sqlite=/-wal/-shm for the invented body secret and finds it nowhere; the control confirms a legacy recording *does* expose its event bytes through the reader, so the recorder absence assertion is non-vacuous.
+- Linux verification, 2026-10-29: =ah-vault-crypto= 17/17, =ah-local-db= (=test(chat_history_lock) | binary(/sds4_/)=) 9/9, =ah-recorder= (=test(recording_seal)=) 2/2. =cargo clippy --all-targets -D warnings= clean on all three crates; =cargo fmt --check= clean. The disk gate (df > 60 GiB) and this worktree's snapshot daemon held before each run, and the host-leak check (=daemon.sqlite= mtime 1793215383, ZFS snapshots 0) was unchanged before and after every run — the tests use their own temp =daemon.sqlite=/=history.sqlite= under =tempfile::tempdir()=, never the real daemon database, keyring or HOME. The only =Cargo.lock= change is the new intra-workspace dependency edge =ah-recorder= → =ah-vault-crypto= (one line); no new external crates.
+- macOS and Windows are untouched: the code is platform-neutral (the =0600= file mode is Unix-only, guarded by =cfg(unix)= in the test), and SQLCipher's CommonCrypto/OpenSSL providers remain SDS2's pending-CI item. Build + test on those platforms is Outstanding for the fleet.
+
+*** Key Source Files
+
+- crates/ah-vault-crypto/src/kdf.rs - =derive_passphrase_kek=: single-secret Argon2id history KEK
+- crates/ah-vault-crypto/src/wrap.rs - =seal_to_recipient= / =open_sealed=: X25519 sealed-box over a payload
+- crates/ah-vault-crypto/src/hkdf_util.rs - =INFO_HISTORY_KEK= domain-separation label
+- crates/ah-local-db/src/chat_history_lock.rs - =LockedHistoryState=, =lock_history_key=/=unlock=/=rewrap_with_new_passphrase=, =IdleLock=, lock-state file
+- crates/ah-local-db/src/history/ingest_spool.rs - sealed ingest spool: =spool_sealed_write=, =drain_and_apply=, =pending_count=
+- crates/ah-recorder/src/recording_seal.rs - =AHRE= recipient envelope: =seal_recording=, =unseal_recording=, =open_recording=
+- crates/ah-recorder/src/reader.rs - =AhrReader= made generic over its byte source (=from_reader=)
+- crates/ah-local-db/tests/sds4_lock_spool.rs - the SDS4 verification test + the wrong-recipient fail-closed test
+
+*** Outstanding Tasks
+
+- [ ] Daemon live seam (the SDS3-deferred cutover): make the running daemon hold the unlocked history key in memory, run the =IdleLock= timer to wipe it after =[history] idle-lock= elapses, route writes to =ingest_spool::spool_sealed_write= while locked, and call =drain_and_apply= on unlock.
+- [ ] REST + CLI: =POST /api/v1/auth/history/lock= and =unlock= endpoints (human-UI-only, like the SDS6 step-up routes) and =ah chat-history lock=/=unlock=/=status= commands that reach them with a connection-bound GUI token, plus the WebUI/Electron/TUI lock controls.
+- [ ] Wire the recipient into the live recorder (the PTY writer) so new =.ahr= recordings are sealed on write while history is locked; today only the library seal/unseal is exercised.
+- [ ] Move the self-provisioned =history_ingest_spool= table into the embedded migration set (SQLite + PostgreSQL) once the daemon keys and opens =daemon.sqlite= (SDS3's deferred =daemon.sqlite= keying).
+- [ ] macOS and Windows: build and run the SDS4 suites on the fleet; the code is platform-neutral but unproven there.
 
 ** SDS5: Daemon authentication for data endpoints and session capability tokens
 :PROPERTIES:

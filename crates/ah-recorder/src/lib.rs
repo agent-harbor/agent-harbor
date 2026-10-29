@@ -130,6 +130,7 @@ pub use non_interactive::{
 
 pub mod ahr_events;
 pub mod reader;
+pub mod recording_seal;
 pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;

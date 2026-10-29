@@ -41,6 +41,7 @@
 
 mod adapter_store;
 pub mod fts_store;
+pub mod ingest_spool;
 pub mod migration;
 pub mod query;
 
