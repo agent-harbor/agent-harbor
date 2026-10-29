@@ -577,6 +577,32 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 }
 ```
 
+#### Reserved paths and the WebUI fallback
+
+_Decision Q105 (2026-10-29)._ A server that serves the WebUI (`ah webui`,
+`ah server start`, the fleet hub) serves it from the same listener as the
+API, as a fallback after every route: a path that is a WebUI file is that
+file, and any other path is the SPA's `index.html`, so client-side routes
+load. Two prefixes are **reserved** and never get the SPA:
+
+- `/api` and everything under `/api/`;
+- `/.well-known` and everything under `/.well-known/` (the well-known URIs
+  of [RFC 8615](https://www.rfc-editor.org/rfc/rfc8615)).
+
+A request under a reserved prefix that no route and no WebUI file answers is
+a `404` with a Problem+JSON body (`application/problem+json`, `instance` the
+path), with or without WebUI assets. A file the WebUI build itself ships
+under `.well-known/` is still served. A prefix matches whole path segments
+only: `/apiary` is a client-side route.
+
+_Rationale._ Machine clients request these paths. A `200 text/html` page in
+place of a missing document reads to them as a document that exists and
+does not parse: the fleet hub answered
+`/.well-known/agent-harbor/proxy-ca.json`, which only the remote LLM proxy
+serves (on its own listener), with the WebUI's page. The server serves no
+`/.well-known/agent-harbor/*` path today; the client-side consequence is
+[Remote-LLM-Proxy-Trust.md § The server's CA report is unavailable](../Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable).
+
 ### Data Model (high‑level)
 
 - **Session**
@@ -1101,7 +1127,7 @@ sandbox. It is an array of strings in the agent CLI's own vocabulary.
   (`POST /sessions/{id}/continuations/launch`); a continuation registered after
   it already ran is a record and launches nothing.
 - **Work it spawns stays under it**: an SDK sub-session (`POST
-  /tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
+/tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
   cannot enforce it is refused; a branch or fork of a session inherits its
   parent's list and is refused onto an executor or to an agent that cannot
   enforce it; an SDK `ask`, whose fan-out runs agents the list does not bound,
@@ -1120,12 +1146,12 @@ For **Claude Code** an entry is a built-in tool name (`Read`, `Grep`, `Glob`,
 options at once, because none of them alone bounds a session
 ([Claude Code permissions](https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions)):
 
-| Claude Code option | Set to | Why |
-| --- | --- | --- |
-| `--tools` | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all |
-| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules) |
-| `--permission-mode dontAsk` | | a call no rule allows is refused, never prompted |
-| `--setting-sources ""` | | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
+| Claude Code option                                                                      | Set to                                                                             | Why                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--tools`                                                                               | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all                                                                                                                         |
+| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim                                                              | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules)                                                                         |
+| `--permission-mode dontAsk`                                                             |                                                                                    | a call no rule allows is refused, never prompted                                                                                                                                |
+| `--setting-sources ""`                                                                  |                                                                                    | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
 
 Operator passthrough after `--` that could widen the list
 (`--dangerously-skip-permissions`, `--permission-mode`, `--allowedTools`,

@@ -17,13 +17,16 @@
 //! ```json
 //! {
 //!   "session": { "ssh_env": true, "gui_session": false, "console_uid": 501, "user_uid": 501 },
-//!   "trust_error": { "code": -60006, "output": "User canceled. (-128)" }
+//!   "trust_error": { "code": -60006, "output": "User canceled. (-128)" },
+//!   "trusted": ["/tmp/…/remote-ca.pem"]
 //! }
 //! ```
 //!
 //! `session` is the [`SessionSignals`] the repair sees; `trust_error`, when
 //! present, is what every trust change fails with (otherwise it succeeds and
-//! the certificate reads as trusted afterwards).
+//! the certificate reads as trusted afterwards). `trusted` names PEM files of
+//! certificates the trust settings trust from the start. The remote proxy is
+//! the configured `[llm-proxy]` one, as in production.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -64,6 +67,9 @@ struct Script {
     #[serde(default)]
     session: SessionScript,
     trust_error: Option<ErrorScript>,
+    /// PEM files of certificates the trust settings trust from the start.
+    #[serde(default)]
+    trusted: Vec<PathBuf>,
 }
 
 /// Scripted trust settings, in memory.
@@ -131,8 +137,14 @@ pub fn context_from_env(
         console_uid: script.session.console_uid,
         user_uid: script.session.user_uid,
     };
+    let mut trusted = HashSet::new();
+    for pem_file in &script.trusted {
+        let pem = std::fs::read_to_string(pem_file)
+            .with_context(|| format!("read the trusted certificate {}", pem_file.display()))?;
+        trusted.insert(super::pem_to_der(&pem).map_err(anyhow::Error::msg)?);
+    }
     let trust = ScriptedTrust {
-        trusted: Mutex::new(HashSet::new()),
+        trusted: Mutex::new(trusted),
         session,
         error: script.trust_error.map(|error| TrustCallError {
             code: error.code,
@@ -144,7 +156,9 @@ pub fn context_from_env(
         key_store: Arc::new(KeyringCaKeyStore::in_memory("the test Keychain")?),
         system_trust: Some(Arc::new(trust)),
         state_dir: crate::llm_proxy_client::default_state_dir()?,
-        remote: None,
+        // The configured `[llm-proxy]` server, as in production: the CLI
+        // tests point it at a stand-in server (decision Q105).
+        remote: super::production::configured_remote(),
         serve_remote_dir,
         systemd_credential: None,
     }))

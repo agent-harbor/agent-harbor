@@ -219,7 +219,11 @@ key is (OS store, systemd credential, file, missing; devices hold no remote
 key), and on macOS
 whether it is trusted for SSL, plus any stale CA Agent Harbor trusted. A
 failing entry makes the section a warning and names
-`ah health fix-proxy-trust`.
+`ah health fix-proxy-trust`. A remote CA is stale only on a valid server
+CA report naming another CA; while the report is unavailable its trust is
+kept and never offered for removal
+([§ The server's CA report is unavailable](#the-servers-ca-report-is-unavailable),
+Q105).
 
 **The repair command.** `ah health fix-proxy-trust`
 ([CLI/repo.md](CLI/repo.md#ah-health-fix-proxy-trust)) makes those checks
@@ -459,6 +463,90 @@ script of the session and of the trust call's error. It replaces the
 host's context with a macOS-shaped one made of an in-memory key store and
 scripted trust settings. A release build does not contain the seam. The
 probe of a real Mac's session runs only on macOS.
+
+### The server's CA report is unavailable
+
+_Decision Q105 (2026-10-29)._ A fleet Mac's `ah health` called the remote
+proxy's CA, which the proxy still served and which was still correct,
+"(stale) … no longer current", and `ah health fix-proxy-trust` offered to
+remove its trust because "it has been replaced". At the same time the fleet
+hub answered `GET /.well-known/agent-harbor/proxy-ca.json` on its REST port
+with the WebUI's page (`200 text/html`). The hub never served that
+document: the proxy serves it on its own listener
+([§ Certificate distribution](#certificate-distribution)), and the hub's
+WebUI answered every unknown path with its SPA. Neither `ah health` nor the
+repair read that document either. They called a remote CA stale whenever
+it was not the CA cached on the device, so a device with no cached CA, or
+whose `[llm-proxy]` server could not be resolved, called its trusted remote
+CA replaced on no evidence at all.
+
+**The server's CA report.** The authority on which remote CA is current is
+the fingerprint report the server vouches for
+(`GET /api/v1/llm-proxy/registration`, over the device's server session),
+the same report a launch verifies the CA against. A **valid** report is a
+`200` answer with a JSON media type (`application/json` or
+`application/*+json`) that parses as a registration whose fingerprint is a
+SHA-256 digest and agrees with a configured `ca-sha256` pin. Anything else
+makes the report **unavailable**, with the reason: no answer within 20
+seconds, no connection, a `404`, another non-`200` status, no or another
+media type (a web page served in its place), a body that is not JSON or not
+a registration, or a pin that disagrees. Messages repeat at most the
+answer's media type and a bounded parse error, never its body.
+
+**Only a valid report naming another CA makes a remote CA stale.** For each
+remote CA Agent Harbor trusted earlier that is still trusted and is not the
+CA the device last verified (its cache):
+
+- `ah health fix-proxy-trust` asks the server for its report, once, and
+  only when there is such a CA. A valid report naming another CA marks it
+  stale, and the repair offers to remove its trust as before. A valid
+  report naming it means it is current: it is not listed. An unavailable
+  report leaves it as it is: it keeps its trust, is listed with
+  `report_unavailable` (the reason), is never stale, and no removal is
+  offered, also when the device's cache names a newer CA. With no remote
+  proxy configured, or its server unresolvable, there is nothing to ask
+  and the report is unavailable.
+- `ah health` asks no server. The CA the device last verified against the
+  server's report stands in for a valid report, so a different CA trusted
+  earlier is stale. With nothing cached, or no remote proxy configured,
+  the report is unavailable, with that reason.
+
+The device keeps no copy of the report itself; the verified certificate it
+caches is its record of the last valid one.
+
+**What the operator sees, and the exit status.** The entry's line in the
+**Proxy trust** section reads "Agent Harbor trusted this CA earlier;
+whether it is still current is unknown: the server's CA report is
+unavailable (<reason>). Its trust is kept." An unavailable report is not a
+problem: the entry passes. It changes neither `ah health`'s exit status
+(proxy trust never does) nor `fix-proxy-trust`'s: a run with nothing else
+to fix exits `0`. The section's summary then reads
+`Proxy trust: OK, but the server's CA report is unavailable (see below)`,
+because `Proxy trust: WARNING` goes with exit `1` (Q102). A local or
+serve-remote CA trusted earlier is judged by the device alone and is stale
+whenever it is not current, as before.
+
+A report the configured `ca-sha256` pin disagrees with is unavailable too,
+so nothing is removed, but it is also a **problem** on the entry ("the
+server reports the remote proxy CA <reported>, which the configured
+llm-proxy ca-sha256 pin <pinned> refuses …"): the summary is
+`Proxy trust: WARNING` and `fix-proxy-trust` exits `1`. A pin that
+disagrees with the server means the pin is out of date or the server is
+not the one the pin was taken from, and launches through the remote proxy
+are refused until they agree (Q14), so it must not read as a passing
+entry.
+
+**Tests.** The classification of every answer, and the fetch over a real
+connection (a valid report, the WebUI's page, a server that never answers,
+one that is down, a disagreeing pin), are tested in the client. The
+repair is tested against fakes for each unavailable reason and for a valid
+report naming another CA or the trusted one, and for a report the pin
+refuses. The real `ah` is tested
+through the `AH_TEST_PROXY_TRUST_FAKE_MACOS` seam, whose script names the
+certificates trusted from the start (`trusted`), against a stand-in server
+that answers with a web page and one that answers with a valid report.
+The hub side is
+[REST-Service/API.md § Reserved paths and the WebUI fallback](REST-Service/API.md#reserved-paths-and-the-webui-fallback).
 
 ### A headless Linux proxy host
 

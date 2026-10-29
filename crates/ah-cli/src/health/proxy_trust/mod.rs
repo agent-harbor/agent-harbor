@@ -34,6 +34,8 @@
 pub mod production;
 pub mod record;
 pub mod repair;
+#[cfg(test)]
+mod report_tests;
 pub mod system_trust;
 #[cfg(debug_assertions)]
 pub mod test_seam;
@@ -116,6 +118,11 @@ pub struct CaCheck {
     /// A CA Agent Harbor trusted earlier that is no longer current.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A remote proxy CA Agent Harbor trusted earlier whose currency cannot
+    /// be told, because the server's CA report is unavailable: why
+    /// (decision Q105). Its trust is kept. Not a problem: the entry passes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_unavailable: Option<String>,
     /// What is wrong; empty when the entry passes.
     pub problems: Vec<String>,
 }
@@ -156,6 +163,13 @@ pub struct CaState {
     pub trust: Option<Result<TrustState, String>>,
     /// Agent Harbor trusted this CA earlier and it is no longer current.
     pub stale: bool,
+    /// Agent Harbor trusted this remote CA earlier, and whether it is still
+    /// current cannot be told: why the server's CA report is unavailable
+    /// (decision Q105).
+    pub report_unavailable: Option<String>,
+    /// The server's report names another CA than the configured `ca-sha256`
+    /// pin: the problem to report. Never a removal (decision Q105).
+    pub report_refused: Option<String>,
     /// The directory or certificate could not be read.
     pub inspect_error: Option<String>,
 }
@@ -175,6 +189,8 @@ impl CaState {
             credential_problem: None,
             trust: None,
             stale: false,
+            report_unavailable: None,
+            report_refused: None,
             inspect_error: None,
         }
     }
@@ -194,6 +210,9 @@ impl CaState {
         let mut problems = Vec::new();
         if let Some(error) = &self.inspect_error {
             problems.push(error.clone());
+        }
+        if let Some(refusal) = &self.report_refused {
+            problems.push(refusal.clone());
         }
         if self.stale {
             problems.push(
@@ -308,6 +327,7 @@ impl CaState {
             key_storage,
             trusted,
             stale: self.stale,
+            report_unavailable: self.report_unavailable.clone(),
             problems,
         }
     }
@@ -326,6 +346,53 @@ pub trait RemoteCaSource: Send + Sync {
     /// The certificate fetched and verified now against the server's
     /// fingerprint report and the name constraints a device accepts (PEM).
     async fn verified(&self) -> Result<String, String>;
+
+    /// The server's CA report, asked now (decision Q105). Contacts only the
+    /// server and changes nothing. A source that cannot ask a server answers
+    /// unavailable.
+    async fn ca_report(&self) -> ServerCaReport {
+        ServerCaReport::Unavailable("this source has no server to ask".to_string())
+    }
+}
+
+/// The server's CA report as the proxy trust checks read it (decision Q105,
+/// `specs/Remote-LLM-Proxy-Trust.md` § The server's CA report is
+/// unavailable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerCaReport {
+    /// A valid report: the fingerprint of the remote proxy's current CA.
+    Current(String),
+    /// No valid report could be obtained: why.
+    Unavailable(String),
+    /// The server reports `reported`, which the configured `ca-sha256` pin
+    /// `pinned` refuses (Q14). Either the pin is out of date or the server is
+    /// not the one the pin was taken from, so the report cannot say which CA
+    /// is current. Unlike [`Self::Unavailable`] it is a problem: launches
+    /// through the remote proxy are refused while it lasts.
+    PinRefused {
+        /// The configured pin.
+        pinned: String,
+        /// The fingerprint the server reports.
+        reported: String,
+    },
+}
+
+/// What the evidence says about a remote CA Agent Harbor trusted earlier
+/// that is not the device's cached CA.
+enum Currency {
+    /// A valid report names another CA: it was replaced.
+    Replaced,
+    /// A valid report names this CA: it is current.
+    Current,
+    /// No valid report: unknown, and why.
+    Unknown(String),
+    /// The configured pin refuses the report: unknown, and a problem.
+    PinRefused {
+        /// Why the currency is unknown.
+        reason: String,
+        /// The problem the entry reports.
+        problem: String,
+    },
 }
 
 /// What the proxy trust checks and the repair run against.
@@ -382,11 +449,36 @@ impl ProxyTrustContext {
     }
 }
 
+/// Why there is no report when no remote proxy can be asked about.
+const NO_REMOTE_PROXY: &str = "no remote LLM proxy is configured, or the server that vouches for \
+                               it cannot be resolved from the configuration";
+
 /// Read the state of every proxy CA of this device: the device CA (on a
 /// platform that has one), the remote proxy's CA (when `[llm-proxy]` is
 /// configured), the serve-remote CA (with `--proxy-state-dir`) and every
-/// stale CA Agent Harbor trusted earlier. Reads no key and shows no dialog.
+/// stale CA Agent Harbor trusted earlier. Reads no key, shows no dialog and
+/// asks no server: a remote CA Agent Harbor trusted earlier is judged
+/// against the CA this device last verified against the server's report
+/// (its cache), as [`inspect_with`] describes.
 pub fn inspect(ctx: &ProxyTrustContext) -> Vec<CaState> {
+    inspect_with(ctx, None)
+}
+
+/// [`inspect`], judging each remote CA Agent Harbor trusted earlier, other
+/// than the device's cached one, by `report` (decision Q105):
+///
+/// - a valid report naming another CA marks it stale, so the repair offers
+///   to remove its trust;
+/// - a valid report naming it means it is current: it is not listed;
+/// - an unavailable report leaves it as it is: listed with
+///   [`CaState::report_unavailable`], never stale.
+///
+/// Without `report` (`ah health`, which asks no server) the CA the device
+/// last verified against the server's report stands in for a valid report;
+/// with none cached, or no remote proxy configured, the report is
+/// unavailable. A local or serve-remote CA Agent Harbor trusted earlier is
+/// stale whenever it is not current, as the device decides that itself.
+pub fn inspect_with(ctx: &ProxyTrustContext, report: Option<&ServerCaReport>) -> Vec<CaState> {
     let mut states = Vec::new();
     if platform_uses_device_ca(ctx.platform) {
         let mut state = custody_state(CaRole::Local, &ctx.device_ca(), Some(&[]));
@@ -418,6 +510,10 @@ pub fn inspect(ctx: &ProxyTrustContext) -> Vec<CaState> {
     }
     if let Some(trust) = &ctx.system_trust {
         let current: Vec<String> = states.iter().filter_map(|state| state.sha256.clone()).collect();
+        let remote_report = match report {
+            Some(report) => report.clone(),
+            None => last_verified_report(ctx, &states),
+        };
         let record = record::TrustRecord::load(&ctx.record_path()).unwrap_or_default();
         for entry in record.entries() {
             if current.contains(&entry.sha256) {
@@ -432,12 +528,98 @@ pub fn inspect(ctx: &ProxyTrustContext) -> Vec<CaState> {
                 state.sha256 = Some(entry.sha256.clone());
                 state.cert_pem = Some(entry.cert_pem.clone());
                 state.trust = Some(Ok(TrustState::Trusted));
-                state.stale = true;
+                if entry.role == CaRole::Remote {
+                    match currency(&entry.sha256, &remote_report) {
+                        Currency::Replaced => state.stale = true,
+                        Currency::Current => continue,
+                        Currency::Unknown(reason) => state.report_unavailable = Some(reason),
+                        Currency::PinRefused { reason, problem } => {
+                            state.report_unavailable = Some(reason);
+                            state.report_refused = Some(problem);
+                        }
+                    }
+                } else {
+                    state.stale = true;
+                }
                 states.push(state);
             }
         }
     }
     states
+}
+
+/// What `report` says about the remote CA `sha256` (decision Q105).
+fn currency(sha256: &str, report: &ServerCaReport) -> Currency {
+    match report {
+        ServerCaReport::Current(current) if current == sha256 => Currency::Current,
+        ServerCaReport::Current(_) => Currency::Replaced,
+        ServerCaReport::Unavailable(reason) => Currency::Unknown(reason.clone()),
+        ServerCaReport::PinRefused { pinned, reported } => Currency::PinRefused {
+            reason: format!(
+                "the configured llm-proxy ca-sha256 pin {pinned} disagrees with the fingerprint \
+                 the server reports ({reported})"
+            ),
+            problem: format!(
+                "the server reports the remote proxy CA {reported}, which the configured \
+                 llm-proxy ca-sha256 pin {pinned} refuses: the pin is out of date, or the server \
+                 is not the one it was taken from. Launches through the remote proxy are refused \
+                 until they agree; no trust was removed"
+            ),
+        },
+    }
+}
+
+/// The report `ah health` judges by without asking the server: the CA the
+/// device last verified against the server's report (the remote entry of
+/// `states`, read from the cache).
+fn last_verified_report(ctx: &ProxyTrustContext, states: &[CaState]) -> ServerCaReport {
+    if ctx.remote.is_none() {
+        return ServerCaReport::Unavailable(NO_REMOTE_PROXY.to_string());
+    }
+    match states.iter().find(|state| state.role == CaRole::Remote) {
+        Some(CaState {
+            sha256: Some(sha256),
+            ..
+        }) => ServerCaReport::Current(sha256.clone()),
+        Some(CaState {
+            inspect_error: Some(error),
+            ..
+        }) => ServerCaReport::Unavailable(error.clone()),
+        _ => ServerCaReport::Unavailable(
+            "this device holds no CA verified against it (`ah health` does not ask the server; \
+             `ah health fix-proxy-trust` does)"
+                .to_string(),
+        ),
+    }
+}
+
+/// The server's CA report for `ah health fix-proxy-trust`, asked only when
+/// it decides something: when a remote CA Agent Harbor trusted earlier, and
+/// still trusted, is not the CA the device last verified (decision Q105).
+/// `None` when nothing needs it; [`ServerCaReport::Unavailable`] when no
+/// remote proxy is configured to ask about.
+pub async fn server_report(ctx: &ProxyTrustContext) -> Option<ServerCaReport> {
+    let trust = ctx.system_trust.as_ref()?;
+    let cached = ctx
+        .remote
+        .as_ref()
+        .and_then(|remote| remote.cached())
+        .and_then(|pem| ca::inspect(&pem).ok())
+        .map(|inspected| inspected.sha256);
+    let record = record::TrustRecord::load(&ctx.record_path()).unwrap_or_default();
+    let undecided = record.entries().iter().any(|entry| {
+        entry.role == CaRole::Remote
+            && cached.as_deref() != Some(entry.sha256.as_str())
+            && pem_to_der(&entry.cert_pem)
+                .is_ok_and(|der| matches!(trust.state(&der), Ok(TrustState::Trusted)))
+    });
+    if !undecided {
+        return None;
+    }
+    Some(match &ctx.remote {
+        None => ServerCaReport::Unavailable(NO_REMOTE_PROXY.to_string()),
+        Some(remote) => remote.ca_report().await,
+    })
 }
 
 /// The [`CaState`] of a CA state directory.
@@ -511,7 +693,15 @@ pub fn format_human(checks: &[CaCheck]) -> String {
         return out;
     }
     let failing = checks.iter().any(|check| !check.passes());
-    out.push_str(if failing { " WARNING\n" } else { " OK\n" });
+    // An unavailable CA report fails no check (decision Q105), so it does not
+    // make the section a WARNING, which goes with `fix-proxy-trust`'s exit
+    // `1` (Q102); the summary still says it.
+    let unknown = checks.iter().any(|check| check.report_unavailable.is_some());
+    out.push_str(match (failing, unknown) {
+        (true, _) => " WARNING\n",
+        (false, true) => " OK, but the server's CA report is unavailable (see below)\n",
+        (false, false) => " OK\n",
+    });
     for check in checks {
         let sha = check.sha256.as_deref().map(|sha| &sha[..sha.len().min(16)]).unwrap_or("none");
         let key = match check.key_storage {
@@ -534,6 +724,12 @@ pub fn format_human(checks: &[CaCheck]) -> String {
         ));
         for problem in &check.problems {
             out.push_str(&format!("    - {problem}\n"));
+        }
+        if let Some(reason) = &check.report_unavailable {
+            out.push_str(&format!(
+                "    - Agent Harbor trusted this CA earlier; whether it is still current is \
+                 unknown: the server's CA report is unavailable ({reason}). Its trust is kept.\n"
+            ));
         }
     }
     if failing {

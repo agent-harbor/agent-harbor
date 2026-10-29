@@ -420,6 +420,7 @@ in the file named.
 | Q102 | A macOS trust change nobody can approve the prompt for is refused up front, naming the Mac's screen; a failed change exits `1`            | [Trust](Remote-LLM-Proxy-Trust.md#a-session-that-cannot-answer-the-authorization-prompt)         |
 | Q103 | A call that fails while connecting is retried after 250 ms, 500 ms, 1 s, 2 s, one budget per launch; TLS failures and answers are not     | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q104 | The relay logs every request it answers (`relay-tunnels.jsonl`); Claude Code 2.1.312's connectors allowed; no auto-update                 | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q105 | A remote CA is stale only on a valid server CA report naming another; an unavailable one keeps its trust; hub misses JSON 404             | [Trust](Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable)                          |
 
 ## Open Questions
 

@@ -1252,6 +1252,7 @@ fn check(role: CaRole, problems: &[&str]) -> CaCheck {
         key_storage: KeyStorage::OsStore,
         trusted: Some(problems.is_empty()),
         stale: false,
+        report_unavailable: None,
         problems: problems.iter().map(|problem| (*problem).to_string()).collect(),
     }
 }

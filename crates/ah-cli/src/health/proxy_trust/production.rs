@@ -64,10 +64,22 @@ impl RemoteCaSource for ConfiguredRemote {
             .map(|ca| ca.pem)
             .map_err(|error| error.to_string())
     }
+
+    async fn ca_report(&self) -> super::ServerCaReport {
+        use super::ServerCaReport;
+        use crate::llm_proxy_client::{CA_REPORT_TIMEOUT, CaReportError};
+        match self.client.ca_report(CA_REPORT_TIMEOUT).await {
+            Ok(report) => ServerCaReport::Current(report.sha256),
+            Err(CaReportError::Unavailable(reason)) => ServerCaReport::Unavailable(reason),
+            Err(CaReportError::PinRefused { pinned, reported }) => {
+                ServerCaReport::PinRefused { pinned, reported }
+            }
+        }
+    }
 }
 
 /// The configured remote proxy, when `[llm-proxy]` selects remote mode.
-fn configured_remote() -> Option<Arc<dyn RemoteCaSource>> {
+pub(super) fn configured_remote() -> Option<Arc<dyn RemoteCaSource>> {
     let config = crate::config::load_config(None, None, None).ok()?;
     let mode = select_llm_proxy_mode(config.config.llm_proxy(), None).ok()?;
     let LlmProxyMode::Remote(proxy) = mode else {

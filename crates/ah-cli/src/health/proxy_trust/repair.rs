@@ -38,7 +38,9 @@ use super::system_trust::{
     Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState, diagnose,
     needs_console_user_message,
 };
-use super::{CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect, pem_to_der};
+use super::{
+    CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect_with, pem_to_der, server_report,
+};
 use ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME;
 use llm_api_proxy::remote::ca;
 use llm_api_proxy::remote::{CredentialEvidence, KeyLocation};
@@ -194,6 +196,11 @@ pub async fn repair(
         notice: None,
         session: SessionSignals::default(),
     };
+    // Asked once, and only when it decides whether a remote CA Agent Harbor
+    // trusted earlier was replaced: never removed on an unavailable report
+    // (decision Q105).
+    let report = server_report(ctx).await;
+    let inspect = |ctx: &ProxyTrustContext| inspect_with(ctx, report.as_ref());
     let initial = inspect(ctx);
     if initial
         .iter()
