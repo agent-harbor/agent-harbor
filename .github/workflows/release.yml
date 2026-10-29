@@ -1594,10 +1594,13 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
       # archive ships reprobuild's sources (`repro_interface_artifacts`);
       # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
       - name: Install the pinned repro CLI
@@ -1610,6 +1613,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1776,10 +1780,13 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
       # archive ships reprobuild's sources (`repro_interface_artifacts`);
       # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
       - name: Install the pinned repro CLI
@@ -1792,6 +1799,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
