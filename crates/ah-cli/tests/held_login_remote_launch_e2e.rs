@@ -6994,3 +6994,282 @@ async fn e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review() {
         let _ = std::fs::remove_file(&json_marker);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The real agy TUI on a Google login the proxy serves (FC4 UXFIX 7)
+// ---------------------------------------------------------------------------
+
+/// agy's interstitial before it is signed in (agy 1.3.5 and 1.4.9), which it
+/// draws on the alternate screen.
+const AGY_NOT_SIGNED_IN: &str = "You are currently not signed in";
+/// agy's sign-in menu, which follows the interstitial when signing in takes
+/// longer than agy waits.
+const AGY_LOGIN_MENU: &str = "Select login method";
+/// The last line of agy's session screen (its composer's hint).
+const AGY_COMPOSER: &str = "? for shortcuts";
+
+/// The device user's own agy state in their HOME, as on a host where agy has
+/// been used: onboarding done, settings, and a login of the user's own (a fake
+/// test value, which a remote-mode launch must neither present nor need).
+fn seed_device_agy_state(device: &Device) {
+    let cli = device.home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(cli.join("cache")).expect("agy cache dir");
+    std::fs::write(
+        cli.join("cache/onboarding.json"),
+        json!({
+            "consumerOnboardingComplete": true,
+            "enterpriseOnboardingComplete": false,
+            "onboardingComplete": true,
+        })
+        .to_string(),
+    )
+    .expect("onboarding");
+    std::fs::write(
+        cli.join("settings.json"),
+        json!({ "toolPermission": "always-proceed", "allowNonWorkspaceAccess": true }).to_string(),
+    )
+    .expect("settings");
+    std::fs::write(
+        cli.join("antigravity-oauth-token"),
+        json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "ya29.fake-device-users-own-login",
+                "token_type": "Bearer",
+                "refresh_token": "1//fake-device-users-own-refresh",
+                "expiry": (chrono::Utc::now() + chrono::Duration::days(365)).to_rfc3339(),
+            },
+        })
+        .to_string(),
+    )
+    .expect("own login");
+}
+
+/// A shell command running `ah agy` interactively on `device` as `ai
+/// --ah-lite agy` does (`--no-sandbox --working-copy in-place --fs-snapshots
+/// disable --home-isolation host`, recorded, so in the session viewer), on
+/// the proxy's Google login, with only the device's environment; it then
+/// prints `AH-EXITED <status>` and keeps the pane open.
+fn interactive_agy_script(device: &Device, agy: &Path) -> String {
+    let quote = private_tmux::shell_quote;
+    let mut vars: Vec<(&str, String)> = vec![
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", device.home.display().to_string()),
+        // `_AH_TEST_HOME` makes the device's HOME the caller's own home, so
+        // a host-home launch runs there and never in the real one.
+        ("_AH_TEST_HOME", device.home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            device.home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            device.home.join(".local/share").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            device.home.join(".cache").display().to_string(),
+        ),
+        ("XDG_STATE_HOME", device.state.display().to_string()),
+        ("AH_HOME", device.ah_home.display().to_string()),
+        (
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy").display().to_string(),
+        ),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR",
+            device.relay_out.display().to_string(),
+        ),
+        // As in `launch_as`: the adapter runs `AH_ANTIGRAVITY_BINARY`.
+        ("AH_AGY_BINARY", agy.display().to_string()),
+        ("AH_ANTIGRAVITY_BINARY", agy.display().to_string()),
+        ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1".to_string()),
+        ("TERM", "xterm-256color".to_string()),
+    ];
+    for keep in ["USER", "LOGNAME", "AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(keep) {
+            vars.push((keep, value));
+        }
+    }
+    let env: Vec<String> =
+        vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
+    format!(
+        "cd {work} && env -i {env} {ah} agy --no-sandbox --working-copy in-place \
+         --fs-snapshots disable --home-isolation host --account {account} \
+         --model agent-harbor-test 2>{stderr}; echo AH-EXITED $?; sleep 600",
+        work = quote(&device.work.display().to_string()),
+        env = env.join(" "),
+        ah = quote(env!("CARGO_BIN_EXE_ah")),
+        account = AGY_GOOGLE,
+        stderr = quote(&device.dir.path().join("ah-agy.stderr").display().to_string()),
+    )
+}
+
+/// What one interactive agy run showed.
+struct AgyTuiRun {
+    /// The screen once agy's session was up.
+    session: String,
+    /// The screen once the simulated answer was on it.
+    answered: Result<String, String>,
+    /// Every screen polled that showed agy's session (its composer) and also
+    /// the interstitial or the sign-in menu.
+    stale: Vec<String>,
+}
+
+/// Drive the real agy TUI in a private tmux pane: wait for its session
+/// screen, submit a prompt, wait for the simulated answer. Every screen is
+/// checked for the interstitial left on the session screen.
+fn drive_interactive_agy(script: &str, tmux_dir: &Path) -> Result<AgyTuiRun, String> {
+    let tmux = private_tmux::PrivateTmux::start(tmux_dir, "agy", script, 160, 45);
+    let stale: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let watch = |screen: &str| {
+        if screen.contains(AGY_COMPOSER)
+            && (screen.contains(AGY_NOT_SIGNED_IN) || screen.contains(AGY_LOGIN_MENU))
+        {
+            stale.borrow_mut().push(screen.to_string());
+        }
+    };
+    let session = tmux
+        .wait_until(STEP_TIMEOUT * 2, &watch, |screen| {
+            screen.contains(AGY_COMPOSER) || screen.contains("AH-EXITED")
+        })
+        .map_err(|screen| format!("agy's session screen never appeared; screen:\n{screen}"))?;
+    if session.contains("AH-EXITED") {
+        return Err(format!("the launch ended; screen:\n{session}"));
+    }
+    // agy finishes signing in and loading its catalogue after the first
+    // session screen; watch a while before typing.
+    let _ = tmux.wait_until(Duration::from_secs(5), &watch, |_| false);
+    tmux.type_text("Reply with one short sentence.");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let answered = tmux.wait_until(STEP_TIMEOUT, &watch, |screen| {
+        screen.contains(AGY_ANSWER_TEXT)
+    });
+    let stale = stale.into_inner();
+    Ok(AgyTuiRun {
+        session,
+        answered,
+        stale,
+    })
+}
+
+/// FC4 UXFIX 7 (HL19 of
+/// `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`,
+/// `specs/ah-agent-record.md` § 7.2): an interactive `ai --ah-lite agy` (`ah
+/// agy --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host`, recorded) in remote mode on the proxy host's
+/// Google login, in a private tmux pane, with the device user's own agy
+/// state in the caller's HOME (`_AH_TEST_HOME`, never the real one).
+///
+/// agy draws "You are currently not signed in. Signing in..." (and, when
+/// signing in takes a while, its sign-in menu) on the alternate screen, then
+/// leaves it and draws its session on the main screen. The recorder strips
+/// the switches; until HL19 it ignored the leave too, so the
+/// interstitial stayed above agy's signed-in session. The session screen
+/// must never show it, a submitted prompt must be answered, and every
+/// upstream request must carry the proxy's own access token, never the
+/// placeholder or the device user's login.
+///
+/// Mocks: as for every test of this file (the Google simulator, the Cloud
+/// Code test server, the relay's local-tunnel seam); agy, `ah`, the recorder
+/// and the proxy are real.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    if !private_tmux::tmux_available() {
+        missing_agent("tmux is not installed");
+        return;
+    }
+    let (agy, version) = match real_agent("AH_AGY_BINARY", "agy") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real agy CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_real_agy_tui_on_a_proxy_google_login");
+    log.line(format!("agy: {} ({version})", agy.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    // The stored access token stays valid: the proxy presents it as it is.
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    // agy asks for a conversation title besides the turn itself.
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "agy", AGY_ANSWER_TEXT, 8).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let client = ah_agents::antigravity::agy_google_oauth_client_from_binary(&agy)
+        .expect("the agy binary embeds a Google OAuth client secret");
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_google_oauth_client(AGY_GOOGLE, &client).await;
+    let device = Device::new(&server, &proxy);
+    seed_device_agy_state(&device);
+    // A short directory for the tmux socket.
+    let tmux_dir = tempfile::Builder::new().prefix("ahux7").tempdir_in("/tmp").expect("tmux dir");
+
+    let script = interactive_agy_script(&device, &agy);
+    let tmux_path = tmux_dir.path().join("agy");
+    let driven = tokio::task::spawn_blocking(move || drive_interactive_agy(&script, &tmux_path))
+        .await
+        .expect("drive the TUI");
+    log_records(&mut log, &sim, &proxy);
+    let run = match driven {
+        Ok(run) => run,
+        Err(failure) => log.fail(format!(
+            "{failure}\nah stderr:\n{}",
+            std::fs::read_to_string(device.dir.path().join("ah-agy.stderr")).unwrap_or_default()
+        )),
+    };
+    log.line(format!("== the session screen\n{}", run.session));
+    // The evidence a reviewer reads in the run's output.
+    eprintln!("== the session screen\n{}", run.session);
+    for screen in &run.stale {
+        log.line(format!(
+            "== a session screen with the interstitial\n{screen}"
+        ));
+    }
+    log.check(
+        run.stale.is_empty(),
+        format!(
+            "no screen of agy's session showed \"{AGY_NOT_SIGNED_IN}\" or \"{AGY_LOGIN_MENU}\" \
+             ({} did; the first:\n{})",
+            run.stale.len(),
+            run.stale.first().map(String::as_str).unwrap_or("")
+        ),
+    );
+    match &run.answered {
+        Ok(screen) => {
+            log.line(format!("== after the prompt\n{screen}"));
+            log.check(
+                !screen.contains(AGY_NOT_SIGNED_IN),
+                "the answered screen does not say agy is not signed in",
+            );
+        }
+        Err(screen) => log.fail(format!("no simulated answer on the screen:\n{screen}")),
+    }
+    let requests: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.style == Style::Google)
+        .collect();
+    log.check(
+        requests.iter().any(|record| {
+            record.path.starts_with("/v1internal:streamGenerateContent") && record.status == 200
+        }),
+        "agy's turn reached the simulated Cloud Code",
+    );
+    log.check(
+        !requests.is_empty()
+            && requests.iter().all(|record| {
+                record.authorization.starts_with("Bearer google-at-")
+                    && !record.authorization.contains(PLACEHOLDER)
+                    && !record.authorization.contains("fake-device-users-own")
+            }),
+        format!(
+            "every request upstream carried the proxy's access token, never the placeholder or \
+             the device user's login: {:?}",
+            requests.iter().map(|record| &record.authorization).collect::<Vec<_>>()
+        ),
+    );
+}

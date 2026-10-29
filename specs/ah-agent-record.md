@@ -621,6 +621,32 @@ TerminalState processes events in chronological order through the unified pipeli
 - **Data events**: PTY output bytes fed to the vt100 parser, updating terminal state
 - **Snapshot events**: Recorded when snapshots occur, associating them with the line that was active at that moment
 
+**Alternate screen.** The parser has one screen. The alternate-screen switches
+(private modes `1049`, `1047` and `47`, set with `CSI ? n h` and reset with `CSI ? n l`;
+<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
+are stripped from the data, as tmux does with `alternate-screen off`, so a
+full-screen agent's output stays on that screen and its frames reach the
+viewer's scrollback. A switch is not ignored, though:
+
+- On a switch to the alternate screen, TerminalState saves the main screen
+  (its visible contents and cursor position). A second switch before a
+  leave keeps the first saved screen.
+- On the leave, it captures the screen's last frame into the frame
+  scrollback (so the viewer can still scroll to it), then redraws the saved
+  main screen: what the agent drew on the alternate screen is no longer on
+  the visible screen, as on a terminal. Only the cursor's visibility stays as
+  the agent last set it. A leave without a switch changes nothing.
+
+An agent may draw a transient screen on the alternate screen and its session
+on the main screen after leaving it, clearing only from the cursor down: agy
+(1.3.5, 1.4.9) draws "Welcome to the Antigravity CLI. You are currently not
+signed in." and "Signing in..." (and its sign-in menu when signing in takes a
+while, as through the remote LLM proxy) on the alternate screen until its
+login is loaded. When the leave was ignored, that interstitial stayed above
+agy's signed-in session in the viewer (Host-Home Launch Composition HL19). The headless mirror (`--no-viewer`) strips the switches
+from what it writes to the pane and does not redraw the main screen yet
+(open).
+
 ### 7.3 Key Methods
 
 - **`process_data(bytes)`**: Feeds PTY output through the vt100 parser, updating terminal state
