@@ -2433,7 +2433,14 @@ mod frame_bound_tests {
         let mut extension = Map::new();
         extension.insert("values".into(), json!(many));
         let payload = session_event_payload(&event, Some(extension));
-        let limit = 8_192;
+        // 16 KiB, not 8 KiB: `oversized_payload_record` reserves 4096 bytes of
+        // `limit / 2` for the record it wraps the kept text in, so at a limit of
+        // 8192 it keeps `4096 - 4096 = 0` bytes and the message is the
+        // truncation note alone. The prefix assertion at the end of this test
+        // could never hold there -- the formula is sized for the real caller,
+        // which passes `MAX_FRAME_PAYLOAD_BYTES` (32 MiB) and keeps 16 MiB. The
+        // payload here is over 36 KiB, so it still cannot fit in 16 KiB.
+        let limit = 16_384;
         // The tool's arguments are one long string: shortened. The extension's
         // many values are never touched, so the payload cannot fit.
         assert!(bound_payload_to(&payload, limit).is_none());
