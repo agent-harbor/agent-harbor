@@ -42,7 +42,7 @@
 //! `5xx` are retried.
 //!
 //! The same workers also hold each server's **reverse stream**
-//! (`GET /api/v1/daemon-channel`): the server sends attach and diff requests
+//! (`GET /api/v1/daemon-channel`): the server sends attach, diff and logs requests
 //! for this machine's sessions down it, and the daemon serves them from its
 //! own copy of the session ([`LocalSessions`]), enforcing read-only itself.
 
@@ -56,7 +56,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration,
+    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration, LogQuery,
     RecordingAppendRequest, RecordingFinalizeRequest, SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
@@ -82,6 +82,11 @@ pub trait LocalSessions: Send + Sync {
     /// The session's diff: the status and body this machine's own
     /// `GET /api/v1/sessions/{id}/diff` answers.
     async fn diff(&self, session_id: &str) -> DaemonDiffAnswer;
+
+    /// The session's logs for `query`: the status and body this machine's own
+    /// `GET /api/v1/sessions/{id}/logs` answers — its terminal output, for an
+    /// interactive agent. Asked for, never uploaded.
+    async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer;
 
     /// The session's terminal: its backlog and its live frames.
     async fn subscribe_pty(
@@ -978,19 +983,19 @@ fn handle_request(
 ) {
     match request {
         DaemonChannelRequest::Diff { id, session_id } => {
-            let client = client.clone();
             let local = local.clone();
-            let headers = origin_headers(device_id);
-            tokio::spawn(async move {
-                let answer = local.diff(&session_id).await;
-                let path = format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}");
-                let result: Result<serde_json::Value, RestClientError> = client
-                    .request_json_with_headers(reqwest::Method::POST, &path, headers, Some(&answer))
-                    .await;
-                if let Err(err) = result {
-                    // Only worth a debug line: the requester times out.
-                    debug!(error = %err, "could not deliver a diff answer");
-                }
+            answer_json(client, device_id, id, "diff", async move {
+                local.diff(&session_id).await
+            });
+        }
+        DaemonChannelRequest::Logs {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "logs", async move {
+                local.logs(&session_id, &query).await
             });
         }
         DaemonChannelRequest::Attach {
@@ -1022,6 +1027,29 @@ fn handle_request(
             lock(inputs).remove(&id);
         }
     }
+}
+
+/// Compute a request's one JSON answer and post it back for request `id`.
+fn answer_json(
+    client: &RestClient,
+    device_id: &str,
+    id: String,
+    what: &'static str,
+    answer: impl std::future::Future<Output = DaemonDiffAnswer> + Send + 'static,
+) {
+    let client = client.clone();
+    let headers = origin_headers(device_id);
+    tokio::spawn(async move {
+        let answer = answer.await;
+        let path = format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}");
+        let result: Result<serde_json::Value, RestClientError> = client
+            .request_json_with_headers(reqwest::Method::POST, &path, headers, Some(&answer))
+            .await;
+        if let Err(err) = result {
+            // Only worth a debug line: the requester times out.
+            debug!(error = %err, "could not deliver a {what} answer");
+        }
+    });
 }
 
 /// Serve one attachment: answer, then stream the session's terminal to the
@@ -1153,9 +1181,25 @@ fn tokio_stream_from(
 // The daemon's own sessions, from its REST state
 // ---------------------------------------------------------------------------
 
+/// The status and JSON body of one of the daemon's own REST answers.
+async fn json_answer(
+    response: Result<axum::response::Response, ah_rest_server::error::ServerError>,
+) -> DaemonDiffAnswer {
+    use axum::response::IntoResponse as _;
+    let response = response.unwrap_or_else(|err| err.into_response());
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    DaemonDiffAnswer { status, body }
+}
+
 /// [`LocalSessions`] over the daemon's own REST state: the same answers its
-/// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff` and terminal
-/// WebSocket give a local client.
+/// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff`,
+/// `GET /api/v1/sessions/{id}/logs` and terminal WebSocket give a local
+/// client.
 pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
 }
@@ -1189,25 +1233,29 @@ impl LocalSessions for AppStateLocalSessions {
     }
 
     async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
-        use axum::response::IntoResponse as _;
-        let response = match ah_rest_server::handlers::sessions::get_session_diff(
-            axum::Extension(ah_local_db::TenantContext::default()),
-            axum::extract::State(self.state.clone()),
-            axum::extract::Path(session_id.to_string()),
-            axum::extract::Query(Default::default()),
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_diff(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
         )
         .await
-        {
-            Ok(response) => response,
-            Err(err) => err.into_response(),
-        };
-        let status = response.status().as_u16();
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(serde_json::Value::Null);
-        DaemonDiffAnswer { status, body }
+    }
+
+    async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_logs(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
     }
 
     async fn subscribe_pty(

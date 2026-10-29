@@ -761,6 +761,16 @@ ah session logs <SESSION_ID> [OPTIONS]
 DESCRIPTION
   Stream or tail session logs.
 
+  The logs are the session's log entries and, for a session run under a
+  terminal, its terminal output as text, one line per rendered terminal line,
+  in time order (`GET /api/v1/sessions/{id}/logs`, REST-Service/API.md § Logs
+  and Events). An interactive agent writes no log entry of its own — it talks
+  to its user through its terminal — so its logs are what its screen showed.
+  Through a server, a session that runs on another machine (a direct session)
+  has its logs asked of that machine; while it cannot be reached the command
+  fails with `origin_unreachable` instead of printing nothing. Without --json
+  and --follow, a session with no log output at all says so on stderr.
+
 OPTIONS
   -f, --follow   Follow log output
   --tail <N>     Show last N lines

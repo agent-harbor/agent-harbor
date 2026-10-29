@@ -1800,7 +1800,7 @@ by the request so a replay refreshes the same entry rather than adding one.
 
 #### Logs and Events
 
-- `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs.
+- `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
@@ -2114,16 +2114,17 @@ them identically:
   - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
   - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
+  - `logs`: `{"id", "kind": "logs", "sessionId", "query": {"tail"?, "level"?, "since"?}}` — the session's logs, as `GET /api/v1/sessions/{id}/logs` with that query would answer them on that machine (its terminal output among them). The server asks for them on each logs request; they are not uploaded.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
 
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`: `application/json` `{"status": <http status>, "body": <the diff response or the error body>}`.
+  - For `diff` and `logs`: `application/json` `{"status": <http status>, "body": <the diff or logs response, or the error body>}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`; `ah session list`, `show` and `logs` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`, and so does `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent); `ah session list` and `show` keep answering from what the daemon uploaded.
 
 - `POST /api/v1/sessions/import`
 

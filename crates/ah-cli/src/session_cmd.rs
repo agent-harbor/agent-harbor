@@ -1203,6 +1203,9 @@ pub async fn handle_session_command(
                 follow_session_logs(config, json, args).await
             } else {
                 let response = fetch_session_logs(config, &args, args.tail, None).await?;
+                if !json && response.items.is_empty() {
+                    crate::rest_cli::write_stderr_line(empty_session_logs_note(&args.session_id))?;
+                }
                 print_session_logs_response(json, response)
             }
         }
@@ -3948,6 +3951,12 @@ async fn fetch_session_logs(
         .get_session_logs(&args.session_id, query.as_ref())
         .await
         .map_err(Into::into)
+}
+
+/// What `ah session logs` says on stderr when the session has no log output:
+/// an empty stdout alone reads as a failure to fetch them.
+fn empty_session_logs_note(session_id: &str) -> String {
+    format!("Session {session_id} has no log output yet.")
 }
 
 fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
