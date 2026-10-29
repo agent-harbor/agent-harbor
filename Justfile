@@ -6638,6 +6638,13 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     epoch="$(git log -1 --format=%ct HEAD)"
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
+    # The dependency first. `@agent-harbor/embed` depends on
+    # `@agent-harbor/embed-protocol`, whose `package.json` resolves to `dist/`,
+    # so `tsc` cannot even resolve the import until the protocol package has
+    # been emitted (TS2307, not a type error). That is the order
+    # `js-libs-embed-check` documents; this recipe was written the day after the
+    # dependency landed and never followed it, so no SDK release has ever built.
+    (cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc)
     (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
     cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
       --dist "{{root-dir}}/js-libs/embed/dist" \
