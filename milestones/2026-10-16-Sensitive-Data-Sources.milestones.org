@@ -1269,30 +1269,75 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS13: Per-OS app-binding proof of concept for read keys
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: medium
+:next_steps: Linux PoC done and verified on nixos-ci-bare-001 on 2026-10-29 (both required tests passing; the broker serves the pinned =/nix/store= executable and refuses a user-writable copy and a =ptrace=-attached instance; the Secret Service negative control reads an unlocked item silently). macOS and Windows deliverables are outstanding: they require those platforms (no macOS/Windows Rust target or cross toolchain on this Linux host) and are to be done later via the fleet. The spec's Linux rows and the "Linux broker and root" open question are updated; the Windows choice open question stays open pending SDS23's measurement.
 :END:
 
 Research milestone for [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]] KC-AREQ1.
 Its findings update that spec's per-OS table and Open Questions.
 
+This is authorized defensive-security research on our own software: the goal is
+to prove the defence holds — that a read key held by an Agent Harbor
+key-custody broker cannot be obtained silently by another same-user process —
+and to measure which mechanisms prompt versus serve silently. The
+"unauthorized process" in the harness is a negative control that asserts the
+broker *refuses*; the Secret Service negative control proves the harness can
+observe a leak when one exists.
+
 *** Deliverables
 
-- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt.
-- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature.
-- [ ] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service.
-- [ ] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered.
+- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt. *Outstanding: requires macOS (fleet).*
+- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature. *Outstanding: requires Windows (fleet).*
+- [x] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service. — Crate =ah-key-custody= (=crates/ah-key-custody=): the =Broker= identifies the sender of every message by =SCM_CREDENTIALS= + =SCM_PIDFD= (stronger than =SO_PEERCRED=, which names only the connector), snapshots the peer through its pidfd-bound =/proc/<pid>=, and =decide= serves only a pinned root-owned immutable =/nix/store= file under Yama =ptrace_scope= >= 1, untraced, with no foreign executable mappings. The Secret Service comparison runs as [[file:../crates/ah-key-custody/src/linux/secret_service.rs][=linux::secret_service=]]. Measured on Linux 2026-10-29 (Implementation Details below).
+- [-] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered. — Linux rows and the "Linux broker and root" open question updated with measured results; the *Windows choice* open question stays open (requires the SDS23 Windows measurement; left annotated in the spec).
 
 *** Verification
 
 - test_name: test_unsigned_same_user_process_cannot_read_app_bound_key
-  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it.
-  status: pending
-  negative_control: The same process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak.
+  file: crates/ah-key-custody/tests/app_binding.rs
+  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it. Linux: the pinned =/nix/store= probe obtains the broker's key (=SERVED=, and the MAC equals the one the test computes from its copy of the key, so the key was used, never released); a user-writable copy of the same bytes is =REFUSED not-pinned=. Real broker, real client processes, real =nix-store --add= store path; nothing mocked.
+  status: passing on Linux 2026-10-29 (nixos-ci-bare-001)
+  negative_control: The same refused process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak. Linux: the user-writable copy reads an item from a throwaway =gnome-keyring-daemon= on a private =dbus-daemon= with no =Unlock= call (=READ sha256=<hex>= of the exact stored secret), so an unlocked Secret Service item is readable with no prompt. Passing on Linux 2026-10-29.
+  falsifying_mutation: 2026-10-29: with =decide= forced to return =Ok(())= for every peer, both Linux tests failed — the user-writable copy was =SERVED= instead of =REFUSED not-pinned= — so the refusals are not vacuous. Reverted.
 - test_name: test_linux_broker_refuses_non_store_executable
-  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance.
-  status: pending
+  file: crates/ah-key-custody/tests/broker_refusals.rs
+  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance. Linux: the pinned probe is =SERVED=; the user-writable copy is =REFUSED not-pinned=; an instance of the pinned probe that the test (its parent) =PTRACE_SEIZE=s before it sends its request is =REFUSED traced= (=TracerPid != 0= at snapshot). The attach needs no privilege because an ancestor may trace its descendant under Yama =ptrace_scope= 1.
+  status: passing on Linux 2026-10-29 (nixos-ci-bare-001)
+
+*** Implementation Details
+
+- Crate =ah-key-custody= (new workspace member). Portable core: =ReadKey= (32 bytes, zeroized on drop, never formatted; the only operation is an HMAC-SHA256 under the key, so a served request proves the key was used without releasing it) and the line =protocol= (one =MAC <hex>= request, one =SERVED <hex>= / =REFUSED <code> <detail>= response). The broker is the custodian of the spec's Tier-1 model: it **never releases a key**.
+- Linux broker (=src/linux=). Sender identity is per-message: =SO_PASSCRED= + =SO_PASSPIDFD= (Linux 6.5) attach =SCM_CREDENTIALS= and an =SCM_PIDFD= to every message, so the process that *wrote the bytes* is judged, not whoever called =connect(2)= (a connected socket can be inherited, passed with =SCM_RIGHTS=, or the connector can =execve= afterwards). The peer is snapshotted through =/proc/<pid>= opened while the pidfd is confirmed alive (its pid cannot be reused), and =/proc/<pid>/exe= is read before and after =status=/=maps= so a mid-check =execve= is refused. =decide= serves only when: Yama =ptrace_scope= >= 1 (else nothing is served, because a weaker scope lets any same-user process attach after the check); all four peer uids are the served uid; =TracerPid= is 0; the executable is a non-deleted, root-owned, group/other-unwritable regular file under =/nix/store= matched by device+inode+path against a pinned build; and every executable mapping is a =/nix/store= file (no =LD_PRELOAD=, =memfd= or anonymous executable memory — defence in depth, not a boundary, per the spec: Tier 2's BPF LSM closes the inject-then-detach gap).
+- Measured on nixos-ci-bare-001, kernel 6.18.55, Yama =ptrace_scope= = 1 (read from =/proc/sys/kernel/yama/ptrace_scope=):
+  - *Served:* the pinned =/nix/store/...-ah-key-custody-probe/bin/ah-key-custody-probe= obtained the MAC, matching the key the broker holds.
+  - *Refused =not-pinned=:* a byte-identical copy of the probe run from a =/tmp= path (a same-user process that is not an Agent Harbor binary).
+  - *Refused =traced=:* the pinned probe while =PTRACE_SEIZE=d by its parent (=TracerPid != 0=).
+  - *Secret Service (negative control):* a client on the session bus stored an item and the *unsigned* copy then read it back with no =Unlock= and no prompt (silent). This is the leak the Secret Service cannot prevent and the broker does: Secret Service binds items to no application, so any unlocked item is readable by any session-bus client.
+- Cross-uid note: in production the broker runs as its own system uid; reading a client's =/proc/<pid>/exe= and =maps= across uids then needs =CAP_SYS_PTRACE= (=PTRACE_MODE_READ_FSCREDS=), and =Broker::bind= refuses to start without it rather than refuse every request later. Creating a system account needs root, so the tests run the broker as the same uid as its clients and still exercise the full peer check (identity, pin, Yama, trace, mappings). The separate-uid properties that follow from ordinary Unix permissions (the user cannot read the key at rest, signal/replace the broker, read its environment, or attach to it) are documented, not measured here.
+- Safety: the Secret Service experiment ran only against a private =dbus-daemon= (address under =/tmp=, no =<servicedir>= so nothing activates on it) and a throwaway =gnome-keyring-daemon= with a fixture =HOME=/=XDG_DATA_HOME=/=XDG_RUNTIME_DIR= and an invented password; the client refuses to run unless =DBUS_SESSION_BUS_ADDRESS= is set and refuses the real session bus address. The operator's real bus, keyring, =~/.local/share/keyrings=, display and =XDG_RUNTIME_DIR= were never touched. Invented fixtures only; no real account names; no key bytes, passwords or secrets printed (the probe prints only a SHA-256 of what it read).
+
+*** Key Source Files
+
+- crates/ah-key-custody/src/key.rs - the held read key (zeroized, HMAC-only, never formatted)
+- crates/ah-key-custody/src/protocol.rs - the line protocol and the stable refusal codes
+- crates/ah-key-custody/src/linux/sys.rs - the syscalls: per-message creds/pidfd, pidfd liveness/pid, O_PATH exe, CAP_SYS_PTRACE
+- crates/ah-key-custody/src/linux/process.rs - the race-free =/proc= peer snapshot bound to the pidfd
+- crates/ah-key-custody/src/linux/policy.rs - pinning of =/nix/store= builds and the pure serve/refuse decision
+- crates/ah-key-custody/src/linux/broker.rs - the Unix-socket custodian and its client
+- crates/ah-key-custody/src/linux/secret_service.rs - the Secret Service negative-control client (private bus only)
+- crates/ah-key-custody/src/bin/ah-key-custody-probe.rs - the client the tests run from different files
+- crates/ah-key-custody/tests/app_binding.rs - test_unsigned_same_user_process_cannot_read_app_bound_key (+ negative control)
+- crates/ah-key-custody/tests/broker_refusals.rs - test_linux_broker_refuses_non_store_executable
+- crates/ah-key-custody/tests/support/mod.rs - the real fixtures (store probe, broker, isolated Secret Service)
+
+*** Outstanding Tasks
+
+- [ ] macOS (SDS22): a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt. Requires macOS; no macOS Rust target or cross toolchain on this host (run via the fleet).
+- [ ] Windows (SDS23): the DPAPI / Credential Manager / VBS-enclave / separate-account-broker (Authenticode) experiment, and answer the spec's "Windows choice" open question with the measurement. Requires Windows (fleet).
+- [ ] Linux, operator/root parts not reachable without sudo (honouring the no-sudo constraint): install the broker as a real separate system uid and confirm the cross-uid =CAP_SYS_PTRACE= inspection path end to end, and the TPM-sealed-key variant (option (b)). The same-uid harness here exercises the full peer check without them.
+- [ ] A user-namespace uid-split measurement (serve the broker to a different uid without root via a user namespace) — scaffolding noted in =linux/mod.rs=, not yet written.
 
 ** SDS14: Screen capture cost benchmark
 :PROPERTIES:

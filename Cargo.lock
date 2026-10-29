@@ -2644,6 +2644,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-key-custody"
+version = "0.6.16"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "libc",
+ "secret-service",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-lib-loader"
 version = "0.6.16"
 dependencies = [
