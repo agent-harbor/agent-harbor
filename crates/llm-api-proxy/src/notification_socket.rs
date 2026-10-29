@@ -772,6 +772,51 @@ impl NotificationSocketServer {
         self.client_tracker.clone()
     }
 
+    /// Deliver this server's notifications over a connection to `sink`, a
+    /// listener the consumer bound, as well as to the clients that connect to
+    /// this server's own socket.
+    ///
+    /// This is the direction a sandboxed launch needs: the Linux local
+    /// sandbox seals the directory of the recorder's notification socket
+    /// read-only, so the capture inside cannot bind a listener there, but
+    /// `connect(2)` through a read-only mount still reaches a listener the
+    /// unsandboxed recorder bound (`specs/LLM-Request-Capture.md` § "The
+    /// notification sink"). The connection carries exactly the stream an
+    /// accepted client receives (length-prefixed SSZ `ExpectedEventRequest`s)
+    /// and is drained on shutdown like one, through [`Self::client_tracker`].
+    ///
+    /// Connecting is retried until `budget` has elapsed. The subscription to
+    /// the event channel is taken before this returns, so nothing published
+    /// afterwards is missed.
+    pub async fn attach_outbound(
+        &self,
+        sink: &Path,
+        budget: std::time::Duration,
+    ) -> Result<(), io::Error> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let stream = loop {
+            match ah_ipc::connect(sink).await {
+                Ok(stream) => break stream,
+                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
+                Err(error) => {
+                    debug!(?sink, %error, "Notification sink not reachable yet; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let event_rx = self.event_tx.subscribe();
+        let shutdown = self.shutdown.clone();
+        self.client_tracker.spawn(async move {
+            if let Err(e) = handle_client_connection(stream, event_rx, shutdown).await {
+                if e.kind() != io::ErrorKind::ConnectionReset {
+                    error!("Error delivering to the notification sink: {}", e);
+                }
+            }
+        });
+        info!("Notification socket server attached to sink {:?}", sink);
+        Ok(())
+    }
+
     /// Get a sender for publishing events to connected clients.
     ///
     /// The returned sender can be cloned and used from multiple tasks to
@@ -1522,6 +1567,82 @@ mod tests {
             }
             _ => panic!("Expected LlmApiCall variant"),
         }
+    }
+
+    /// A server attached to a sink the consumer bound delivers its
+    /// notifications over that connection, including one published just
+    /// before shutdown (the drain), and the attachment is what a sandboxed
+    /// capture uses instead of a listener of its own
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink").
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attached_sink_receives_the_notifications_and_the_shutdown_drain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink_path = dir.path().join("sink.sock");
+        let mut sink = ah_ipc::IpcListener::bind(&sink_path).expect("bind the sink");
+        let server = NotificationSocketServer::bind(&dir.path().join("events.sock"))
+            .await
+            .expect("bind the server");
+        server
+            .attach_outbound(&sink_path, std::time::Duration::from_secs(5))
+            .await
+            .expect("attach to the sink");
+        let mut delivered = sink.accept().await.expect("the server connects to the sink");
+
+        let tx = server.event_sender();
+        let shutdown = server.shutdown_flag();
+        let tracker = server.client_tracker();
+        let run = tokio::spawn(server.run());
+        let call = |model: &[u8]| {
+            ExpectedEventRequest::LlmApiCall(LlmApiCallData {
+                session_id: b"sandboxed".to_vec(),
+                model: model.to_vec(),
+                ..Default::default()
+            })
+        };
+        tx.send(call(b"first")).expect("a subscriber is attached");
+        tx.send(call(b"last")).expect("a subscriber is attached");
+        shutdown.store(true, Ordering::Relaxed);
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("the sink handler drains and ends");
+        let _ = run.await;
+
+        let mut received = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            match delivered.read_exact(&mut len).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read the sink: {e}"),
+            }
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            delivered.read_exact(&mut body).await.expect("read a frame");
+            received.push(ExpectedEventRequest::from_ssz_bytes(&body).expect("decode a frame"));
+        }
+        assert_eq!(received, vec![call(b"first"), call(b"last")]);
+    }
+
+    /// Attaching to a sink nobody bound fails once the budget is spent, so the
+    /// launch can fail open instead of waiting forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attaching_to_an_absent_sink_fails_within_the_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = NotificationSocketServer::bind(&dir.path().join("events.sock"))
+            .await
+            .expect("bind the server");
+        let started = std::time::Instant::now();
+        let result = server
+            .attach_outbound(
+                &dir.path().join("absent.sock"),
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(result.is_err(), "no listener, no attachment");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(server.event_sender().receiver_count(), 0);
     }
 
     /// Test send_expected_event helper function.

@@ -681,6 +681,15 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
 
+        /// A notification listener the recorder already bound outside the
+        /// sandbox: the launch connects to it before starting the child and
+        /// delivers the same notifications over that connection, as if the
+        /// listener had connected to `--notification-socket`. A launch the
+        /// Linux local sandbox runs cannot bind a socket where the recorder
+        /// connects (specs/LLM-Request-Capture.md § "The notification sink").
+        #[arg(long = "notification-sink")]
+        notification_sink: Option<PathBuf>,
+
         /// Path to the command-trace shim library. If omitted, the launcher checks AH_COMMAND_TRACE_SHIM and target/*/deps.
         #[arg(long)]
         shim: Option<PathBuf>,
@@ -1328,6 +1337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             upstream_ca_cert,
             disable_http2,
             notification_socket,
+            notification_sink,
             shim,
             node_connect_shim,
             native_hide_preload_skip_count,
@@ -1419,6 +1429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream_ca_cert,
                 !disable_http2,
                 notification_socket,
+                notification_sink,
                 shim,
                 node_connect_shim,
                 native_hide_preload_skip_count,
@@ -2637,6 +2648,11 @@ async fn run_remote_relay_launch(
     Ok(exit_code)
 }
 
+/// How long a launch keeps trying to reach the recorder's notification sink.
+/// The recorder binds it before it starts the command, so the first attempt
+/// normally succeeds; the budget only covers a recorder still starting up.
+const NOTIFICATION_SINK_CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -2646,6 +2662,7 @@ async fn run_raw_tls_mitm_launch(
     upstream_ca_cert: Option<PathBuf>,
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
+    notification_sink: Option<PathBuf>,
     shim: Option<PathBuf>,
     node_connect_shim: Option<PathBuf>,
     native_hide_preload_skip_count_override: Option<usize>,
@@ -3047,6 +3064,24 @@ async fn run_raw_tls_mitm_launch(
             socket_path
         );
         let server = NotificationSocketServer::bind(&socket_path).await?;
+        if let Some(sink) = notification_sink.as_deref() {
+            // Before the child starts, so the recorder's one-shot sink is
+            // taken by this launch and not by anything the agent runs.
+            match server.attach_outbound(sink, NOTIFICATION_SINK_CONNECT_BUDGET).await {
+                Ok(()) => tracing::info!(
+                    sink = %sink.display(),
+                    "Delivering request-capture notifications to the recorder's sink"
+                ),
+                // Fail open, as for a recorder that never connects: the
+                // launch runs and the recorder reports the degraded capture.
+                Err(error) => tracing::warn!(
+                    sink = %sink.display(),
+                    %error,
+                    "Could not reach the recorder's notification sink; captured requests \
+                     will not reach the recorder"
+                ),
+            }
+        }
         let event_tx = server.event_sender();
         let shutdown_handle = NotificationSocketServerShutdown {
             shutdown_flag: server.shutdown_flag(),

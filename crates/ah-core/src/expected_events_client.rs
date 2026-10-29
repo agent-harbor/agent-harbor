@@ -512,6 +512,12 @@ pub enum ExpectedEventResponse {
     Error(Vec<u8>),
 }
 
+/// The environment variable naming the recorder's notification sink: a
+/// listener the recorder binds, outside any sandbox, that a sandboxed capture
+/// connects to and delivers its notifications over
+/// (`specs/LLM-Request-Capture.md` § "The notification sink").
+pub const NOTIFICATION_SINK_ENV: &str = "AH_NOTIFICATION_SINK_SOCKET";
+
 /// Client that receives expected event notifications from llm-api-proxy.
 ///
 /// The client connects to the notification socket and receives events as they
@@ -541,6 +547,17 @@ impl ExpectedEventsClient {
         let stream = ah_ipc::connect(socket_path).await?;
         let reader = BufReader::new(stream);
         Ok(Self { reader })
+    }
+
+    /// A client over a connection the capture made to a listener the
+    /// recorder bound: the notification sink of a sandboxed capture, which
+    /// cannot bind a socket where the recorder connects
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink"). The stream
+    /// carries the same frames as a connection to the capture's own socket.
+    pub fn from_stream(stream: BoxedIpcStream) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+        }
     }
 
     /// Receive the next expected event.

@@ -1642,14 +1642,23 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1). Binding it
     // there failed the whole launch with EROFS before the agent started. The
     // wrapper binds its own socket in the sandbox's private temp directory
-    // instead, and the recorder reports the degraded capture capability, as
-    // it does for every launch whose capture never attaches.
+    // instead, and delivers its notifications by connecting to the
+    // recorder's sink, a listener the recorder bound outside the sandbox
+    // (specs/LLM-Request-Capture.md § "The notification sink"). Without a
+    // sink the recorder reports the degraded capture capability, as it does
+    // for every launch whose capture never attaches.
+    let notification_sink = inside_local_sandbox
+        .then(|| std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV))
+        .flatten()
+        .filter(|sink| !sink.is_empty())
+        .map(PathBuf::from);
     let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
-        if inside_local_sandbox {
+        if inside_local_sandbox && notification_sink.is_none() {
             tracing::info!(
                 "request capture runs inside the local sandbox, which seals the recorder's \
-                 notification socket directory read-only; the capture binds its own socket \
-                 and the recorder will not receive captured requests"
+                 notification socket directory read-only, and the recorder offers no sink; \
+                 the capture binds its own socket and the recorder will not receive \
+                 captured requests"
             );
         }
         !inside_local_sandbox
@@ -1687,6 +1696,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    if let Some(sink) = &notification_sink {
+        wrapper_args.push("--notification-sink".to_string());
+        wrapper_args.push(sink.to_string_lossy().to_string());
+    }
     // RLP-AREQ2: on macOS the listener signs with the device CA that the
     // installation trusted, so agents that verify only against the system
     // trust settings (Go agents such as agy) accept it. The proxy falls back
@@ -5496,6 +5509,12 @@ mod tests {
         );
         let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
         let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket);
+        let sink = std::env::temp_dir().join("agent-harbor-test-sink.sock");
+        let sink = sink.to_string_lossy().to_string();
+        let _sink = EnvGuard::set(
+            ah_core::expected_events_client::NOTIFICATION_SINK_ENV,
+            &sink,
+        );
 
         let (_program, args, used_socket) = wrap_command_with_transparent_request_capture(
             AgentSoftware::Codex,
@@ -5507,6 +5526,10 @@ mod tests {
         .expect("wrapper should be configured");
 
         assert_eq!(used_socket, socket);
+        assert!(
+            !args.iter().any(|arg| arg == "--notification-sink"),
+            "an unsandboxed wrapper binds the recorder's socket and needs no sink: {args:?}"
+        );
 
         // The same launch run by the Linux local sandbox: the recorder's
         // socket lives in an endpoint directory the sandbox seals read-only,
@@ -5532,6 +5555,15 @@ mod tests {
         assert!(
             !sandboxed_args.iter().any(|arg| arg == &socket),
             "nor be handed it: {sandboxed_args:?}"
+        );
+        // It delivers to the recorder's sink instead, a listener outside the
+        // sandbox it can connect to (specs/LLM-Request-Capture.md § "The
+        // notification sink").
+        assert!(
+            sandboxed_args
+                .windows(2)
+                .any(|pair| pair[0] == "--notification-sink" && pair[1] == sink),
+            "a sandboxed wrapper is handed the recorder's sink: {sandboxed_args:?}"
         );
         assert!(
             args.windows(2)

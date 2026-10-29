@@ -310,45 +310,176 @@ fn command_is_ah_capture_launcher(command: &str, args: &[String]) -> bool {
         .is_some_and(|subcommand| CAPTURE_LAUNCHER_SUBCOMMANDS.contains(&subcommand.as_str()))
 }
 
-/// The notification socket the recorded command's LLM request capture
-/// reports on (`specs/LLM-Request-Capture.md`), and the scope that owns a
-/// socket the recorder allocated for it: `--notification-socket`, else an
-/// inherited `AH_NOTIFICATION_SOCKET`, else one of its own when the command
-/// is a launch the capture wraps and capture is not disabled. `None` with
-/// monitoring off. The recorder exports it to the command as
-/// `AH_NOTIFICATION_SOCKET`, where the capture wrapper binds it, and listens
-/// on it for the captured requests.
-fn recorder_notification_socket(
-    args: &RecordArgs,
-) -> Result<(
-    Option<String>,
-    Option<ah_core::task_manager_wire::ScopedSocketPath>,
-)> {
+/// The recorder's end of the recorded command's LLM request capture
+/// (`specs/LLM-Request-Capture.md`).
+struct RecorderNotificationEndpoint {
+    /// The socket the capture binds and the recorder connects to, exported to
+    /// the command as `AH_NOTIFICATION_SOCKET`.
+    socket: Option<String>,
+    /// The listener a sandboxed capture connects to instead.
+    sink: Option<CaptureNotificationSink>,
+    /// Own the directories of the endpoints the recorder allocated.
+    scopes: Vec<ah_core::task_manager_wire::ScopedSocketPath>,
+}
+
+/// The recorder's notification sink (`specs/LLM-Request-Capture.md` § "The
+/// notification sink"): a listener the recorder binds in an endpoint
+/// directory of its own session and exports as
+/// [`ah_core::expected_events_client::NOTIFICATION_SINK_ENV`]. The Linux local
+/// sandbox carries that directory read-only, so a capture running inside it
+/// cannot bind a listener there (nor at the notification socket), but it can
+/// connect here.
+///
+/// It takes one connection: the capture connects before it starts the agent,
+/// and once the recorder has accepted it the socket is removed, so nothing the
+/// agent runs can connect after it and feed the recorder requests of its own.
+struct CaptureNotificationSink {
+    path: PathBuf,
+    listener: ah_ipc::IpcListener,
+}
+
+impl CaptureNotificationSink {
+    /// Stop accepting: remove the socket so later connections fail.
+    fn close(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The notification endpoint the recorded command's LLM request capture
+/// reports on, and the scopes that own what the recorder allocated for it:
+/// `--notification-socket`, else an inherited `AH_NOTIFICATION_SOCKET`, else
+/// one of its own when the command is a launch the capture wraps and capture
+/// is not disabled. Nothing with monitoring off. The recorder exports it to
+/// the command as `AH_NOTIFICATION_SOCKET`, where the capture wrapper binds
+/// it, and listens on it for the captured requests. With it comes a
+/// [`CaptureNotificationSink`], for a capture the sandbox keeps from binding
+/// that socket. A recorder nested in another offers its own, which replaces
+/// the enclosing one's in the environment of the command it records: the
+/// capture that command runs is this recorder's to receive.
+fn recorder_notification_socket(args: &RecordArgs) -> Result<RecorderNotificationEndpoint> {
+    let mut endpoint = RecorderNotificationEndpoint {
+        socket: None,
+        sink: None,
+        scopes: Vec::new(),
+    };
     if args.no_monitoring {
-        return Ok((None, None));
+        return Ok(endpoint);
     }
     if let Some(socket) = args
         .notification_socket
         .clone()
         .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
     {
-        return Ok((Some(socket), None));
+        endpoint.socket = Some(socket);
+    } else {
+        let capture_wraps_the_command =
+            RequestCaptureSetting::from_env(request_capture::process_env)
+                != RequestCaptureSetting::Disabled
+                && !request_capture::request_capture_nested(request_capture::process_env)
+                && ((command_is_ah_agent_start(&args.command, &args.args)
+                    && agent_start_args_have_request_capture_target(&args.args))
+                    || command_is_ah_capture_launcher(&args.command, &args.args))
+                && !agent_start_args_disable_monitoring(&args.args)
+                && request_capture_wrapper_prereqs_available();
+        if !capture_wraps_the_command {
+            return Ok(endpoint);
+        }
+        let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
+            .context("Failed to allocate notification socket endpoint")?;
+        endpoint.socket = Some(scope.path().to_string_lossy().into_owned());
+        endpoint.scopes.push(scope);
     }
-    let capture_wraps_the_command = RequestCaptureSetting::from_env(request_capture::process_env)
-        != RequestCaptureSetting::Disabled
-        && !request_capture::request_capture_nested(request_capture::process_env)
-        && ((command_is_ah_agent_start(&args.command, &args.args)
-            && agent_start_args_have_request_capture_target(&args.args))
-            || command_is_ah_capture_launcher(&args.command, &args.args))
-        && !agent_start_args_disable_monitoring(&args.args)
-        && request_capture_wrapper_prereqs_available();
-    if !capture_wraps_the_command {
-        return Ok((None, None));
+    // Beside the notification socket when the recorder allocated it (a
+    // shorter name than `events.sock`, so within the budget the scope was
+    // sized for), else in an endpoint directory of its own.
+    let sink_path = match endpoint.scopes.first() {
+        Some(scope) => scope.path().parent().map(|dir| dir.join("sink.sock")),
+        None => match allocate_scoped_recorder_socket("sink-", "sink.sock") {
+            Ok(scope) => {
+                let path = scope.path().to_path_buf();
+                endpoint.scopes.push(scope);
+                Some(path)
+            }
+            Err(error) => {
+                warn!(%error, "Failed to allocate the request-capture notification sink");
+                None
+            }
+        },
+    };
+    endpoint.sink = sink_path.and_then(|path| {
+        match ah_ipc::IpcListener::bind_owner_only(&path) {
+            Ok(listener) => Some(CaptureNotificationSink { path, listener }),
+            Err(error) => {
+                // A sandboxed capture then cannot reach the recorder, and the
+                // session reports the degraded capture; nothing else changes.
+                warn!(%error, "Failed to bind the request-capture notification sink");
+                None
+            }
+        }
+    });
+    Ok(endpoint)
+}
+
+/// Attach to the recorded command's request capture: connect to the
+/// notification socket it binds, or accept the connection it makes to the
+/// recorder's sink when it runs in a sandbox, whichever happens first, for as
+/// long as the connect budget lasts or until `stopped` says to give up. The
+/// sink is closed either way: a capture that attached through the socket
+/// leaves it nothing to accept.
+async fn attach_to_request_capture(
+    socket_path: &str,
+    mut sink: Option<CaptureNotificationSink>,
+    stopped: impl Fn() -> bool,
+) -> Option<ah_core::expected_events_client::ExpectedEventsClient> {
+    use ah_core::expected_events_client::ExpectedEventsClient;
+    let attached = 'attach: {
+        for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
+            if stopped() {
+                break 'attach None;
+            }
+            match ExpectedEventsClient::connect(Path::new(socket_path)).await {
+                Ok(client) => {
+                    info!(%socket_path, attempt, "Connected to LLM proxy notification socket");
+                    break 'attach Some(client);
+                }
+                Err(error) if attempt + 1 == NOTIFICATION_SOCKET_CONNECT_RETRIES => {
+                    // No capture proxy bound it: the launch runs uncaptured.
+                    debug!(%error, "No LLM proxy on the notification socket");
+                }
+                Err(_) => {}
+            }
+            let wait = tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL);
+            let Some(open) = sink.as_mut() else {
+                wait.await;
+                continue;
+            };
+            let accepted = tokio::select! {
+                accepted = open.listener.accept() => accepted,
+                _ = wait => continue,
+            };
+            match accepted {
+                Ok(stream) => {
+                    info!(
+                        sink = %open.path.display(),
+                        attempt,
+                        "LLM proxy connected to the notification sink"
+                    );
+                    break 'attach Some(ExpectedEventsClient::from_stream(stream));
+                }
+                Err(error) => {
+                    warn!(%error, "Failed to accept on the notification sink");
+                    if let Some(failed) = sink.take() {
+                        failed.close();
+                    }
+                }
+            }
+        }
+        None
+    };
+    if let Some(sink) = sink {
+        sink.close();
     }
-    let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
-        .context("Failed to allocate notification socket endpoint")?;
-    let path = scope.path().to_string_lossy().into_owned();
-    Ok((Some(path), Some(scope)))
+    attached
 }
 
 /// How long [`forward_captured_llm_requests`] keeps reading the notification
@@ -369,39 +500,27 @@ const CAPTURED_REQUEST_DRAIN_IDLE: Duration = Duration::from_millis(200);
 /// same in its notification listener.
 async fn forward_captured_llm_requests(
     socket_path: String,
+    capture_sink: Option<CaptureNotificationSink>,
     session_id: Option<String>,
     feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     sink: Option<mpsc::Sender<SessionEvent>>,
     stop: Arc<AtomicBool>,
+    attached_capability: Option<SessionEvent>,
 ) {
-    let mut client = None;
-    for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        match ah_core::expected_events_client::ExpectedEventsClient::connect(Path::new(
-            &socket_path,
-        ))
-        .await
-        {
-            Ok(connected) => {
-                info!(%socket_path, attempt, "Connected to LLM proxy notification socket");
-                client = Some(connected);
-                break;
-            }
-            Err(error) => {
-                if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
-                    tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
-                } else {
-                    // No capture proxy bound it: the launch runs uncaptured.
-                    debug!(%error, "No LLM proxy on the notification socket");
-                }
-            }
-        }
-    }
-    let Some(client) = client else {
+    let Some(client) =
+        attach_to_request_capture(&socket_path, capture_sink, || stop.load(Ordering::SeqCst)).await
+    else {
         return;
     };
+    // The start profile could not claim a capture nobody had seen yet; now
+    // one is attached, and the last capability event in the recording is the
+    // authoritative one.
+    if let Some(event) = attached_capability {
+        let tag = ah_recorder::format::session_event_kind_tag(&event);
+        if let Err(error) = forward_passthrough_session_event(&feed, None, event, tag).await {
+            warn!(%error, "Failed to record the attached request-capture capability");
+        }
+    }
     // One read is in flight at a time, and it survives the ticks that poll
     // `stop`: `recv_request` is not cancel-safe (dropping it part-way through
     // a frame loses the bytes it consumed and desynchronises the
@@ -602,6 +721,23 @@ fn monitoring_capabilities_record_payload(
     secret_shielding: SecretShieldingPosture,
     session_watcher_active: bool,
 ) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&monitoring_capabilities_session_event(
+        session_id,
+        no_monitoring,
+        has_notification_socket,
+        secret_shielding,
+        session_watcher_active,
+    ))?)
+}
+
+/// The `SessionEvent::Orchestration` of [`monitoring_capabilities_record_payload`].
+fn monitoring_capabilities_session_event(
+    session_id: Option<&str>,
+    no_monitoring: bool,
+    has_notification_socket: bool,
+    secret_shielding: SecretShieldingPosture,
+    session_watcher_active: bool,
+) -> SessionEvent {
     let payload = serde_json::json!({
         "monitoring": monitoring_capabilities_value(
             no_monitoring,
@@ -610,15 +746,14 @@ fn monitoring_capabilities_record_payload(
             session_watcher_active,
         ),
     });
-    let event =
-        SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
-            kind: b"monitoring_capabilities".to_vec(),
-            target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
-            description: Some(b"Agent Harbor monitoring capability profile".to_vec()),
-            payload: Some(serde_json::to_vec(&payload)?),
-            timestamp: recorder_event_timestamp(),
-        });
-    Ok(serde_json::to_vec(&event)?)
+    SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+        kind: b"monitoring_capabilities".to_vec(),
+        target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
+        description: Some(b"Agent Harbor monitoring capability profile".to_vec()),
+        // A `json!` value always serializes.
+        payload: Some(payload.to_string().into_bytes()),
+        timestamp: recorder_event_timestamp(),
+    })
 }
 
 fn write_monitoring_capabilities_event(
@@ -3041,10 +3176,12 @@ mod request_capture_record_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let forwarder = tokio::spawn(forward_captured_llm_requests(
             scope.path().to_string_lossy().into_owned(),
+            None,
             Some("drain-session".to_string()),
             feed_tx,
             Some(sink_tx),
             Arc::clone(&stop),
+            None,
         ));
         let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
             .await
@@ -3101,6 +3238,130 @@ mod request_capture_record_tests {
             "every buffered request reaches the recording"
         );
         drop(capture);
+    }
+
+    /// A capture the Linux local sandbox runs cannot bind the notification
+    /// socket, so it connects to the recorder's sink instead
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink"). Its
+    /// requests reach the recording and the session as a bound socket's do,
+    /// the recording first gets the captured capability profile, and the sink
+    /// takes no second connection, so nothing the agent runs can feed it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sandboxed_capture_reaches_the_passthrough_session_through_the_sink() {
+        use ssz::Encode as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let scope =
+            allocate_scoped_recorder_socket("notify-sink-", "events.sock").expect("socket path");
+        let sink_path = scope.path().parent().expect("scope directory").join("sink.sock");
+        let capture_sink = CaptureNotificationSink {
+            listener: ah_ipc::IpcListener::bind_owner_only(&sink_path).expect("bind the sink"),
+            path: sink_path.clone(),
+        };
+        let (feed_tx, mut feed_rx) = mpsc::channel(4);
+        let (sink_tx, mut sink_rx) = mpsc::channel(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let capability = monitoring_capabilities_session_event(
+            Some("sandboxed-session"),
+            false,
+            true,
+            SecretShieldingPosture::Off,
+            false,
+        );
+        // Nothing binds `events.sock`: the capture is sandboxed.
+        let forwarder = tokio::spawn(forward_captured_llm_requests(
+            scope.path().to_string_lossy().into_owned(),
+            Some(capture_sink),
+            Some("sandboxed-session".to_string()),
+            feed_tx,
+            Some(sink_tx),
+            Arc::clone(&stop),
+            Some(capability),
+        ));
+
+        let mut capture = ah_ipc::connect(&sink_path).await.expect("the capture connects");
+        let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+        data.model = b"sandboxed-model".to_vec();
+        let frame =
+            ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data).as_ssz_bytes();
+        let length = u32::try_from(frame.len()).expect("frame length");
+        capture.write_all(&length.to_le_bytes()).await.expect("write frame length");
+        capture.write_all(&frame).await.expect("write frame");
+        capture.flush().await.expect("flush the frame");
+
+        let recorded_event = |feed: ah_recorder::passthrough_recorder::SessionEventFeed| {
+            serde_json::from_slice::<SessionEvent>(&feed.payload).expect("a session event")
+        };
+        let first = tokio::time::timeout(PATIENCE, feed_rx.recv())
+            .await
+            .expect("the capability is recorded")
+            .expect("the feed is open");
+        let SessionEvent::Orchestration(orchestration) = recorded_event(first) else {
+            panic!("the recording first gets the capability profile");
+        };
+        assert_eq!(orchestration.kind, b"monitoring_capabilities");
+        let profile: serde_json::Value =
+            serde_json::from_slice(orchestration.payload.as_deref().expect("a payload"))
+                .expect("a json profile");
+        assert_eq!(profile["monitoring"]["llm_request_capture"], true);
+        assert_eq!(profile["monitoring"]["event_fusion"], "full");
+
+        let second = tokio::time::timeout(PATIENCE, feed_rx.recv())
+            .await
+            .expect("the request is recorded")
+            .expect("the feed is open");
+        let SessionEvent::LlmRequest(recorded) = recorded_event(second) else {
+            panic!("the captured request is recorded");
+        };
+        assert_eq!(recorded.model, b"sandboxed-model");
+        let Some(SessionEvent::LlmRequest(sent)) = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the request is sent")
+        else {
+            panic!("the captured request reaches the session");
+        };
+        assert_eq!(sent.model, b"sandboxed-model");
+
+        assert!(
+            ah_ipc::connect(&sink_path).await.is_err(),
+            "the sink takes one connection"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        drop(capture);
+        tokio::time::timeout(PATIENCE, forwarder)
+            .await
+            .expect("the forwarder returns")
+            .expect("the forwarder does not panic");
+    }
+
+    /// A capture that binds the notification socket (an unsandboxed launch)
+    /// attaches there, and the sink it never used is closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attaching_through_the_socket_closes_the_unused_sink() {
+        let scope =
+            allocate_scoped_recorder_socket("notify-bound-", "events.sock").expect("socket path");
+        let mut listener =
+            ah_ipc::IpcListener::bind(scope.path()).expect("bind the notification socket");
+        let sink_path = scope.path().parent().expect("scope directory").join("sink.sock");
+        let capture_sink = CaptureNotificationSink {
+            listener: ah_ipc::IpcListener::bind_owner_only(&sink_path).expect("bind the sink"),
+            path: sink_path.clone(),
+        };
+        let socket = scope.path().to_string_lossy().into_owned();
+        let (attached, accepted) = tokio::join!(
+            attach_to_request_capture(&socket, Some(capture_sink), || false),
+            listener.accept()
+        );
+        assert!(
+            attached.is_some(),
+            "the recorder attaches through the socket"
+        );
+        accepted.expect("the capture accepts the recorder");
+        assert!(!sink_path.exists(), "the unused sink is removed");
     }
 
     /// EP14: a capture that names no session is attributed to the session the
@@ -6705,10 +6966,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     }
     // The captured LLM requests reach the session as `LlmRequest` events
     // through this socket (forwarded below, once the event feed exists).
-    let (passthrough_notification_socket, _passthrough_notification_scope) =
-        recorder_notification_socket(&args)?;
+    let RecorderNotificationEndpoint {
+        socket: passthrough_notification_socket,
+        sink: passthrough_capture_sink,
+        scopes: _passthrough_notification_scopes,
+    } = recorder_notification_socket(&args)?;
     if let Some(socket) = &passthrough_notification_socket {
         env_vars.push(("AH_NOTIFICATION_SOCKET".to_string(), socket.clone()));
+    }
+    if let Some(capture_sink) = &passthrough_capture_sink {
+        env_vars.push((
+            ah_core::expected_events_client::NOTIFICATION_SINK_ENV.to_string(),
+            capture_sink.path.to_string_lossy().into_owned(),
+        ));
     }
     let llm_request_session_id = args.session_id.clone();
 
@@ -7011,13 +7281,26 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    // The start profile above claims no request capture, because none is
+    // attached yet; the forwarder records the capturing profile once one is.
+    let attached_capability = (!passthrough_no_monitoring).then(|| {
+        monitoring_capabilities_session_event(
+            passthrough_session_id.as_deref(),
+            false,
+            true,
+            initial_secret_shielding_posture(false, true),
+            session_watcher_active,
+        )
+    });
     let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
         tokio::spawn(forward_captured_llm_requests(
             socket,
+            passthrough_capture_sink,
             llm_request_session_id,
             feed_tx.clone(),
             event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
             session_watcher_stop.clone(),
+            attached_capability,
         ))
     });
     let hook_feed = feed_tx.clone();
@@ -7818,9 +8101,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let (notification_socket_path, _notification_socket_scope) =
-        recorder_notification_socket(&args)?;
+    let RecorderNotificationEndpoint {
+        socket: notification_socket_path,
+        sink: capture_notification_sink,
+        scopes: _notification_socket_scopes,
+    } = recorder_notification_socket(&args)?;
     let has_notification_socket = notification_socket_path.is_some();
+    if let Some(capture_sink) = capture_notification_sink.as_ref() {
+        pty_config.env_vars.push((
+            ah_core::expected_events_client::NOTIFICATION_SINK_ENV.into(),
+            capture_sink.path.to_string_lossy().into_owned(),
+        ));
+    }
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
     }
@@ -8315,39 +8607,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             gemini_tui_tool_boundary_snapshots_enabled;
         notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
-            let mut client = None;
-            for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
-                match ah_core::expected_events_client::ExpectedEventsClient::connect(
-                    std::path::Path::new(&socket_path),
-                )
-                .await
-                {
-                    Ok(c) => {
-                        info!(
-                            socket_path = %socket_path,
-                            attempt,
-                            "Connected to LLM proxy notification socket"
-                        );
-                        notification_capture_attached.store(true, Ordering::SeqCst);
-                        client = Some(c);
-                        break;
-                    }
-                    Err(e) => {
-                        if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
-                            debug!(
-                                attempt,
-                                error = %e,
-                                "Notification socket not ready, retrying..."
-                            );
-                            tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
-                        } else {
-                            warn!(
-                                error = %e,
-                                "Failed to connect to notification socket after retries"
-                            );
-                        }
-                    }
-                }
+            // (or, sandboxed, it connects to the sink instead).
+            let client =
+                attach_to_request_capture(&socket_path, capture_notification_sink, || false).await;
+            if client.is_some() {
+                notification_capture_attached.store(true, Ordering::SeqCst);
+            } else {
+                warn!("Failed to attach to the request capture's notification socket or sink");
             }
 
             if let Some(mut client) = client {

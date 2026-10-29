@@ -621,6 +621,57 @@ The request-capture layer is responsible for provider-specific parsing:
 - Cursor/OpenCode/Copilot/Qwen/Goose protocol-specific inference traffic where
   supported.
 
+### The notification sink
+
+The notification stream normally runs from a listener the capture binds to a
+client the recorder connects: the recorder advertises a socket path
+(`AH_NOTIFICATION_SOCKET`), the capture proxy binds it, and the recorder
+connects and reads. A capture that the Linux local sandbox runs cannot do its
+half. The advertised socket lives in an Agent Harbor endpoint directory, and
+the sandbox carries every such directory **read-only**, so that no sandboxed
+process can put a listener where an unsandboxed client connects
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1). That rule stays: the recorder is exactly the kind of unsandboxed
+client it protects, and the fix is not to unseal the directory.
+
+What the seal does not stop is `connect(2)`. So the channel is turned around
+for that case:
+
+- A recorder that consumes a capture's notifications also binds a **sink**:
+  an owner-only (`0600`) Unix listener in an endpoint directory of its own
+  session (beside the notification socket when the recorder allocated it,
+  `notify-*/sink.sock`, else `sink-*/sink.sock`), exported to the recorded
+  command as `AH_NOTIFICATION_SINK_SOCKET`. Like the other endpoint variables,
+  the sandbox carries that directory across read-only and hides every other
+  session's.
+- A capture wrapper built for the Linux local sandbox binds its own
+  notification socket in the sandbox's private temporary directory (nothing
+  outside can reach it) and passes the proxy `--notification-sink <path>`. The
+  proxy connects to the sink **before it starts the agent** and sends over
+  that connection exactly the stream an accepted client of its own socket
+  receives (length-prefixed SSZ `ExpectedEventRequest` frames), drained at
+  shutdown like one.
+- The recorder takes whichever attaches first: its connection to the
+  notification socket, or the capture's connection to the sink. It reads both
+  the same way.
+- **The sink takes one connection.** Once the recorder has accepted it, or has
+  attached through the notification socket instead, it removes the sink's
+  socket, so later connections fail. The capture connects before the agent
+  exists, so nothing the agent runs can be first, and nothing it runs later
+  can feed the recorder requests of its own. The direction of trust is the one
+  the seal intends: the listener is the unsandboxed recorder, and the
+  sandboxed side is only ever a client.
+- A capture that cannot reach the sink within its connect budget (5 s) still
+  launches the agent, fail-open as for any trusted capture whose recorder never
+  attaches, and the recorder records the degraded profile at session end.
+
+With the sink, a sandboxed session's captured requests reach the recorder as
+they do for an unsandboxed one, and the session keeps the captured profile:
+the recorder attached, which is the evidence the
+[Monitoring Capability Model](#monitoring-capability-model) asks for. The
+headless passthrough recorder, whose start profile cannot claim a capture
+nobody has seen yet, records the captured profile when the capture attaches.
+
 ### Versioned ProviderObservation
 
 Provider parsing emits a **versioned `ProviderObservation`** rather than an
@@ -822,11 +873,12 @@ The first production integration is in place:
   ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
   §5.4.1); binding it there failed the whole launch with `EROFS` before the
   agent started (a daemon-launched sandboxed reviewer never ran). Such a wrapper
-  binds a socket of its own in the sandbox's private temporary directory
-  instead, so the launch proceeds and the recorder records the degraded
-  capability, as for any capture that never attaches. Delivering a sandboxed
-  wrapper's captures to the recorder needs a channel whose listener is outside
-  the sandbox; that is not built yet.
+  binds a socket of its own in the sandbox's private temporary directory and
+  delivers its notifications by connecting to the recorder's
+  [notification sink](#the-notification-sink), so the recorder receives the
+  captured requests and keeps the captured profile. Only a wrapper that finds
+  no sink, or cannot reach it, leaves the recorder to record the degraded
+  capability, as for any capture that never attaches.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
