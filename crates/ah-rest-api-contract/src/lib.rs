@@ -393,6 +393,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             OnboardingCustody,
             OnboardingField,
             OnboardingMethod,
+            LoginProviderSummary,
+            LoginProvidersResponse,
             CreateAccountRequest,
             AccountProbeView,
             CreateAccountResponse,

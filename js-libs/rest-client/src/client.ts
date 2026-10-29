@@ -186,6 +186,7 @@ import type {
   LoginSurfaceResponse,
   LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
+  LoginProvidersResponse,
   CreateAccountRequest,
   CreateAccountResponse,
   SubmitSuggestionRequest,
@@ -5868,6 +5869,18 @@ export class ApiClient {
     if (viewer?.hasLocalDisplay) params.set('hasLocalDisplay', 'true');
     const query = params.toString() ? `?${params.toString()}` : '';
     return this.request(`/login-requests/${requestId}/surface${query}`);
+  }
+
+  /**
+   * Lists every provider an account can be added for, in display order.
+   *
+   * Backed by `GET /api/v1/login-capabilities` (specs/Account-Onboarding.md
+   * OB6), so the Add-account picker is data rather than a hard-coded list.
+   *
+   * @returns The providers with their preferred onboarding method
+   */
+  async getLoginProviders(): Promise<LoginProvidersResponse> {
+    return this.request(`/login-capabilities`);
   }
 
   /**

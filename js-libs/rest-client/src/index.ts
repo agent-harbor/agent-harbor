@@ -389,6 +389,8 @@ export type {
   OnboardingCustody,
   OnboardingField,
   OnboardingMethod,
+  LoginProviderSummary,
+  LoginProvidersResponse,
   CreateAccountRequest,
   AccountProbeView,
   CreateAccountResponse,

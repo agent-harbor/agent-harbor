@@ -1296,6 +1296,12 @@ impl Server {
                 "/login-requests/:id/surface",
                 get(handlers::login::get_login_surface),
             )
+            // GET /login-capabilities - every provider an account can be added
+            // for (Account-Onboarding OB6), so the picker is data.
+            .route(
+                "/login-capabilities",
+                get(handlers::login::get_login_providers),
+            )
             // GET /login-capabilities/{provider} - per-provider Add-account consent
             // descriptor (benefit headline + hard-credential grant options).
             .route(

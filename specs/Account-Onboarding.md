@@ -286,6 +286,18 @@ probe-then-seal table above has one implementation.
   the step runs between probe and seal (it sees no sealed key), never for a refused key, again for
   an unchanged one, and a failing step stores nothing. The clap flag rules are type-checked but
   not yet executed by a CLI-level test.
+- **OB6** implemented (2026-10-31). The Add-account picker is the server's provider listing:
+  `GET /api/v1/login-capabilities`, `LoginProvidersResponse`, built from `CATALOG_PROVIDERS` and
+  the same descriptors, with the TS client's `getLoginProviders`. An older server without the
+  listing gets the five built-in sign-in providers. A provider whose preferred method is `api_key`
+  gets `ApiKeyOnboardingForm`, whose inputs are the method's declared fields. The secret is a
+  password input; the form shows the "where do I get my key" link, checks required fields inline,
+  posts through `createAccount`, and shows the verdict or the refusal. Its inputs are uncontrolled
+  and reset after every submit, so no key is bound back into the page. A method kind this version
+  does not know renders "not supported here" with the `ah accounts add` command. Login-shaped
+  methods keep the existing sign-in flow. Tests: the view model (listing and fallback, form from
+  fields, defensive kinds, request shape, outcome text) and the component (submit once, verdict,
+  key cleared and absent from the DOM, missing field refused before sending, refusal shown).
 - **NEEDS-LIVE (operator workstation).** Whether a Kimi Code key is accepted by the Kimi
   platform's balance endpoint (`api.moonshot.ai`) is unconfirmed: if the coding-plan key is
   served only by the coding endpoint, the probe would refuse a valid key, and `--no-probe` is the

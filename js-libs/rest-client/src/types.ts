@@ -6448,6 +6448,21 @@ export interface OnboardingField {
   helpUrl?: string;
 }
 
+/** One provider the Add-account picker lists. Mirrors the Rust `LoginProviderSummary`. */
+export interface LoginProviderSummary {
+  /** The canonical provider key (`claude`, `minimax`, …). */
+  provider: string;
+  /** Human display name. */
+  displayName: string;
+  /** The kind of the provider's preferred onboarding method. */
+  preferredMethod?: OnboardingMethodKind;
+}
+
+/** `GET /api/v1/login-capabilities` response: every provider the server can onboard. */
+export interface LoginProvidersResponse {
+  providers: LoginProviderSummary[];
+}
+
 /**
  * `POST /api/v1/accounts` request: add an account with a key-shaped method
  * (specs/Account-Onboarding.md OB5). `fields` carries the method's declared

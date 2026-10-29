@@ -1164,6 +1164,40 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
     caps
 }
 
+/// The providers the Add-account picker lists, in display order: every
+/// canonical key `login_capabilities_for` serves a method for
+/// (specs/Account-Onboarding.md §"Provider catalog").
+pub const CATALOG_PROVIDERS: &[&str] = &[
+    "claude", "chatgpt", "gemini", "cursor", "grok", "kimi", "zai", "minimax",
+];
+
+/// The provider listing (`GET /api/v1/login-capabilities`), from the same
+/// descriptors the per-provider route serves.
+pub fn login_providers() -> ah_rest_api_contract::LoginProvidersResponse {
+    ah_rest_api_contract::LoginProvidersResponse {
+        providers: CATALOG_PROVIDERS
+            .iter()
+            .map(|provider| {
+                let caps = login_capabilities_for(provider);
+                ah_rest_api_contract::LoginProviderSummary {
+                    preferred_method: caps.onboarding_method(None).map(|method| method.kind),
+                    provider: caps.provider,
+                    display_name: caps.display_name,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// GET /api/v1/login-capabilities
+///
+/// Every provider an account can be added for, so the WebUI picker is data,
+/// not a hard-coded list (OB6). Pure/read-only; no tenant state.
+pub async fn get_login_providers()
+-> ServerResult<Json<ah_rest_api_contract::LoginProvidersResponse>> {
+    Ok(Json(login_providers()))
+}
+
 /// GET /api/v1/login-capabilities/{provider}
 ///
 /// Returns the per-provider consent descriptor the WebUI Add-account flow renders
@@ -1258,6 +1292,26 @@ mod login_capabilities_tests {
             assert!(caps.notice.is_some());
             assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
         }
+    }
+
+    /// OB6: the listing names every catalogued provider once, canonically,
+    /// each with the preferred method its descriptor serves.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_provider_listing_is_the_catalog() {
+        let listing = login_providers();
+        let keys: Vec<&str> = listing.providers.iter().map(|p| p.provider.as_str()).collect();
+        assert_eq!(keys, CATALOG_PROVIDERS);
+        for provider in &listing.providers {
+            assert_eq!(canonical_provider(&provider.provider), provider.provider);
+            assert!(provider.preferred_method.is_some(), "{}", provider.provider);
+        }
+        let minimax = listing.providers.iter().find(|p| p.provider == "minimax").expect("listed");
+        assert_eq!(minimax.display_name, "MiniMax");
+        assert_eq!(
+            minimax.preferred_method,
+            Some(ah_rest_api_contract::OnboardingMethodKind::ApiKey)
+        );
     }
 
     #[test]

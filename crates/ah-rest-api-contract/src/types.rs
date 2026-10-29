@@ -10856,6 +10856,31 @@ pub struct LoginCapabilitiesResponse {
     pub onboarding_methods: Vec<OnboardingMethod>,
 }
 
+/// One provider an account can be added for, as the Add-account picker lists
+/// it (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProviderSummary {
+    /// The canonical provider key (`claude`, `minimax`, …).
+    pub provider: String,
+    /// Human display name.
+    pub display_name: String,
+    /// The kind of the provider's preferred onboarding method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_method: Option<OnboardingMethodKind>,
+}
+
+/// `GET /api/v1/login-capabilities`: every provider the server can onboard,
+/// in catalog order, so no front end hard-codes the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProvidersResponse {
+    /// The providers.
+    pub providers: Vec<LoginProviderSummary>,
+}
+
 /// `POST /api/v1/accounts`: add an account with a key-shaped onboarding method
 /// (`specs/Account-Onboarding.md` §"REST: key submission", milestone OB5).
 ///

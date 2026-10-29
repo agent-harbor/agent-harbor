@@ -10931,6 +10931,51 @@
           }
         }
       },
+      "LoginProviderSummary": {
+        "type": "object",
+        "description": "One provider an account can be added for, as the Add-account picker lists\nit (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).",
+        "required": [
+          "provider",
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "description": "Human display name."
+          },
+          "preferredMethod": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OnboardingMethodKind",
+                "description": "The kind of the provider's preferred onboarding method."
+              }
+            ]
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key (`claude`, `minimax`, …)."
+          }
+        }
+      },
+      "LoginProvidersResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/login-capabilities`: every provider the server can onboard,\nin catalog order, so no front end hard-codes the list.",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LoginProviderSummary"
+            },
+            "description": "The providers."
+          }
+        }
+      },
       "LoginPurpose": {
         "type": "string",
         "description": "What a login request is ultimately for — drives the post-login capture path.\n\nSee `specs/Hard-Credential-Enrollment-and-Transfer.md`.",
