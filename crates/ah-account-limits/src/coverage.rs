@@ -752,6 +752,98 @@ mod tests {
     use crate::screens::ScreenSurface;
     use crate::text::MessageSurface;
 
+    /// The usage sources of the coding-plan providers, in one place, because
+    /// an operator-side limits sweeper reads them: for each provider, the
+    /// `--service` name a browser page would be read under, the origin and
+    /// the path of the key-based endpoint, and whether a browser page exists
+    /// at all.
+    ///
+    /// **No coding-plan provider has a browser page.** Their only usage
+    /// source is the key-based endpoint below, which is also the call the
+    /// vendor's own web app makes (that is how the community scripts found
+    /// the Z.ai and MiniMax ones), so reading it with the key needs no
+    /// browser session. [`BrowserService`] therefore has no variant for any
+    /// of them, and the coverage table lists no `browser_page` source; this
+    /// test fails if either changes without the other.
+    ///
+    /// The Kimi Code membership is absent on purpose: it resolves to
+    /// [`LimitProvider::Unknown`] because Moonshot publishes no usage
+    /// endpoint for it (`specs/Account-Onboarding.md` §"Moonshot's two Kimi
+    /// products"). `moonshot` here is the pay-as-you-go Kimi API Platform.
+    #[test]
+    fn the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper() {
+        for (provider, service_name, origin, endpoint) in [
+            (
+                LimitProvider::Moonshot,
+                "moonshot",
+                crate::api_collectors::MOONSHOT_BASE_URL,
+                UsageEndpoint::MoonshotBalance,
+            ),
+            (
+                LimitProvider::Zai,
+                "zai",
+                crate::api_collectors::ZAI_BASE_URL,
+                UsageEndpoint::ZaiQuotaLimit,
+            ),
+            (
+                LimitProvider::Minimax,
+                "minimax",
+                crate::api_collectors::MINIMAX_BASE_URL,
+                UsageEndpoint::MinimaxRemains,
+            ),
+        ] {
+            // The stored spelling is the service name a browser page would
+            // use, as every `BrowserService::as_str` is its provider's.
+            assert_eq!(provider.as_str(), service_name);
+            assert_eq!(endpoint.limit_provider(), provider);
+            assert_eq!(endpoint.method(), "GET");
+            assert!(origin.starts_with("https://"), "{origin}");
+
+            // No browser page: not in `BrowserService`, and no
+            // `browser_page` source in the coverage table.
+            assert_eq!(
+                BrowserService::for_limit_provider(provider),
+                None,
+                "{provider} has no browser page"
+            );
+            let entry = provider_coverage(provider).expect("listed");
+            assert!(
+                entry.sources.iter().all(|source| source.source != CoverageSource::BrowserPage),
+                "{provider} lists a browser_page source but has no BrowserService"
+            );
+
+            // Exactly one provider-API source, and it is this endpoint's
+            // collector.
+            let api: Vec<&str> = entry
+                .sources
+                .iter()
+                .filter(|source| source.source == CoverageSource::ProviderApi)
+                .map(|source| source.surface)
+                .collect();
+            assert_eq!(api.len(), 1, "{provider}");
+            assert!(
+                api[0].starts_with(service_name),
+                "{provider}: the collector id {} should name its service",
+                api[0]
+            );
+        }
+
+        // The three paths, spelled out, so a change to any of them is a
+        // change to this test and to the sweeper's note in the spec.
+        assert_eq!(
+            UsageEndpoint::MoonshotBalance.path(),
+            "/v1/users/me/balance"
+        );
+        assert_eq!(
+            UsageEndpoint::ZaiQuotaLimit.path(),
+            "/api/monitor/usage/quota/limit"
+        );
+        assert_eq!(
+            UsageEndpoint::MinimaxRemains.path(),
+            "/v1/api/openplatform/coding_plan/remains"
+        );
+    }
+
     /// Forces a decision for a new agent variant at compile time: adding a
     /// variant to `AgentSoftware` breaks this match until someone reads this
     /// module. The runtime half is the test below.

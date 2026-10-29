@@ -1070,6 +1070,65 @@ mod tests {
         assert!(outcome.changed);
     }
 
+    /// A freshly sealed coding-plan key names its limit provider at once,
+    /// before any collection has recorded a window
+    /// (`ah_credentials::account_limits::stored_limit_provider`, which the
+    /// REST listing falls back to). Without it the row would read "no limit
+    /// source" with no Refresh button until the first sweep, for an account
+    /// whose provider was known the moment it was stored.
+    ///
+    /// The Kimi Code membership is the one that names none: its member is
+    /// read by no collector, because the only Kimi collector reads the
+    /// platform's balance and would refuse a membership key.
+    #[tokio::test]
+    async fn a_sealed_coding_plan_key_names_its_limit_provider_before_any_window() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+
+        let expected = [
+            (KeyPlan::Zai, "glm", Some(LimitProvider::Zai)),
+            (KeyPlan::Minimax, "mm", Some(LimitProvider::Minimax)),
+            (
+                KeyPlan::KimiPlatform,
+                "kimi-platform",
+                Some(LimitProvider::Moonshot),
+            ),
+            (KeyPlan::Kimi, "kimi", None),
+        ];
+        for (plan, label, _) in expected {
+            let companions: &[(&str, &str)] = if plan == KeyPlan::Minimax {
+                &[("group_id", "g-1")]
+            } else {
+                &[]
+            };
+            let mut sub = submission(plan, label, companions);
+            // No probe: the point is what a *stored* key resolves to, with
+            // nothing collected yet.
+            sub.probe = false;
+            onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
+        }
+        assert!(
+            fixture.state.usage_calls().is_empty() && fixture.state.messages_requests().is_empty(),
+            "no probe was made"
+        );
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        for (plan, label, provider) in expected {
+            let account = registry
+                .find_account_by_name_and_agent(label, &AgentSoftware::Opencode)
+                .await
+                .unwrap_or_else(|| panic!("{label} is registered"));
+            assert_eq!(
+                crate::account_limits::stored_limit_provider(&config, &account).await,
+                provider,
+                "{:?} ({label})",
+                plan
+            );
+        }
+    }
+
     /// The pay-as-you-go platform keeps its balance endpoint: its key is
     /// sealed where the `moonshot.balance` collector reads it, with the
     /// limit provider `moonshot`, and no Messages request is made.

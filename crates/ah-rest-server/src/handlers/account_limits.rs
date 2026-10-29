@@ -153,10 +153,26 @@ async fn registry_accounts(
             AccountRows {
                 agent: account.agent.cli_arg().to_string(),
                 name: account.name.clone(),
-                registry_provider: Some(limit_provider_for(
-                    account.agent,
-                    ah_credentials::account_limits::registry_shape(account),
-                )),
+                registry_provider: Some(
+                    match limit_provider_for(
+                        account.agent,
+                        ah_credentials::account_limits::registry_shape(account),
+                    ) {
+                        // An agent that fronts several providers (OpenCode,
+                        // Goose) names none in its registry metadata, so a
+                        // freshly sealed coding-plan key would read as "no
+                        // limit source" until its first window. The stored
+                        // payload knows from the moment it is sealed
+                        // (`stored_limit_provider`, the collectors' own
+                        // answer).
+                        LimitProvider::Unknown => {
+                            ah_credentials::account_limits::stored_limit_provider(config, account)
+                                .await
+                                .unwrap_or(LimitProvider::Unknown)
+                        }
+                        known => known,
+                    },
+                ),
                 vault_credentials: vault_credentials_of(config, account, this_device.as_deref()),
                 created_at_ms: Some(account.created.timestamp_millis()),
                 ..AccountRows::default()

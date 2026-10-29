@@ -19,7 +19,9 @@
  * delivers, drops or is refused, and
  * to the passage of 60 s — states a real server cannot be made to produce on
  * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
- * AL7 fragment test records `scrollIntoView` calls rather than scrolling.
+ * AL7 fragment test records `scrollIntoView` calls rather than scrolling;
+ * and (OB7) that each sealed coding-plan account renders its own row with
+ * its provider's label.
  * The real server, stream and sign-in are exercised end to end by
  * `webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts`.
  * Every account name and device id is an invented fixture.
@@ -488,5 +490,126 @@ describe('the account limits page', () => {
     expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
       'No refresh is possible here: refresh runs in the Agent Harbor daemon',
     );
+  });
+
+  /**
+   * OB7: every coding-plan account a sealed key produces renders its own row
+   * in the table, under its provider's label.
+   *
+   * The four rows are what `ah accounts add` can now seal:
+   *
+   * - Z.ai (`zai.quota_limit`) — a 5-hour and a weekly window;
+   * - MiniMax (AL29 `minimax.remains`) — a window that states its total and
+   *   reset but an **unknown** used share, because the meaning of
+   *   `current_interval_usage_count` is unconfirmed. The row must still
+   *   render: unknown usage is a reading, not a missing row;
+   * - the Kimi API Platform (`moonshot.balance`) — a `credits` window;
+   * - the Kimi Code membership, whose corrected endpoint
+   *   (`api.kimi.ai/coding`) is a key check and publishes no usage at all.
+   *   Its row renders with the "no usage limits" guidance rather than
+   *   vanishing from the table.
+   */
+  it('renders a row for every sealed coding-plan account, with its provider label (OB7)', async () => {
+    const now = Date.now();
+    const plan = (overrides: Partial<AccountLimits>): AccountLimits => ({
+      ...account(),
+      agent: 'opencode',
+      plan_tier: null,
+      signed_in: 'signed_in',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      windows: [],
+      credentials: [],
+      collectors: [],
+      no_limit_source: false,
+      ...overrides,
+    });
+    answer = () =>
+      json(200, {
+        now_ms: now,
+        accounts: [
+          plan({
+            account_id: 'opencode:glm',
+            name: 'glm',
+            limit_provider: 'zai',
+            windows: [
+              window({ window_kind: 'rolling_5h', used_percent: 12, source: 'provider_api' }),
+              window({ window_kind: 'weekly', used_percent: 48, source: 'provider_api' }),
+            ],
+            collectors: [],
+          }),
+          plan({
+            account_id: 'opencode:mm',
+            name: 'mm',
+            limit_provider: 'minimax',
+            windows: [
+              window({
+                window_kind: 'rolling_5h',
+                scope: 'MiniMax-Text',
+                label: 'MiniMax-Text',
+                // AL29: the total and the reset are known, the share is not.
+                used_percent: null,
+                used: null,
+                limit_value: 2000,
+                unit: 'requests',
+                status: 'unknown',
+                source: 'provider_api',
+              }),
+            ],
+          }),
+          plan({
+            account_id: 'opencode:kimi-platform',
+            name: 'kimi-platform',
+            limit_provider: 'moonshot',
+            windows: [
+              window({
+                window_kind: 'credits',
+                used_percent: null,
+                used: null,
+                limit_value: 12.5,
+                unit: 'usd',
+                status: 'ok',
+                reset_at_ms: null,
+                window_seconds: null,
+                source: 'provider_api',
+              }),
+            ],
+          }),
+          plan({
+            account_id: 'opencode:kimi',
+            name: 'kimi',
+            limit_provider: 'unknown',
+            no_limit_source: true,
+          }),
+        ],
+      } satisfies AccountLimitsList);
+    renderPage();
+    await settle();
+
+    // Every account has a row, and each names its own provider.
+    for (const [id, label] of [
+      ['opencode-glm', 'Z.ai'],
+      ['opencode-mm', 'MiniMax'],
+      ['opencode-kimi-platform', 'Kimi API Platform'],
+      ['opencode-kimi', 'Other providers'],
+    ] as const) {
+      const row = screen.getByTestId(`account-limits-row-${id}`);
+      expect(row.textContent).toContain(label);
+    }
+
+    // Z.ai's two windows are meters; MiniMax's row renders although its
+    // share is unknown; the platform's balance is a credits reading.
+    expect(screen.getByTestId('account-limits-5h-opencode-glm-percent').textContent).toBe('12%');
+    expect(screen.getByTestId('account-limits-weekly-opencode-glm-percent').textContent).toBe(
+      '48%',
+    );
+    expect(screen.queryByTestId('account-limits-no-windows-opencode-mm')).toBeNull();
+    expect(screen.queryByTestId('account-limits-no-source-opencode-mm')).toBeNull();
+
+    // Only the membership says it has no limit source, and its guidance says
+    // the account still works.
+    expect(screen.getByTestId('account-limits-no-source-opencode-kimi')).not.toBeNull();
+    const guidance = screen.getByTestId('account-limits-guidance-opencode-kimi');
+    expect(guidance.getAttribute('data-kind')).toBe('no_source');
+    expect(guidance.textContent).toContain('The account still works');
   });
 });

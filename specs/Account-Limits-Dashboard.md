@@ -1936,6 +1936,29 @@ for the collectors only; the China platforms' entries (`moonshotai-cn`,
 OpenCode account is read through the first of its OpenRouter, DeepSeek, Kimi
 and Z.ai keys only.
 
+### Coding-plan usage sources, for an operator-side sweeper
+
+The three coding-plan providers have **no browser page**. Their only usage
+source is the key-based endpoint below — which is also the call the vendor's
+own web app makes, which is how the community scripts found the Z.ai and
+MiniMax ones, so reading it with the key needs no browser session.
+`BrowserService` therefore has no variant for any of them and the coverage
+table lists no `browser_page` source for them; the test
+`the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper`
+(`ah_account_limits::coverage`) fails if one is added without the other.
+
+| Limit provider                     | Service name | Usage endpoint                                                       | Browser usage endpoint |
+| ---------------------------------- | ------------ | -------------------------------------------------------------------- | ---------------------- |
+| `moonshot` (the Kimi API Platform) | `moonshot`   | `GET https://api.moonshot.ai/v1/users/me/balance`                    | none                   |
+| `zai` (GLM Coding Plan)            | `zai`        | `GET https://api.z.ai/api/monitor/usage/quota/limit`                 | none                   |
+| `minimax` (Token Plan)             | `minimax`    | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains` | none                   |
+
+The **Kimi Code membership** is not in that table: Moonshot publishes no usage
+endpoint for it at all (Account-Onboarding.md §"Moonshot's two Kimi
+products"), so it resolves to `LimitProvider::Unknown`. Its console page
+(`www.kimi.com/code/console`) does show the plan's usage, but no endpoint for
+it is recorded anywhere here and none is guessed.
+
 The **Kimi Code membership**'s member, `kimi-code`
 (Account-Onboarding.md §"Moonshot's two Kimi products"), is deliberately not
 read. `moonshot.balance` is the Kimi _API Platform_'s endpoint and refuses a

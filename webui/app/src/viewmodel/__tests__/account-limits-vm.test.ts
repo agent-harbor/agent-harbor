@@ -57,6 +57,7 @@ import {
   parseSortPreference,
   formatResetCountdown,
   peakUsedPercentAt,
+  providerLabel,
   REFRESH_RESULT_TIMEOUT_MS,
   refreshAccepted,
   refreshFailed,
@@ -2359,6 +2360,43 @@ describe('account-limits view model tells the user what to do about an account (
       collectors: [collector('drift')],
     });
     expect(accountGuidance(both)?.kind).toBe('reauth');
+  });
+
+  /**
+   * OB7: each coding-plan provider has a label and a canonical mapping back
+   * to the `ah accounts add <provider>` key that re-mints its key. Moonshot's
+   * two products are two keys: the `moonshot` limit provider is the
+   * pay-as-you-go Kimi API Platform, so its re-auth command is
+   * `kimi-platform` — `kimi` now onboards the Kimi Code membership and would
+   * refuse a platform key.
+   */
+  it('maps every coding-plan provider to its label and its re-mint command (OB7)', () => {
+    const expected = [
+      ['zai', 'Z.ai', 'ah accounts add zai --label a --replace', 'https://z.ai'],
+      [
+        'minimax',
+        'MiniMax',
+        'ah accounts add minimax --label a --replace',
+        'https://platform.minimax.io',
+      ],
+      [
+        'moonshot',
+        'Kimi API Platform',
+        'ah accounts add kimi-platform --label a --replace',
+        'https://platform.moonshot.ai',
+      ],
+    ] as const;
+    for (const [provider, label, command, href] of expected) {
+      const sealed = account('opencode:a', { limit_provider: provider });
+      expect(providerLabel(provider)).toBe(label);
+      expect(toAccountCardModel(sealed, NOW).providerLabel).toBe(label);
+      const refused = account('opencode:a', {
+        limit_provider: provider,
+        collectors: [collector('invalid')],
+      });
+      expect(accountGuidance(refused)?.command).toBe(command);
+      expect(accountGuidance(refused)?.href).toBe(href);
+    }
   });
 
   it('explains an account of an unknown provider instead of a bare id', () => {
