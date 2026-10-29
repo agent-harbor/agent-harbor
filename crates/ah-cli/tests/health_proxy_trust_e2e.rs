@@ -295,34 +295,50 @@ fn health_reports_a_serve_remote_key_in_a_systemd_credential() {
     );
 }
 
-/// Decision Q102, through the real binary: `fix-proxy-trust --yes` against
-/// the debug build's fake macOS context (`AH_TEST_PROXY_TRUST_FAKE_MACOS`:
-/// an in-memory key store and scripted trust settings, so nothing reaches
-/// this host's keychain, Secret Service or trust store). A trust change
-/// nobody can answer the authorization prompt for, or whose prompt is
-/// cancelled, exits `1` and says why; a successful one exits `0`.
+/// Decisions Q102 and Q107, through the real binary: `fix-proxy-trust --yes`
+/// against the debug build's fake macOS context
+/// (`AH_TEST_PROXY_TRUST_FAKE_MACOS`: an in-memory key store and a scripted
+/// `security` tool, so nothing reaches this host's keychain, Secret Service
+/// or trust store). The trust change goes through the real mechanism: the
+/// scripted `security` logs every argv it is given. A trust change nobody
+/// can answer the authorization for, one macOS could not present the dialog
+/// for, or one whose dialog is cancelled exits `1` and says why; a
+/// successful one exits `0`.
 #[test]
 fn fix_proxy_trust_exits_non_zero_when_the_trust_change_fails() {
     let mut log = FailureLog::new(SUITE, "fix_proxy_trust_trust_change_fails");
+    let at_the_screen =
+        r#""session": { "gui_session": true, "console_uid": 501, "user_uid": 501 }"#;
     let cases = [
         (
             "ssh, another user at the screen",
-            r#"{ "session": { "ssh_env": true, "gui_session": false, "console_uid": 502, "user_uid": 501 } }"#,
+            r#""session": { "ssh_env": true, "gui_session": false, "console_uid": 502, "user_uid": 501 }"#
+                .to_string(),
             Some(1),
             Some("needs-console-user"),
             "the Mac's own screen",
         ),
         (
-            "prompt cancelled",
-            r#"{ "session": { "gui_session": true, "console_uid": 501, "user_uid": 501 },
-                 "trust_error": { "code": -128, "output": "0:180: execution error: User canceled. (-128)" } }"#,
+            "no user interaction was possible",
+            format!(
+                r#"{at_the_screen}, "trust_settings_error": "SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.""#
+            ),
+            Some(1),
+            Some("interaction-not-possible"),
+            "could not present the macOS trust-settings authorization",
+        ),
+        (
+            "dialog cancelled",
+            format!(
+                r#"{at_the_screen}, "trust_settings_error": "SecTrustSettingsSetTrustSettings: The authorization was canceled by the user.""#
+            ),
             Some(1),
             Some("authorization-canceled"),
             "was cancelled",
         ),
         (
             "trusted",
-            r#"{ "session": { "gui_session": true, "console_uid": 501, "user_uid": 501 } }"#,
+            at_the_screen.to_string(),
             Some(0),
             None,
             "Proxy trust: OK",
@@ -330,6 +346,11 @@ fn fix_proxy_trust_exits_non_zero_when_the_trust_change_fails() {
     ];
     for (label, script, code, reason, needle) in cases {
         let device = Device::new();
+        let command_log = device.root.path().join("security-commands.jsonl");
+        let script = format!(
+            r#"{{ {script}, "command_log": {} }}"#,
+            serde_json::to_string(&command_log).expect("path as JSON")
+        );
         let script_path = device.root.path().join("fake-macos-trust.json");
         std::fs::write(&script_path, script).expect("write the script");
         let env = [("AH_TEST_PROXY_TRUST_FAKE_MACOS", script_path.as_path())];
@@ -353,6 +374,43 @@ fn fix_proxy_trust_exits_non_zero_when_the_trust_change_fails() {
             assert!(
                 last.starts_with("Proxy trust not established:") && last.contains(needle),
                 "{label}: see the test log"
+            );
+        }
+
+        // The commands: `security` itself, as this user, the admin domain,
+        // the login keychain, each word one argument; none at all when the
+        // session cannot answer the dialog.
+        let commands: Vec<Vec<String>> = std::fs::read_to_string(&command_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("an argv per line"))
+            .collect();
+        log.note(&format!("{label}: security commands {commands:?}"));
+        if reason == Some("needs-console-user") {
+            assert!(commands.is_empty(), "{label}: see the test log");
+        } else {
+            let add = commands
+                .iter()
+                .find(|argv| argv.get(1).is_some_and(|word| word == "add-trusted-cert"))
+                .unwrap_or_else(|| panic!("{label}: no add-trusted-cert, see the test log"));
+            assert_eq!(
+                add[..add.len() - 1],
+                [
+                    "/usr/bin/security",
+                    "add-trusted-cert",
+                    "-d",
+                    "-r",
+                    "trustRoot",
+                    "-p",
+                    "ssl",
+                    "-k",
+                    "/Users/fake/Library/Keychains/login.keychain-db",
+                ],
+                "{label}"
+            );
+            assert!(
+                commands.iter().all(|argv| argv[0] == "/usr/bin/security"),
+                "{label}: only security runs, never sudo or osascript (see the test log)"
             );
         }
 
@@ -484,10 +542,25 @@ fn enrolled_device(
     let script = serde_json::json!({
         "session": { "gui_session": true, "console_uid": 501, "user_uid": 501 },
         "trusted": trusted,
+        "command_log": security_command_log(device),
     });
     let script_path = device.root.path().join("fake-macos-trust.json");
     std::fs::write(&script_path, script.to_string()).expect("write the script");
     script_path
+}
+
+/// The file the scripted `security` of [`enrolled_device`] logs each argv to.
+fn security_command_log(device: &Device) -> PathBuf {
+    device.root.path().join("security-commands.jsonl")
+}
+
+/// The `security` commands the repair ran on `device`, one argv each.
+fn security_commands(device: &Device) -> Vec<Vec<String>> {
+    std::fs::read_to_string(security_command_log(device))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an argv per line"))
+        .collect()
 }
 
 fn entry_for<'a>(checks: &'a Value, sha256: &str) -> Option<&'a Value> {
@@ -609,6 +682,16 @@ fn an_unavailable_ca_report_keeps_the_trusted_remote_ca() {
     assert_eq!(output.status.code(), Some(0), "see the test log");
     let report: Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert!(!has_change(&report, "untrust-stale-ca"), "see the test log");
+    // Nothing reached the trust settings or the login keychain (decisions
+    // Q105 and Q107).
+    let commands = security_commands(&device);
+    log.note(&format!("security commands {commands:?}"));
+    assert!(
+        !commands.iter().any(|argv| argv
+            .get(1)
+            .is_some_and(|word| word == "remove-trusted-cert" || word == "delete-certificate")),
+        "no removal command ran: see the test log"
+    );
 }
 
 /// A valid report naming another CA still marks the CA trusted earlier
@@ -657,4 +740,38 @@ fn a_valid_ca_report_naming_another_ca_removes_the_stale_trust() {
     assert_eq!(untrust["outcome"], "done", "{untrust}");
     assert_eq!(untrust["sha256"], earlier.sha256.as_str(), "{untrust}");
     assert_eq!(output.status.code(), Some(0), "see the test log");
+
+    // The removal ran `security` as the user: the admin-domain trust
+    // setting, then the login keychain's copy of exactly that CA, by its
+    // SHA-1 (decision Q107).
+    let commands = security_commands(&device);
+    log.note(&format!("security commands {commands:?}"));
+    let earlier_sha1 = ah_cli::health::proxy_trust::system_trust::sha1_hex(
+        &ah_cli::health::proxy_trust::pem_to_der(&earlier.pem).expect("DER"),
+    );
+    assert!(
+        commands.iter().all(|argv| argv[0] == "/usr/bin/security"),
+        "only security runs: see the test log"
+    );
+    assert!(
+        commands.iter().any(|argv| argv.get(1..3)
+            == Some(&["remove-trusted-cert".to_string(), "-d".to_string()][..])),
+        "the trust setting is removed: see the test log"
+    );
+    let deletions: Vec<&Vec<String>> = commands
+        .iter()
+        .filter(|argv| argv.get(1).is_some_and(|word| word == "delete-certificate"))
+        .collect();
+    let expected = vec![
+        "/usr/bin/security".to_string(),
+        "delete-certificate".to_string(),
+        "-Z".to_string(),
+        earlier_sha1,
+        "/Users/fake/Library/Keychains/login.keychain-db".to_string(),
+    ];
+    assert_eq!(
+        deletions,
+        [&expected],
+        "exactly the stale CA is deleted, from the login keychain (see the test log)"
+    );
 }

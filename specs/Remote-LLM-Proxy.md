@@ -196,8 +196,10 @@ public names.
 A privileged repair command under `ah health` installs or repairs
 RLP-AREQ2 and RLP-AREQ3 on the device it runs on, including moving a CA key
 stored in a file into the OS secret store and deleting the file copy after
-the operator confirms. It explains each change before making it and obtains
-administrator rights through the OS authorization prompt or `sudo`. Plain
+the operator confirms. It explains each change before making it, and obtains
+the administrator authorization a trust change needs through the OS's own
+authorization dialog, shown to the user at the device's screen (on macOS
+without root, decision Q107). Plain
 `ah health` reports a broken or incomplete setup and names that command.
 
 - _Rationale:_ trust and custody can break after installation (a CA
@@ -422,6 +424,7 @@ in the file named.
 | Q104 | The relay logs every request it answers (`relay-tunnels.jsonl`); Claude Code 2.1.312's connectors allowed; no auto-update                 | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q105 | A remote CA is stale only on a valid server CA report naming another; an unavailable one keeps its trust; hub misses JSON 404             | [Trust](Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable)                          |
 | Q106 | A remote OpenCode on a placeholder login runs a model of its provider unless an explicit or same-provider one is set                      | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q107 | macOS trust changes run `security` as the user (admin domain, login keychain), so macOS shows its own dialog; no root, no `osascript`     | [Trust](Remote-LLM-Proxy-Trust.md#trusting-a-ca-without-root)                                    |
 
 ## Open Questions
 

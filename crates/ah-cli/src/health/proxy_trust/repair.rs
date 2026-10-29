@@ -17,8 +17,8 @@
 //!    binaries;
 //! 4. on macOS, trust each current CA for SSL and remove the trust of the
 //!    stale CAs Agent Harbor added. These changes need an administrator
-//!    authorization that macOS shows on the Mac's own screen (the mechanism
-//!    that obtains it is being replaced, decision Q102); when the session
+//!    authorization that macOS shows in its own dialog on the Mac's screen,
+//!    to `security` run as this user (decision Q107); when the session
 //!    cannot answer it ([`super::system_trust::SessionSignals::reach`]) they
 //!    are not asked about or attempted, and fail with a message naming the
 //!    Mac's own screen and Screen Sharing.
@@ -35,8 +35,8 @@ use serde::Serialize;
 
 use super::record::TrustRecord;
 use super::system_trust::{
-    Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState, diagnose,
-    needs_console_user_message,
+    Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState,
+    delete_from_system_keychain_hint, diagnose, needs_console_user_message, sha1_hex,
 };
 use super::{
     CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect_with, pem_to_der, server_report,
@@ -277,7 +277,7 @@ fn short(sha256: Option<&str>) -> String {
 }
 
 /// Whether `action` changes the system trust settings, which needs the
-/// macOS authorization prompt.
+/// macOS authorization dialog.
 const fn needs_authorization_prompt(action: Action) -> bool {
     matches!(action, Action::TrustCa | Action::UntrustStaleCa)
 }
@@ -575,7 +575,7 @@ impl Run<'_> {
             PromptReach::OnTheMacsScreen { why } => {
                 self.notice = Some(format!(
                     "The trust changes below need an administrator authorization that macOS shows \
-                     on the Mac's own screen, and {why}: answer it there or over Screen \
+                     in its own dialog on the Mac's screen, and {why}: answer it there or over Screen \
                      Sharing. If nobody can, the changes fail and nothing is changed."
                 ));
             }
@@ -604,10 +604,16 @@ impl Run<'_> {
                     Action::UntrustStaleCa,
                     &format!(
                         "Remove the trust of {} {} that Agent Harbor added earlier: it has been \
-                         replaced. Needs administrator rights (the macOS authorization prompt, or \
-                         sudo on a terminal without a graphical session).",
+                         replaced (security remove-trusted-cert -d, run as you; macOS asks for an \
+                         administrator's name and password in its own dialog on the Mac's \
+                         screen), and delete it from your login keychain. If an earlier version put a \
+                         copy into the System keychain, that copy stays there, untrusted; deleting \
+                         it needs root: `{}`.",
                         state.role.describe(),
-                        short(Some(&sha))
+                        short(Some(&sha)),
+                        pem_to_der(&pem)
+                            .map(|der| delete_from_system_keychain_hint(&sha1_hex(&der)))
+                            .unwrap_or_default()
                     ),
                     "Remove the stale trust? [y/N] ",
                     &mut || {
@@ -715,12 +721,13 @@ impl Run<'_> {
             sha.as_deref(),
             Action::TrustCa,
             &format!(
-                "Trust {} {} for SSL in the System keychain (security add-trusted-cert -d -r \
-                 trustRoot -p ssl), so agents that verify only against the system trust settings \
+                "Trust {} {} for SSL in the admin trust settings, with the certificate in your \
+                 login keychain (security add-trusted-cert -d -r trustRoot -p ssl, run as you), \
+                 so agents that verify only against the system trust settings \
                  (Go agents such as agy) accept the proxy. The CA is name-constrained: it can \
-                 vouch only for the intercepted provider hosts and the proxy's own names. Needs \
-                 administrator rights (the macOS authorization prompt, or sudo on a terminal \
-                 without a graphical session).",
+                 vouch only for the intercepted provider hosts and the proxy's own names. macOS asks \
+                 for an administrator's name and password in its own dialog on the Mac's screen; \
+                 nothing runs as root.",
                 role.describe(),
                 short(sha.as_deref())
             ),

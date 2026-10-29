@@ -35,8 +35,8 @@ pub struct FixProxyTrustArgs {
     /// Answer yes to every question except deleting a key file, and make the
     /// changes without a terminal. For the installer's privileged step
     /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "At
-    /// installation"); administrator rights still come from the macOS
-    /// authorization prompt.
+    /// installation"); the trust changes still need macOS's own
+    /// authorization dialog on the Mac's screen.
     #[arg(long, conflicts_with = "dry_run")]
     pub yes: bool,
 }

@@ -190,10 +190,12 @@ as the account:
 
 **Trust on macOS.**
 
-- **At installation.** The installer's privileged step creates the device
-  CA (key straight into the Keychain) and adds its certificate to the System
-  keychain as a root trusted for SSL only
-  (`security add-trusted-cert -d -r trustRoot -p ssl`). On a device that is already enrolled with
+- **At installation.** The installer's step creates the device CA (key
+  straight into the Keychain) and trusts its certificate as a root for SSL
+  only, in the admin trust settings, with the certificate in the user's
+  login keychain (`security add-trusted-cert -d -r trustRoot -p ssl -k
+<login keychain>`, run as the user; decision Q107,
+  [§ Trusting a CA without root](#trusting-a-ca-without-root)). On a device that is already enrolled with
   `[llm-proxy]` configured, it also trusts the remote proxy's CA, after
   verifying it against the server's fingerprint report. A device enrolled
   later, or a remote CA rotated since, is brought up to date by the repair
@@ -239,14 +241,15 @@ and only then changes it:
    only when it reads the credential itself and it holds the key
    ([§ A headless Linux proxy host](#a-headless-linux-proxy-host));
 3. on macOS, trusts each current CA and removes the trust of the stale ones
-   Agent Harbor added. These changes need administrator rights and an
-   interactive authorization that macOS shows on the Mac's own screen, even
-   for root. The repair obtains administrator rights through the macOS
-   authorization prompt in a graphical session that is not an SSH session,
-   and through `sudo` otherwise (🚧 this mechanism is being replaced; see
-   [§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)).
-   A session that cannot answer the authorization gets no change and a
-   message naming the Mac's screen and Screen Sharing.
+   Agent Harbor added. These changes need an administrator's authorization
+   that macOS presents in its own dialog on the Mac's screen, even to root.
+   The repair runs `security` as the user, from its own process, so that
+   macOS shows that dialog to the user at the screen; nothing runs as root
+   (🚧 decision Q107, unverified on a Mac;
+   [§ Trusting a CA without root](#trusting-a-ca-without-root)). A session
+   that cannot answer the authorization gets no change and a message naming
+   the Mac's screen and Screen Sharing
+   ([§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)).
 
 A run that leaves a check failing, or in which a change failed or was
 declined, exits `1`: a repair that did not repair never reports success to
@@ -333,9 +336,10 @@ verification.
 
 ### A session that cannot answer the authorization prompt
 
-_Decision Q102 (2026-10-29)._ 🚧 Implemented, unverified on a Mac. The
-mechanism that obtains administrator rights is being replaced (see "The
-mechanism" below).
+_Decision Q102 (2026-10-29)._ 🚧 Implemented, unverified on a Mac. Decision
+Q107 replaced the mechanism that obtained administrator rights (see "The
+replaced mechanism" below and
+[§ Trusting a CA without root](#trusting-a-ca-without-root)).
 
 Fleet hosts are usually reached over SSH. An operator once ran
 `ah health fix-proxy-trust` on a fleet Mac from a terminal attached over
@@ -358,12 +362,13 @@ not cover, and loosening the `com.apple.trust-settings.admin`
 authorization right, which weakens the host and is reported not to work on
 recent releases.
 
-**The mechanism (🚧 being replaced).** The repair keeps its earlier
-selection: in a graphical (Aqua) session that is not an SSH session it runs
-`security` as root through the macOS authorization prompt (`osascript`,
-`do shell script … with administrator privileges`). Otherwise it runs
-`security` through `sudo`, which asks for the password on the terminal.
-Fleet evidence shows that the `osascript` path is not a working path. On
+**The replaced mechanism.** Until decision Q107 the repair selected the
+elevation by session: in a graphical (Aqua) session that is not an SSH
+session it ran `security` as root through the macOS authorization prompt
+(`osascript`, `do shell script … with administrator privileges`).
+Otherwise it ran `security` through `sudo`, which asks for the password on
+the terminal. Fleet evidence showed that the `osascript` path is not a
+working path. On
 one fleet Mac it failed on every attempt with the operator at the Mac's
 screen:
 `execution error: SecTrustSettingsSetTrustSettings: The authorization was
@@ -373,10 +378,11 @@ authorization that macOS requires for the admin trust settings. On another
 Mac the same path succeeded. On the failing Mac, `sudo security
 add-trusted-cert -d -r trustRoot -p ssl -k
 /Library/Keychains/System.keychain` from a terminal in the graphical
-session at the screen (iTerm2) did trust the CAs. The replacement will
-authorize interactively in the user's graphical session, running
-`security` from the user's own terminal so that macOS shows its own
-trust-settings dialog.
+session at the screen (iTerm2) did trust the CAs. The replacement
+authorizes interactively in the user's graphical session: `ah` runs
+`security` as the user, from its own process in the user's terminal, so
+that macOS shows its own trust-settings dialog
+([§ Trusting a CA without root](#trusting-a-ca-without-root)).
 
 **What the repair reads before a trust change.** These are signals, not
 proof, and one that cannot be read never blocks a change. A probe that runs
@@ -408,32 +414,34 @@ names:
   there. Before the first change the notice says that the authorization
   appears on the Mac's own screen and that the changes fail if nobody can
   answer it.
-- **After a failed change** the error code of the call decides the cause.
-  The session only chooses the wording. The code is the one at the end of
-  `osascript`'s error. When `security`'s message carries no code (the
-  `(1)` that ends the fleet report is the shell's exit status), the message
-  decides:
+- **After a failed change** the error decides the cause, and the session
+  only chooses the wording. `security` prints the Security framework's
+  message without its code (`cssmPerror`), so the message decides when no
+  code ends the output. The messages are the comments of
+  [`Authorization.h`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_authorization/lib/Authorization.h)
+  and [`SecBase.h`](https://github.com/apple-oss-distributions/Security/blob/main/base/SecBase.h):
 
-| Code                                                                                                                         | Cause                                    | `reason`                                                                                |
-| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------- |
-| `-60007` `errAuthorizationInteractionNotAllowed`, `-25308` `errSecInteractionNotAllowed`, "no user interaction was possible" | the authorization could not be presented | `interaction-not-possible` (see below)                                                  |
-| `-60006` `errAuthorizationCanceled`, `-128` AppleScript `userCanceledErr`                                                    | cancelled                                | `authorization-canceled` (and when the session looks remote, where the prompt appeared) |
-| `-60005` `errAuthorizationDenied`, `-25293` `errSecAuthFailed`                                                               | not an administrator                     | `authorization-denied`                                                                  |
-| other                                                                                                                        | `security`'s own output                  | none                                                                                    |
+| Code and `security`'s message                                                                                                                                       | Cause                                    | `reason`                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------- |
+| `-60007` `errAuthorizationInteractionNotAllowed` ("… no user interaction was possible"), `-25308` `errSecInteractionNotAllowed` ("User interaction is not allowed") | the authorization could not be presented | `interaction-not-possible` (see below)                                                  |
+| `-60006` `errAuthorizationCanceled` ("… canceled by the user")                                                                                                      | cancelled                                | `authorization-canceled` (and when the session looks remote, where the dialog appeared) |
+| `-60005` `errAuthorizationDenied` ("The authorization was denied."), `-25293` `errSecAuthFailed` ("… passphrase you entered is not correct")                        | not an administrator                     | `authorization-denied`                                                                  |
+| other                                                                                                                                                               | `security`'s own output                  | none                                                                                    |
 
-`interaction-not-possible` does not say that nobody was at the screen,
-because the fleet Mac above produced it with the operator there. The
-message says that the privileged `security` call could not present the
-macOS trust-settings authorization, and that nothing was changed. When
-the session is in the graphical session of the user at the screen, with
-no SSH or tmux-over-SSH signal, the message also says that an absent user
-is not the cause, since the mechanism could not show the authorization
-from there. It then says to run `ah health fix-proxy-trust` from a
-terminal on the Mac itself. Otherwise it says that the failure happens
-when nobody is at the screen, giving the session's reason when there is
-one, and that it has also been seen with the user at the screen. It then
-says to run the command from a terminal on the Mac itself, at its screen
-or over Screen Sharing.
+`interaction-not-possible` does not claim that nobody was at the screen:
+the replaced mechanism produced it with the operator there. The message
+says that the `security` call could not present the macOS trust-settings
+authorization, and that nothing was changed. When the session is in the
+graphical session of the user at the screen, with no SSH or
+tmux-over-SSH signal, the message says that an absent user is not the
+cause, and to run `ah health fix-proxy-trust` from a new window of a
+terminal app on the Mac itself, without `sudo` and outside tmux or
+screen: a multiplexer server started outside the graphical session hands
+its shells that server's session, which cannot show the dialog
+(decision Q107). Otherwise it says that the failure happens when nobody
+is at the screen, giving the session's reason when there is one, and to
+run the command without `sudo` from a terminal on the Mac itself, at its
+screen or over Screen Sharing.
 
 **Exit status.** A run exits `1` when a check still fails, and also when a
 change failed or was declined, even if the checks read afterwards pass.
@@ -457,12 +465,247 @@ the real binary.
 
 **Tests.** The session assessment, the diagnosis and the exit status are
 pure functions, tested on every host. The repair is tested against a fake
-trust store and a scripted session. The real `ah` is tested through a
+trust store and a scripted session. The command lines of the trust
+changes (decision Q107) are tested through `SecurityCli` with a runner
+that records each argv. The real `ah` is tested through a
 debug-build-only seam, `AH_TEST_PROXY_TRUST_FAKE_MACOS`, which names a
-script of the session and of the trust call's error. It replaces the
-host's context with a macOS-shaped one made of an in-memory key store and
-scripted trust settings. A release build does not contain the seam. The
-probe of a real Mac's session runs only on macOS.
+script of the session and of `security`'s failure. It replaces the host's
+context with a macOS-shaped one made of an in-memory key store and a
+scripted `security` tool that answers the real mechanism's commands from
+in-memory trust settings and logs each argv, so the test also checks the
+command lines through the real binary. A release build does not contain
+the seam. The probe of a real Mac's session, and the read-only
+`security login-keychain`, run only on macOS.
+
+### Trusting a CA without root
+
+_Decision Q107 (2026-10-29)._ 🚧 Implemented, unverified on a Mac: the
+command lines, the diagnosis and the repair are tested on Linux, the
+macOS code is not compiled here, and the operator's run below is pending.
+What is verified is what Apple's published source and the reports cited
+here say.
+
+**Research.**
+
+- **What `security` does.** `security add-trusted-cert` adds the
+  certificate to the keychain `-k` names, and to no keychain without `-k`.
+  It then calls `SecTrustSettingsSetTrustSettings` in the domain chosen
+  by `-d` (admin) or its absence (user).
+  `remove-trusted-cert [-d]` calls `SecTrustSettingsRemoveTrustSettings`
+  in the same domain and leaves the certificate where it is
+  ([`trusted_cert_add.c`](https://github.com/apple-oss-distributions/Security/blob/main/SecurityTool/macOS/trusted_cert_add.c)).
+- **How a trust settings change is authorized.** Before writing, the call
+  asks Authorization Services for the right `com.apple.trust-settings.admin`
+  (or `com.apple.trust-settings.user` for the user domain), with
+  interaction allowed, in the calling process, "so prompt occurs in
+  caller's UI context". Root is exempt only while System Integrity
+  Protection is disabled (`TrustSettings::flushToDisk` and
+  `canAddTrustSettingsAsRoot` in
+  [`TrustSettings.cpp`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/TrustSettings.cpp)).
+  The admin right's rule is `authenticate-admin`: an administrator's name
+  and password. The user right's rule is the session owner's own password
+  ([`authorization.plist`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/authd/authorization.plist)).
+  Running as root therefore adds nothing to the trust settings change
+  ("Running as the root user alone is no longer sufficient to modify
+  certificate trust", macOS 11 release notes, quoted in
+  [FiloSottile/mkcert#415](https://github.com/FiloSottile/mkcert/issues/415)).
+  Apple DTS calls the GUI and MDM the two supported ways to install a
+  trusted root
+  ([Apple Developer Forums 786974](https://developer.apple.com/forums/thread/786974)),
+  and Apple's engineers expect a real user to approve every trust change
+  ([686068](https://developer.apple.com/forums/thread/686068)).
+- **Where the dialog appears.** A process of the user's graphical (Aqua)
+  login session gets macOS's authorization dialog: a shell in Terminal or
+  iTerm2 at the screen, with or without `sudo`. On the fleet Mac, `sudo
+security add-trusted-cert` there worked. A script run by AppleScript's
+  `do shell script … with administrator privileges` did not get the dialog
+  on that Mac. The same failure is reported for AppleScript-run scripts
+  elsewhere
+  ([arduino/arduino-create-agent#637](https://github.com/arduino/arduino-create-agent/issues/637);
+  Apple DTS on the `security` tool in such contexts,
+  [Apple Developer Forums 671582](https://developer.apple.com/forums/thread/671582)).
+  An SSH login is outside the graphical session and gets no dialog.
+- **Where root is needed.** Writing `/Library/Keychains/System.keychain`
+  needs root (`errSecWrPerm`;
+  [Apple Developer Forums 769573](https://developer.apple.com/forums/thread/769573);
+  the `osascript` failure "SecCertificateAddToKeychain: Write permissions
+  error" in arduino-create-agent#637). mkcert keeps the System keychain and
+  runs `security add-trusted-cert -d -k /Library/Keychains/System.keychain`
+  and `remove-trusted-cert -d` through `sudo`
+  ([`truststore_darwin.go`](https://github.com/FiloSottile/mkcert/blob/master/truststore_darwin.go)).
+  Since macOS 11 that `sudo` only buys the keychain write.
+- **The user domain.** It needs only the session owner's password, so a
+  user who is not an administrator could trust a CA for themselves. The
+  user's own processes honour it: Go's verifier on macOS calls
+  `SecTrustEvaluateWithError`, which reads the admin and user trust
+  settings. Other users and root daemons do not. RLP-AREQ2 asks for the
+  agents `ah` launches, which run as the user, and the launch check of
+  `agy` already accepts either domain. The device CA is per user (its key
+  is in that user's login keychain), so user-domain trust would be the
+  tighter scope. It is not chosen here, because the admin domain is what
+  the specs and the fleet Macs already use, and what the operator verified
+  by hand. Switching domains is an operator question (see Open questions).
+
+**The mechanism.** `ah` runs `/usr/bin/security` as the user it runs as,
+from its own process, with each word one argument and no shell, and with
+stdin `/dev/null`: the authorization is macOS's own dialog, never the
+terminal. The CA stays in the admin domain. The certificate goes into the
+user's login keychain, so no step needs root. That this makes the CA an
+anchor for the user's processes is **inferred from Apple's source, not
+documented**: trustd looks for a certificate's issuer in the user's
+keychain search list (`kSecLegacyCertificateSource`,
+`SecItemCopyParentCertificates_osx`), and recognizes a found issuer as an
+anchor when its hash has an admin or user trust setting
+(`SecLegacyAnchorSourceContains`, `SecTrustSettingsUserAdminDomainsContain`)
+([`SecCertificateSource.c`](https://github.com/apple-oss-distributions/Security/blob/main/trust/trustd/SecCertificateSource.c),
+[`SecTrustServer.c`](https://github.com/apple-oss-distributions/Security/blob/main/trust/trustd/SecTrustServer.c),
+[`SecItem.cpp`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecItem.cpp)).
+The admin domain's own list of trusted certificates
+(`SecTrustSettingsCopyCertificates`, which `security dump-trust-settings
+-d` prints) searches only the System keychain and the system roots, so it
+does not include a CA kept in a login keychain. Apple documents only that
+"any certificate which resides in a keychain can have associated with it a
+set of Trust Settings"
+([`SecTrustSettings.h`](https://github.com/apple-oss-distributions/Security/blob/main/trust/headers/SecTrustSettings.h)).
+For the connections `ah` sets up the keychain matters less than it
+seems: both proxies send their CA after the leaf (`mitm.rs` and
+`remote/server.rs` in `llm-api-proxy`), so trustd takes the CA from the
+presented chain, the first of its parent sources, and only the hash
+lookup in the trust settings decides that it is an anchor. Step 4 of the
+verification below is what tests the inference.
+
+| Step                    | Command lines                                                                                                                                                                                                                                                                                                   |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Find the login keychain | `security login-keychain`                                                                                                                                                                                                                                                                                       |
+| Trust a CA              | `security add-trusted-cert -d -r trustRoot -p ssl -k <login keychain> <ca.pem>`: macOS asks for an administrator's name and password in its dialog                                                                                                                                                              |
+| Remove a stale CA       | `security remove-trusted-cert -d <ca.pem>` (same dialog; a trust setting already gone, "could not be found" or "No Trust Settings were found", counts as removed), then `security find-certificate -a -Z <login keychain>` and, when it lists the CA, `security delete-certificate -Z <SHA-1> <login keychain>` |
+| Check                   | `SecTrustSettingsCopyTrustSettings`, admin then user domain (unchanged): it reads the domain the repair writes, and accepts a user-domain trust an operator added by hand                                                                                                                                       |
+
+- **A copy in the System keychain** (an earlier version's, or one trusted
+  by hand with `sudo`) is not deleted: once its trust setting is removed it
+  confers nothing, and deleting it is the one step that needs root. The
+  explanation of the removal names the command,
+  `sudo security delete-certificate -Z <SHA-1> /Library/Keychains/System.keychain`.
+- **The login keychain** is what `security login-keychain` prints, with
+  its indentation and quotes removed. It is used only when it is a
+  `.keychain-db` (or `.keychain`) file at an absolute path, with no `.` or
+  `..` component, inside the home directory the user database gives for
+  the user `ah` runs as; otherwise nothing is changed.
+- **Under `sudo`** (root with `SUDO_UID`) a trust change is refused before
+  `security` runs. The certificate would go into root's login keychain,
+  out of reach of the user's agents, and the authorization needs no root.
+- **Over SSH** with nobody at the screen the change is still refused up
+  front with `needs-console-user`
+  ([§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)).
+- **Exit status and `reason`** are unchanged: `needs-console-user`,
+  `interaction-not-possible`, `authorization-canceled` and
+  `authorization-denied` all still apply. AppleScript's `-128` no longer
+  occurs.
+
+**Verifying on a Mac.** The operator runs this at the Mac's own screen, in
+a new Terminal or iTerm2 window, as the user the agents run as, outside
+tmux. Each step names what it must show.
+
+1. **Undo the trust added by hand with `sudo`.** Note each CA's `sha256`
+   from `ah health --json` (its `proxy_trust` entries). Export the proxy CAs
+   from the System keychain (both common names end in "LLM Proxy CA") and
+   print their fingerprints:
+
+   ```sh
+   cd "$(mktemp -d)"
+   security find-certificate -a -c "LLM Proxy CA" -p /Library/Keychains/System.keychain \
+     | awk '/BEGIN CERTIFICATE/ { n++ } { print > ("ca-" n ".pem") }'
+   for CA in ca-*.pem; do
+     echo "$CA $(openssl x509 -in "$CA" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr A-F a-f)"
+   done
+   ```
+
+   For each `CA` file whose fingerprint is one of those `sha256` values:
+
+   ```sh
+   SHA1=$(openssl x509 -in "$CA" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)
+   security remove-trusted-cert -d "$CA"
+   sudo security delete-certificate -Z "$SHA1" /Library/Keychains/System.keychain
+   ```
+
+   `remove-trusted-cert` runs without `sudo`, and macOS shows its
+   trust-settings dialog for it: approving it is already a first check of
+   the new mechanism. Only the System keychain deletion needs `sudo`.
+   Afterwards `ah health` must report each CA as not trusted
+   (`Proxy trust: WARNING`), and `security dump-trust-settings -d` must no
+   longer list "LLM Proxy CA".
+
+2. **Repair.** Run `ah health fix-proxy-trust` (no `sudo`), and answer
+   `y` to each trust question. For each CA macOS shows its own dialog, "You
+   are making changes to the System Certificate Trust Settings", asking for
+   an administrator's name and password. Approve it. The command must
+   print `Done.` for each trust change, end with `Proxy trust: OK`, and
+   `echo $?` must print `0`. With each CA's `SHA1` from step 1, the CA must
+   be in the login keychain and not in the System keychain:
+
+   ```sh
+   LOGIN_KC=$(security login-keychain | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+   security find-certificate -a -Z "$LOGIN_KC" | grep -i "SHA-1 hash: $SHA1"
+   security find-certificate -a -Z /Library/Keychains/System.keychain | grep -i "SHA-1 hash: $SHA1"
+   ```
+
+   The first `grep` must print one line, the second nothing.
+   `security dump-trust-settings -d` does **not** list these CAs, and that
+   is expected: it enumerates the admin domain's certificates only from the
+   System keychain and the system roots (`SecTrustSettingsCopyCertificates`
+   in
+   [`SecTrustSettings.cpp`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecTrustSettings.cpp)),
+   while the trust setting itself is keyed by the certificate's hash. Step 3
+   reads it that way.
+
+3. **Check.** `ah health` reports `Proxy trust: OK`, and each CA in
+   `ah health --json` has `"trusted": true`.
+4. **A remote turn.** On an enrolled device with `[llm-proxy]` remote mode,
+   `ah claude` and `ah agy` each complete one turn through the remote
+   proxy (for example `ah agy -p "Say hi"`). `agy` is the Go agent that
+   verifies only against the system trust settings. It must not be
+   refused with "verifies TLS only against the macOS system trust
+   settings", and must show no certificate error. This is the step that tests
+   the inference above ("The mechanism"). If step 3 passes and this step
+   fails with a certificate error, report it: the user domain (see Open
+   questions) is then the fallback.
+5. **Over SSH with nobody at the screen.** At the screen, remove the trust
+   of one CA again with step 1's `security remove-trusted-cert -d "$CA"`
+   (keep the file: `ah health fix-proxy-trust` writes its own). Then log
+   out of the graphical session, or lock the screen and walk away, and
+   from another machine run
+   `ssh <mac> 'ah health fix-proxy-trust --yes --json; echo "exit $?"'`.
+   It must print `exit 1`, and each `trust-ca` change in the JSON must have
+   `"outcome": "failed"` and `"reason": "needs-console-user"`. No dialog
+   appears on the Mac.
+6. **Cancel.** Back at the screen, logged in, with that CA still untrusted,
+   run `ah health fix-proxy-trust --yes --json; echo "exit $?"` and press
+   Cancel in macOS's dialog. It must print `exit 1`, and the `trust-ca`
+   change must have `"outcome": "failed"` and
+   `"reason": "authorization-canceled"`. Run `ah health fix-proxy-trust`
+   once more and approve, to leave the Mac trusted.
+
+Report the macOS version, the output of each step, and any dialog text
+that differs from the above. On success the 🚧 of this section and of
+[§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)
+can be lifted.
+
+**Open questions.**
+
+- **Admin or user domain.** The user domain needs no administrator and
+  confines the trust to the user whose agents use it. Its cost is that the
+  CA is trusted only for that user, and that a user-domain trust is
+  changed with the user's own password, so any program that can get the
+  user to type it can add a root. The user domain is also the combination
+  Apple's own code enumerates with the login keychain (the user domain's
+  list searches the user's keychains, the admin domain's does not; see
+  "The mechanism"), so it rests on less inference. Decide whether to
+  switch.
+- **MDM.** Apple's supported non-interactive path is a
+  `com.apple.security.root` payload pushed by MDM. A fleet under MDM could
+  trust the remote proxy's CA that way, and only the device CAs, which are
+  created per user, would still need the dialog. Decide whether the fleet
+  uses MDM for this.
 
 ### The server's CA report is unavailable
 
@@ -726,8 +969,8 @@ credential.
 
 "Installing Agent Harbor on macOS" runs, as the installing user,
 `ah health fix-proxy-trust --yes`: every change is explained and made
-without a terminal, administrator rights come from the macOS authorization
-prompt, and the one change `--yes` never makes is deleting a key file (that
+without a terminal, the trust changes still need an administrator to approve
+macOS's own dialog on the Mac's screen (decision Q107), and the one change `--yes` never makes is deleting a key file (that
 stays the operator's confirmation, RLP-AREQ4). A failure does not fail the
 installation; `ah health` keeps reporting it.
 
