@@ -54,9 +54,9 @@
 //! None of the components is mocked: the server, the CLI, the recorder's
 //! watcher, the hub and the enrollment daemon are the production code. Two
 //! deliberate test seams: a killed run is produced by the import's own fault
-//! injection (`AH_SESSION_IMPORT_FAULT=abort-after-appends:1`, which aborts
-//! the process the way a `SIGKILL` ends it, at a deterministic point instead
-//! of a timing-dependent one), and the stale generation by a registration the
+//! injection (`AH_SESSION_IMPORT_FAULT=abort-after-appends:1`, which ends
+//! the process with `SIGKILL`, at a deterministic point instead of a
+//! timing-dependent one), and the stale generation by a registration the
 //! test sends from the upload's `registered` hook. One stand-in: the `403`
 //! fallback test answers the enrollment daemon's control protocol itself, on
 //! the real control socket, because the open-source hub cannot run
@@ -754,6 +754,19 @@ async fn a_killed_run_resumes_without_duplicating_events() {
         )
         .await;
     assert!(!killed.status.success(), "the run was aborted");
+    // Killed as a `SIGKILL` ends it, not aborted: a `SIGABRT` dumps core, and
+    // a host whose core helper symbolizes the debug binary keeps the dying
+    // process for over a minute.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(
+            killed.status.signal(),
+            Some(libc::SIGKILL),
+            "the fault ends the run with SIGKILL: {:?}",
+            killed.status
+        );
+    }
 
     let resumed = host.upload(&mut log, &[]).await;
     log.note(&format!("resumed run: {resumed:#}"));

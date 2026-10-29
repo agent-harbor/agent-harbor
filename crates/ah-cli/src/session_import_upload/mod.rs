@@ -839,9 +839,30 @@ impl FaultInjection {
     fn after_append(&self) {
         let appends = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
         if self.abort_after_appends.is_some_and(|limit| appends >= limit) {
-            std::process::abort();
+            kill_self();
         }
     }
+}
+
+/// End this process at once, as the `SIGKILL` that [`FAULT_ENV`] simulates
+/// would: no destructor, flush or exit handler runs.
+///
+/// On Unix it sends itself `SIGKILL` rather than calling
+/// [`std::process::abort`]: `SIGABRT` dumps core, and with a piped
+/// `core_pattern` (systemd-coredump) and a nonzero `core_pipe_limit` the
+/// kernel keeps the dying process until the helper has finished, which for a
+/// debug `ah` of some 650 MB took 63-85 s on this host and timed the
+/// killed-run test out. `SIGKILL` dumps no core
+/// (<https://man7.org/linux/man-pages/man7/signal.7.html>, "Standard
+/// signals"). Elsewhere, and should `kill` fail, it aborts.
+fn kill_self() -> ! {
+    #[cfg(unix)]
+    // SAFETY: kill(2) takes no pointers; on success `SIGKILL`, which cannot
+    // be caught, ends the process before the call returns.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+    std::process::abort()
 }
 
 /// What a converted session says about whether it is one of Agent Harbor's
