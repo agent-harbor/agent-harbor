@@ -927,6 +927,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   openrouter: 'OpenRouter',
   deepseek: 'DeepSeek',
   moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
   zai: 'Z.ai',
   minimax: 'MiniMax',
   qwen: 'Qwen',
@@ -1748,6 +1749,7 @@ export interface AccountGuidanceModel {
  */
 const KEY_PLAN_REAUTH: Record<string, { provider: string; dashboard: string }> = {
   moonshot: { provider: 'kimi-platform', dashboard: 'https://platform.moonshot.ai' },
+  'kimi-code': { provider: 'kimi', dashboard: 'https://www.kimi.com/code/console' },
   zai: { provider: 'zai', dashboard: 'https://z.ai' },
   minimax: { provider: 'minimax', dashboard: 'https://platform.minimax.io' },
 };
@@ -1836,6 +1838,7 @@ const FAMILY_LABELS: Record<string, string> = {
   meta: 'Meta AI',
   google: 'Google',
   moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
   zai: 'Z.ai GLM',
   minimax: 'MiniMax',
 };

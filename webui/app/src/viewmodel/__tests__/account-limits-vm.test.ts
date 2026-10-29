@@ -2365,10 +2365,10 @@ describe('account-limits view model tells the user what to do about an account (
   /**
    * OB7: each coding-plan provider has a label and a canonical mapping back
    * to the `ah accounts add <provider>` key that re-mints its key. Moonshot's
-   * two products are two keys: the `moonshot` limit provider is the
-   * pay-as-you-go Kimi API Platform, so its re-auth command is
-   * `kimi-platform` — `kimi` now onboards the Kimi Code membership and would
-   * refuse a platform key.
+   * two products are two limit providers and two keys: `moonshot` is the
+   * pay-as-you-go Kimi API Platform, re-minted with `kimi-platform`, and
+   * `kimi-code` is the membership, re-minted with `kimi` at its own console.
+   * Crossing the two would send the operator to mint the wrong key.
    */
   it('maps every coding-plan provider to its label and its re-mint command (OB7)', () => {
     const expected = [
@@ -2384,6 +2384,12 @@ describe('account-limits view model tells the user what to do about an account (
         'Kimi API Platform',
         'ah accounts add kimi-platform --label a --replace',
         'https://platform.moonshot.ai',
+      ],
+      [
+        'kimi-code',
+        'Kimi Code',
+        'ah accounts add kimi --label a --replace',
+        'https://www.kimi.com/code/console',
       ],
     ] as const;
     for (const [provider, label, command, href] of expected) {

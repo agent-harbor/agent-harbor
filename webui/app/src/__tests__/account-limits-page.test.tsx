@@ -504,10 +504,11 @@ describe('the account limits page', () => {
    *   `current_interval_usage_count` is unconfirmed. The row must still
    *   render: unknown usage is a reading, not a missing row;
    * - the Kimi API Platform (`moonshot.balance`) — a `credits` window;
-   * - the Kimi Code membership, whose corrected endpoint
-   *   (`api.kimi.ai/coding`) is a key check and publishes no usage at all.
-   *   Its row renders with the "no usage limits" guidance rather than
-   *   vanishing from the table.
+   * - the Kimi Code membership (AL32 `kimi_code.key_check`) — its own
+   *   provider, with no usage endpoint: its source is the Messages answer's
+   *   rate-limit headers, read by a quota probe, so a membership account
+   *   that has not been probed yet renders with no window rather than
+   *   vanishing from the table or claiming to have no source at all.
    */
   it('renders a row for every sealed coding-plan account, with its provider label (OB7)', async () => {
     const now = Date.now();
@@ -577,8 +578,7 @@ describe('the account limits page', () => {
           plan({
             account_id: 'opencode:kimi',
             name: 'kimi',
-            limit_provider: 'unknown',
-            no_limit_source: true,
+            limit_provider: 'kimi-code',
           }),
         ],
       } satisfies AccountLimitsList);
@@ -590,7 +590,7 @@ describe('the account limits page', () => {
       ['opencode-glm', 'Z.ai'],
       ['opencode-mm', 'MiniMax'],
       ['opencode-kimi-platform', 'Kimi API Platform'],
-      ['opencode-kimi', 'Other providers'],
+      ['opencode-kimi', 'Kimi Code'],
     ] as const) {
       const row = screen.getByTestId(`account-limits-row-${id}`);
       expect(row.textContent).toContain(label);
@@ -605,11 +605,16 @@ describe('the account limits page', () => {
     expect(screen.queryByTestId('account-limits-no-windows-opencode-mm')).toBeNull();
     expect(screen.queryByTestId('account-limits-no-source-opencode-mm')).toBeNull();
 
-    // Only the membership says it has no limit source, and its guidance says
-    // the account still works.
-    expect(screen.getByTestId('account-limits-no-source-opencode-kimi')).not.toBeNull();
-    const guidance = screen.getByTestId('account-limits-guidance-opencode-kimi');
-    expect(guidance.getAttribute('data-kind')).toBe('no_source');
-    expect(guidance.textContent).toContain('The account still works');
+    // The membership has a source (its quota probe) but no window yet, so it
+    // reads as "not observed", not as "no limit source", and no provider is
+    // left in the "other providers" group.
+    expect(screen.getByTestId('account-limits-no-windows-opencode-kimi')).not.toBeNull();
+    expect(screen.queryByTestId('account-limits-no-source-opencode-kimi')).toBeNull();
+    expect(screen.queryByTestId('account-limits-guidance-opencode-kimi')).toBeNull();
+    for (const id of ['opencode-glm', 'opencode-mm', 'opencode-kimi-platform', 'opencode-kimi']) {
+      expect(screen.getByTestId(`account-limits-row-${id}`).textContent).not.toContain(
+        'Other providers',
+      );
+    }
   });
 });

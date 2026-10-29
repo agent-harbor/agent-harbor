@@ -573,6 +573,22 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
             source(ProviderApi, "zai.quota_limit", U, &[]),
         ],
     },
+    // Milestone AL32: the Kimi Code membership. Moonshot publishes no usage
+    // endpoint for it, so its only source is its own Messages answer's
+    // rate-limit headers, read by the `kimi_code.key_check` collector — a
+    // quota probe, run only within `[credentials.account-limits.probe]`'s
+    // bounds, like the setup-token probe. Whether the gateway sends such a
+    // header family at all is unconfirmed until the live step; an answer
+    // without one records no window and is not a failure.
+    ProviderCoverage {
+        provider: LimitProvider::KimiCode,
+        sources: &[source(
+            QuotaProbe,
+            "kimi_code.key_check",
+            U,
+            &[Requirement::ProbeAllowed],
+        )],
+    },
     ProviderCoverage {
         provider: LimitProvider::Qwen,
         // Qwen's only signal is a 429 "free allocated quota exceeded", which
@@ -616,6 +632,8 @@ pub const AGENTS: &[AgentCoverage] = &[
             LimitProvider::Zai,
             // Milestone AL29: its MiniMax key.
             LimitProvider::Minimax,
+            // Milestone AL32: its Kimi Code membership key.
+            LimitProvider::KimiCode,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
@@ -766,10 +784,11 @@ mod tests {
     /// of them, and the coverage table lists no `browser_page` source; this
     /// test fails if either changes without the other.
     ///
-    /// The Kimi Code membership is absent on purpose: it resolves to
-    /// [`LimitProvider::Unknown`] because Moonshot publishes no usage
-    /// endpoint for it (`specs/Account-Onboarding.md` §"Moonshot's two Kimi
-    /// products"). `moonshot` here is the pay-as-you-go Kimi API Platform.
+    /// `moonshot` here is the pay-as-you-go Kimi API Platform. The Kimi Code
+    /// membership (`kimi-code`) is listed too, with no usage endpoint of its
+    /// own: Moonshot publishes none, so its source is the Messages answer's
+    /// rate-limit headers, read by the `kimi_code.key_check` quota probe
+    /// (milestone AL32).
     #[test]
     fn the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper() {
         for (provider, service_name, origin, endpoint) in [
@@ -827,6 +846,34 @@ mod tests {
                 api[0]
             );
         }
+
+        // The membership has no usage endpoint at all: its one source is a
+        // quota probe against its own Messages API, and it has no browser
+        // page either.
+        assert_eq!(LimitProvider::KimiCode.as_str(), "kimi-code");
+        assert_eq!(
+            crate::key_check::KIMI_CODE_BASE_URL,
+            "https://api.kimi.ai/coding"
+        );
+        assert!(
+            !UsageEndpoint::ALL
+                .iter()
+                .any(|endpoint| endpoint.limit_provider() == LimitProvider::KimiCode),
+            "the Kimi Code membership publishes no usage endpoint"
+        );
+        assert_eq!(
+            BrowserService::for_limit_provider(LimitProvider::KimiCode),
+            None
+        );
+        let membership = provider_coverage(LimitProvider::KimiCode).expect("listed");
+        assert_eq!(
+            membership
+                .sources
+                .iter()
+                .map(|source| (source.source, source.surface))
+                .collect::<Vec<_>>(),
+            vec![(CoverageSource::QuotaProbe, "kimi_code.key_check")]
+        );
 
         // The three paths, spelled out, so a change to any of them is a
         // change to this test and to the sweeper's note in the spec.
@@ -1187,8 +1234,12 @@ mod tests {
             Box::new(ZaiQuotaLimitCollector::new()),
             Box::new(MinimaxRemainsCollector::new()),
         ];
-        // The setup-token probe (AL25) is its own rank.
-        let probe = crate::probe::AnthropicUnifiedProbeCollector::new();
+        // The quota probes (AL25's setup-token probe, AL32's Kimi Code key
+        // check) are their own rank.
+        let probes: Vec<Box<dyn AccountLimitCollector>> = vec![
+            Box::new(crate::probe::AnthropicUnifiedProbeCollector::new()),
+            Box::new(crate::KimiCodeKeyCheckCollector::new()),
+        ];
         for entry in AGENTS {
             for provider in entry.providers {
                 for kind in kinds() {
@@ -1213,8 +1264,11 @@ mod tests {
                         .map(|collector| collector.id().as_str())
                         .collect();
                     assert_eq!(listed(ProviderApi), supported, "provider_api: {what}");
-                    let probed: BTreeSet<&'static str> =
-                        probe.supports(&account).then(|| probe.id().as_str()).into_iter().collect();
+                    let probed: BTreeSet<&'static str> = probes
+                        .iter()
+                        .filter(|probe| probe.supports(&account))
+                        .map(|probe| probe.id().as_str())
+                        .collect();
                     assert_eq!(listed(QuotaProbe), probed, "quota_probe: {what}");
 
                     let bodies: BTreeSet<&'static str> = UsageEndpoint::ALL

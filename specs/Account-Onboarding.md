@@ -348,9 +348,9 @@ probe-then-seal table above has one implementation.
   `moonshotai`), each with its own recipe, console URL, Anthropic-compatible base and probe. The
   membership is checked by the new Anthropic-compatible key check against
   `api.kimi.ai/coding/v1/messages`; the platform keeps `moonshot.balance`. The membership's key is
-  sealed under the OpenCode member `kimi-code`, which the collector key table deliberately does not
-  list, so the platform's balance collector can never be run against a membership key and report a
-  healthy account as signed out. A coding-plan member is never presented through
+  sealed under the OpenCode member `kimi-code`, read as its own credential family, so the platform's
+  balance collector can never be run against a membership key and report a healthy account as
+  signed out. A coding-plan member is never presented through
   `provider_headers`: it is Anthropic-_compatible_, not Anthropic, and a guard test holds that.
 - **NEEDS-LIVE (operator workstation).** The membership probe is unverified on the wire: the base
   URL `https://api.kimi.ai/coding`, the model id `kimi-for-coding` and the `x-api-key` header all
@@ -359,9 +359,13 @@ probe-then-seal table above has one implementation.
   read 401 and refuse a valid key; `--no-probe` is the workaround, and the fix is one line in
   `KeyPlan::key_header`. The MiniMax probe inherits AL29's open questions (origin, `GroupId`, how a
   refused key answers).
-- **Later milestone.** The Kimi Code membership has no readable limits: Moonshot publishes no usage
-  endpoint for it, so such an account resolves to `LimitProvider::Unknown` and the dashboard shows
-  "no limit source". Presenting either Kimi key through the proxy at agent launch needs a provider
+- **AL32** (Account-Limits-Dashboard.md) made the membership a first-class limit provider,
+  `kimi-code`, with the `kimi_code.key_check` collector against `api.kimi.ai/coding`: a quota probe,
+  run only within `[credentials.account-limits.probe]`'s bounds, whose answer's own rate-limit
+  headers are the only usage the plan states. A membership account therefore names Kimi Code on the
+  dashboard instead of falling into "other providers", and the platform's balance collector can
+  never be handed its key.
+- **Later milestone.** Presenting either Kimi key through the proxy at agent launch needs a provider
   of its own in the proxy's injection rules and in RAR's `allowed-providers` vocabulary, both owned
   by the credential-acquisition campaign; it is recorded here as a proposal to that campaign.
 

@@ -3270,3 +3270,103 @@ async fn test_al29_minimax_migration_widens_the_provider_check_on_both_backends(
     exercise_minimax_migration(&mut log, &postgres.pool, Backend::Postgres).await;
     postgres.drop_database().await;
 }
+
+/// The AL32 migration that widens both tables' `limit_provider` with
+/// `kimi-code`, the Kimi Code membership (specs/Account-Limits-Dashboard.md,
+/// milestone AL32).
+const KIMI_CODE_VERSION: i64 = 20261029200100;
+
+async fn exercise_kimi_code_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    apply_below(pool, migrator, KIMI_CODE_VERSION).await;
+    // Negative control: the AL29 head refuses the spelling. The two
+    // providers whose rows the rebuild must keep are the ones this milestone
+    // sits between: MiniMax, added by AL29, and the Kimi API Platform, which
+    // `kimi-code` must never be confused with.
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 110).await,
+        (false, false),
+        "{backend:?}: the AL29 CHECK refuses kimi-code"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 120).await,
+        (true, true),
+        "{backend:?}"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-k", "moonshot", 130).await,
+        (true, true),
+        "{backend:?}"
+    );
+
+    apply_version(pool, migrator, KIMI_CODE_VERSION, false).await;
+    for provider in ["minimax", "moonshot"] {
+        assert_eq!(
+            provider_rows(pool, provider).await,
+            (1, 1),
+            "{backend:?}: every existing {provider} row is copied"
+        );
+    }
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 140).await,
+        (true, true),
+        "{backend:?}: AL32 accepts kimi-code"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-x", "kimi", 150).await,
+        (false, false),
+        "{backend:?}: the widened CHECK refuses `kimi`, which is not a stored spelling"
+    );
+    log.record(format!("{backend:?}: kimi-code accepted after AL32"));
+
+    // Down: Kimi Code rows are removed, the others kept, and the AL29 list
+    // is back — including `minimax`, which this rollback must not drop.
+    apply_version(pool, migrator, KIMI_CODE_VERSION, true).await;
+    assert_eq!(
+        provider_rows(pool, "kimi-code").await,
+        (0, 0),
+        "{backend:?}"
+    );
+    assert_eq!(provider_rows(pool, "moonshot").await, (1, 1), "{backend:?}");
+    assert_eq!(provider_rows(pool, "minimax").await, (1, 1), "{backend:?}");
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m2", "minimax", 160).await,
+        (true, true),
+        "{backend:?}: the rollback kept AL29's own widening"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 170).await,
+        (false, false),
+        "{backend:?}: rolled back"
+    );
+    // And forward again: the down migration left nothing that blocks it.
+    apply_version(pool, migrator, KIMI_CODE_VERSION, false).await;
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 180).await,
+        (true, true),
+        "{backend:?}: re-applied"
+    );
+}
+
+/// AL32: the `limit_provider` CHECK of both tables takes `kimi-code` after
+/// the migration, keeps every existing row (MiniMax's and the Kimi API
+/// Platform's) through SQLite's table rebuild, still refuses a spelling that
+/// is not a stored one, and rolls back to the AL29 list — not past it — on
+/// both backends.
+#[tokio::test]
+async fn test_al32_kimi_code_migration_widens_the_provider_check_on_both_backends() {
+    let mut log = TestLog::new("account-limits-kimi-code-migration");
+    sqlx::any::install_default_drivers();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
+    exercise_kimi_code_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+
+    let postgres = FreshPostgres::create().await;
+    exercise_kimi_code_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}

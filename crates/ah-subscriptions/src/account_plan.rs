@@ -25,6 +25,7 @@ const LIMIT_PROVIDER_FAMILIES: &[(&str, ProviderFamily)] = &[
     ("cursor", ProviderFamily::Cursor),
     ("google-code-assist", ProviderFamily::Google),
     ("moonshot", ProviderFamily::Moonshot),
+    ("kimi-code", ProviderFamily::KimiCode),
     ("zai", ProviderFamily::Zai),
     ("minimax", ProviderFamily::MiniMax),
 ];
@@ -106,6 +107,7 @@ mod tests {
             ("cursor", ProviderFamily::Cursor),
             ("google-code-assist", ProviderFamily::Google),
             ("moonshot", ProviderFamily::Moonshot),
+            ("kimi-code", ProviderFamily::KimiCode),
             ("zai", ProviderFamily::Zai),
             ("minimax", ProviderFamily::MiniMax),
         ] {

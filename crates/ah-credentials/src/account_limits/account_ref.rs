@@ -185,23 +185,24 @@ fn gemini_oauth_headers(
 ///   DeepSeek, Kimi and Z.ai collectors (milestone AL20). The provider ids
 ///   are models.dev's, as the Cline SDK's `provider-keys.ts` maps them
 ///   (`moonshotai` there is models.dev's key for Moonshot);
+/// * `kimi-code` (the Kimi Code membership's key, used against its
+///   Anthropic-compatible `api.kimi.ai/coding`), for the Kimi Code key check
+///   (milestone AL32). Not a models.dev id: Moonshot's membership has none,
+///   and `moonshotai` is its other product;
 /// * `minimax` (the MiniMax Token Plan key on the international platform;
 ///   not `minimax-cn`, a separate account on `www.minimaxi.com`), for the
 ///   MiniMax collector (milestone AL29). The entry may also carry the
 ///   account's `group_id` beside the key (specs/Account-Onboarding.md
 ///   §"Provider catalog"); the collector does not send it.
 ///
-/// The Kimi Code membership's member, `kimi-code`, is deliberately **not**
-/// here. Moonshot sells two products: the membership (keys from the Kimi
-/// Code console, used against `api.kimi.ai/coding`) and the pay-as-you-go
-/// Kimi API Platform (`moonshotai` above, `api.moonshot.ai`). The only Kimi
-/// collector reads the platform's balance, and it refuses a membership key
-/// with 401 — which would be recorded as a signed-out account, about an
-/// account that is perfectly healthy. The membership publishes no usage
-/// endpoint, so a membership account resolves to
-/// [`ah_account_limits::LimitProvider::Unknown`] and the dashboard shows "no
-/// limit source" until Moonshot documents one. Adding `kimi-code` to this
-/// table would reintroduce that false signal.
+/// `kimi-code` is the **Kimi Code membership**, Moonshot's coding-plan
+/// subscription, for which models.dev lists no provider id (milestone AL32).
+/// It is a separate product from the pay-as-you-go Kimi API Platform
+/// (`moonshotai` above): each one's endpoints refuse the other's key, which
+/// is why they are separate families here and resolve to separate limit
+/// providers. The membership's collector is the Kimi Code key check against
+/// `api.kimi.ai/coding`; the platform's balance collector serves `moonshot`
+/// alone and so can never be handed a membership key.
 ///
 /// `provider_headers`' OpenCode mapping presents OpenAI, Anthropic, Google
 /// and Copilot credentials and none of these; the mapping is the
@@ -214,6 +215,7 @@ const OPENCODE_COLLECTOR_KEYS: &[(&str, ah_account_limits::CredentialFamily)] = 
     ),
     ("deepseek", ah_account_limits::CredentialFamily::DeepSeek),
     ("moonshotai", ah_account_limits::CredentialFamily::Moonshot),
+    ("kimi-code", ah_account_limits::CredentialFamily::KimiCode),
     ("zai-coding-plan", ah_account_limits::CredentialFamily::Zai),
     ("zai", ah_account_limits::CredentialFamily::Zai),
     ("minimax", ah_account_limits::CredentialFamily::Minimax),

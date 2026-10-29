@@ -140,6 +140,12 @@ impl HeaderFamily {
             LimitProvider::OpenAiChatgpt | LimitProvider::OpenAiApi => {
                 &[F::Codex, F::CodexCredits, F::OpenAiRateLimit]
             }
+            // The Kimi Code membership's gateway is Anthropic-compatible
+            // (milestone AL32), so an `anthropic-ratelimit-*` family is the
+            // shape to expect; gateways of this kind also emit the OpenAI
+            // convention. Which it sends — if any — is unconfirmed, and
+            // whichever it is, it is read.
+            LimitProvider::KimiCode => &[F::AnthropicUnified, F::AnthropicApi, F::OpenAiRateLimit],
             LimitProvider::Unknown => F::ALL,
             LimitProvider::GoogleCodeAssist
             | LimitProvider::GoogleApi

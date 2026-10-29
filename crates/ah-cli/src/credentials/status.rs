@@ -1450,8 +1450,14 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
             "no refresh source: this account's stored credential presents no DeepSeek key"
         }
         ("moonshot", _) => {
-            "no refresh source: this account's stored credential presents no Kimi (Moonshot) \
+            "no refresh source: this account's stored credential presents no Kimi API Platform \
              key"
+        }
+        // Milestone AL32: the Kimi Code membership's key check, by the same
+        // rule. A different key from the platform's, above.
+        ("kimi-code", _) => {
+            "no refresh source: this account's stored credential presents no Kimi Code \
+             membership key"
         }
         ("zai", _) => "no refresh source: this account's stored credential presents no Z.ai key",
         // Milestone AL29: the MiniMax collector, by the same rule.
@@ -2966,7 +2972,11 @@ mod tests {
         assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
         assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
         assert!(phrase("opencode", "deepseek").contains("presents no DeepSeek key"));
-        assert!(phrase("opencode", "moonshot").contains("presents no Kimi (Moonshot) key"));
+        assert!(phrase("opencode", "moonshot").contains("presents no Kimi API Platform key"));
+        assert!(
+            phrase("opencode", "kimi-code").contains("presents no Kimi Code membership key"),
+            "the membership and the platform are different keys"
+        );
         assert!(phrase("opencode", "zai").contains("presents no Z.ai key"));
         assert!(phrase("opencode", "minimax").contains("presents no MiniMax key"));
         assert_eq!(

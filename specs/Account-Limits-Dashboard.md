@@ -1947,26 +1947,32 @@ table lists no `browser_page` source for them; the test
 `the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper`
 (`ah_account_limits::coverage`) fails if one is added without the other.
 
-| Limit provider                     | Service name | Usage endpoint                                                       | Browser usage endpoint |
-| ---------------------------------- | ------------ | -------------------------------------------------------------------- | ---------------------- |
-| `moonshot` (the Kimi API Platform) | `moonshot`   | `GET https://api.moonshot.ai/v1/users/me/balance`                    | none                   |
-| `zai` (GLM Coding Plan)            | `zai`        | `GET https://api.z.ai/api/monitor/usage/quota/limit`                 | none                   |
-| `minimax` (Token Plan)             | `minimax`    | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains` | none                   |
+| Limit provider                         | Service name | Usage endpoint                                                                                            | Browser usage endpoint |
+| -------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `moonshot` (the Kimi API Platform)     | `moonshot`   | `GET https://api.moonshot.ai/v1/users/me/balance`                                                         | none                   |
+| `zai` (GLM Coding Plan)                | `zai`        | `GET https://api.z.ai/api/monitor/usage/quota/limit`                                                      | none                   |
+| `minimax` (Token Plan)                 | `minimax`    | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`                                      | none                   |
+| `kimi-code` (the Kimi Code membership) | `kimi-code`  | none published; `POST https://api.kimi.ai/coding/v1/messages`, whose answer's rate-limit headers are read | none                   |
 
-The **Kimi Code membership** is not in that table: Moonshot publishes no usage
-endpoint for it at all (Account-Onboarding.md §"Moonshot's two Kimi
-products"), so it resolves to `LimitProvider::Unknown`. Its console page
-(`www.kimi.com/code/console`) does show the plan's usage, but no endpoint for
-it is recorded anywhere here and none is guessed.
+The **Kimi Code membership** has no usage endpoint of its own: Moonshot
+publishes none (Account-Onboarding.md §"Moonshot's two Kimi products"). Its
+one source is the `kimi_code.key_check` collector (milestone AL32), a **quota
+probe** like the setup-token probe: one minimal Messages request to
+`api.kimi.ai/coding`, whose own `anthropic-ratelimit-*` (or `x-ratelimit-*`)
+headers, if the gateway sends any, are the windows. Whether it sends such a
+family is unconfirmed; an answer without one records no window and is not a
+failure. Being a quota probe it runs only within
+`[credentials.account-limits.probe]`'s bounds, so a sweeper that wants a
+reading on demand should ask for a refresh rather than assume a recent one.
+Its console page (`www.kimi.com/code/console`) does show the plan's usage, but
+no endpoint for it is recorded anywhere here and none is guessed.
 
-The **Kimi Code membership**'s member, `kimi-code`
-(Account-Onboarding.md §"Moonshot's two Kimi products"), is deliberately not
-read. `moonshot.balance` is the Kimi _API Platform_'s endpoint and refuses a
-membership key with 401, which would be recorded as a signed-out account
-about an account that is healthy. Moonshot publishes no usage endpoint for
-the membership, so such an account resolves to `LimitProvider::Unknown` and
-its row reads "no limit source" — which is also what the AL30 guidance row
-explains — until one is documented. The coverage table
+The membership's member, `kimi-code`, is read as its own credential family and
+limit provider, never as the Kimi _API Platform_'s: `moonshot.balance` is the
+platform's endpoint and refuses a membership key with 401, which would be
+recorded as a signed-out account about an account that is healthy.
+`MoonshotBalanceCollector` serves `moonshot` alone and the key check serves
+`kimi-code` alone, so neither can be handed the other's key. The coverage table
 decides an unregistrable agent as `no_limit_source` (`NotARegistryAccount`).
 
 An OpenCode account's row names its limit provider only once a window is

@@ -24,16 +24,28 @@
 //! the scheduler can never run it, and nothing but account onboarding calls
 //! it (once, when a key is submitted, and not at all under `--no-probe`).
 //!
-//! What it reads is the status alone ([`verdict_for_status`]). The body is
-//! drained unread and discarded, no error carries a header value, a body or
-//! the key, and the check records no window: the plan's quota stays unknown,
-//! which is honest, rather than being reported as a failure.
+//! What decides the verdict is the status alone ([`verdict_for_status`]). The
+//! body is drained unread and discarded, and no error carries a header value,
+//! a body or the key.
+//!
+//! On an accepted key the answer's **own** rate-limit headers are read
+//! through the proxy capture's path ([`crate::headers::read_limit_headers`]),
+//! because for a plan with no usage endpoint they are the only usage there is
+//! to state. A gateway that sends none yields no window, which is honest: the
+//! plan's quota stays unknown rather than being reported as a failure. Which
+//! family — if any — the Kimi Code gateway sends is **unconfirmed**; the
+//! milestone's live step settles it, and whichever it is, it is already read.
 
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use crate::collector::{
-    AccountRef, CollectContext, CollectError, CollectedLimits, HttpStatusClass,
+    AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
+    CollectorRank, HttpStatusClass,
 };
+use crate::headers::read_limit_headers;
+use crate::model::{LimitProvider, WindowKind};
 use crate::probe::ANTHROPIC_VERSION;
 use crate::schedule::parse_retry_after;
 
@@ -208,16 +220,38 @@ impl AnthropicCompatibleKeyCheck {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| parse_retry_after(value, ctx.now_ms));
+        // The response's own headers, read before the body is drained: an
+        // Anthropic-compatible gateway may carry a rate-limit header family,
+        // and that is the only usage a plan with no usage endpoint can state.
+        let response_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+            })
+            .collect();
         drain_body(response).await;
         match verdict_for_status(status) {
-            KeyVerdict::Accepted => Ok(CollectedLimits {
-                windows: Vec::new(),
-                facts: None,
-                retry_after,
-                // Nothing was parsed: this plan publishes no usage body.
-                variant: None,
-                member_drifts: Vec::new(),
-            }),
+            KeyVerdict::Accepted => {
+                let observed = account.observed_account();
+                let reading =
+                    read_limit_headers(account.limit_provider, response_headers, ctx.now_ms);
+                Ok(CollectedLimits {
+                    windows: reading
+                        .windows
+                        .into_iter()
+                        .map(|window| {
+                            window.into_observation(&observed, &ctx.device_id, ctx.now_ms)
+                        })
+                        .collect(),
+                    facts: None,
+                    retry_after,
+                    // No usage body was parsed: this plan publishes none, and
+                    // any window above was read from a response header.
+                    variant: None,
+                    member_drifts: Vec::new(),
+                })
+            }
             KeyVerdict::Refused => Err(CollectError::Invalid {
                 status: Some(HttpStatusClass::of(status)),
             }),
@@ -238,6 +272,124 @@ async fn drain_body(mut response: reqwest::Response) {
             Ok(Some(chunk)) => read = read.saturating_add(chunk.len()),
             Ok(None) | Err(_) => break,
         }
+    }
+}
+
+/// The `kimi_code.key_check` collector id (milestone AL32).
+pub const KIMI_CODE_KEY_CHECK: CollectorId = CollectorId("kimi_code.key_check");
+
+/// The Kimi Code membership's API origin: the Anthropic-compatible base its
+/// own documentation gives (`ANTHROPIC_BASE_URL`), without a trailing slash.
+/// `ah_subscriptions::coding_plan::KIMI_CODE`'s `anthropic_api.base_url` is
+/// the same string; this crate must not depend on that one, and a test in
+/// `ah-credentials` holds the two together.
+pub const KIMI_CODE_BASE_URL: &str = "https://api.kimi.ai/coding";
+
+/// The membership's China origin, for an account on `api.kimi.com`.
+pub const KIMI_CODE_CN_BASE_URL: &str = "https://api.kimi.com/coding";
+
+/// The model id the check names: the id Moonshot's own third-party tool
+/// documentation gives for the membership, available on every tier.
+pub const KIMI_CODE_MODEL: &str = "kimi-for-coding";
+
+/// [`crate::api_collectors::ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart
+/// for the Kimi Code collector, with the same `test-support` and loopback
+/// restrictions.
+pub const KIMI_CODE_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_KIMI_CODE_BASE_URL";
+
+/// The Kimi Code membership's collector (milestone AL32): the
+/// [`AnthropicCompatibleKeyCheck`] against `api.kimi.ai/coding`, whose
+/// answer's rate-limit headers are the only usage this plan states.
+///
+/// Its rank is [`CollectorRank::QuotaProbe`], which no
+/// `credentials.account-limits.collectors` entry names: like the setup-token
+/// probe it spends a trace of model quota, so the scheduler runs it only
+/// within the bounds of `[credentials.account-limits.probe]`. A membership
+/// account is therefore collected rarely and never on a repository's say-so.
+///
+/// It serves a `kimi-code` account only. The Kimi API Platform's balance
+/// collector ([`crate::MoonshotBalanceCollector`]) serves `moonshot`, and
+/// neither can be handed the other's key.
+#[derive(Debug, Clone)]
+pub struct KimiCodeKeyCheckCollector {
+    check: AnthropicCompatibleKeyCheck,
+}
+
+impl KimiCodeKeyCheckCollector {
+    /// The collector against `api.kimi.ai/coding`.
+    pub fn new() -> Self {
+        Self::with_base_url(KIMI_CODE_BASE_URL)
+    }
+
+    /// The collector against `base_url` (a test fixture, or the China
+    /// origin).
+    pub fn with_base_url(base_url: &str) -> Self {
+        Self {
+            check: AnthropicCompatibleKeyCheck::new(base_url, KIMI_CODE_MODEL),
+        }
+    }
+
+    /// The collector the daemon runs: against the membership's own origin.
+    /// Only a `test-support` build honours the loopback override
+    /// ([`KIMI_CODE_BASE_URL_OVERRIDE_ENV`]), as every other collector does.
+    pub fn for_daemon() -> Self {
+        Self::with_base_url(&crate::api_collectors::daemon_base_url(
+            KIMI_CODE_BASE_URL_OVERRIDE_ENV,
+            KIMI_CODE_BASE_URL,
+        ))
+    }
+
+    /// Whether `account` is a Kimi Code membership account presenting its key.
+    pub fn serves(account: &AccountRef) -> bool {
+        account.limit_provider == LimitProvider::KimiCode
+            && (account.headers.get("x-api-key").is_some()
+                || account.headers.get("authorization").is_some())
+    }
+}
+
+impl Default for KimiCodeKeyCheckCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for KimiCodeKeyCheckCollector {
+    fn id(&self) -> CollectorId {
+        KIMI_CODE_KEY_CHECK
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::QuotaProbe
+    }
+
+    fn supports(&self, account: &AccountRef) -> bool {
+        Self::serves(account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.check.host()
+    }
+
+    /// None: whether the gateway sends a rate-limit header family at all is
+    /// unconfirmed, so no window is *expected* and a collection that reads
+    /// none is not a gap.
+    fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
+        Vec::new()
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        if !self.supports(account) {
+            return Err(CollectError::Unsupported);
+        }
+        if account.access_expired(ctx.now_ms) {
+            return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
+        }
+        self.check.check(account, ctx).await
     }
 }
 

@@ -124,6 +124,7 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
         "openrouter",
         "deepseek",
         "moonshot",
+        "kimi-code",
         "zai",
         "minimax",
         "qwen",

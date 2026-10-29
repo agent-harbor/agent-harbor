@@ -7394,6 +7394,69 @@
     (SuperGrok Heavy, X Premium+) and that an unrecognized plan shows as
     stated.
 
+** AL32: the Kimi Code membership as a limit provider: the kimi_code.key_check collector
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL25 AL29
+   :external_prereqs: specs/Account-Onboarding.md OB7 (the onboarding seals the key this collector reads)
+   :complexity: small
+   :END:
+
+*** Goal
+    Moonshot sells two products: the pay-as-you-go Kimi API Platform
+    (=moonshot=, a prepaid balance on =api.moonshot.ai=) and the Kimi Code
+    membership, the coding-plan subscription whose keys are minted in the Kimi
+    Code console and used against the Anthropic-compatible
+    =api.kimi.ai/coding=. Each one's endpoints refuse the other's key, so the
+    membership becomes its own limit provider, =kimi-code=, and an account
+    added by =ah accounts add kimi= names Kimi Code on the dashboard instead
+    of falling into "other providers".
+
+    Moonshot publishes no usage endpoint for the membership, so its only
+    source is its own Messages answer's rate-limit headers.
+
+*** Deliverables
+    - =LimitProvider::KimiCode= and =CredentialFamily::KimiCode=, read from an
+      OpenCode account's =kimi-code= key (not a models.dev id: Moonshot's
+      membership has none), and the migration widening the =limit_provider=
+      CHECK of both account-limit tables on SQLite (table rebuild, every row
+      copied) and PostgreSQL (constraint swap), with a down migration that
+      removes =kimi-code= rows and restores AL29's list.
+    - The =kimi_code.key_check= collector: the Anthropic-compatible key check
+      against =api.kimi.ai/coding= with the plan's own model id, =max_tokens=
+      1, reading the answer's =anthropic-ratelimit-*= or =x-ratelimit-*=
+      family if it sends one. Rank =QuotaProbe=, so the scheduler runs it only
+      within =[credentials.account-limits.probe]='s bounds, like AL25's
+      setup-token probe; it is the second collector that spends model quota.
+    - The seams: the coverage table and the agent's provider list, the
+      breakage registry's provider, =account_ref='s collector key table, the
+      =ah credentials status= phrase, the daemon's collector registration, the
+      subscription family mapping and the WebUI's provider, family and
+      re-authentication labels (=ah accounts add kimi= at the Kimi Code
+      console, never the platform's).
+
+*** Verification
+    - =ah-local-db= =test_al32_kimi_code_migration_widens_the_provider_check_on_both_backends=
+      (SQLite and PostgreSQL: the spelling is refused before and accepted
+      after, MiniMax's and the platform's rows survive the rebuild, and the
+      rollback restores AL29's list rather than AL1's), and the migration
+      checksum manifest.
+    - =ah-account-limits=
+      =e2e_kimi_code_key_check_reads_the_membership_answers_limit_headers=
+      (one minimal Messages request, the plan's model, windows from the
+      answer's own headers, no window without a header family, a 401 refusing
+      the credential, and the balance endpoint never called), the coverage and
+      breakage-registry tests, and =ah-credentials='s onboarding tests.
+    - The WebUI page and view-model tests: a membership row renders under
+      "Kimi Code" with its own re-mint command.
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's workstation, add the kimi.ai membership key
+    with =ah accounts add kimi= and record (1) whether =x-api-key= is accepted
+    or the gateway wants =Authorization: Bearer=, (2) which rate-limit header
+    family, if any, =api.kimi.ai/coding/v1/messages= answers with, and (3)
+    whether =kimi-for-coding= is served on the operator's tier.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

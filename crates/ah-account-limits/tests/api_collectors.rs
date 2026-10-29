@@ -2139,3 +2139,138 @@ async fn test_minimax_remains_collector_maps_failures_and_drift() {
     }
     assert_no_quota_spent(&fixture);
 }
+
+// ---------------------------------------------------------------------------
+// kimi_code.key_check (milestone AL32)
+// ---------------------------------------------------------------------------
+
+/// The Kimi Code membership's key, as the fixture is scripted for it.
+const KIMI_CODE_KEY: &str = "AL32MARKER-kimi-code-membership-7c1d";
+
+fn kimi_code_account() -> AccountRef {
+    AccountRef {
+        account_id: "opencode:kimi".into(),
+        agent: AgentSoftware::Opencode,
+        account_name: "kimi".into(),
+        limit_provider: LimitProvider::KimiCode,
+        credential_kind: Some(CredentialKindFact::StaticKey),
+        // The membership's own documentation presents the key as
+        // `ANTHROPIC_API_KEY`, which an Anthropic client sends as `x-api-key`.
+        headers: AccountHeaders::new([("x-api-key".to_string(), KIMI_CODE_KEY.to_string())]),
+        access_expires_at_ms: None,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    }
+}
+
+/// Milestone AL32: the `kimi_code.key_check` collector is the Kimi Code
+/// membership's only usage source. It makes **one minimal Messages request**
+/// to the membership's own base URL — not to the Kimi API Platform's balance
+/// endpoint, which refuses a membership key — and reads the answer's own
+/// rate-limit headers, which is the only usage a plan with no usage endpoint
+/// can state.
+///
+/// It serves a `kimi-code` account only, and at [`CollectorRank::QuotaProbe`],
+/// so the scheduler runs it only within `[credentials.account-limits.probe]`'s
+/// bounds; it is the second collector that spends model quota, and it spends
+/// one token.
+#[tokio::test]
+async fn e2e_kimi_code_key_check_reads_the_membership_answers_limit_headers() {
+    use ah_account_limits::key_check::{KIMI_CODE_KEY_CHECK, KIMI_CODE_MODEL};
+    use ah_account_limits::{CollectorRank, KimiCodeKeyCheckCollector};
+    use ah_cred_test_server::inference::{InferenceReply, InferenceScript};
+
+    let fixture = Fixture::start().await;
+    let collector = KimiCodeKeyCheckCollector::with_base_url(&fixture.url);
+    let account = kimi_code_account();
+
+    assert_eq!(collector.id(), KIMI_CODE_KEY_CHECK);
+    assert_eq!(collector.rank(), CollectorRank::QuotaProbe);
+    assert!(collector.supports(&account));
+    // Never another provider's account: the platform's key is not this one's.
+    assert!(!collector.supports(&moonshot_account()));
+    assert!(!collector.supports(&minimax_account()));
+    assert!(!collector.supports(&zai_account()));
+
+    // The gateway answers with the Anthropic unified family, the shape an
+    // Anthropic-compatible gateway would send.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: [(
+            KIMI_CODE_KEY.to_string(),
+            InferenceReply::ok(vec![
+                (
+                    "anthropic-ratelimit-unified-status".to_string(),
+                    "allowed".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-remaining".to_string(),
+                    "80".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-limit".to_string(),
+                    "100".to_string(),
+                ),
+            ])
+            .for_account("kimi-code"),
+        )]
+        .into_iter()
+        .collect(),
+        default_reply: None,
+    });
+
+    let read = collector.collect(&account, &ctx()).await.expect("accepted");
+    assert!(
+        !read.windows.is_empty(),
+        "the answer's own rate-limit headers are the membership's usage"
+    );
+    assert!(
+        read.windows
+            .iter()
+            .all(|window| window.values.limit_provider == LimitProvider::KimiCode),
+        "every window is the membership's"
+    );
+    assert_eq!(read.variant, None, "no usage body is parsed");
+
+    // One request, to the Messages API, with the plan's own model and one
+    // token. The balance endpoint of the other Kimi product is never called.
+    let requests = fixture.state.messages_requests();
+    assert_eq!(requests.len(), 1, "one check per collection");
+    assert_eq!(requests[0].model.as_deref(), Some(KIMI_CODE_MODEL));
+    assert_eq!(requests[0].max_tokens, Some(1));
+    assert_eq!(fixture.calls_of("moonshot"), 0);
+    assert_eq!(
+        fixture.state.inference_calls().get("kimi-code").copied(),
+        Some(1),
+        "the scripted key was the one presented"
+    );
+
+    // A gateway that sends no rate-limit header family is not a failure: the
+    // key is good and the plan's quota stays unknown.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: Default::default(),
+        default_reply: Some(InferenceReply::ok(Vec::new())),
+    });
+    let bare = collector.collect(&account, &ctx()).await.expect("still accepted");
+    assert!(bare.windows.is_empty());
+
+    // A refused key is the one verdict against the credential.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: Default::default(),
+        default_reply: Some(InferenceReply {
+            status: 401,
+            headers: Vec::new(),
+            account: None,
+        }),
+    });
+    let refused = collector.collect(&account, &ctx()).await.expect_err("refused");
+    assert!(
+        matches!(refused, CollectError::Invalid { .. }),
+        "{refused:?}"
+    );
+    let text = format!("{refused} {refused:?}");
+    assert!(
+        !text.contains("AL32MARKER"),
+        "no credential in an error: {text}"
+    );
+}

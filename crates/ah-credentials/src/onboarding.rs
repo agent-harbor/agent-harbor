@@ -124,12 +124,12 @@ impl KeyPlan {
 
     /// The OpenCode `auth.json` member the key is sealed under.
     ///
-    /// For the three plans a limit collector reads it is the models.dev
-    /// provider id that `account_ref_for` looks for. The Kimi Code
-    /// membership has no models.dev id and no collector, so it has a member
-    /// of its own, `kimi-code`, which `OPENCODE_COLLECTOR_KEYS` deliberately
-    /// does **not** list: the only Kimi collector reads the platform's
-    /// balance on `api.moonshot.ai`, which refuses a membership key.
+    /// For the three plans models.dev lists, it is that provider id, which
+    /// `account_ref_for` looks for. The Kimi Code membership has no
+    /// models.dev id, so it has a member of its own, `kimi-code`, read as its
+    /// own credential family and limit provider (milestone AL32) — never as
+    /// the Kimi API Platform's, whose balance endpoint refuses a membership
+    /// key.
     pub fn opencode_member(self) -> &'static str {
         match self {
             KeyPlan::Kimi => "kimi-code",
@@ -139,14 +139,12 @@ impl KeyPlan {
         }
     }
 
-    /// The limit provider the sealed key resolves to.
-    ///
-    /// [`LimitProvider::Unknown`] for the Kimi Code membership: Moonshot
-    /// publishes no usage endpoint for it, so no source can report its
-    /// quota and the dashboard says "no limit source" rather than guessing.
+    /// The limit provider the sealed key resolves to. Each Kimi product has
+    /// its own (milestone AL32), because each one's endpoints refuse the
+    /// other's key.
     pub fn limit_provider(self) -> LimitProvider {
         match self {
-            KeyPlan::Kimi => LimitProvider::Unknown,
+            KeyPlan::Kimi => LimitProvider::KimiCode,
             KeyPlan::KimiPlatform => LimitProvider::Moonshot,
             KeyPlan::Zai => LimitProvider::Zai,
             KeyPlan::Minimax => LimitProvider::Minimax,
@@ -983,6 +981,19 @@ mod tests {
             .expect("stored");
         assert_eq!(stored["kimi-code"]["key"], KEY);
         assert!(stored.get("moonshotai").is_none());
+        let reference = crate::account_limits::account_ref::account_ref_for(&config, &account)
+            .await
+            .expect("a collector reference");
+        assert_eq!(
+            reference.limit_provider,
+            LimitProvider::KimiCode,
+            "the membership is its own limit provider, never the platform's"
+        );
+        assert_eq!(
+            reference.headers.get("x-api-key"),
+            None,
+            "the stored payload presents its key the collectors' way, as a bearer"
+        );
     }
 
     /// The membership key is presented as `x-api-key`, the header its own
@@ -1077,9 +1088,9 @@ mod tests {
     /// source" with no Refresh button until the first sweep, for an account
     /// whose provider was known the moment it was stored.
     ///
-    /// The Kimi Code membership is the one that names none: its member is
-    /// read by no collector, because the only Kimi collector reads the
-    /// platform's balance and would refuse a membership key.
+    /// Each Kimi product names its own: the membership `kimi-code` and the
+    /// platform `moonshot` (milestone AL32). Neither can be read as the
+    /// other, because each one's endpoints refuse the other's key.
     #[tokio::test]
     async fn a_sealed_coding_plan_key_names_its_limit_provider_before_any_window() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1094,7 +1105,9 @@ mod tests {
                 "kimi-platform",
                 Some(LimitProvider::Moonshot),
             ),
-            (KeyPlan::Kimi, "kimi", None),
+            // Milestone AL32: the membership has a provider of its own, so
+            // its row names Kimi Code rather than "other providers".
+            (KeyPlan::Kimi, "kimi", Some(LimitProvider::KimiCode)),
         ];
         for (plan, label, _) in expected {
             let companions: &[(&str, &str)] = if plan == KeyPlan::Minimax {

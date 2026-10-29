@@ -14,6 +14,7 @@ subsystem account-limits provider xai
 subsystem account-limits provider openrouter
 subsystem account-limits provider deepseek
 subsystem account-limits provider moonshot
+subsystem account-limits provider kimi-code
 subsystem account-limits provider zai
 subsystem account-limits provider qwen
 subsystem account-limits collection_path proxy_header
