@@ -16,13 +16,106 @@
 //!   [`ah_subscriptions::coding_plan::recipe_for`], so the companion fields and
 //!   the dashboard URLs have one source.
 
+use std::collections::BTreeMap;
+
+use ah_credentials::onboarding::{KeyPlan, KeySubmission};
 use ah_credentials::{CredentialKind, CredentialScope};
 use ah_rest_api_contract::{
-    OnboardingCredentialKind, OnboardingCustody, OnboardingField, OnboardingMethod,
-    OnboardingMethodKind,
+    LoginCapabilitiesResponse, OnboardingCredentialKind, OnboardingCustody, OnboardingField,
+    OnboardingMethod, OnboardingMethodKind,
 };
 use ah_subscriptions::ProviderFamily;
 use ah_subscriptions::coding_plan::recipe_for;
+
+/// Why a submission cannot become a [`KeySubmission`]. The messages name
+/// fields, never their values.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubmissionError {
+    /// The provider offers no method of that name, or none at all.
+    #[error("{provider} offers no `{wanted}` onboarding method")]
+    NoMethod {
+        /// The provider's display name.
+        provider: String,
+        /// The method asked for (`preferred` when none was).
+        wanted: String,
+    },
+    /// The chosen method is not key-shaped (a sign-in or CLI login), which
+    /// this path does not drive.
+    #[error(
+        "{provider} is added with `{method}`, which `ah accounts add` / `POST /api/v1/accounts` \
+         do not drive yet; use `ah credentials add` or `ah credentials import`"
+    )]
+    NotKeyShaped {
+        /// The provider's display name.
+        provider: String,
+        /// The method's label.
+        method: String,
+    },
+    /// A field the method does not declare.
+    #[error("{provider} has no field '{field}'")]
+    UnknownField {
+        /// The provider's display name.
+        provider: String,
+        /// The field name.
+        field: String,
+    },
+}
+
+/// Turn a provider descriptor and the submitted fields into a
+/// [`KeySubmission`] (specs/Account-Onboarding.md OB3/OB5): the method
+/// `wanted` names (else the preferred one) must be a key-shaped method of a
+/// coding plan; every field must be one the method declares; the secret field
+/// becomes the key and the others its companions. Missing required fields
+/// are left for [`ah_credentials::onboarding::onboard_key`] to refuse, with
+/// the dashboard to find them at. One rule for the CLI and the REST endpoint.
+pub fn key_submission(
+    caps: &LoginCapabilitiesResponse,
+    wanted: Option<&str>,
+    label: Option<&str>,
+    mut fields: BTreeMap<String, String>,
+    probe: bool,
+    replace: bool,
+) -> Result<KeySubmission, SubmissionError> {
+    let method = caps.onboarding_method(wanted).ok_or_else(|| SubmissionError::NoMethod {
+        provider: caps.display_name.clone(),
+        wanted: wanted.unwrap_or("preferred").to_string(),
+    })?;
+    let plan = KeyPlan::from_provider(&caps.provider)
+        .filter(|_| method.kind == OnboardingMethodKind::ApiKey)
+        .ok_or_else(|| SubmissionError::NotKeyShaped {
+            provider: caps.display_name.clone(),
+            method: method.label.clone(),
+        })?;
+    let mut api_key = String::new();
+    let mut companions = BTreeMap::new();
+    for field in &method.fields {
+        if let Some(value) = fields.remove(&field.name) {
+            if field.secret {
+                api_key = value;
+            } else {
+                companions.insert(field.name.clone(), value);
+            }
+        }
+    }
+    if let Some(field) = fields.into_keys().next() {
+        return Err(SubmissionError::UnknownField {
+            provider: caps.display_name.clone(),
+            field,
+        });
+    }
+    Ok(KeySubmission {
+        plan,
+        label: label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&caps.provider)
+            .to_string(),
+        api_key,
+        companions,
+        probe,
+        replace,
+    })
+}
 
 /// The onboarding methods for a canonical provider key (the output of
 /// `canonical_provider`), most preferred first. Unknown keys get none.
@@ -293,6 +386,73 @@ mod tests {
         // Kimi and Z.ai need only the key.
         assert_eq!(onboarding_methods_for("kimi")[0].fields.len(), 1);
         assert_eq!(onboarding_methods_for("zai")[0].fields.len(), 1);
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn key_submission_routes_the_secret_and_companions_by_the_descriptor() {
+        let caps = super::super::login_capabilities_for("MiniMax");
+        let sub = key_submission(
+            &caps,
+            None,
+            None,
+            fields(&[("api_key", "OB5MARKER-key"), ("group_id", "g-1")]),
+            true,
+            false,
+        )
+        .expect("a submission");
+        assert_eq!(sub.plan, KeyPlan::Minimax);
+        assert_eq!(sub.label, "minimax", "the provider key by default");
+        assert_eq!(sub.api_key, "OB5MARKER-key");
+        assert_eq!(sub.companions, fields(&[("group_id", "g-1")]));
+        assert!(
+            !format!("{sub:?}").contains("OB5MARKER"),
+            "Debug redacts the key"
+        );
+
+        let unknown = key_submission(&caps, None, None, fields(&[("token", "x")]), true, false)
+            .expect_err("undeclared field");
+        assert!(
+            matches!(&unknown, SubmissionError::UnknownField { field, .. } if field == "token")
+        );
+        assert_eq!(unknown.to_string(), "MiniMax has no field 'token'");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn key_submission_refuses_login_shaped_and_absent_methods() {
+        let claude = super::super::login_capabilities_for("claude");
+        assert!(matches!(
+            key_submission(&claude, None, None, BTreeMap::new(), true, false),
+            Err(SubmissionError::NotKeyShaped { .. })
+        ));
+        let kimi = super::super::login_capabilities_for("kimi");
+        assert!(matches!(
+            key_submission(
+                &kimi,
+                Some("browser-session"),
+                None,
+                BTreeMap::new(),
+                true,
+                false
+            ),
+            Err(SubmissionError::NoMethod { .. })
+        ));
+        assert!(matches!(
+            key_submission(
+                &super::super::login_capabilities_for("unheard-of"),
+                None,
+                None,
+                BTreeMap::new(),
+                true,
+                false
+            ),
+            Err(SubmissionError::NoMethod { .. })
+        ));
     }
 
     #[test]

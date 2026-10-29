@@ -393,6 +393,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             OnboardingCustody,
             OnboardingField,
             OnboardingMethod,
+            CreateAccountRequest,
+            AccountProbeView,
+            CreateAccountResponse,
             // Fleet shape types
             FleetMode,
             OsRequirement,

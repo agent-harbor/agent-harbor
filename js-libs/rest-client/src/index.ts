@@ -389,6 +389,9 @@ export type {
   OnboardingCustody,
   OnboardingField,
   OnboardingMethod,
+  CreateAccountRequest,
+  AccountProbeView,
+  CreateAccountResponse,
   // Session-Sharing M9 moderated-driving (suggest-and-approve) types
   SuggestionStatus,
   Suggestion,

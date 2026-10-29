@@ -265,6 +265,16 @@ probe-then-seal table above has one implementation.
   does not fit this host's disk). Login-shaped methods (`setup_token`, `cli_login`,
   `browser_session`) point to `ah credentials add` / `import` until `ah accounts add` drives
   them. `--only` is OB4.
+- **OB5** implemented (2026-10-31): `POST /api/v1/accounts` (`CreateAccountRequest` /
+  `CreateAccountResponse`, OpenAPI and the TS client's `createAccount` updated), mounted with the
+  credentials routes' tenant middleware and owner scoping. The descriptor-to-submission rule is one
+  function, `ah_rest_server::handlers::login::key_submission`, shared with `ah accounts add`. The
+  daemon's `RegistryCredentialsProvider` gains its one write, `add_key_account`, over the same
+  `onboard_key`; any other provider refuses. Refusals answer 400 (missing or undeclared field),
+  409 (label taken), 422 (key refused), 503 (provider unreachable) and 403 (another
+  organization); a storage failure answers 500 without its detail. The request's `Debug` prints
+  field names only. Tests: the provider path against the loopback provider (stored, then listed
+  without the key; a refused key and a foreign owner store nothing) and the status mapping.
 - **NEEDS-LIVE (operator workstation).** Whether a Kimi Code key is accepted by the Kimi
   platform's balance endpoint (`api.moonshot.ai`) is unconfirmed: if the coding-plan key is
   served only by the coding endpoint, the probe would refuse a valid key, and `--no-probe` is the

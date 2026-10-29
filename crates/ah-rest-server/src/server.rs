@@ -1036,6 +1036,10 @@ impl Server {
             // (re-run the M2 login flow via the M5 orchestrator) / Verify /
             // 2FA / browser-session / reset. All endpoints reuse the tenant
             // middleware and are scoped to the caller's (tenant, user) owner.
+            // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
+            // coding-plan key, checked with its provider, then stored. Same
+            // tenant middleware and owner scoping as the credentials routes.
+            .route("/accounts", post(handlers::credentials::create_account))
             .route("/credentials", get(handlers::credentials::list_credentials))
             .route(
                 "/credentials/:id",

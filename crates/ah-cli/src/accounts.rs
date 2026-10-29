@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-use ah_credentials::onboarding::{CollectorProbe, KeyPlan, KeySubmission, onboard_key};
+use ah_credentials::onboarding::{CollectorProbe, onboard_key};
 use ah_credentials::registry::AccountRegistry;
 use ah_rest_api_contract::OnboardingMethodKind;
 use anyhow::{Context, Result, bail};
@@ -126,69 +126,43 @@ impl AccountsArgs {
 
 async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
     let caps = ah_rest_server::handlers::login::login_capabilities_for(&args.provider);
-    let Some(method) = caps.onboarding_method(args.method.as_deref()).cloned() else {
-        match &args.method {
-            Some(wanted) => bail!("{} offers no `{wanted}` method", caps.display_name),
-            None => bail!(
-                "Agent Harbor has no onboarding method for '{}' yet{}",
-                args.provider,
-                caps.notice.map(|notice| format!(": {notice}")).unwrap_or_default()
-            ),
-        }
-    };
-    let plan = KeyPlan::from_provider(&caps.provider);
-    let (OnboardingMethodKind::ApiKey, Some(plan)) = (method.kind, plan) else {
-        // Login-shaped methods are the existing acquisition flows.
-        bail!(
-            "{} is added with `{}` here; use `ah credentials add` / `ah credentials import` for \
-             it until `ah accounts add` drives that method",
-            caps.display_name,
-            method.label
-        );
-    };
 
-    // Exactly the descriptor's fields: the secret key, then companions.
-    let mut companions = BTreeMap::new();
-    let mut extra: BTreeMap<String, String> = BTreeMap::new();
+    // The non-secret fields from flags.
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
     for field in &args.fields {
         let (name, value) = field
             .split_once('=')
             .with_context(|| format!("--field takes NAME=VALUE, got '{field}'"))?;
-        extra.insert(name.trim().to_string(), value.to_string());
+        fields.insert(name.trim().to_string(), value.to_string());
     }
     if let Some(group_id) = &args.group_id {
-        extra.insert("group_id".into(), group_id.clone());
+        fields.insert("group_id".into(), group_id.clone());
     }
-    let mut api_key = None;
-    for field in &method.fields {
-        if field.secret {
-            if extra.contains_key(&field.name) {
+    // The secret field of a key-shaped method: never from a flag, read only
+    // once the method is known to want it.
+    if let Some(method) = caps
+        .onboarding_method(args.method.as_deref())
+        .filter(|method| method.kind == OnboardingMethodKind::ApiKey)
+    {
+        for field in method.fields.iter().filter(|field| field.secret) {
+            if fields.contains_key(&field.name) {
                 bail!(
                     "{} is a secret: pass it with --key-stdin, --key-file or the prompt",
                     field.name
                 );
             }
-            api_key = Some(read_secret(
-                &args,
-                &field.label,
-                method.help_url.as_deref(),
-            )?);
-        } else if let Some(value) = extra.remove(&field.name) {
-            companions.insert(field.name.clone(), value);
+            let secret = read_secret(&args, &field.label, method.help_url.as_deref())?;
+            fields.insert(field.name.clone(), secret);
         }
     }
-    if let Some(unknown) = extra.keys().next() {
-        bail!("{} has no field '{unknown}'", caps.display_name);
-    }
-
-    let submission = KeySubmission {
-        plan,
-        label: args.label.clone().unwrap_or_else(|| caps.provider.clone()),
-        api_key: api_key.unwrap_or_default(),
-        companions,
-        probe: !args.no_probe,
-        replace: args.replace,
-    };
+    let submission = ah_rest_server::handlers::login::key_submission(
+        &caps,
+        args.method.as_deref(),
+        args.label.as_deref(),
+        fields,
+        !args.no_probe,
+        args.replace,
+    )?;
     let credentials = credentials_config_for(config)?;
     let outcome = onboard_key(
         &credentials,

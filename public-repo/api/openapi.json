@@ -1717,6 +1717,67 @@
           "host_bound"
         ]
       },
+      "AccountProbeView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The provider accepted the key.",
+            "required": [
+              "windows",
+              "limitsKnown",
+              "status"
+            ],
+            "properties": {
+              "limitsKnown": {
+                "type": "boolean",
+                "description": "Whether any of them carries a known reading."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "verified"
+                ]
+              },
+              "windows": {
+                "type": "integer",
+                "description": "Limit windows the check read.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stored without a check; the first use verifies it.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unverified"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The same key was already stored under the label; nothing changed.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unchanged"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How the submitted key was checked."
+      },
       "AccountRefreshAttempt": {
         "type": "object",
         "description": "One path an account's refresh tried (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an active\nrefresh\", \"The record of a refresh\"). Identifiers and outcomes only.",
@@ -5235,6 +5296,94 @@
           "session_id": {
             "type": "string",
             "description": "Session ID"
+          }
+        }
+      },
+      "CreateAccountRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts`: add an account with a key-shaped onboarding method\n(`specs/Account-Onboarding.md` §\"REST: key submission\", milestone OB5).\n\n`fields` carries the method's declared fields by name, the secret ones\nincluded. The server never echoes, logs or returns a field value, and the\n`Debug` form of this type prints field names only.",
+        "required": [
+          "provider"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "description": "The method's fields by name (`api_key`, `group_id`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account label; the provider key when absent."
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The method (`api_key`); the provider's preferred one when absent."
+          },
+          "probe": {
+            "type": "boolean",
+            "description": "Whether to check the key with the provider before storing it (default\ntrue; false stores it unverified)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider (`minimax`, `kimi`, `zai`; aliases as the descriptor accepts)."
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Whether a different key already stored under the label may be replaced."
+          }
+        }
+      },
+      "CreateAccountResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts` response. It never contains a field value.",
+        "required": [
+          "label",
+          "provider",
+          "accountId",
+          "method",
+          "credentialKind",
+          "probe",
+          "changed"
+        ],
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The registry id (`opencode:<label>`)."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether anything was written."
+          },
+          "credentialKind": {
+            "type": "string",
+            "description": "The credential kind stored (`static-key`)."
+          },
+          "label": {
+            "type": "string",
+            "description": "The account label."
+          },
+          "method": {
+            "type": "string",
+            "description": "The method used (`api_key`)."
+          },
+          "probe": {
+            "$ref": "#/components/schemas/AccountProbeView",
+            "description": "How the key was checked."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key."
           }
         }
       },

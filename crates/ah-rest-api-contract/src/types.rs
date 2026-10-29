@@ -10856,6 +10856,93 @@ pub struct LoginCapabilitiesResponse {
     pub onboarding_methods: Vec<OnboardingMethod>,
 }
 
+/// `POST /api/v1/accounts`: add an account with a key-shaped onboarding method
+/// (`specs/Account-Onboarding.md` §"REST: key submission", milestone OB5).
+///
+/// `fields` carries the method's declared fields by name, the secret ones
+/// included. The server never echoes, logs or returns a field value, and the
+/// `Debug` form of this type prints field names only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountRequest {
+    /// The provider (`minimax`, `kimi`, `zai`; aliases as the descriptor accepts).
+    pub provider: String,
+    /// The method (`api_key`); the provider's preferred one when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// The account label; the provider key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The method's fields by name (`api_key`, `group_id`).
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// Whether to check the key with the provider before storing it (default
+    /// true; false stores it unverified).
+    #[serde(default = "default_true")]
+    pub probe: bool,
+    /// Whether a different key already stored under the label may be replaced.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl std::fmt::Debug for CreateAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateAccountRequest")
+            .field("provider", &self.provider)
+            .field("method", &self.method)
+            .field("label", &self.label)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("probe", &self.probe)
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// How the submitted key was checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AccountProbeView {
+    /// The provider accepted the key.
+    Verified {
+        /// Limit windows the check read.
+        windows: usize,
+        /// Whether any of them carries a known reading.
+        #[serde(rename = "limitsKnown")]
+        limits_known: bool,
+    },
+    /// Stored without a check; the first use verifies it.
+    Unverified,
+    /// The same key was already stored under the label; nothing changed.
+    Unchanged,
+}
+
+/// `POST /api/v1/accounts` response. It never contains a field value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountResponse {
+    /// The account label.
+    pub label: String,
+    /// The canonical provider key.
+    pub provider: String,
+    /// The registry id (`opencode:<label>`).
+    pub account_id: String,
+    /// The method used (`api_key`).
+    pub method: String,
+    /// The credential kind stored (`static-key`).
+    pub credential_kind: String,
+    /// How the key was checked.
+    pub probe: AccountProbeView,
+    /// Whether anything was written.
+    pub changed: bool,
+}
+
 impl OnboardingMethodKind {
     /// The wire spelling (`api_key`, …); `unsupported` for an unknown kind.
     pub fn as_str(self) -> &'static str {

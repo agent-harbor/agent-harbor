@@ -6448,6 +6448,44 @@ export interface OnboardingField {
   helpUrl?: string;
 }
 
+/**
+ * `POST /api/v1/accounts` request: add an account with a key-shaped method
+ * (specs/Account-Onboarding.md OB5). `fields` carries the method's declared
+ * fields by name, secrets included; the server never echoes them. Mirrors the
+ * Rust `CreateAccountRequest`.
+ */
+export interface CreateAccountRequest {
+  /** The provider (`minimax`, `kimi`, `zai`). */
+  provider: string;
+  /** The method (`api_key`); the provider's preferred one when absent. */
+  method?: string;
+  /** The account label; the provider key when absent. */
+  label?: string;
+  /** The method's fields by name (`api_key`, `group_id`). */
+  fields: Record<string, string>;
+  /** Check the key with the provider first (default true). */
+  probe?: boolean;
+  /** Replace a different key already stored under the label. */
+  replace?: boolean;
+}
+
+/** How a submitted key was checked. Mirrors the Rust `AccountProbeView`. */
+export type AccountProbeView =
+  | { status: 'verified'; windows: number; limitsKnown: boolean }
+  | { status: 'unverified' }
+  | { status: 'unchanged' };
+
+/** `POST /api/v1/accounts` response; never contains a field value. */
+export interface CreateAccountResponse {
+  label: string;
+  provider: string;
+  accountId: string;
+  method: string;
+  credentialKind: string;
+  probe: AccountProbeView;
+  changed: boolean;
+}
+
 /** One way to add an account for a provider. Mirrors the Rust `OnboardingMethod`. */
 export interface OnboardingMethod {
   /** How the credential is obtained. */
