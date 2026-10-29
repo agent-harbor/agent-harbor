@@ -53,6 +53,7 @@ use std::time::Duration;
 
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
+use ah_credentials::account_health::{AccountHealthRecord, HealthState};
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
     ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
@@ -1643,7 +1644,11 @@ fn print_list(
     single_account: bool,
 ) -> Result<()> {
     if json {
-        let text = serde_json::to_string_pretty(list).context("encoding the list")?;
+        // The REST list shape, each account with the proxy's health record
+        // when this host's store has one (decision Q95).
+        let mut value = serde_json::to_value(list).context("encoding the list")?;
+        held.add_health_json(&mut value, list.now_ms);
+        let text = serde_json::to_string_pretty(&value).context("encoding the list")?;
         writeln!(out, "{text}").context("writing to stdout")?;
     } else {
         // Where the merged state comes from (AL16), on stderr like the
@@ -1667,9 +1672,15 @@ fn print_list(
 /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces"). Read from this host's registry, which the daemon's account
 /// limits list does not carry.
+///
+/// It also carries the remote LLM proxy's account health records of this
+/// host's store (`account-health.json`; decision Q95 of
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Account health), which
+/// AVAILABLE, the single-account view's "Health" block and `--json` show.
 #[derive(Debug, Clone, Default)]
 pub struct HeldCells {
     cells: std::collections::BTreeMap<String, HeldCell>,
+    health: std::collections::BTreeMap<String, AccountHealthRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -1685,8 +1696,24 @@ impl HeldCells {
     /// registry that cannot be read yields no cells: the column then shows
     /// what the daemon reports.
     pub async fn load(credentials: &CredentialsConfig) -> Self {
+        // The proxy's health file, when this host runs `serve-remote` on
+        // this store: never a secret, and unreadable is simply absent.
+        let health = credentials
+            .storage_dir()
+            .ok()
+            .and_then(|dir| ah_credentials::account_health::read_account_health(&dir))
+            .map(|file| {
+                file.accounts
+                    .into_iter()
+                    .map(|record| (record.account_id.clone(), record))
+                    .collect()
+            })
+            .unwrap_or_default();
         let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
-            return Self::default();
+            return Self {
+                health,
+                ..Self::default()
+            };
         };
         let mut cells = std::collections::BTreeMap::new();
         let this_device = ah_credentials::held::this_host_device_id(credentials);
@@ -1728,7 +1755,39 @@ impl HeldCells {
                 cell,
             );
         }
-        Self { cells }
+        Self { cells, health }
+    }
+
+    /// The proxy's health record of `account_id`, if this host's store has
+    /// one (decision Q95).
+    fn health(&self, account_id: &str) -> Option<&AccountHealthRecord> {
+        self.health.get(account_id)
+    }
+
+    /// Add to each account of the `--json` list `value` the `health` object
+    /// of its record: the record as the proxy stored it, with `state` as it
+    /// is at `now_ms` (a lapsed suspect episode reads `healthy`) and `why`,
+    /// the one-line explanation the human view prints.
+    fn add_health_json(&self, value: &mut serde_json::Value, now_ms: i64) {
+        let Some(accounts) = value.get_mut("accounts").and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        for account in accounts {
+            let Some(record) = account
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| self.health(id))
+            else {
+                continue;
+            };
+            let Ok(mut health) = serde_json::to_value(record) else {
+                continue;
+            };
+            health["state"] = serde_json::Value::from(record.state_at(now_ms).as_str());
+            health["why"] = serde_json::Value::from(record.explanation(now_ms));
+            account["health"] = health;
+        }
     }
 
     /// The cell of `account_id` at `now_ms`, if it is held or retired.
@@ -1887,6 +1946,11 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
             if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
                 cells.credential = cell;
             }
+            cells.available = available_with_health(
+                cells.available,
+                held.health(&account.account_id),
+                list.now_ms,
+            );
             cells
         })
         .collect();
@@ -2513,6 +2577,68 @@ fn expiry_phrase(role: &str, at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// The AVAILABLE cell with the proxy's account health (decision Q95): an
+/// unhealthy account is not selected whatever its windows say, so
+/// `unhealthy (401)` replaces the cell; a suspect one is still selected, so
+/// the cell keeps its value and adds `· 401 suspect`.
+fn available_with_health(
+    available: String,
+    record: Option<&AccountHealthRecord>,
+    now_ms: i64,
+) -> String {
+    match record.map(|record| record.state_at(now_ms)) {
+        Some(HealthState::Unhealthy) => "unhealthy (401)".to_string(),
+        Some(HealthState::Suspect) => format!("{available} · 401 suspect"),
+        Some(HealthState::Healthy) | None => available,
+    }
+}
+
+/// The single-account view's "Health" block (decision Q95): the state and
+/// since when, why (the rule and the evidence), the episode's first and last
+/// `401`, and the second channel's result. Times are UTC, like the rest of
+/// the view. No secret: the record holds none.
+fn render_health(text: &mut String, record: &AccountHealthRecord, now_ms: i64) {
+    let state = record.state_at(now_ms);
+    let since = match state {
+        HealthState::Unhealthy => record.unhealthy_at_ms.unwrap_or(record.last_failure_at_ms),
+        HealthState::Suspect => record.first_failure_at_ms,
+        HealthState::Healthy => {
+            record.recovered.map_or(record.last_failure_at_ms, |recovery| recovery.at_ms)
+        }
+    };
+    detail_line(
+        text,
+        2,
+        "Health",
+        &format!("{} since {}", state.as_str(), utc_clock(since)),
+    );
+    detail_line(text, 4, "why", &record.explanation(now_ms));
+    detail_line(
+        text,
+        4,
+        "401s",
+        &format!(
+            "{} from {} to {} (window {}, at least {})",
+            record.failures,
+            utc_clock(record.first_failure_at_ms),
+            utc_clock(record.last_failure_at_ms),
+            ah_credentials::account_health::short_duration(record.window_ms),
+            record.min_failures
+        ),
+    );
+    let second = match &record.second_channel {
+        Some(check) => format!(
+            "{} via {} at {}{}",
+            check.outcome.as_str(),
+            check.method,
+            utc_clock(check.at_ms),
+            check.detail.as_deref().map_or_else(String::new, |detail| format!(": {detail}"))
+        ),
+        None => "not checked yet".to_string(),
+    };
+    detail_line(text, 4, "second channel", &second);
+}
+
 /// `at_ms` as `2026-10-22 18:00 UTC`: absolute and the same on every host.
 fn utc_clock(at_ms: i64) -> String {
     use chrono::TimeZone as _;
@@ -2563,7 +2689,19 @@ fn render_account_details(
     };
     detail_line(text, 2, "Plan", &plan);
     detail_line(text, 2, "Signed in", signed_in_name(&account.signed_in));
-    detail_line(text, 2, "Available", &availability_cell(account, now_ms));
+    detail_line(
+        text,
+        2,
+        "Available",
+        &available_with_health(
+            availability_cell(account, now_ms),
+            held.health(&account.account_id),
+            now_ms,
+        ),
+    );
+    if let Some(record) = held.health(&account.account_id) {
+        render_health(text, record, now_ms);
+    }
     if let Some(refreshing) = &account.refreshing {
         detail_line(text, 2, "Refreshing", &refreshing_line(refreshing, now_ms));
     }

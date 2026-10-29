@@ -172,6 +172,11 @@ pub(crate) async fn resume_native_here(
             argv: &argv,
             cwd: &cwd,
             follow_native_session: Some(&located.transcript),
+            // Resumed in place: its history before the resume is not in the
+            // continuation's recording, so the recorder does not list it and
+            // a later import still uploads it (Fleet-Session-Archive.md §3
+            // "Exclusions").
+            follow_in_place: true,
         },
         &recording,
         RecordOutput::File(output_log.clone()),

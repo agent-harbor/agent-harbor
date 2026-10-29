@@ -1318,7 +1318,23 @@ fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
 #[cfg(unix)]
 #[test]
 fn nixpkgs_package_exports_same_activation_contract() {
-    let mut log = TestLog::new("nixpkgs_package_exports_same_activation_contract");
+    const TEST: &str = "nixpkgs_package_exports_same_activation_contract";
+    // The fork checkout is a sibling of this repository, not part of it, so a
+    // clone of agent-harbor alone (a CI runner, a fresh worktree) does not have
+    // it. That is a missing resource, recorded as a skip with ci-skip-tracker
+    // (docs/contributors/how-to-skip-tests-in-CI.md). A checkout the caller
+    // names explicitly that is not there is a misconfiguration and still fails
+    // below.
+    if env::var_os("AGENT_HARBOR_NIXPKGS_CHECKOUT").is_none() && !nixpkgs_checkout().is_dir() {
+        let reason = format!(
+            "agent-harbor/nixpkgs fork checkout is absent at {}; set AGENT_HARBOR_NIXPKGS_CHECKOUT to run it",
+            nixpkgs_checkout().display()
+        );
+        ci_skip_tracker::record_skipped_test(TEST, &reason);
+        let _ = writeln!(std::io::stderr(), "SKIP {TEST}: {reason}");
+        return;
+    }
+    let mut log = TestLog::new(TEST);
     let checkout = nixpkgs_checkout();
     assert!(
         checkout.is_dir(),

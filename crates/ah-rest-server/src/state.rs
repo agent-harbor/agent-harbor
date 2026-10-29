@@ -2275,6 +2275,9 @@ pub struct AppState {
     /// so history endpoints answer `503 history-unavailable` rather than
     /// touching the user's OS credential store.
     pub chat_history_keys: Arc<dyn ah_local_db::ChatHistoryKeySource>,
+    /// The session index over every recorded session
+    /// (`specs/Fleet-Session-Archive.md` §4; [`crate::session_index`]).
+    pub session_index: Arc<crate::session_index::SessionIndexService>,
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
@@ -3286,6 +3289,12 @@ pub struct AppState {
     /// (reads NO headers); a test that needs a specific authority injects a
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+
+    /// The reverse streams of the local daemons connected to this server, and
+    /// the attach and diff requests sent down them
+    /// (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;
+    /// `GET /api/v1/daemon-channel`).
+    pub daemon_channels: Arc<crate::daemon_channel::DaemonChannels>,
 }
 
 /// Default branch-maintenance service used when no database is available.

@@ -45,6 +45,8 @@ OPTIONS
 
 The positional set/delete forms currently write user scope. `--user` is accepted for explicitness. Other write scopes are available through the provisional compatibility subcommands below.
 
+`VALUE` is written with the schema type of `KEY` (an integer, a boolean, a number, an inline array or a string), and a value of the wrong type, outside the key's enum or outside its range is refused, naming the key, the scope and what the key accepts — never the value, which may be a secret; see [Configuration.md → Typed values on the command line](../Configuration.md#typed-values-on-the-command-line). A set or delete that a pin from a lower-precedence scope would discard — a pin on the key, on a table containing it, or on a key inside it — is refused with an error naming the pinning scope and the pinned path ([Admin-enforced values](../Configuration.md#admin-enforced-values)).
+
 **Examples:**
 
 ### ah config
@@ -114,7 +116,7 @@ ah config explain <KEY>
 
 DESCRIPTION
 
-These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`.
+These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`. Every subcommand — `show`, `get`, `explain`, `set`, `--delete`, `--explain-security` — reads and writes the same repository: the global `--repo` when given, otherwise the nearest version-control root above the working directory, the repository `ah task` and `ah agent start` load ([Configuration.md → Repository discovery](../Configuration.md#repository-discovery)). `set --scope repo` / `repo-user` write that repository's `.agents/config.toml` / `.agents/config.user.toml` (outside a repository they are refused, naming `--repo`); a key of the trusted-only `[plugin-host]` table is refused there.
 
 ### ah config reload
 

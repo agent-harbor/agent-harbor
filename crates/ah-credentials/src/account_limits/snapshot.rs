@@ -49,9 +49,31 @@ pub struct AccountLimits {
     /// The account-wide weekly window (`weekly`, scope `""`): the input of
     /// `weekly_pressure`, `new_window_bonus` and the M11 planner.
     pub weekly: Option<RateLimitInfo>,
+    /// The account's plan window at its limit whose reset is latest, of any
+    /// window kind and scope and however old the reading
+    /// ([`LimitSnapshotSource::exhausted_window`] read without a clock), or
+    /// `None` when no window was reported at its limit with a reset time.
+    /// [`Self::limited_until`] reads it against a clock: selection never
+    /// chooses an account it holds while another candidate is free
+    /// (`specs/Credentials-Management.md` § Multi-Account Selection Policy,
+    /// "Accounts known to be at a limit"; fleet bug FC10).
+    pub limit_reached: Option<RateLimitInfo>,
 }
 
 impl AccountLimits {
+    /// Until when the account is known to be at a limit at `now`: the reset
+    /// of [`Self::limit_reached`] while it is still ahead, else `None`. A
+    /// held limit does not age (`ah_account_limits::classify_freshness`
+    /// checks `Held` before staleness, decision Q86's freshness budget does
+    /// not apply to it), so a reading of any age counts; a limit whose reset
+    /// has passed holds nothing (the window rolled over).
+    pub fn limited_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.limit_reached
+            .as_ref()
+            .and_then(|window| window.reset_at)
+            .filter(|reset_at| *reset_at > now)
+    }
+
     /// The window a reader that wants "the account's plan usage" reads: the
     /// weekly window, else the rolling 5-hour window. The session cost
     /// report (`ah session cost`), the highest-limit strategy and
@@ -110,6 +132,12 @@ pub trait LimitSnapshotSource: std::fmt::Debug + Send + Sync {
         AccountLimits {
             rolling_5h: self.window(&id, WindowKind::Rolling5h, ""),
             weekly: self.window(&id, WindowKind::Weekly, ""),
+            // Read without a clock: `i64::MIN` makes every window at its
+            // limit with a reset time "held", and the latest reset among them
+            // is the one `limited_until` compares with the caller's `now`
+            // (held at `now` exactly when that latest reset is still ahead),
+            // so the selection policy stays a pure function of its `now`.
+            limit_reached: self.exhausted_window(&id, i64::MIN),
         }
     }
 }

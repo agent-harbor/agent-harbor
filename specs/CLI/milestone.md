@@ -116,8 +116,8 @@ EXAMPLES
 
 When the gate flips the status it also announces the milestone boundary on the agent
 notification channel: one `workflow.milestone_landed` into the queue of the session that
-launched the workflow (resolved like every producer's recipient — `AH_SUPERVISOR_SESSION_ID`,
-then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
+launched the workflow (resolved like every producer's recipient — `AH_NOTIFY_SESSION_ID`
+(deprecated alias `AH_SUPERVISOR_SESSION_ID`), then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
 plan file's name and `ah milestone status <plan>` as its `follow_up`. A refused gate, a
 milestone that was already completed, and a run with no session to tell publish nothing.
 `ah review milestone` is the same gate and announces the same way

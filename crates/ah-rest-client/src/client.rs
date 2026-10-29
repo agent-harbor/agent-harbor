@@ -1686,6 +1686,56 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
+    /// Search the sessions of the caller's tenant
+    /// (`GET /api/v1/search/sessions`, `specs/Federated-Session-Search.md`
+    /// §3.3): `limit` hits at most, of `agent` only when given.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        agent: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionSearchResponse> {
+        let mut url = self.base_url.join("/api/v1/search/sessions")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            if let Some(limit) = limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(agent) = agent {
+                pairs.append_pair("agent", agent);
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// The turns of a session around the turns that match `around`
+    /// (`GET /api/v1/sessions/{id}/excerpt`), with `context` turns on each
+    /// side, for at most `max` matches.
+    pub async fn session_excerpt(
+        &self,
+        session_id: &str,
+        around: &str,
+        context: Option<usize>,
+        max: Option<usize>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionExcerptResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/excerpt",
+            encode_path_segment(session_id)
+        ))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("around", around);
+            if let Some(context) = context {
+                pairs.append_pair("context", &context.to_string());
+            }
+            if let Some(max) = max {
+                pairs.append_pair("max", &max.to_string());
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// List a task's feedback requests (`GET /api/v1/tasks/{id}/feedback`).
     pub async fn list_task_feedback(
         &self,
@@ -2101,7 +2151,7 @@ impl RestClient {
         body: &RecordingAppendRequest,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = format!("/api/v1/sessions/{}/recording/append", session_id);
-        match self.recording_append_binary(&url, body).await {
+        match self.recording_append_binary(&url, body, None).await {
             Err(RestClientError::ServerError { status, .. })
                 if status == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
             {
@@ -2109,6 +2159,97 @@ impl RestClient {
             }
             result => result,
         }
+    }
+
+    /// [`Self::recording_append`] carrying `headers` besides the credential:
+    /// a local daemon names its device id (`X-AH-Device-Id`), the origin of
+    /// the direct session it uploads (Self-Hosted-Fleet M20). Binary upload
+    /// only.
+    pub async fn recording_append_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = self.base_url.join(&format!("/api/v1/sessions/{session_id}/recording/append"))?;
+        let mut request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
+            .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
+            .body(body.frames.clone());
+        if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
+            request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
+    }
+
+    /// [`Self::recording_finalize`] carrying `headers` besides the credential.
+    pub async fn recording_finalize_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/recording/finalize"),
+            headers,
+            Some(body),
+        )
+        .await
+    }
+
+    /// [`Self::open_event_stream`] carrying `headers` besides the credential.
+    pub async fn open_event_stream_with_headers(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<EventStream> {
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .get(url)
+            .headers(headers)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let response = self.send_authenticated(request).await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(EventStream::from_response(response))
+    }
+
+    /// POST a streamed body of `content_type` to `path`, carrying `headers`
+    /// besides the credential, and wait for the answer, which the server sends
+    /// once the stream ends (or it stops reading it). The body cannot be
+    /// replayed, so a refused credential is renewed before the request rather
+    /// than after it. A non-`2xx` answer is the server's error.
+    pub async fn post_byte_stream<S>(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        content_type: &str,
+        body: S,
+    ) -> RestClientResult<StatusCode>
+    where
+        S: futures::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static,
+    {
+        self.ensure_fresh_credential().await?;
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, content_type)
+            .body(reqwest::Body::wrap_stream(body));
+        let (response, _) = self.send_with_current_credential(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(status)
     }
 
     /// Finalize the upstream session recording (M10).
@@ -2119,6 +2260,57 @@ impl RestClient {
     ) -> RestClientResult<RecordingFinalizeResponse> {
         let url = format!("/api/v1/sessions/{}/recording/finalize", session_id);
         self.post(&url, body).await
+    }
+
+    /// Register an agent-native session converted on this host as an
+    /// imported session (`POST /api/v1/sessions/import`,
+    /// Fleet-Session-Archive.md §3 "Registration").
+    pub async fn import_session(
+        &self,
+        body: &SessionImportRequest,
+    ) -> RestClientResult<SessionImportResponse> {
+        self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// [`Self::recording_append`] for an imported session: the request names
+    /// the recording generation of the registration it uploads for
+    /// ([`RECORDING_GENERATION_HEADER`]), which the server requires for an
+    /// imported session and refuses with `409` when a later registration
+    /// superseded it (Fleet-Session-Archive.md §3 "Recording generation").
+    /// Sent in the binary frame encoding only; the server that has the import
+    /// route has it.
+    pub async fn imported_recording_append(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        self.recording_append_binary(&url, body, Some(recording_generation)).await
+    }
+
+    /// [`Self::recording_finalize`] for an imported session, naming its
+    /// recording generation (see [`Self::imported_recording_append`]).
+    pub async fn imported_recording_finalize(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        let url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/recording/finalize",
+            session_id
+        ))?;
+        let request = self
+            .http_client
+            .post(url)
+            .header(
+                RECORDING_GENERATION_HEADER,
+                recording_generation.to_string(),
+            )
+            .json(body);
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
     }
 
     /// Get session info (fleet and endpoints)
@@ -2566,6 +2758,7 @@ impl RestClient {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create
@@ -2661,6 +2854,7 @@ impl RestClient {
         &self,
         path: &str,
         body: &RecordingAppendRequest,
+        recording_generation: Option<u64>,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = if path.starts_with("http") {
             path.to_string()
@@ -2676,6 +2870,9 @@ impl RestClient {
             .body(body.frames.clone());
         if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
             request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        if let Some(generation) = recording_generation {
+            request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
         }
         // The uploader's credential is renewed the same way as every other
         // request's: once, then the server's answer stands.

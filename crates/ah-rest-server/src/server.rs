@@ -1479,6 +1479,12 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
+            // daemon follows for its index of this server's sessions.
+            .route(
+                "/session-lifecycle/events",
+                get(handlers::session_lifecycle::stream_session_lifecycle),
+            )
             .route(
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
@@ -1736,6 +1742,16 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // Fleet-Session-Archive FSA5 — search the session index of the
+            // caller's tenant, and excerpt one session around a match.
+            .route(
+                "/search/sessions",
+                get(handlers::session_search::search_sessions),
+            )
+            .route(
+                "/sessions/:id/excerpt",
+                get(handlers::session_search::session_excerpt),
+            )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
             .route(
@@ -1761,10 +1777,32 @@ impl Server {
                 "/native-sessions/resume",
                 post(handlers::session_continuation::resume_native_session),
             )
+            // Self-Hosted-Fleet M20 — a local daemon registers a session that
+            // runs on its machine, and serves attach and diff of such sessions
+            // over its reverse stream (Auto-Daemonization.md § Daemon as local
+            // proxy, items 5 and 6).
+            .route(
+                "/sessions/:id/direct",
+                put(handlers::direct_sessions::register_direct_session),
+            )
+            .route(
+                "/daemon-channel",
+                get(handlers::direct_sessions::daemon_channel_stream),
+            )
+            .route(
+                "/daemon-channel/:request_id",
+                post(handlers::direct_sessions::daemon_channel_answer),
+            )
             // M10 — AHR upstream streaming
+            // The default 2 MiB body limit would refuse a single large frame
+            // (an imported tool output of several MiB); the route's own bound
+            // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
+            // §3 "Upload format").
             .route(
                 "/sessions/:id/recording/append",
-                post(handlers::recording::append_recording),
+                post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
+                    ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/recording/finalize",

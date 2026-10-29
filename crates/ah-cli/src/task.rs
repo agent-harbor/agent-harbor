@@ -1210,6 +1210,7 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            allowed_tools: None,
         }
     }
 
@@ -8985,11 +8986,65 @@ expect:
     }
 
     /// Tests Codex CLI with deterministic Git-backed isolation.
+    ///
+    /// The session runs in a Git worktree of its own and the launch removes
+    /// it when the session ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+    /// § "Cleanup"), so what the session saw is recorded by the agent itself,
+    /// while it runs, into the test's log directory: its working directory,
+    /// that directory's Git directory, and the file it wrote there.
     #[test]
     #[serial_test::parallel(env)]
     fn integration_test_codex_git_isolation() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
-        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let observed = context.log_dir.join("session-workspace.txt");
+        let observe_command = format!(
+            "{{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; cat test.txt; }} > '{}'",
+            observed.display()
+        );
+        let scenario_path = context.log_dir.join("git-isolation-scenario.yaml");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_git_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Recording the workspace.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-record-workspace
+      args:
+        command: "{}"
+      result: Workspace recorded
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#,
+                observe_command.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+        )?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
@@ -9000,35 +9055,49 @@ expect:
             context.repo.path().display(),
             context.full_output_hint()
         );
+        let observed = fs::read_to_string(&observed).with_context(|| {
+            format!(
+                "read {}; {}",
+                observed.display(),
+                context.full_output_hint()
+            )
+        })?;
+        let mut observed = observed.lines();
+        let session_cwd = PathBuf::from(observed.next().unwrap_or_default());
+        let session_common_dir = PathBuf::from(observed.next().unwrap_or_default());
+        let session_file = observed.collect::<Vec<_>>().join("\n");
         let worktree_root = context.git_worktree_root();
+        anyhow::ensure!(
+            session_cwd.parent() == Some(worktree_root.canonicalize()?.as_path()),
+            "the session did not run in a Git worktree under {}: {}; {}",
+            worktree_root.display(),
+            session_cwd.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_common_dir == context.repo.path().canonicalize()?.join(".git"),
+            "the session's workspace is not a worktree of the source repository: {}; {}",
+            session_common_dir.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_file == CODEX_TEST_CONTENT.trim_end_matches('\n'),
+            "the session's test.txt content mismatch: {session_file:?}; {}",
+            context.full_output_hint()
+        );
+
+        // The session's worktree ended with it: nothing under the root and
+        // no registration left in the source repository.
         let mut worktrees = fs::read_dir(&worktree_root)
             .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         worktrees.retain(|path| path.is_dir());
         anyhow::ensure!(
-            worktrees.len() == 1,
-            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktrees.is_empty(),
+            "the ended session left Git workspaces under {}: {:?}; {}",
             worktree_root.display(),
             worktrees,
-            context.full_output_hint()
-        );
-        let worktree = &worktrees[0];
-        context.assert_expected_file(worktree)?;
-        anyhow::ensure!(
-            worktree.canonicalize()? != context.repo.path().canonicalize()?,
-            "Git-isolated workspace resolved to the source checkout; {}",
-            context.full_output_hint()
-        );
-        let git_dir = std::process::Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(worktree)
-            .env("HOME", context._home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        anyhow::ensure!(
-            git_dir.status.success(),
-            "isolated workspace is not a valid Git worktree; {}",
             context.full_output_hint()
         );
         let worktree_list = std::process::Command::new("git")
@@ -9048,8 +9117,8 @@ expect:
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            registered.len() == 2 && registered.iter().any(|path| path == worktree),
-            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            registered.len() == 1,
+            "the ended session left a registered worktree: {registered:?}; {}",
             context.full_output_hint()
         );
         server.assert_observed()?;

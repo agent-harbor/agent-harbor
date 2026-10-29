@@ -1218,3 +1218,50 @@
    =ah-background-proc control::tests::every_operation_round_trips_over_the_socket=, at
    =control.rs:780=: =matches!(answers.first(), Some(ControlAnswer::Background { session_id,
    .. }) if session_id == "ses_control")=. New this run; not investigated.
+
+* 2026-10-28: both `ah-proc-contain` failures are the runner, measured on both sides
+
+  Run 40337148530 left the Linux leg with three failures out of 17829, and the
+  two =ah-proc-contain= ones are now localised to the runner rather than to the
+  code under test. The same two tests, on a NixOS workstation (home-pc), through
+  the same =cargo nextest= profile:
+
+  | Test                                        | home-pc  | runner (gpu-server-001)         |
+  |---------------------------------------------+----------+---------------------------------|
+  | =a_stopped_leftover_..._act_on_sigterm=     | PASS 0.03s | FAIL 25.063s (bound is 10s)   |
+  | =only_processes_in_other_mount_namespaces...= | PASS 0.03s | FAIL + LEAK 0.231s            |
+
+  So neither is a product defect that a workstation can reproduce.
+
+** The 25s is `term_grace + kill_grace`, exactly
+
+   The test overrides =term_grace= to 15s and inherits =kill_grace: 10s= from
+   =quick()=. It panics at =tests.rs:128= with =25.001299642s= -- the sum, to the
+   millisecond, across three runs (25.009s, 25.093s, 25.101s, 25.063s). Both
+   waits elapsed in full.
+
+   Everything else in that test PASSES: =report.killed.is_empty()=,
+   =report.remaining.is_empty()= and =marker.exists()= all hold, so the =SIGCONT=
+   was delivered, the =SIGTERM= trap ran and the shell exited without =SIGKILL=.
+   The behaviour is right; only the notice is late. A full-timeout sleep rather
+   than an early wake is the signature of =wait_for_exit= (=process_tree/mod.rs=)
+   polling with nothing to watch: it watches a member only while
+   =read_stat(pid)= confirms =stat.start == start && !stat.zombie=, and with
+   =wake = NEVER = None= a member it declines to watch leaves =poll= an empty
+   descriptor set and a pure timeout.
+
+   *Not established:* why the runner would decline it. The child is our own, so
+   systemd's =ProtectProc= should not hide it, and the 0.03s pass on home-pc
+   shows the pidfd wake works where =/proc= is ordinary. Do not file this as a
+   zombie-liveness bug on the strength of the arithmetic alone.
+
+** Why neither gets a code change here
+
+   A recorded skip would suppress a signal whose cause is unknown, and the one
+   candidate mechanism above argues for the opposite of a widened bound -- a
+   containment layer that cannot read =/proc= should not infer that a process
+   has exited. Both want one runner-side observation first: whether
+   =read_stat= on a live own-child succeeds on =gpu-server-001=. That is a
+   =/proc= question on the host, like the disk floor in
+   [[file:2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org][the cargo-target note]],
+   and not a change to this crate.

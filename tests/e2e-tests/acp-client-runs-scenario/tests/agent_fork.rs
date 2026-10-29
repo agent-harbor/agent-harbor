@@ -1834,6 +1834,7 @@ impl PriorityServer {
             origin: None,
             sub_session_launch: None,
             priority: Some(priority),
+            allowed_tools: None,
         };
         let created = self.client()?.create_task(&request).await?;
         created.session_ids.first().cloned().context("a task has a root session")

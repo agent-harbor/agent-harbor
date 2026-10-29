@@ -51,6 +51,9 @@ pub mod subscription_mode;
 /// reach it in the same OpenAI shape as native ones (Credential-Automation M23
 /// part T2B).
 pub mod tool_calling;
+/// Halt Discovery HD-AREQ5: the full, redacted LLM traffic of a session,
+/// published for the recorder to keep in the session's AHR file.
+pub mod traffic_capture;
 pub mod translation_common;
 /// Process-scoped trust injection for an intercepting proxy CA, shared by the
 /// local launch and the remote-proxy launch.

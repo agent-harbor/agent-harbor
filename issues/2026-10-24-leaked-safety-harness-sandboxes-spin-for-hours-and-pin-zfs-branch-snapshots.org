@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: partly fixed (2026-10-27: the process leak is fixed; proposals 3 and 4 and the ah-cli launch paths remain)
+  :status: fixed (2026-10-27: process guarantee for every launcher, orphan reaping, owner registry + leak GC, ah health report; proposal 3 remains open)
   :recorded: 2026-10-24
   :observed_in: a developer host running several agent-harbor checkouts; leaked processes started 2026-10-23/24, before 678697d4c1d
   :area: tests/safety-harness/tests/layers_fail_closed.rs (layer7_a_case_is_contained_and_reaped, layer7_a_case_that_overruns_is_killed_and_reported), tests/safety-harness/src/bounded.rs, tests/safety-harness/src/lib.rs (SandboxedCommand), crates/sandbox-core (agent-harbor-sandbox-setup)
@@ -177,3 +177,226 @@
     workspaces' branch clones mounted) and 4 (free-space guard and a reaper
     that names the holders of busy clones) are not addressed.
 
+
+* Status 2026-10-27 (later): fleet evidence, the remaining root causes, fixed
+
+** New evidence (a fleet GPU host, this week)
+
+  - =agent-harbor-sandbox-setup= processes whose child ran
+    =/bin/sh -c 'while :; do :; done'= for 8 to 15 hours, each burning a
+    core, their mount namespaces keeping ZFS branch-snapshot clones busy —
+    the same shape as above, on a host other than the developer host.
+  - =ah_snapshot_branch-*= and =ah_snapshot_retained-snapshot-*= snapshots
+    were never destroyed. On 2026-10-27, 25 retained snapshots plus one
+    branch snapshot pinned 673 GB and the pool reached 98% full.
+  - The host's manager destroyed snapshots by hand three times.
+
+** Root causes (each confirmed in the code at origin/agents d99fdcbdc)
+
+  1. *Processes — =ah= launches.* The fix above (257ff1882) covered
+     =sbx-helper= only. =create_sandbox= in =crates/ah-cli/src/sandbox.rs=
+     (=ah sandbox=, the sandbox-jobs launcher) and the =ah agent start=
+     sandbox requested no death signal, so a =SIGKILL=ed =ah= left its setup
+     helper reparented and its workload running, exactly as described under
+     "Root cause" above.
+  2. *Processes — the delegated-scope relaunch.* =ah sandbox= and
+     =ah agent start= relaunch themselves into a transient systemd scope
+     (=relaunch_in_delegated_scope=). The relaunched =ah= is a child of the
+     outer one but had no death signal either: a =SIGKILL=ed outer =ah= left
+     the inner =ah= and its sandbox running in the scope with nothing waiting
+     for them.
+  3. *Processes — nothing ended an orphan.* Once a sandbox was orphaned, no
+     component looked for setup helpers whose launcher was gone; they ran
+     until someone killed them by hand.
+  4. *Branch snapshots and clones.* The only teardown that survives an
+     owner's =SIGKILL= is the owner-liveness worker
+     (=ah agent workspace heartbeat=). It was spawned in its owner's session,
+     process group and cgroup, so a Ctrl-C, a terminal hangup, a
+     process-group kill or a scope stop killed it together with its owner
+     (see issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org).
+     After that, the ledger reconciler is the only reaper, and it reaps only
+     what its own ledger names: a closure whose ledger was a test daemon's
+     deleted database is an intent-less resource it holds forever ("expired
+     lease is quarantine evidence only"), and a session closure in a live
+     ledger waits 24 h of salvage plus 24 h of lease. A clone still mounted in
+     a leaked sandbox's namespace (causes 1–3) cannot be destroyed at all.
+  5. *Retained snapshots.* =decide_zfs_intent_lease= holds
+     =persistent-retained-snapshot= intents unconditionally, the ZFS resource
+     provider refuses to destroy them, and =ah gc zfs-snapshots= selects them
+     only with =--include-session-snapshots= and only when someone runs it
+     (issues/2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org).
+     Nothing bounded their number or age.
+
+** Fixed
+
+  - *The process guarantee* (causes 1–2). =ah sandbox= requests the launcher
+    lifecycle (=Sandbox::with_launcher_lifecycle=: =SIGHUP=/=SIGINT=/=SIGTERM=
+    are forwarded, so =ah= survives them and tears its workspace down; the
+    setup helper and the namespace init carry =PR_SET_PDEATHSIG(SIGKILL)=).
+    =ah agent start= requests the death half only
+    (=Sandbox::dying_with_launcher=, new in sandbox-core), since it handles its
+    own signals. The delegated-scope supervisor arms =PR_SET_PDEATHSIG(SIGKILL)=
+    on the relaunched =ah= (=arm_death_signal=). A =SIGKILL= anywhere in the
+    chain therefore kills the namespace init, and the kernel kills the whole
+    PID namespace, including children that left the session or process group.
+    The PID-namespace init's death was chosen over a cgroup kill or a
+    subreaper because it holds for every launcher, with or without a delegated
+    cgroup, and for escapees of the session, the process group and the cgroup.
+  - *Orphan reaping* (cause 3). =sandbox_core::orphans= finds this user's setup
+    helpers whose parent is init or the user's =systemd= and ends them: each
+    namespace init first, then the helper, re-checking every pid's start time
+    before signalling it. It runs in the =ah= daemon's leak GC pass and at the
+    start of every =ah sandbox= run.
+  - *The worker survives its owner* (cause 4). The owner-liveness worker runs
+    in a session of its own and, when its owner is in a delegated =ah sandbox=
+    scope, in a transient scope of its own (=systemd-run --user --scope=).
+  - *The leak GC* (causes 4–5). Owners record their workspace closures and
+    retained snapshots in a per-user owner registry that does not depend on
+    =HOME=, =AH_HOME= or the daemon database. The =ah= daemon's periodic pass
+    (=crates/ah-cli/src/leak_sweeper.rs=, every 10 min) destroys, through the
+    snapshots daemon's exact operations, only objects that a record of this
+    user names, whose local =ah:owner= is this deployment, and whose recorded
+    owner (pid, start time, boot id) is provably dead: a session workspace
+    after a 10-minute grace, a retained snapshot past 72 h or beyond the newest
+    32 of its dataset (and older than 1 h). Objects with no record are collected
+    only by the conservative unattributed tier (see the follow-up below).
+  - *=ah health= reports it.* A "Leaked resources" section (=leaks= in
+    =--json=) lists session workspaces with a dead owner, retained snapshots
+    past the bounds, AH-owned objects older than a day with no owner record
+    (count, oldest age, size, names), and orphaned sandboxes (helper and init
+    pids, age, workload CPU), each with its remediation.
+  - Spec: =specs/Task-Resource-Management.md= § "Owner death and the leak GC";
+    =specs/Sandboxing/Local-Sandboxing-on-Linux.md= (which launchers request
+    which lifecycle).
+
+** Regression tests
+
+  - =crates/ah-cli/tests/sandbox_owner_death_linux.rs=: a real =ah sandbox=
+    whose workload leaves a =setsid= escapee is =SIGKILL=ed, =SIGTERM=ed, or
+    fails with exit 3; no process of its tree may survive 15 s.
+  - =crates/ah-fs-snapshots/tests/leak_gc_real_zfs.rs=: a real closure on the
+    delegated ZFS test dataset, allocated through the snapshots daemon, is kept
+    while its owner lives and destroyed (clone, then snapshot) by the sweep
+    after the owner is =SIGKILL=ed.
+  - Unit tests: the retention policy (=leak_gc::policy=: live and unknown
+    owners protect, unregistered and foreign objects are untouched, age and
+    count bounds, dependent clones), the registry (permissions, symlinks,
+    hostile names), the inventory (local properties only), the sweep (order,
+    a busy clone keeps its snapshot, record pruning), the orphan finder (and an
+    end-to-end orphaned stand-in sandbox), the worker's own session, and the
+    =ah health= section.
+
+** Still open
+
+  - (Superseded by the follow-ups below: unattributed retained snapshots are now
+    collected by age, and the record is written before allocation.)
+  - Proposal 3 (a long-lived sandbox namespace keeps *other* workspaces' clones
+    mounted) is not addressed. With orphans now ended, such a namespace no
+    longer lives for hours, but a live long-running sandbox still pins them.
+  - The periodic pass needs a running =ah= daemon; a host without one gets the
+    sandbox-start orphan sweep and =ah health='s report only.
+  - (Proposal 4's holder naming: done in the review follow-up below.)
+
+* Update 2026-10-27 (review follow-up): unattributed leftovers, write-ahead records, holders
+
+  - *Unattributed leftovers are collected too* (narrowed in the review below
+    to retained snapshots only). Objects with no owner record
+    (from builds before the registry, or a lost record) are no longer only
+    reported: the daemon's sweep destroys one of this deployment once it is
+    older than 7 days (workspace clones and branch snapshots,
+    =AH_LEAK_GC_UNATTRIBUTED_MAX_AGE_HOURS=) or the retained maximum age
+    (retained snapshots, =AH_LEAK_GC_UNATTRIBUTED_RETAINED_MAX_AGE_HOURS=,
+    default 72 h) — only with every AH property set locally, when no record
+    anywhere names it, and when no process holds it; clones go first. A fleet
+    host therefore recovers without a manual command. (The fleet host's 25
+    retained snapshots qualify after 72 h.)
+  - *The unregistered window is closed.* A session workspace's owner record is
+    written before the snapshot and clone are allocated, naming the planned
+    objects. =leak_gc_write_ahead_zfs= crashes =ah branch create= right after
+    the allocation (=AH_TEST_ABORT_AFTER_ZFS_ALLOCATION=) and the sweep
+    collects the closure; without the write-ahead it finds no record (proven
+    by reverting).
+  - *Holders are named (proposal 4).* =leak_gc::holders= finds the processes
+    holding a dataset — a private mount in another mount namespace (told
+    apart by its =mountinfo=; rows with a =shared:=/=master:= tag propagate the
+    host's unmount and do not count), or a working directory inside it. A held
+    object is never selected; a busy destroy error names the holders (pid,
+    =comm=, uid), and =ah health= lists every held object with its holders.
+  - *A real leak the new =ah agent start= test found:* =slirp4netns= is the
+    launcher's child, not the namespace's, so a =SIGKILL=ed launcher left it
+    running. It now carries the same death signal (sandbox-core, when the
+    launch asks to die with its parent).
+  - *The safety harness, mapped.* The harness runs its sandboxes through
+    =sbx-helper= (=SandboxedCommand=), not =ah sandbox=; the =while :; do :;
+    done= fixtures (=layer7_a_case_is_contained_and_reaped=,
+    =layer7_a_case_that_overruns_is_killed_and_reported=) were replaced by
+    pipe reads in 257ff1882. =tests/safety-harness/tests/harness_death.rs= now
+    runs the real harness test binary as a child and ends it three ways —
+    =SIGKILL= (existing), a failing test (=panic=, destructors run) and a crash
+    (=abort()=) — and requires no process of its sandbox to survive. The
+    harness creates no ZFS objects; the snapshots on the host were pinned by
+    the leaked sandboxes' mount namespaces, which these tests show end with
+    the run.
+  - Tests: =an_old_unattributed_closure_is_kept_while_held_and_destroyed_once_free=
+    (real ZFS: kept while young, kept and its holder named while an
+    =unshare --mount= process holds the clone, destroyed clone-first once free;
+    the clock is injected),
+    =agent_start_owner_death_linux= (=SIGKILL= and failing agent), the three
+    =harness_death= cases, and unit tests for the tier (foreign, missing
+    properties, young, held, claimed by another record) and the holder scan.
+  - Remaining open: proposal 3 (a live long-running sandbox namespace still
+    pins clones mounted when it started); the reconciler's 24 h rule and the
+    =ah gc zfs-snapshots= gaps of the 2026-10-25 issue.
+  - *Persistent branches are never mistaken for leftovers.* A user branch has
+    no owner, so without a record it would look unattributed. It is therefore
+    recorded as =persistent-workspace= (before allocation, or when a session
+    workspace is promoted), which the GC never collects. (The 7-day
+    unattributed workspace tier this bullet originally described was removed
+    in review; see below.)
+
+* Update 2026-10-27 (review): no unattributed workspace is ever destroyed
+
+  - *Why.* Nothing on a ZFS object tells a leaked session workspace from a
+    persistent branch: the snapshots daemon accepts only the
+    =ephemeral-workspace= lifecycle on a clone, so persistent branches carry it
+    too; both are named =<dataset>-ah_branch_<id>=; and both stop renewing
+    their lease once their creator exits. A persistent branch created by a
+    build without the registry, under a ledger other than the GC's (another
+    =AH_HOME=, another checkout's dev daemon), idle for 7 days, was therefore
+    destroyed by the unattributed tier. That is data loss, so the tier no
+    longer destroys workspace clones or snapshots at any age: they are
+    reported by =ah health= ("no owner record ... never collected
+    automatically"), for an operator to remove with =ah branch rm= or
+    =ah gc zfs-snapshots=. =AH_LEAK_GC_UNATTRIBUTED_MAX_AGE_HOURS= is gone.
+    Unattributed *retained* snapshots, whose =retained-snapshot= lifecycle is
+    explicit, are still collected past 72 h (the fleet host's 25 qualify).
+  - *Persistent ledger intents protect every tier.* A persistent workspace
+    intent of the local ledger (branch, promoted session, starting point —
+    not the hold-only retained-snapshot intents) protects the objects it names
+    even from a session record whose owner is dead, and promotion removes the
+    session record *before* promoting, so a failed write of the persistent
+    record leaves the workspace unattributed, never session-owned. A pass that
+    cannot read the ledger destroys nothing.
+  - *Owner identity includes the namespaces.* A record now carries the PID and
+    time namespaces its pid and start time were read in; a record from another
+    namespace (a container, a sandbox) can never prove its owner dead, since
+    the pid names some other process, or none, in the GC's namespace.
+  - *An orphan's adopter is recognized by name only* (=init=, =systemd=). Being
+    pid 1 was enough before, but in a container the launcher itself can be
+    pid 1, and its live sandbox's helper would have been killed.
+  - Tests: =an_unattributed_workspace_closure_is_never_destroyed_at_any_age=,
+    =the_ledgers_persistent_intents_protect_even_registered_objects=,
+    =an_owner_recorded_in_another_namespace_is_never_proven_dead=,
+    =the_system_probe_refuses_a_record_from_another_pid_namespace=,
+    =a_helper_whose_live_launcher_is_pid_1_is_not_an_orphan=,
+    =only_persistent_workspace_intents_are_protected_from_every_tier=, and the
+    real-ZFS =an_old_unattributed_closure_is_reported_and_never_destroyed=
+    (replacing =..._kept_while_held_and_destroyed_once_free=).
+
+* Status 2026-10-27 (pointer): real sandboxes outliving a SIGKILLed =ah=
+
+  Real (non-test) sandboxes and their workspaces that outlive a =SIGKILL=ed
+  =ah= belong to the db-isolation campaign, whose brief requires age-based
+  garbage collection of such leftovers. This issue covers the test harness;
+  the test-side Git worktree leak is HL16 in
+  milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org.

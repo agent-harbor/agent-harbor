@@ -1156,6 +1156,35 @@ Next steps: Run `ah tui`
 When onboarding was triggered automatically on first use of `ah`, `ah tui`, or `ah webui`, exiting
 the completion screen immediately launches the requested TUI or WebUI session.
 
+#### Admin-enforced (pinned) values
+
+An administrator may pin a key onboarding writes — `multiplexer`, `agents`,
+`daemon.autostart`, `sign-in-skipped` (all under `[general]` or their own
+table) or `remote-server` — in a scope below the user's (the system file, a
+database org or team layer; [Configuration → Admin-enforced
+values](Configuration.md#admin-enforced-values)). The merge would discard a
+user value for such a key, so onboarding checks every write against the pins
+of the configuration `ah` loads and **does not write** a pinned one. After the
+wizard it says so for each, and claims success only for what was saved:
+
+```text
+
+Configuration saved to /Users/name/.config/agent-harbor/config.toml
+Not saved: Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin on 'multiplexer', which a user value cannot override. The admin-enforced value is in effect.
+
+Onboarding is finished, but the settings listed as not saved above were not changed.
+Next steps: Run `ah tui`
+```
+
+`Configuration saved to …` is printed only for a file that was written (none,
+when every answer was pinned), and a write that failed is listed the same way
+(`Not saved: could not record …`). `POST /api/onboard/select-tools` refuses a
+pinned selection with `409 Conflict` carrying the same message and writes
+nothing, since its response cannot report a partial save.
+
+Known gap: the wizard still offers the choice for a pinned key; it does not
+yet show the enforced value in its place.
+
 **Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_complete()`
 
 ### Re-Running Behavior

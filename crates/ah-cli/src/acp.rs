@@ -840,6 +840,7 @@ mod tests {
                 logs: "logs".into(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -1833,6 +1834,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     })
 }
 

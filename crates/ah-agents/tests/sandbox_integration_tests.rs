@@ -19,7 +19,7 @@
 //! # Running These Tests
 //!
 //! Most tests run automatically with `just test-rust`. The E2E sandbox tests
-//! require the `ah` binary to be in PATH and may require elevated privileges
+//! run the `ah` binary built from this checkout (`built_ah`) and may require elevated privileges
 //! for namespace operations. Run them with:
 //!
 //! ```bash
@@ -55,6 +55,18 @@ fn test_socket_tempdir() -> TempDir {
     {
         TempDir::new().expect("Failed to create temp dir")
     }
+}
+
+/// The `ah` built from this checkout, which runs the sandbox
+/// (`TerminalExecConfig::ah_binary`).
+///
+/// Not the first `ah` on `PATH`: in the dev shell that is the user's installed
+/// build, ahead of `$CARGO_TARGET_DIR/debug`, so a result would describe that
+/// build rather than the code under test. Panics, naming the build target, when
+/// the binary has not been built.
+#[cfg(target_os = "linux")]
+fn built_ah() -> std::path::PathBuf {
+    ah_test_paths::require_executable("ah")
 }
 
 /// Test that TerminalCommandExecutor correctly reports sandbox state.
@@ -185,7 +197,7 @@ async fn test_sandbox_config_passthrough() {
 //
 // These tests verify actual sandbox enforcement by running commands and
 // checking that sandbox constraints are applied. They require:
-// 1. The `ah` binary to be in PATH
+// 1. The `ah` binary built from this checkout (see `built_ah`)
 // 2. Linux with user namespace support
 // 3. May need CAP_SYS_ADMIN for some operations
 //
@@ -199,19 +211,16 @@ async fn test_sandbox_config_passthrough() {
 ///
 /// # Requirements
 /// - Linux with user namespace support
-/// - `ah` binary in PATH
+/// - The `ah` binary built from this checkout
 /// - Network connectivity (to verify isolation works)
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_sandboxed_terminal_network_isolation() {
-    use std::process::Command;
+    /// The file, in the sandbox's read-write working directory, where the
+    /// command records whether `wget` reached the network.
+    const VERDICT: &str = "network-verdict";
 
-    // Skip if `ah` binary is not available
-    let which_result = Command::new("which").arg("ah").output();
-    if which_result.is_err() || !which_result.unwrap().status.success() {
-        info!("Skipping test: `ah` binary not found in PATH");
-        return;
-    }
+    let ah_binary = built_ah();
 
     let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
@@ -223,7 +232,10 @@ async fn test_sandboxed_terminal_network_isolation() {
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
         sandbox_config: Some(sandbox_config),
+        ah_binary: Some(ah_binary),
         session_socket_grace_period: Duration::from_millis(100),
+        // Mounted read-write, so the command can leave its verdict there.
+        default_cwd: Some(temp_dir.path().to_path_buf()),
         ..Default::default()
     };
 
@@ -236,26 +248,29 @@ async fn test_sandboxed_terminal_network_isolation() {
             "sh",
             &[
                 "-c".to_string(),
-                // Try to connect to 1.1.1.1 with a 2-second timeout
-                // This should fail quickly if network is isolated
-                "wget -q --spider --timeout=2 http://1.1.1.1/ 2>/dev/null".to_string(),
+                // Try to connect to 1.1.1.1 with a 2-second timeout; this should
+                // fail quickly if the network is isolated. The command writes
+                // what happened to a file in the read-write working directory:
+                // a non-zero exit alone is also what `ah` refusing its command
+                // line (2) or a sandbox that never ran the command gives, and
+                // `ah sandbox` reports any failed command as 1.
+                format!(
+                    "cd {dir} || exit 9; \
+                     command -v wget >/dev/null || {{ echo no-wget > {VERDICT}; exit 9; }}; \
+                     if wget -q --spider --timeout=2 http://1.1.1.1/ 2>/dev/null; \
+                     then echo reached > {VERDICT}; else echo refused > {VERDICT}; exit 7; fi",
+                    dir = temp_dir.path().display()
+                ),
             ],
             None,
             &[],
         )
         .await;
 
-    let (execution_id, _) = match result {
-        Ok(val) => val,
-        Err(e) => {
-            // If we can't even start the sandbox, log and skip
-            info!(
-                error = ?e,
-                "Skipping test: Could not start sandboxed terminal (may need elevated privileges)"
-            );
-            return;
-        }
-    };
+    // A start error is a spawn failure of an `ah` that `built_ah` found, not a
+    // host without namespaces (that surfaces as the command's exit status), so
+    // it fails the test rather than skipping it.
+    let (execution_id, _) = result.expect("start the sandboxed terminal");
 
     // Wait for completion (with longer timeout for sandbox setup)
     let mut attempts = 0;
@@ -275,6 +290,14 @@ async fn test_sandboxed_terminal_network_isolation() {
         "Network request should fail when network is isolated. Exit code: {:?}",
         code
     );
+    // ... and it failed because the request ran inside the sandbox and was
+    // refused, not because the command never ran.
+    let verdict = std::fs::read_to_string(temp_dir.path().join(VERDICT)).unwrap_or_default();
+    assert_eq!(
+        verdict.trim(),
+        "refused",
+        "the sandboxed command should run `wget` and have it fail (exit code {code:?})"
+    );
 
     executor.release(&execution_id).await.expect("terminal cleanup must succeed");
 }
@@ -286,14 +309,7 @@ async fn test_sandboxed_terminal_network_isolation() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_terminal_executor_sandbox_enforcement() {
-    use std::process::Command;
-
-    // Skip if `ah` binary is not available
-    let which_result = Command::new("which").arg("ah").output();
-    if which_result.is_err() || !which_result.unwrap().status.success() {
-        info!("Skipping test: `ah` binary not found in PATH");
-        return;
-    }
+    let ah_binary = built_ah();
 
     let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
@@ -304,6 +320,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
         sandbox_config: Some(sandbox_config),
+        ah_binary: Some(ah_binary),
         session_socket_grace_period: Duration::from_millis(100),
         default_cwd: Some(temp_dir.path().to_path_buf()),
         ..Default::default()
@@ -321,13 +338,8 @@ async fn test_terminal_executor_sandbox_enforcement() {
         )
         .await;
 
-    let (execution_id, _) = match result {
-        Ok(val) => val,
-        Err(e) => {
-            info!(error = ?e, "Skipping test: Could not start sandboxed terminal");
-            return;
-        }
-    };
+    // A start error fails the test (see test_sandboxed_terminal_network_isolation).
+    let (execution_id, _) = result.expect("start the sandboxed terminal");
 
     // Wait for completion
     let mut attempts = 0;
@@ -360,19 +372,15 @@ async fn test_sandboxed_terminal_with_network_enabled() {
 
     use std::process::Command;
 
-    // Skip if `ah` binary is not available
-    let which_ah = Command::new("which").arg("ah").output();
-    if which_ah.is_err() || !which_ah.unwrap().status.success() {
-        info!("Skipping test: `ah` binary not found in PATH");
-        return;
-    }
+    let ah_binary = built_ah();
 
-    // Skip if slirp4netns is not available
+    // slirp4netns provides the sandbox's network (`nix/devshell.nix` puts it on
+    // PATH), so its absence is a broken environment, not a reason to skip.
     let which_slirp = Command::new("which").arg("slirp4netns").output();
-    if which_slirp.is_err() || !which_slirp.unwrap().status.success() {
-        info!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
-        return;
-    }
+    assert!(
+        which_slirp.is_ok_and(|output| output.status.success()),
+        "`slirp4netns` not found in PATH; the allow-network sandbox needs it"
+    );
 
     let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
@@ -384,6 +392,7 @@ async fn test_sandboxed_terminal_with_network_enabled() {
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
         sandbox_config: Some(sandbox_config),
+        ah_binary: Some(ah_binary),
         session_socket_grace_period: Duration::from_millis(100),
         ..Default::default()
     };
@@ -404,13 +413,8 @@ async fn test_sandboxed_terminal_with_network_enabled() {
         )
         .await;
 
-    let (execution_id, _) = match result {
-        Ok(val) => val,
-        Err(e) => {
-            info!(error = ?e, "Skipping test: Could not start sandboxed terminal");
-            return;
-        }
-    };
+    // A start error fails the test (see test_sandboxed_terminal_network_isolation).
+    let (execution_id, _) = result.expect("start the sandboxed terminal");
 
     // Wait for completion (longer timeout for network)
     let mut attempts = 0;
@@ -483,15 +487,6 @@ async fn test_sandboxed_terminal_with_network_enabled() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_sandbox_kvm_config_passthrough() {
-    use std::process::Command;
-
-    // Skip if `ah` binary is not available
-    let which_result = Command::new("which").arg("ah").output();
-    if which_result.is_err() || !which_result.unwrap().status.success() {
-        info!("Skipping test: `ah` binary not found in PATH");
-        return;
-    }
-
     let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 

@@ -158,6 +158,10 @@ pub struct CredentialRole {
 /// Claude Code prefers the subscription forms to `ANTHROPIC_API_KEY`, so a
 /// configured deployment key must remove them while a placeholder must defer
 /// to any one of them.
+/// Where an agent launch puts a Claude placeholder credential
+/// ([`CredentialRole::placeholder_vars`]).
+pub const CLAUDE_PLACEHOLDER_VAR: &str = "ANTHROPIC_AUTH_TOKEN";
+
 pub const CLAUDE_API_KEY_ROLE: CredentialRole = CredentialRole {
     vars: &["ANTHROPIC_API_KEY"],
     equivalents: &[
@@ -202,6 +206,30 @@ pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
 };
 
 impl CredentialRole {
+    /// The variables a [`AgentCredential::Placeholder`] is written to when an
+    /// agent launch supplies this role ([`apply_credential_role_to_command`],
+    /// and the remote LLM proxy's environment overrides).
+    ///
+    /// The role's own [`Self::vars`] for every agent but Claude Code, which
+    /// gets the placeholder as `ANTHROPIC_AUTH_TOKEN`: an interactive Claude
+    /// Code stops at "Do you want to use this API key?" for any
+    /// `ANTHROPIC_API_KEY` its global configuration has not approved
+    /// (`customApiKeyResponses`), and with the caller's own HOME that
+    /// configuration is the user's `~/.claude.json`, which Agent Harbor does
+    /// not write. `ANTHROPIC_AUTH_TOKEN` is sent as a bearer in the same
+    /// API-billing mode without the question; a placeholder is never a
+    /// credential, and the proxy that serves it replaces every account-bound
+    /// header (`authorization` as well as `x-api-key`). A configured key keeps
+    /// [`Self::vars`]. See `specs/Credentials-Management.md`
+    /// § "Placeholder credentials and interactive Claude Code".
+    pub fn placeholder_vars(&self) -> &'static [&'static str] {
+        if *self == CLAUDE_API_KEY_ROLE {
+            &[CLAUDE_PLACEHOLDER_VAR]
+        } else {
+            self.vars
+        }
+    }
+
     /// True when `name` is any accepted spelling of this role.
     fn contains(&self, name: &str) -> bool {
         self.vars.contains(&name) || self.equivalents.contains(&name)
@@ -480,7 +508,7 @@ pub fn apply_credential_role_to_command(
             }
         }
         AgentCredential::Placeholder(value) if !role.is_supplied_by_operator(exported) => {
-            for name in role.vars {
+            for name in role.placeholder_vars() {
                 command.env(name, value);
             }
         }

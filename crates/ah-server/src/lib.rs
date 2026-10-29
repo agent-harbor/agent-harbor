@@ -9,18 +9,23 @@
 //! [`vault_sync`] background credential-sync driver that runs
 //! `ah-vault-sync-client`'s `run_interval` on the daemon's lifecycle.
 
+pub mod adaptive_stream;
 pub mod client;
+pub mod direct_upstream;
 pub mod lifecycle;
+pub mod lifecycle_sync;
 pub mod paths;
 pub mod pidfile;
 pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
+pub mod session_index;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod uploader;
+pub mod upstream;
 pub mod vault_sync;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};

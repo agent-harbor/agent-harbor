@@ -633,6 +633,80 @@ for hot upgrade.
 
 ## Handoff Protocol
 
+### Current implementation: signal-based hand-over
+
+The generation/upgrade-socket protocol in the rest of this section is the
+target. What ships today is a simpler hand-over driven by
+`ah server activate-installed-version` (the _coordinator_) and the successor
+it spawns with `--upgrade-from <pid file>`
+(`crates/ah-cli/src/daemon/{activate,upgrade,handover,shutdown}.rs`). Its one
+irreversible step is the successor asking the predecessor to drain (SIGTERM on
+Unix, `CTRL_BREAK_EVENT` on Windows): no released predecessor can resume
+serving after it. The phases are ordered around that step:
+
+1. **Prepare.** The successor validates the hand-over (runner adoption
+   compatibility, from the activation store) and does nothing the predecessor
+   can observe: it does not touch the PID file or the sockets, and it does not
+   open the daemon database, because opening it migrates it and a migration
+   the successor adds is one the predecessor's build refuses on its next start
+   ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-AREQ1). The
+   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`,
+   default 120 s). Past it the coordinator aborts: it kills the successor, the
+   predecessor was never signalled and keeps serving with its PID file intact,
+   and the activation pointer is unchanged.
+2. **Commit.** The successor records `committed` in the hand-over record and
+   signals the predecessor, atomically with respect to a coordinator abort.
+   The record is `<pid file>.handover` (JSON: `successor_pid`,
+   `predecessor_pid`, `phase`, `updated_at_ms`, `detail`). Every
+   read-modify-write of it holds an exclusive `flock` on
+   `<pid file>.handover-lock`, so either the abort is recorded first and the
+   successor never signals, or the commit is recorded first and the
+   coordinator does not kill the successor. Phases: `preparing`, `aborted`,
+   `failed-before-commit`, `committed`, `draining`, `starting`, `serving`,
+   `failed-after-commit`. A record counts only for the hand-over whose
+   successor and predecessor pids it names, so a stale record of an earlier
+   attempt (a crashed successor) is ignored by both sides.
+3. **Bounded drain.** The successor waits until the predecessor has exited,
+   or has removed its PID file and released its instance lock (it may then
+   still be tearing its runtime down, which does not delay the takeover). The
+   wait is bounded (`AH_DAEMON_UPGRADE_DRAIN_TIMEOUT_SECS`, default 45 s,
+   longer than the predecessor's own 15 s shutdown deadline in
+   [Auto-Daemonization.md](Auto-Daemonization.md) § _Graceful shutdown_). A
+   predecessor that overruns it, a build whose shutdown is unbounded, is
+   force-terminated (SIGKILL, `TerminateProcess`), by pid and only after its
+   start time is re-checked, so a recycled pid is never signalled. Only the
+   daemon process is terminated, never a process group: runners started
+   outside the daemon (terminal launches) survive and reconnect to the
+   successor. Sessions the predecessor launched itself through its REST
+   executor are bound to its lifetime (`ah agent record` with
+   `--task-manager-socket` stops its tree when its parent exits) and end with
+   it, as they do on a graceful exit; carrying them across a hand-over needs
+   runner adoption by the successor, which is not implemented. A predecessor
+   that released everything but lingers is force-terminated at the same
+   deadline in the background. Progress is logged and written to the record every 5 s.
+4. **Start.** The successor takes the instance lock the predecessor released
+   (before anything slow, so a client that finds no PID file meanwhile sees a
+   running daemon and does not start a second one), publishes the salvage-window extension (Phase 4b
+   below), migrates the database, binds the advertised sockets, writes its PID
+   file (recording `serving`) and signals readiness. If it fails after commit
+   it records `failed-after-commit`.
+5. **Coordinator wait.** After commit the coordinator never kills the
+   successor: the predecessor is already shutting down, so a killed successor
+   would leave no daemon. It waits for the takeover or for the successor to
+   exit, with a backstop (`AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS`, default
+   600 s) that is reported, not acted on. Every failure names the phase that
+   stalled and who, if anyone, is serving: the predecessor (PID file intact),
+   another daemon, or nobody (the next `ah` command starts a fresh daemon).
+   The activation pointer is published only after a takeover.
+
+A successor that predates the record never writes one. The coordinator then
+treats the predecessor having released its PID file (or exited) as evidence
+of commit, and otherwise falls back to killing it at the prepare deadline. A
+predecessor that predates the shutdown watchdog is handled by the drain bound
+and the force-termination above, so the hand-over completes against such
+builds too (issue
+[2026-10-28-hot-upgrade-handover-times-out-under-load](../issues/2026-10-28-hot-upgrade-handover-times-out-under-load.org)).
+
 ### Persistent Daemon Identity
 
 The daemon PID file gains generation and upgrade fields:
@@ -891,8 +965,10 @@ path with a longer, operator-chosen window.
 
 This is implemented as
 [Durable-Execution-State-and-HA.milestones.org](../milestones/Durable-Execution-State-and-HA.milestones.org)
-M6: the daemon's `--upgrade-from` path (which drains the predecessor) first
-calls `publish_upgrade_salvage_extension` — it registers the successor version
+M6: the daemon's `--upgrade-from` path (which drains the predecessor) calls
+`publish_upgrade_salvage_extension` as soon as the predecessor has drained and
+before its own reconciler starts (not before the drain: that would open, and so
+migrate, the database before commit; see _Current implementation_ above) — it registers the successor version
 in `server_nodes` and writes a **durable** salvage-window extension for the
 drain interval, so the freshly-started successor's reconciler startup pass
 honours the longer window before it admits new launches. The base

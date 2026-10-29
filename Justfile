@@ -84,7 +84,7 @@ PRECOMMIT_CONFIG := ""
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
 # name and the `agentharborfs-winfsp` Windows-friendly alias (see
-# `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
+# `ah sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
 # decoder).  We emit the Windows alias on Windows so bench reports
 # name the transport users actually see (WinFSP), and the canonical
 # kernel-mount name everywhere else.
@@ -3249,7 +3249,7 @@ build-rust-unit-test-binaries:
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
-# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+# The cgroup E2E must never substitute sbx-helper for `ah sandbox`.
 build-cgroup-tests:
     cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
@@ -3301,7 +3301,7 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah agent sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`. These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
@@ -4602,10 +4602,13 @@ test-sweep-cargo-target:
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
 
-# DBISO-M1: from a committed snapshot of the working tree, the default `ah`
-# package reports `channel dev` with a checkout id derived from the flake
-# revision and `ah-release` reports `channel release`; from a dirty tree
-# `ah-release` fails to evaluate. Builds the CLI twice with Nix.
+# DBISO-M1: from a committed snapshot of the working tree, `ah` and
+# `agent-harbor` report `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` and `agent-harbor-release` report `channel release`;
+# every Cargo build in each release output's closure (also the aarch64-darwin
+# `agent-harbor-macos-app-release`, by evaluation) is release-channel; from a
+# dirty tree or a `path:` source every release output fails to evaluate.
+# Builds the CLI twice with Nix, plus the release daemons.
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
 
@@ -6635,6 +6638,13 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     epoch="$(git log -1 --format=%ct HEAD)"
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
+    # The dependency first. `@agent-harbor/embed` depends on
+    # `@agent-harbor/embed-protocol`, whose `package.json` resolves to `dist/`,
+    # so `tsc` cannot even resolve the import until the protocol package has
+    # been emitted (TS2307, not a type error). That is the order
+    # `js-libs-embed-check` documents; this recipe was written the day after the
+    # dependency landed and never followed it, so no SDK release has ever built.
+    (cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc)
     (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
     cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
       --dist "{{root-dir}}/js-libs/embed/dist" \

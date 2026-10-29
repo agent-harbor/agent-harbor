@@ -60,6 +60,52 @@ pub(crate) fn logged(name: &str, body: impl FnOnce(&UnitLog) -> Result<(), Strin
     }
 }
 
+/// The judge of a re-run of this unit-test binary (one test, by its full
+/// name, with `--exact`): libtest exits successfully when `--exact` selects
+/// **nothing**, so a re-running test whose target was renamed would pass
+/// vacuously on the exit status alone. Tested in `process::tests::inner_run`.
+///
+/// `Ok` when `output` — libtest's console output of a run of `test` with
+/// `--exact` — shows that `test` ran and that the run passed exactly one test
+/// and failed or ignored none. The error names what was found instead.
+pub(crate) fn exactly_one_passed(output: &str, test: &str) -> Result<(), String> {
+    let summaries: Vec<&str> =
+        output.lines().filter(|line| line.starts_with("test result: ")).collect();
+    let [summary] = summaries.as_slice() else {
+        return Err(format!(
+            "expected one libtest summary line, found {}",
+            summaries.len()
+        ));
+    };
+    // `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52
+    // filtered out; finished in 0.01s` — each count is the number right
+    // before its label.
+    let count = |label: &str| -> Option<u64> {
+        summary.split(';').find_map(|part| {
+            part.trim().strip_suffix(label)?.trim_end().rsplit(' ').next()?.parse().ok()
+        })
+    };
+    let (passed, failed, ignored) = (count("passed"), count("failed"), count("ignored"));
+    if !summary.starts_with("test result: ok.")
+        || passed != Some(1)
+        || failed != Some(0)
+        || ignored != Some(0)
+    {
+        return Err(format!(
+            "the run did not pass exactly one test: {summary:?} (passed {passed:?}, failed \
+             {failed:?}, ignored {ignored:?})"
+        ));
+    }
+    if !output.lines().any(|line| line == "running 1 test") {
+        return Err("libtest did not report `running 1 test`".to_owned());
+    }
+    let started = format!("test {test} ... ");
+    if !output.lines().any(|line| line.starts_with(&started)) {
+        return Err(format!("`{test}` is not the test that ran"));
+    }
+    Ok(())
+}
+
 /// `Err` with a formatted message unless `condition` holds (after logging it).
 /// The condition is evaluated exactly once.
 macro_rules! ensure {

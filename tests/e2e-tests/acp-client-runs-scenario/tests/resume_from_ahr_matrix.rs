@@ -707,6 +707,7 @@ async fn record_ahr_session(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await?;

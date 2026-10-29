@@ -409,10 +409,12 @@ repos:
         # A pinned-version change (nix/agent-versions.nix) must come with the
         # probe's measurements of the new versions
         # (`just probe-agent-credential-switch-versions <agent> <ver>`;
-        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md).
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md), and the
+        # strategy table (agent-credential-switching/strategy.toml) must cover
+        # every pinned and recorded version with the rows the records select.
         entry: python3 scripts/probe_agent_credential_switch.py check-coverage
         language: system
-        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.jsonl|scripts/probe_agent_credential_switch\.py)$
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.(?:jsonl|toml)|scripts/probe_agent_credential_switch\.py)$
         pass_filenames: false
 
       - id: verify-platform-runner

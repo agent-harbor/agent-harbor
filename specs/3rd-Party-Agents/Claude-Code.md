@@ -129,6 +129,20 @@ To bypass Claude Code's initial onboarding and authentication prompts (essential
 
 **Note:** The `--dangerously-skip-permissions` flag should only be used in controlled testing environments, as it allows Claude to execute file operations without user confirmation.
 
+**A launch with a tool allow-list does not bypass permissions.** When a task
+sets `allowedTools` ([REST-Service/API.md](../REST-Service/API.md), "Per-task
+tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
+`--dangerously-skip-permissions` and starts Claude Code with `--tools <the
+built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
+Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
+the process `--settings` document with `"defaultMode": "dontAsk"`,
+`--permission-mode dontAsk` and `--setting-sources ""`. The last one matters: allow
+rules from every settings source are merged, so without it a user-level
+`permissions.allow` of `Write` let a session bounded to `Edit(./report/**)` write
+outside `report/` (measured with Claude Code 2.1.310). Passthrough options that
+could widen the list are refused (`ClaudeToolAllowList` in
+`crates/ah-agents/src/claude.rs`).
+
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
 Claude Code does not provide an official checkpointing mechanism that restores both chat and filesystem state to a specific moment in time. There is no built‑in facility to create file‑system snapshots or to roll back workspace changes via a checkpoint identifier.
@@ -372,7 +386,22 @@ with the real binary; the basis of decision Q40 in
 
 Through the remote LLM proxy the login is held by the proxy host and the device's Claude Code runs
 on a placeholder `.credentials.json` in a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`
-([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2).
+([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2). A setup token the proxy
+host presents runs the device's Claude Code on a placeholder `CLAUDE_CODE_OAUTH_TOKEN`, so it stays
+in subscription mode (decision Q99,
+[Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+
+**Billing label and claude.ai connectors** (read from the bundle of Claude Code 2.1.300). The
+banner's billing segment is the plan name (`Claude Max`, `Claude Pro`, …, else `Claude API`) when
+Claude Code counts the session as a claude.ai subscriber, and `API Usage Billing` otherwise. It does
+not count it as one when `ANTHROPIC_AUTH_TOKEN` is set, when an `ANTHROPIC_API_KEY` it uses or an
+`apiKeyHelper` is set, or on a third-party provider. A login from `CLAUDE_CODE_OAUTH_TOKEN` counts
+when its scopes (`CLAUDE_CODE_OAUTH_SCOPES`, else `user:inference`) include `user:inference`. Its plan
+and tier come from `CLAUDE_CODE_SUBSCRIPTION_TYPE` / `CLAUDE_CODE_RATE_LIMIT_TIER`, and it has no
+refresh token. When the session is not a subscriber but a stored claude.ai login has
+`user:mcp_servers`, Claude Code shows "claude.ai connectors are disabled because ANTHROPIC_API_KEY
+or another auth source is set and takes precedence over your claude.ai login" and loads none. A
+subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
 
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
@@ -439,7 +468,7 @@ Measured 2026-10-26.
 - **Programmatic** (the SDK control requests `claude_authenticate`, `claude_oauth_callback`, `claude_oauth_wait_for_completion`, sent to the session's own process while the turn is pending): the login completes in-process and behaves as a rewritten file: kept on a `529` retry, used after a `401` and from the next turn.
 - **UI login** (`/login` typed while the turn is pending): the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
 
-**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, Credential-Switching.md Q1), **M2** from the next turn.
+**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
 
 **Needs a real test account:** The real authorize page of `claude auth login` / `/login`; whether a `401` answered by the proxy with a valid new login in the file is ever followed by a refresh grant against the real token endpoint.
 

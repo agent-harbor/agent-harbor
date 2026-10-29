@@ -241,6 +241,7 @@ mod hosted_tests {
                 project_id: None,
                 feature_set_hint: Vec::new(),
                 expires_at: None,
+                session: None,
             })
             .expect("mint token on replica a");
         let claims = replica_b

@@ -462,6 +462,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -741,6 +742,7 @@ async fn insert_poisoned_task_session_with_branch(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     state
         .session_store
@@ -5418,6 +5420,7 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record active executor SVID");
@@ -7710,5 +7713,108 @@ async fn gitlab_webhook_rescue_cannot_rotate_another_tenants_install() {
         Some(victim),
         "the legitimate rescue must only touch its own tenant's row"
     );
+    handle.abort();
+}
+
+/// Federated-Remote-Daemon M2: the session lifecycle feed is scoped like the
+/// session list. Each tenant's feed carries its own sessions' changes and
+/// never another tenant's, whether live or replayed after a cursor.
+#[tokio::test]
+async fn test_session_lifecycle_feed_is_scoped_to_authenticated_tenant() {
+    use ah_rest_client::event_stream::SseItem;
+    use futures::StreamExt;
+
+    let mut log = TestLog::new("session-lifecycle-feed");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let feed_for = |tenant: &str| {
+        ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_bearer(create_jwt_token(Some(tenant))),
+        )
+        .expect("client")
+    };
+    async fn next_lifecycle(
+        stream: &mut ah_rest_client::event_stream::EventStream,
+    ) -> (String, Option<String>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(SseItem::Event(event)))
+                        if event.event.as_deref() == Some("lifecycle") =>
+                    {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&event.data).expect("json");
+                        return (
+                            parsed["sessionId"].as_str().unwrap_or_default().to_string(),
+                            event.id,
+                        );
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("feed ended: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a lifecycle frame")
+    }
+
+    let mut feed_a = feed_for(tenant_a)
+        .open_event_stream("/api/v1/session-lifecycle/events")
+        .await
+        .expect("tenant A feed");
+    let mut feed_b = feed_for(tenant_b)
+        .open_event_stream("/api/v1/session-lifecycle/events")
+        .await
+        .expect("tenant B feed");
+
+    let (_task_a, session_a) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A lifecycle").await;
+    let (_task_b, session_b) =
+        create_tenant_session(&client, &base_url, tenant_b, "tenant B lifecycle").await;
+    log.record(format!("session_a={session_a} session_b={session_b}"));
+
+    // B created its session after A: B's first visible change is its own.
+    let (first_b, cursor_b) = next_lifecycle(&mut feed_b).await;
+    assert_eq!(
+        first_b, session_b,
+        "tenant B must not see tenant A's session"
+    );
+    let (first_a, _) = next_lifecycle(&mut feed_a).await;
+    assert_eq!(first_a, session_a);
+    drop(feed_b);
+
+    // A replay from B's cursor carries none of A's later changes either.
+    let (_task_a2, session_a2) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A while B is away").await;
+    let (_task_b2, session_b2) =
+        create_tenant_session(&client, &base_url, tenant_b, "tenant B while away").await;
+    let cursor_b = cursor_b.expect("a cursor");
+    let mut replay_b = feed_for(tenant_b)
+        .open_event_stream(&format!(
+            "/api/v1/session-lifecycle/events?after={cursor_b}"
+        ))
+        .await
+        .expect("tenant B replay");
+    let (replayed, _) = next_lifecycle(&mut replay_b).await;
+    assert_ne!(replayed, session_a2, "a replay is scoped too");
+    assert_ne!(replayed, session_a);
+    let mut seen_b2 = replayed == session_b2;
+    while !seen_b2 {
+        let (next, _) = next_lifecycle(&mut replay_b).await;
+        assert!(
+            next != session_a && next != session_a2,
+            "tenant A leaked into B's replay"
+        );
+        seen_b2 = next == session_b2;
+    }
     handle.abort();
 }

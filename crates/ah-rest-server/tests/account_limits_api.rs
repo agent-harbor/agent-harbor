@@ -23,7 +23,9 @@
 //! scheduler and Anthropic usage collector call it. The fallback exercise
 //! test (AL23) also runs a scripted agent-screen fallback,
 //! `common/exercise_fixtures.rs`'s `ScriptedFallback`, justified there.
-//! Nothing else is mocked. UI credentials are minted from the server's own `UiAuth` store (the
+//! The in-flight list test (AL25) runs a `HeldCollector`, which holds a
+//! usage-API call open until the test releases it; no fixture server can do
+//! that deterministically. Nothing else is mocked. UI credentials are minted from the server's own `UiAuth` store (the
 //! store the control socket mints into; the control socket's peer checks are
 //! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
 //! session capability tokens from the server's own issuer, for a session
@@ -118,6 +120,9 @@ struct RunningServer {
     accounts_file: std::path::PathBuf,
     /// The server's registry, for rewriting a credential.
     credentials: CredentialsConfig,
+    /// The refresh scheduler the manual refresh runs on, when one was
+    /// installed (`RefreshSetup`); a test ticks it to run unattended refreshes.
+    scheduler: Option<Arc<AccountLimitsScheduler>>,
     handle: JoinHandle<()>,
     _temp: tempfile::TempDir,
 }
@@ -555,6 +560,7 @@ async fn start_server_full(
         .await
         .expect("dependencies");
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
+    let mut installed = None;
     if let Some(RefreshSetup {
         provider_url,
         fallbacks,
@@ -583,7 +589,9 @@ async fn start_server_full(
             clock: Arc::new(SystemClock),
             jitter: Arc::new(FixedJitter(0.0)),
         });
-        manual_refresh.install(Arc::new(scheduler));
+        let scheduler = Arc::new(scheduler);
+        manual_refresh.install(Arc::clone(&scheduler));
+        installed = Some(scheduler);
     }
 
     // The "proxy process": its own database handle on the migrated file.
@@ -637,6 +645,7 @@ async fn start_server_full(
         seeded_at_ms,
         accounts_file,
         credentials: credentials_for_test,
+        scheduler: installed,
         handle,
         _temp: temp,
     }
@@ -2027,6 +2036,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -4036,4 +4046,121 @@ async fn e2e_account_limits_rest_and_sse_carry_the_last_refresh_and_fallback() {
     let gui = format!("AhUiToken {}", plain.gui_token());
     let account = get_json(&http, &plain.url("/claude%3Awork-a"), &gui).await;
     assert!(account.get("last_refresh").is_none(), "{account}");
+}
+
+// ---------------------------------------------------------------------------
+// A refresh in flight does not hold the list (AL25, review R1)
+// ---------------------------------------------------------------------------
+
+/// A usage-API collector whose calls are held open until the test releases
+/// them, for every account the Anthropic usage collector does not serve.
+/// No fixture server can hold a call open deterministically, so it stands
+/// in for a provider usage API here only (the in-flight test of
+/// `account_limits_auto_refresh.rs` uses the same gate).
+struct HeldCollector {
+    gate: tokio::sync::Semaphore,
+    entered: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[async_trait::async_trait]
+impl ah_account_limits::AccountLimitCollector for HeldCollector {
+    fn id(&self) -> ah_account_limits::CollectorId {
+        ah_account_limits::CollectorId("fixture.held")
+    }
+    fn rank(&self) -> ah_account_limits::CollectorRank {
+        ah_account_limits::CollectorRank::ProviderApi
+    }
+    fn supports(&self, account: &ah_account_limits::AccountRef) -> bool {
+        account.limit_provider != LimitProvider::Anthropic
+    }
+    fn host(&self, _account: &ah_account_limits::AccountRef) -> String {
+        "held.example.com".into()
+    }
+    async fn collect(
+        &self,
+        account: &ah_account_limits::AccountRef,
+        _ctx: &ah_account_limits::CollectContext,
+    ) -> Result<ah_account_limits::CollectedLimits, ah_account_limits::CollectError> {
+        let _ = self.entered.send(account.account_id.clone());
+        let _permit = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| ah_account_limits::CollectError::transport("closed"))?;
+        Err(ah_account_limits::CollectError::transport("fixture"))
+    }
+}
+
+/// While a stale-triggered refresh is held open, `GET /api/v1/account-limits`
+/// answers at once and marks the account `refreshing` (trigger `stale`, the
+/// collector, a start time); once the refresh ends, the mark is gone. The
+/// list never waits for a refresh: REST serves the refresh in flight as the
+/// account's `refreshing` (spec § Staleness-triggered refresh and the
+/// setup-token probe, "In-flight refreshes").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_list_answers_at_once_while_a_stale_refresh_is_held_open() {
+    let provider = UsageProvider::start().await;
+    let (entered, mut entered_accounts) = tokio::sync::mpsc::unbounded_channel();
+    let held = Arc::new(HeldCollector {
+        gate: tokio::sync::Semaphore::new(0),
+        entered,
+    });
+    let server = start_server_full(
+        None,
+        None,
+        Some(RefreshSetup {
+            provider_url: &provider.url,
+            fallbacks: vec![held.clone()],
+            settings: AccountLimitsSettings::default(),
+        }),
+        None,
+        None,
+    )
+    .await;
+    let mut log = FailureLog::new("account_limits_api", "list_while_refresh_held");
+    let scheduler = server.scheduler.clone().expect("a scheduler is installed");
+    let tick = tokio::spawn(async move { scheduler.tick().await });
+    let account_id = tokio::time::timeout(Duration::from_secs(60), entered_accounts.recv())
+        .await
+        .expect("a stale account's refresh reaches the held collector")
+        .expect("the collector is alive");
+    log.record(format_args!("held: {account_id}"));
+
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    // Generous: the refresh is held until released below, so a list that
+    // waited for it would never answer within any bound.
+    let started = std::time::Instant::now();
+    let list = tokio::time::timeout(
+        Duration::from_secs(30),
+        get_json(&http, &server.url(""), &gui),
+    )
+    .await
+    .expect("the list answers while the refresh is held open");
+    log.record(format_args!("list after {:?}: {list:#}", started.elapsed()));
+    let refreshing = &find(&list, &account_id)["refreshing"];
+    assert_eq!(refreshing["trigger"], "stale", "{list}");
+    assert_eq!(refreshing["collector"], "fixture.held", "{list}");
+    assert!(
+        refreshing["started_at_ms"].as_i64().is_some_and(|at| at >= server.seeded_at_ms),
+        "{list}"
+    );
+    // A fresh account is not marked (negative control).
+    assert!(
+        find(&list, "codex:work-b").get("refreshing").is_none(),
+        "{list}"
+    );
+
+    held.gate.add_permits(64);
+    let report = tokio::time::timeout(Duration::from_secs(60), tick)
+        .await
+        .expect("the tick ends once released")
+        .expect("no panic");
+    log.record(format_args!("tick: {report:?}"));
+    assert!(report.stale_calls >= 1, "{report:?}");
+    let after = get_json(&http, &server.url(""), &gui).await;
+    assert!(
+        find(&after, &account_id).get("refreshing").is_none(),
+        "the mark ends with the refresh: {after}"
+    );
 }

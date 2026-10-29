@@ -467,6 +467,8 @@ fn run_agent_in_static_sandbox(
         .env("STACKABLE_HOOKS_LOG", "0")
         .env_remove("AH_SESSION_ID")
         .env_remove("AH_SUPERVISOR_SESSION_ID")
+        .env_remove("AH_NOTIFY_SESSION_ID")
+        .env_remove("AH_PARENT_SESSION_ID")
         .env_remove("AH_TENANT_ID")
         .env_remove("AH_DAEMON_DB_PATH")
         .env_remove("AH_SOCKET_DIR")

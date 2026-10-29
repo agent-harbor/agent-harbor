@@ -1930,6 +1930,12 @@ fn a_reaper_hanging_up_mid_plan_never_kills_the_owner_with_sigpipe() {
             status.is_some_and(|status| status.success()),
             "the owner process failed: {status:?}"
         );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
         Ok(())
     });
 }
@@ -2060,6 +2066,12 @@ fn a_kill_is_confirmed_only_when_the_tree_is_proven_dead() {
             log,
             status.is_some_and(|status| status.success()),
             "the reaper stand-in failed: {status:?}"
+        );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
         );
         Ok(())
     });
@@ -2383,6 +2395,12 @@ fn a_retirement_is_reported_clean_only_when_the_tree_is_proven_dead() {
             log,
             status.is_some_and(|status| status.success()),
             "the reaper stand-in failed: {status:?}"
+        );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
         );
         Ok(())
     });

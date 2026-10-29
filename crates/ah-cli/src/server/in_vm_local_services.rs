@@ -4393,7 +4393,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
-        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::PriorityChanged(_)
+        | RestSessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -4485,19 +4487,18 @@ impl LocalServices for InVmLocalServices {
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
-        // populated by `execute_agent`; sessions that never invoked
-        // execute_agent on THIS dispatcher (e.g. an SC8 host-side
-        // session that uploaded recordings only) fall back to the
-        // daemon's configured default cwd.
+        // populated by `execute_agent`. A session that never ran on THIS
+        // executor has no workspace here: answering the diff of the default
+        // workspace would report another session's changes as its own
+        // (Self-Hosted-Fleet M20), so it is not found.
         let cwd = {
             let guard = self.session_workdirs.read().await;
             guard.get(session_id).cloned()
         }
-        .or_else(|| self.default_cwd.clone())
         .ok_or_else(|| {
             PullRpcError::not_found(format!(
-                "in-VM diff: no working directory registered for session_id={session_id} \
-                 and no default_cwd configured"
+                "in-VM diff: session_id={session_id} did not run on this executor, so it has \
+                 no workspace here"
             ))
         })?;
 
@@ -6762,6 +6763,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
             profile: None,
             plaintext_artifacts: Some(true),
             record_llm_bodies: None,
+            ..Default::default()
         },
         ca_dir.join("plaintext"),
         Some("the in-VM local MITM capture service"),
@@ -12748,6 +12750,25 @@ diff --git a/y b/y
         run(&["add", "README.md"]);
         run(&["commit", "-q", "-m", "seed"]);
         Some((tmp, cwd))
+    }
+
+    /// Self-Hosted-Fleet M20: a session that never ran on this executor (a
+    /// direct launch of the same host, or another executor's session) has no
+    /// workspace here. Its diff is not found — never the diff of the default
+    /// workspace, which would report another session's changes as its own.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_session_diff_of_a_session_that_did_not_run_here_is_not_found() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        std::fs::write(cwd.join("README.md"), "someone else's change\n").expect("modify");
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let err = services
+            .get_session_diff("a-session-launched-elsewhere")
+            .await
+            .expect_err("no workspace for a session that did not run here");
+        assert_eq!(err.code, "not_found", "{err:?}");
     }
 
     #[tokio::test]

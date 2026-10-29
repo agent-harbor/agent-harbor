@@ -192,7 +192,14 @@ Where candidates come from:
 - `ah agent monitor --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate lookup is bounded by a short timeout, so an unreachable server
-  cannot stall a command before its normal path.
+  cannot stall a command before its normal path. When the session listing times
+  out or fails and the prefix then matches nothing, the command says so on
+  stderr before its ordinary not-found error, so a transient outage is not
+  mistaken for an unknown id:
+
+  ```text
+  warning: could not resolve session prefix `a7342e21` within 3s (the session store is busy); pass the full id or retry
+  ```
 
 An argument that is already a full id (a canonical UUID, optionally with a
 `.<suffix>`) is used as given, with no lookup — so the suffix after a full
@@ -430,7 +437,7 @@ DESCRIPTION
   `--detail` adds the agent-written sections, which quote the reviewed material
   and are framed as external input rather than as substrate-authored text.
 
-  The concise output states four things beyond the verdict, and all four are
+  The concise output states five things beyond the verdict, and all five are
   substrate-computed (Agent-Notification-Channel.md § "What a run's terminal
   state is derived from, and what the report states"):
 
@@ -446,7 +453,11 @@ DESCRIPTION
     * the run's RESOURCE DISPOSITION, when it is not "released". A run that kept
       or could not release what it allocated says so here, because that is the
       difference between "done" and "done, and something of yours is still
-      allocated", and the next action names it instead of "nothing".
+      allocated", and the next action names it instead of "nothing";
+    * the SHAPE of what there is to read — a few sizes and counts Agent Harbor
+      measured at settle (§ "The shape line" below) — so a reader chooses
+      between stopping here, `--detail`, the log and the diff before spending
+      tokens on any of them.
 
   A session with NO workers — a direct agent launch such as
   `ah codex --detach`, or a command that does its work itself — has no worker
@@ -464,7 +475,8 @@ DESCRIPTION
   message keeps its last 200 lines and 16 KiB, and every escape sequence and
   control character other than newline and tab is removed from it both when it
   is stored and when it is rendered, so an agent's words cannot drive the
-  reader's terminal.
+  reader's terminal. How long the kept message is, and whether the bound cut
+  it, is stated on the shape line.
 
 ARGS
   ID   The session or run id the notification named
@@ -475,6 +487,89 @@ OPTIONS
   --artifacts   Print the run's artifact paths (debugging; not the advertised
                 interface)
 ```
+
+#### The shape line
+
+The concise output is where a reader decides how deep to pull: stop at the
+verdict, read `--detail`, open the log, or diff the branch. The verdict and
+`next:` lines say _what happened_; they do not say _how much there is to read_,
+so a reader who wants to know whether `--detail` is four lines or 16 KiB has
+to fetch it to find out, and every fetch is paid for in context
+(Agent-Notification-Channel.md § "The final report", "Concise by default,
+fuller on request"). The **shape line** closes that gap: one line of numbers
+Agent Harbor measured itself when the session settled, printed after the
+verdict and before the retry line.
+
+```text
+codex ses_01JD8Z succeeded after 3m6s; the agent reports outcome done
+shape: final message 280 B (4 lines); 2 uncommitted files (2 new); diff n/a; 11 turns, 38 tool calls; 0 retries, 0 restarts; stall warnings n/a; log 12 KiB
+next: ah session report ses_01JD8Z --detail — the agent's own report; its exit status does not say whether the work is done
+```
+
+The rules:
+
+- **Substrate-authored only.** Every field is a count or a byte size that Agent
+  Harbor measured; none is parsed out of, or quoted from, agent text. A length
+  measured on the agent's final message is Agent Harbor's fact _about_ that
+  text, not the text, so the line sits above the external banner beside the
+  annotations, and `session.finished` may carry it (Agent-Notification-Channel.md
+  § "What the notification may say, and what it may not"). The test that pins
+  the `session.finished` summary against agent prose pins this line and its
+  clause too.
+- **`n/a`, never `0`, for what was not observed.** A launch whose events were not
+  recorded has no turn count; printing `0 tool calls` for it would send the
+  reader away from `--detail` on a number that was never measured. Every field
+  distinguishes "none" from "not observable for this launch", in the line as
+  `n/a` and in `--json` as `null`.
+- **Measured at settle, kept with the report.** The numbers are fields of the
+  stored report, computed by the settlement that writes it. They therefore
+  answer after the workspace and the log are gone, and the log size matches the
+  file the final message was read from. A launch that settles twice (the inner
+  and the outer settlement) recomputes them and keeps the later observation, as
+  it does the annotations.
+- **Nothing but retries is summed over children.** A fan-out run's line carries
+  what the run itself has — its retries, its log — and `n/a` for the rest; a
+  child's own report has the child's numbers, and the per-child retry line
+  remains the place that lists attempts, budget and remainder.
+- **Derivable at settle, or the capture is named.** Each field below says where
+  its number comes from. A field whose data the settlement cannot yet read names
+  the capture it needs and is `n/a` until that capture ships. No field may be
+  filled in by reading agent output for a number the agent states.
+
+The fields, in the order the line prints them. The key is the `--json` name.
+
+| Field                                             | Definition                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Source at settle                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `final_message_bytes`, `final_message_lines`      | Length of the stored agent-written section — the report file's kept head or the final message's kept tail, after the bounds and the control-character scrubbing above — in bytes and in lines.                                                                                                                                                                                                                                                                 | The stored text; no new read.                                                                                                                                                                                                                                                                                                                                                |
+| `final_message_truncated`                         | `true` when the capture cut the section at its bound (200 lines / 16 KiB). The length _before_ the cut is not stated: the two capture sites would have to return it, a small capture that is deferred.                                                                                                                                                                                                                                                         | The stored flag.                                                                                                                                                                                                                                                                                                                                                             |
+| `uncommitted_files`, `uncommitted_new_files`      | Paths `git status` lists in the session's working copy at settle (staged, unstaged, untracked), and how many of them were not already uncommitted at launch. The same observation, through the same hardened git, as the uncommitted-changes annotation of [Sub-Session-Reporting.md](../Sub-Session-Reporting.md#how-the-result-reaches-the-parent). `n/a` when the check did not run: no working copy on the row, or a repository reported as _not checked_. | The working-copy check the settlement already makes for the annotation.                                                                                                                                                                                                                                                                                                      |
+| `diff_files`, `diff_insertions`, `diff_deletions` | `git diff --numstat` of the working copy against the commit `HEAD` named at launch, so committed work counts as well as uncommitted. A binary file counts as a file and adds no lines.                                                                                                                                                                                                                                                                         | **Needs capture:** the launch-time `HEAD`, recorded with the launch facts beside the uncommitted baseline, and one numstat through the same hardened git at settle. A session the REST server records already has start and end trees in its git inspection store (`ah session diff`), which is the same number by another route. `n/a` until the launch `HEAD` is recorded. |
+| `turns`, `tool_calls`                             | Agent turns and tool calls in the session's event record (`events.ahr`). A turn is what the analytics crate counts as one, so this report, `ah session cost` and the analytics views agree on the number; a tool call is one `ToolUse` event. `n/a` when the launch has no event record, which is the case when no native session file was discovered.                                                                                                         | One pass over the event record at settle, counting by event kind without decoding payloads.                                                                                                                                                                                                                                                                                  |
+| `retries`                                         | Retries delivered to children, summed — the same number the per-child retry line lists. `0` for a direct launch, which has no children.                                                                                                                                                                                                                                                                                                                        | The report's own attempts.                                                                                                                                                                                                                                                                                                                                                   |
+| `restarts`                                        | Restarts Agent Harbor performed or absorbed on this session's behalf: supervised recovery attempts ([Agent-Session-Supervision.md](../Agent-Session-Supervision.md) § "3. Durable supervision record"), dispatcher restarts, anti-halting resumes, proxy credential rotations and absorbed rate limits. Named separately from retries, which are nudges to a child, and never summed with them. `n/a` without an event record.                                 | The same event-record pass, plus the recovery ledger.                                                                                                                                                                                                                                                                                                                        |
+| `stall_warnings`                                  | How many stall-class conditions — `session.slow`, `stall.concluded`, `process.timeout`, `loop.detected`, `thinking.stall` — were published for this session on its notification recipient's queue, retracted entries included: `session.slow` is retracted by the finish itself, so a live read would always say none. `n/a` when no monitor was watching, or the recipient's queue cannot be read at settle.                                                  | A scan of the recipient's queue by this session's correlation ids, including retracted entries, at settle.                                                                                                                                                                                                                                                                   |
+| `log_bytes`                                       | Size of the detached log at settle, the file the final message was read from. `n/a` for a launch without one, such as an interactive TUI in the foreground.                                                                                                                                                                                                                                                                                                    | One `stat` at settle; stored so the number survives log rotation and GC.                                                                                                                                                                                                                                                                                                     |
+
+**`--json`.** The global `--json` prints the stored report document, and the shape
+is its `shape` object with the keys above. An unobserved field is `null`. A
+report written before the field existed has no `shape` object, and a reader
+treats its absence as "nothing observed", not as an error: the on-disk document
+and `--json` are the same serialization, so what a later reader sees is exactly
+what was stored.
+
+**`session.finished`.** The event's summary ends with a shape clause so a watching
+orchestrator has the shape without a second command. It is a clause inside
+`summary`, not a field of the event, and it is kept to the numbers that change a
+pull decision — files changed (the diff count when recorded, otherwise the
+uncommitted count, labelled as such), insertions and deletions when recorded,
+turns, retries, and whether a stall warning fired. The reasons for both choices
+are recorded in Agent-Notification-Channel.md § "What the notification may say,
+and what it may not".
+
+**Elsewhere, later.** `ah session list` and `ah session show` could show the same
+numbers once the REST session activity type carries them; that is a shared API
+contract change with its own line in `specs/REST-Service/API.md`, and is not part
+of this section.
 
 ### ah session cost
 
@@ -947,6 +1042,55 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
+### ah session import
+
+```text
+ah session import <SESSION_FILE> [--agent <AGENT>] [--output <AHR>] [--json]
+ah session import --upload [<SESSION_FILE>] [--agent <AGENT>] [--server <NAME|URL>]
+                  [--all | --since <DATE>] [--agents <AGENT,...>] [--dry-run] [--json]
+```
+
+DESCRIPTION
+Without `--upload`, converts one native session file to a local AHR file
+(Fleet-Session-Archive.md §3, "Upload format"), with its Claude Code
+sub-agents beside it.
+
+With `--upload`, imports this host's native sessions into a central server as
+imported sessions (Fleet-Session-Archive.md §3, "Bulk import"): it discovers
+the stores as `ah session-file audit` does, converts each session the server
+lacks, registers it (`POST /api/v1/sessions/import`) and uploads the frames
+past the server's acknowledged sequence. Per-file state under
+`$AH_HOME/session-import/` makes a re-run upload only grown or rewritten
+sessions, and a killed run resumes. Left out: files written within the last
+60 seconds, Agent Harbor's own agent homes, `[import] exclude`, Agent
+Harbor's own test sessions, and sessions the recorder listed as recorded by
+Agent Harbor. A `SESSION_FILE` given with `--upload` is imported alone.
+
+```text
+OPTIONS
+  --upload               Upload to a central server what it lacks
+  --server <NAME|URL>    The server (default: [import] server, else the
+                         default enrollment's server); its API key or ah
+                         login session authenticates, else the enrollment
+                         daemon's session-import token
+  --all                  Every session, not only those changed since the
+                         last completed run
+  --since <DATE>         Only sessions changed at or after DATE (RFC 3339,
+                         or YYYY-MM-DD for midnight UTC)
+  --agents <AGENT,...>   Only these formats (default: all)
+  --dry-run              Report what would be uploaded; contact no server
+                         and write nothing
+  --json                 (global) The report as JSON
+                         (schema ah.session-import-upload.v1)
+```
+
+The report counts sessions per action (`created`, `appended`, `reimported`,
+`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
+`failed`), exclusions per reason and files left out per reason. The exit
+status is non-zero when a session failed to upload; a session the converter
+refuses does not fail the run. Bandwidth, concurrency and IO priority are
+the `[import]` section's (Configuration.md).
+
 ### ah session-file
 
 ```text
@@ -970,8 +1114,11 @@ use.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
-`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
-read-only formats: they are sources of `convert`, never targets. A `zed`
+`windsurf`, `zed` and `muse`. Copilot, Cursor, Copilot Chat, Windsurf, Zed and
+Muse are read-only formats: they are sources of `convert`, never targets. A
+`muse` source is a Muse Code session log,
+`$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<id>/session.jsonl`
+([docs/research/Muse-Session-File-Format.md](../../docs/research/Muse-Session-File-Format.md)). A `zed`
 source is Zed's `threads/threads.db` or its legacy LMDB store
 `threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
 most recently updated thread with messages is read), or a text thread
@@ -1102,6 +1249,7 @@ remote commands.
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
+ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
@@ -1109,7 +1257,17 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
-`show` has alias `get`, and `logs` has alias `tail`. If no prompt input is
+`show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
+prints the turns of the session around the turns that match QUERY, from the
+server's session index (`GET /api/v1/sessions/{id}/excerpt`,
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4), `--context`
+turns (default 2) on each side of each match; `--json` prints the excerpt
+as the server answered it. On this machine's daemon the excerpt is a data
+endpoint of the `session-history` source, so without `--api-key` or
+`--bearer-token` the command presents the same data credential as `ah search
+--sessions` (a session's capability token, else a GUI token minted over the
+control socket for the run); the daemon charges it as one transcript read,
+masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
 

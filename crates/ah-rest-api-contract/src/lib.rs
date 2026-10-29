@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
+pub mod direct_sessions;
 pub mod domain;
 pub mod endpoint;
 pub mod error;
@@ -23,6 +24,8 @@ pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_lifecycle;
+pub mod session_search;
 pub mod sharing;
 pub mod speculation;
 pub mod sudo;
@@ -40,6 +43,7 @@ pub use ah_domain_types::{
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
+pub use direct_sessions::*;
 pub use domain::*;
 pub use endpoint::*;
 pub use error::*;
@@ -57,6 +61,8 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_lifecycle::*;
+pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
@@ -181,6 +187,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionPriorityChangedEvent,
+            SessionLlmTrafficEvent,
+            SessionLlmTrafficCapReachedEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,

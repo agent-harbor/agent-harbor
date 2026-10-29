@@ -53,6 +53,19 @@ pub struct ReplayArgs {
     #[arg(long)]
     pub print_meta: bool,
 
+    /// Print the session's captured LLM traffic instead of rendering output:
+    /// every request and response the agent exchanged through the LLM proxy,
+    /// redacted, linked to its `LlmRequest`. Captured only with `[monitoring]
+    /// record-llm-traffic-in-ahr = true` (`specs/Halt-Discovery.md` § "LLM
+    /// traffic capture in AHR").
+    #[arg(long, conflicts_with_all = ["print_meta", "fast", "viewer"])]
+    pub print_llm_traffic: bool,
+
+    /// With `--print-llm-traffic`: print one JSON document
+    /// (`ah_recorder::llm_traffic::LlmTrafficReport`) instead of text.
+    #[arg(long, requires = "print_llm_traffic")]
+    pub json: bool,
+
     /// Position of the snapshot indicator gutter column
     #[arg(long, default_value = "right", value_enum)]
     pub gutter: CliGutterPosition,
@@ -67,7 +80,9 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         anyhow::bail!("Recording file not found: {}", args.session);
     }
 
-    if args.print_meta {
+    if args.print_llm_traffic {
+        print_llm_traffic(&ahr_path, args.json)?;
+    } else if args.print_meta {
         // Print metadata and stats
         print_metadata(&ahr_path).await?;
     } else if args.viewer {
@@ -81,6 +96,19 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         anyhow::bail!("Timed replay not yet implemented. Use --fast or --viewer for replay.");
     }
 
+    Ok(())
+}
+
+/// Print the recording's captured LLM traffic (HD-AREQ5).
+#[allow(clippy::disallowed_methods)]
+fn print_llm_traffic(ahr_path: &PathBuf, json: bool) -> Result<()> {
+    let report = ah_recorder::llm_traffic::llm_traffic_from_ahr(ahr_path)
+        .with_context(|| format!("Failed to read {}", ahr_path.display()))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.render_text());
+    }
     Ok(())
 }
 

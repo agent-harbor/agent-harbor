@@ -1,0 +1,56 @@
+#+TITLE: Session-scoped executor identities are bounded by their session's state, not capped at its lease
+
+* Issue
+  :PROPERTIES:
+  :status: open (follow-up of Batch K1)
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ e45b16b9b (agents) plus Batch K1 (uncommitted), by design review
+  :area: crates/ah-rest-server/src/handlers/vm_sessions.rs (vm_session_bootstrap_scope), crates/ah-rest-server/src/handlers/executor_enrollment.rs (issue_scoped_svid, rotate_svid_for_identity), crates/ah-cli/src/agent/vm_provisioning.rs (stage_for_vm), crates/ah-cli/src/server/enrollment_pool.rs (renewable_identity)
+  :END:
+
+* Observed
+
+  Batch K1 gives a per-session VM a session-scoped identity
+  (Executor-Enrollment.md §3.1.1, "Session-scoped identities"). Its
+  lifetime is bounded as follows:
+
+  - the SVID is issued with the ordinary one-hour lifetime
+    (=enrollment::DEFAULT_SVID_TTL_SECS=), not with a =not_after= at the
+    end of the instance lease;
+  - a renewal is refused once the session is terminal
+    (=session_is_live_on=), and VM-session teardown revokes the session's
+    SVIDs (=revoke_session_identity=), which the live-connection re-check
+    turns into a closed connection within 5 s.
+
+  So a session-scoped identity outlives its session by at most one SVID
+  lifetime only if both the teardown revocation is missed and the session
+  never reaches a terminal state. Three gaps remain:
+
+  1. =lease_id= is recorded but always =None=: =/vm-sessions/launch= has no
+     instance lease id when it mints the token (the session's
+     =session_instance= lease, Durable-Execution-State-and-HA.md §2, is not
+     created by that route). Nothing can cap the SVID at a lease that is
+     not known.
+  2. The in-process LR2 path (=vm_provisioning::stage_for_vm=, used by
+     =run_session_via_enrolled_vm= when no daemon URL is on hand) still
+     mints an executor-scoped token. Its issuer is ephemeral, so no live
+     server can redeem the token (the module documents that its enrollment
+     wait times out), but if LR3 ever plumbs the live issuer into it, that
+     VM would join the pool.
+  3. An enrollment daemon renews only the SVIDs it redeemed itself (an
+     enrollment-registry entry with a =bootstrap_source=). An executor
+     configured with certificate files it did not redeem is not renewed.
+     Since Batch K1 re-checks expiry on every backend, such a connection
+     is closed at the certificate's expiry on SQLite too (on PostgreSQL the
+     gateway's renewal tick already did this before K1).
+
+* Expected
+
+  Executor-Enrollment.md §3.1.1: a session-scoped identity "lives no longer
+  than its session". When a per-session VM's session has an instance
+  lease, the token carries the lease id and the SVID's =not_after= is the
+  earlier of the default lifetime and the lease's end; a renewal never
+  extends past it. =stage_for_vm= mints a session-scoped token for the
+  session it provisions. Whether non-redeemed SVIDs must be renewable is
+  not specified; K3 (CSR and key rotation) is the natural place to decide
+  it.

@@ -660,5 +660,6 @@ fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }

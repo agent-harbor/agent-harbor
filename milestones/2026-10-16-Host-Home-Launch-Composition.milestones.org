@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The deferred interactive work: HL7 (ESC reaches the agent), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
-  :last_updated: 2026-10-25
-  :current_milestone: HL7
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection.
+  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
+  :last_updated: 2026-10-28
+  :current_milestone: HL17
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token.
   :END:
 
 * Introduction
@@ -1031,23 +1031,29 @@
 
 ** HL7: Agent TUI stays attached: ESC reaches the agent
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL1
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] ESC reaches the agent. Only a double ESC, as specified, exits the
-      recorder, and a single ESC never kills an idle agent.
-    - [ ] Audit the session-viewer key bindings that are not forwarded, and
-      document in specs/ah-agent-record.md which keys the viewer keeps.
-    - [ ] Keep the status row and its counters unchanged.
+    - [X] ESC reaches the agent. Only a double ESC, as specified, exits the
+      recorder, and a single ESC never kills an idle agent. Done with HL15
+      (2026-10-27): before, a single ESC with no PTY output in the last 1.2 s
+      closed the recorder and killed the agent, and otherwise sent Ctrl-C.
+    - [X] Audit the session-viewer key bindings that are not forwarded, and
+      document in specs/ah-agent-record.md which keys the viewer keeps
+      (§ "Keys in the live recorder"). The audit found Enter
+      (=ActivateCurrentItem=) claimed by the live viewer, which HL15 fixes.
+    - [X] Keep the status row and its counters unchanged (the confirmation
+      message "Press ESC again to close and return to dashboard" is the
+      existing one).
 
 *** Verification
     - test_name: esc_is_forwarded_to_agent_and_double_esc_exits
       description: A single ESC is written to the agent PTY whether the agent is idle or busy; two ESC presses within the confirmation window exit the recorder.
       file: crates/ah-tui/src/record.rs
-      status: pending
+      status: passing 2026-10-27; fails with the old idle-exit rule restored. The real-PTY half (the ESC byte reaches the agent, a single ESC leaves the session running, a double ESC ends it; Esc cancels Claude Code's and Codex's model pickers) is HL15's recorder_delivers_keys_to_the_agent_pty and the real-TUI tests, which fail with ESC written as Ctrl-C
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-tui esc_is_forwarded_to_agent_and_double_esc_exits=.
@@ -1057,9 +1063,8 @@
     - specs/ah-agent-record.md - Viewer key interactions.
 
 *** Outstanding Tasks
-    - [ ] DEFERRED (2026-10-23): ESC forwarding matters only to interactive
-      launches; the wrapper's non-interactive =ai --ah-lite <agent> -p …=
-      launches come first (operator priority). Implement and verify later.
+    - [X] DEFERRED (2026-10-23), done 2026-10-27 with HL15 after an
+      interactive fleet test needed it.
 
 ** HL8: Documented permission bypass and native model choices in unsandboxed launches
    :PROPERTIES:
@@ -2105,3 +2110,664 @@
 *** Outstanding Tasks
     - None for HL14. The issue's prompt-directory item (2) and the
       unattributed real-agent state (3) stay open there.
+
+** HL15: Interactive launches take Enter, Esc and the agent's credential without a question (UXFIX, from an operator's interactive test on a fleet host)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL7 HL9
+   :complexity: small
+   :END:
+
+   Found by the operator's manager in an interactive =ai --ah-lite --no-tmux
+   claude= on a fleet host (pin =4f6e902=, healthy daemon): (1) in the
+   session's own terminal Down and Escape reached Claude Code but Enter (CR,
+   also =C-m=) never did, so the folder-trust prompt could not be confirmed
+   (plain =claude= in the same tmux setup took Enter, and so did =ah session
+   attach <id>= from another window); (2) Claude Code asked "Do you want to
+   use this API key?". No new flag, subcommand or environment variable.
+   (Item 3 of the same report, sessions missing from the hub, is separate
+   work.)
+
+   Root cause of (1), with evidence. A stand-in agent that logs every byte
+   it reads, launched through the dev-built =ah= in a private tmux pane
+   exactly as =ai --ah-lite --no-tmux= does, received =1b 5b 42= for Down and
+   nothing for Enter or =C-m=. The recorder's own log
+   (=RUST_LOG=ah_tui=debug=) showed the key events arriving
+   (=Key event received in recorder key_code=Enter=) and then
+   =resolve_key_to_operation (SESSION_VIEWER): Enter -> ActivateCurrentItem=,
+   with no "Writing key input to PTY" after it. =eeda05d345b= (2026-07-14,
+   click-to-open keyboard parity) added =ActivateCurrentItem= (bound to
+   Enter) to =SESSION_VIEWER_MODE=; =SessionViewerViewModel::resolves_key=
+   therefore claimed Enter in the live recorder too, and =record.rs= does
+   not forward a claimed key. The live viewer has no current item to
+   activate (click-to-open runs in the post-record viewer and in
+   =switchable.rs=, which has its own guard), so Enter was simply dropped.
+   =ah session attach= writes the attaching terminal's bytes to the PTY
+   without the viewer's key bindings, which is why Enter worked there. No
+   termios, CR/LF or keyboard-protocol translation was involved: Enter was
+   encoded as CR (=key_event_to_bytes_with_features=) once forwarded.
+
+   The same log showed ESC (HL7): with no PTY output in the last 1.2 s a
+   single ESC took =EscAction::ExitRecorder= (dashboard, kill, exit), and with
+   recent output it sent Ctrl-C (=0x03=) instead of ESC. What the manager saw
+   as "Escape reaches Claude Code" was that Ctrl-C. ESC now reaches the agent
+   (HL7 is completed with this milestone).
+
+   Root cause of (2), with evidence. Claude Code 2.1.300 shows "Detected a
+   custom API key in your environment … Do you want to use this API key?"
+   (default "No") only for =ANTHROPIC_API_KEY=, when the key's last 20
+   characters (=e.trim().slice(-20)=) are in neither
+   =customApiKeyResponses.approved= nor =rejected= of its global
+   configuration (read from the bundle: =Usn()=, =jfe()=, =c6s()=). Agent
+   Harbor puts a placeholder there: remote LLM proxy mode
+   (=agent_environment_overrides= in =remote_llm_proxy.rs=; the fleet's
+   configuration routes =claude= through =[llm-proxy] url=, and a proxy
+   account that is an API key or a setup token, rather than a held
+   subscription login, gives the device =ANTHROPIC_API_KEY=ah-proxy-managed=),
+   and the adapter's =apply_credential_role_to_command= for any
+   =placeholder_api_key= (also the custom =--llm-api= placeholder
+   =agent-harbor-custom-llm-api-key=). Reproduced with the real TUI:
+   =ah claude … --home-isolation host --llm-api http://127.0.0.1:9= showed the
+   question right after the trust dialog, the claude process environment
+   holding =ANTHROPIC_API_KEY=agent-harbor-custom-llm-api-key=. With the
+   caller's HOME the configuration is the user's =~/.claude.json=, which no
+   launch may write. The HL5/HL6 carriers do not cause it: a projected OAuth
+   account goes as =ANTHROPIC_AUTH_TOKEN= and a setup token as
+   =CLAUDE_CODE_OAUTH_TOKEN=, neither of which Claude Code asks about. A
+   second, smaller bug: the isolated launch's AH-owned =.claude.json=
+   approved the whole key read from the process environment, which matches
+   only keys of at most 20 characters and never a configured
+   (=--llm-api-key=) key.
+
+   Choice for (2). A placeholder reaches Claude Code as
+   =ANTHROPIC_AUTH_TOKEN= (=CredentialRole::placeholder_vars=, used by the
+   adapter and by the remote-mode overrides). Claude Code sends it as a
+   bearer in the same API-billing mode and asks nothing; it is not a
+   credential, and the remote proxy drops every account-bound header
+   (=authorization= and =x-api-key=) before adding the account's, so the
+   provider sees the same request. It works for host-home and isolated
+   launches alike and does not depend on request capture (on by default,
+   HL4). The alternatives do not: pre-approving the key needs the config
+   Claude Code reads, which with the host HOME is the user's own
+   =~/.claude.json= (and a relocated =CLAUDE_CONFIG_DIR= would take the
+   user's settings, history and projects away from the session); a
+   placeholder in =CLAUDE_CODE_OAUTH_TOKEN= would switch Claude Code to
+   subscription mode (OAuth beta header, profile and claude.ai calls) in
+   front of a proxy account that may be an API key; =.credentials.json= in a
+   launch config dir is the held-login design, which needs a subscription
+   login on the proxy. A configured real key stays in =ANTHROPIC_API_KEY=
+   (Anthropic's API takes an API key as =x-api-key=); an isolated launch
+   approves it in its AH-owned =.claude.json= the way Claude Code records an
+   approval (the last 20 characters). Specified in
+   specs/Credentials-Management.md § "Placeholder credentials and
+   interactive Claude Code".
+
+*** Deliverables
+    - [X] Enter (and =C-m=) reach the agent from the live recorder:
+      =ActivateCurrentItem= is an agent passthrough operation in
+      =LiveRecording= (=AGENT_PTY_PASSTHROUGH_OPERATIONS=,
+      =crates/ah-tui/src/view_model/session_viewer_model.rs=).
+    - [X] ESC reaches the agent, idle or busy; a second ESC within 1 s
+      (=ESC_EXIT_CONFIRMATION_WINDOW=) closes the recorder; a single ESC
+      never stops the agent (=resolve_esc_action=, =EscAction::ForwardToAgent=
+      in =crates/ah-tui/src/record.rs=). HL7's deliverables; its unit test
+      =esc_is_forwarded_to_agent_and_double_esc_exits= is listed under HL7.
+    - [X] A Claude placeholder credential travels as =ANTHROPIC_AUTH_TOKEN=
+      (adapter and remote-mode overrides); an isolated launch approves a
+      configured key as Claude Code records approvals.
+    - [X] specs/ah-agent-record.md § "Keys in the live recorder" (which keys
+      the viewer keeps, ESC) and specs/Credentials-Management.md.
+
+*** Verification
+    - test_name: recorder_delivers_keys_to_the_agent_pty
+      description: `ah claude` with the `ai --ah-lite` composition in a private tmux pane (`tmux -L <unique> -f /dev/null`, own `TMUX_TMPDIR`, killed on drop), a raw-mode stand-in logging every byte: Down = `1b 5b 42`, Enter and C-m = `0d`, a single Esc = `1b` (the session lives on), Ctrl-C = `03`, a paste = `ESC[200~ab<CR>cd ESC[201~` in one piece; a double Esc ends the session.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-27; fails with `ActivateCurrentItem` removed from the passthrough list (Enter: received `1b 5b 42`, no `0d`) and with ESC written as Ctrl-C (Esc: received `03`)
+    - test_name: real_claude_tui_accepts_keys_through_the_recorder
+      description: The real Claude Code (2.1.300 and the dev shell's 2.1.272) through the same launch, scratch HOME with onboarding done and no login: Down selects "Yes, I trust this folder", Enter confirms it and the composer appears, Esc cancels `/model` ("Kept model as"), a bracketed three-line paste shows as one input, Ctrl-C clears it.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-27; fails with the Enter mutation (the trust dialog stays) and with the ESC mutation (the picker stays open); skips without Claude Code or tmux
+    - test_name: real_codex_tui_accepts_keys_through_the_recorder
+      description: The real Codex (0.162.1 and 0.154.0) with a dummy API-key `auth.json`: Down/Up move the trust selection, Enter confirms it, a bracketed paste is one multi-line input, Ctrl-C clears it, Esc closes `/model`.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-27; fails with the Enter mutation; skips without Codex or tmux
+    - test_name: real_claude_placeholder_launch_asks_no_api_key_question
+      description: The real Claude Code given a placeholder credential (custom `--llm-api` endpoint without a key, a local listener nothing is sent to), host HOME and isolated HOME: after the trust dialog the composer appears and "Do you want to use this API key" never does.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-27; fails with `placeholder_vars` returning the role's own `vars` (the question appears)
+    - test_name: live_recording_enter_passes_through_to_agent
+      description: In LiveRecording, neither `resolves_key` nor `update` claims Enter or C-m.
+      file: crates/ah-tui/tests/session_viewer_model_tests.rs
+      status: passing 2026-10-27; fails with the Enter mutation (claimed=true)
+    - test_name: isolated_launch_approves_the_configured_api_key_as_claude_records_it
+      description: An isolated launch's `.claude.json` approves the configured key's last 20 characters.
+      file: crates/ah-agents/src/claude.rs
+      status: passing 2026-10-27
+    - test_name: placeholder_is_injected_only_for_an_unsatisfied_role
+      description: (updated) the placeholder is `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` blank.
+      file: crates/ah-agents/tests/claude_local_credential_precedence.rs
+      status: passing 2026-10-27; fails with the `placeholder_vars` mutation
+    - test_name: environment_overrides_scrub_every_credential_and_set_the_placeholder
+      description: (updated) remote mode's last word on `ANTHROPIC_AUTH_TOKEN` is the placeholder and `ANTHROPIC_API_KEY` stays removed.
+      file: crates/ah-cli/src/agent/remote_llm_proxy.rs
+      status: passing 2026-10-27; fails with the `placeholder_vars` mutation
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-cli --test recorder_terminal_input_e2e=
+    (=AH_CLAUDE_BINARY= / =AH_CODEX_BINARY= select the agents, else =PATH=).
+
+    - The real-TUI tests never log in and never submit a prompt; Claude Code
+      gets a seeded =.claude.json= (onboarding done, folder untrusted), Codex
+      a dummy key. A fresh Claude Code home (onboarding not done) stops at
+      "Unable to connect to Anthropic services … platform.claude.com:
+      ERR_TLS_CERT_ALTNAME_INVALID" under default request capture and exits;
+      that onboarding preflight is outside this milestone (see Outstanding
+      Tasks).
+    - The test launch unsets =STACKABLE_HOOKS_LOG= and =RUST_LOG= inherited
+      from the test harness: the debug shim's hook log otherwise fills the
+      agent's screen.
+    - The byte-logging stand-in reads with =dd bs=1=, not bash's =read=,
+      which turns =ICRNL= back on while it waits.
+    - Package suites (2026-10-27, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=, host load average
+      90-130): ah-agents 1823/1825 (the two known =sandbox_integration=
+      tests); ah-tui 2113/2126, all 13 failing alone on the baseline
+      =origin/agents= too (arena-opponent, default-label, ds030, model
+      viewmodel, PRD mouse and the cursor/gemini/goose snapshot-indicator
+      tests); ah-command-trace-e2e-tests 82/86: the two agy host-home tests
+      and =host_home_launch_composition_matrix= pass alone (load), and
+      =amp_launch_reports_capture_capability_truthfully= is the known
+      baseline failure (HL12); ah-cli 5193/5261. Of the 68 ah-cli failures,
+      two were this change's own stale assertions in =remote_llm_proxy_e2e=
+      (the served agent's and the devcontainer guest's placeholder variable)
+      and one the duplicated test name in this file; all three pass after
+      the fix. Of the rest, 58 are in the families classified under HL4, HL5,
+      HL8, HL11 and HL12 (live anti-halting, ZFS =branch_exec=,
+      AgentHarborFS interpose, SSH remote-agent matrix incl.
+      =e2e_cursor_consent_round_trip=, launched sub-session notifications,
+      review detach, =review_recursive_executable=, single-user executor, VM
+      recipe, milestone-lint docs, =background_proc_cli=,
+      =branch_view_live_ah_state=, =chat_history_backfill_outcomes_e2e=,
+      =complete_rest_m18_cli=, =browser_profile_email_names_e2e=,
+      session-recording, session-new, task-scenario, unsandboxed-stop); the
+      other seven (=account_limits_sync=, =daemon_hot_upgrade_m3=,
+      =daemon_lifecycle=, =daemon_recording=, =daemon_rest=,
+      =sandbox_repository_boundary= and =sandbox_external_git_dir=) pass
+      alone except =sandbox_keeps_gitfile_git_dir_isolated=, which fails
+      cleaning up its ZFS clone ("pool or dataset is busy"), the ZFS family.
+      After rebasing onto =f5e2273c8c2=: ah-agents =llm_credentials|claude=
+      244/244, ah-tui =esc_|live_recording_= 25/25, ah-cli
+      =recorder_terminal_input_e2e= 4/4 and =remote_llm_proxy::tests= pass.
+      Clippy (=-D warnings=, all targets) on ah-tui, ah-agents and ah-cli and
+      rustfmt are clean; the real =~/.grok/config.toml= guard passed every
+      run.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/session_viewer_model.rs - Passthrough operations.
+    - crates/ah-tui/src/record.rs - ESC handling and its unit tests.
+    - crates/ah-agents/src/llm_credentials.rs - =CredentialRole::placeholder_vars=.
+    - crates/ah-agents/src/claude.rs - Isolated approval of a configured key.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - Remote-mode overrides.
+    - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The terminal tests.
+
+*** Outstanding Tasks
+    - [ ] Unverified on a fleet host: an interactive =ai --ah-lite --no-tmux
+      claude= (and =codex=) on a pin with this change, through the remote
+      proxy: Enter confirms the trust dialog, Esc reaches the agent, and no
+      API-key question appears. The remote-proxy placeholder path is covered
+      by unit tests and the custom-endpoint placeholder by the real TUI, not
+      by a real Claude Code behind the real remote proxy.
+    - [ ] A host-home launch given a configured real key (=--llm-api-key=)
+      still asks once, as Claude Code does for any key the user exports.
+    - [ ] First-run Claude Code onboarding under default capture fails its
+      =platform.claude.com= preflight (certificate alt name); investigate
+      separately.
+
+** HL16: Test runs leave no Git worktree of the checkout in the real cache, and a failed launch removes its worktree (WTLEAK, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL14
+   :complexity: small
+   :END:
+
+   Found in FC4: =~/.cache/ah/git-worktrees= on a workstation held 41
+   =ah_<pid>_<nanos>_0_main= entries (about 2.1 GB). 16 of them (1.7 GB) were
+   full checkouts of this agent-harbor checkout, registered in its =git
+   worktree list=, detached at this campaign's old commits (HL3, HL6,
+   MATRIXFIX and later), clean and unlocked, about one per full ah-cli test
+   run since 2026-10-15. =issues/2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org=
+   had recorded the same leak twice without finding the creator. No new
+   flag, subcommand or environment variable (=AH_CACHE_HOME= and
+   =XDG_CACHE_HOME= are the existing cache overrides).
+
+   Creator, with evidence. The name is the Git snapshot provider's
+   (=GitProvider::prepare_writable_workspace=, =git worktree add --detach=,
+   =crates/ah-fs-snapshots/src/git.rs=; the cache root is =AH_CACHE_HOME=,
+   else =XDG_CACHE_HOME=, else =~/.cache=). A watcher recorded, for every
+   new entry of the real cache, the creating process (the PID in the name),
+   its ancestors' command lines and their nextest variables, during
+   =just test-rust-package-focused ah-cli -E 'kind(test) & binary(/^a/)'=
+   on an unmodified tree (origin/agents 9f0b6d0e4f3). It caught
+   =account_selection_integration::agent_start_account_not_found_error=:
+   the test runs =ah agent start --agent codex --account nonexistent-account=
+   from the crate directory with the real cache, the launch prepares a
+   worktree of the checkout (=ah branch create=) before it resolves the
+   account, and the account error returns from =AgentStartArgs::run= past
+   every cleanup. Its worktree (=ah_594839_…_0_main=) stayed after the run,
+   and the test is scheduled just before the =acp_*= binaries, which is why
+   the issue saw the leaks next to =acp_round_trip_e2e='s directories. The
+   same watcher also caught four sandbox-availability probes
+   (=ah sandbox -- true= in =account_limits_capture_launch=,
+   =agent_launch_developer_caches=, =remote_llm_proxy_e2e= and
+   =common/host_names.rs=) preparing a transient worktree of the checkout in
+   the real cache; they removed it, but a killed probe would not have.
+
+   Production leaks too, so the launch was fixed, not only the test.
+   specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup" removes the
+   worktrees a session created when it ends, and
+   specs/FS-Snapshots/FS-Snapshots-Overview.md ("the CLI ensures cleanup on
+   normal exit and on SIGINT") and specs/CLI/gc.md (=ah/git-worktrees= holds
+   live session worktrees) keep none for later inspection. A real
+   =ah <agent> --working-copy worktree= (or =--fs-snapshots git=, or the
+   default =isolated= falling back to Git) left its worktree in two ways:
+   any error after the workspace was prepared (an unknown =--account=, a
+   refused data-source grant, a sandbox that cannot be built, …) returned
+   without removing it, and the plain non-sandboxed launch =exec=ed the
+   agent over the process that owned it, so it stayed even after a clean
+   exit. Unlike a ZFS clone, a Git worktree has no owner-liveness reaper.
+
+*** Deliverables
+    - [X] =ah <agent>= / =ah agent start= removes the Git worktree it
+      prepared on every exit of =AgentStartArgs::run=: a drop guard
+      (=GitWorktreeRemovedOnReturn=) runs the provider's cleanup
+      (=git worktree remove --force=, then =git worktree prune=) when the
+      function returns before the path that runs the agent removed it, and
+      the plain non-sandboxed launch with such a worktree waits for the agent
+      as the launcher's stand-in (signals forwarded, the agent's exit code
+      kept) instead of =exec=ing, then removes it. Reused branch worktrees
+      (=git:reuse:=) and other providers are unchanged.
+    - [X] The leaking test runs in a scratch repository with its cache root
+      (=AH_CACHE_HOME=, =XDG_CACHE_HOME=) in the same temporary directory,
+      which removes both on any exit, a panic included, so its worktree is
+      never registered in the checkout; it now also asserts that the failed
+      launch left no worktree. The four probes run in an empty scratch
+      directory (no repository, so no worktree) with a scratch cache root.
+    - [X] =task::tests::integration_test_codex_git_isolation= asserted the
+      opposite of the spec: that a completed =ah agent start --working-copy
+      isolated --fs-snapshots git= kept its worktree registered. The session
+      now records, while it runs, its working directory, that directory's
+      Git common directory and the file it wrote (a =runCmd= step of its
+      scenario), and the test asserts it ran in a worktree of the source
+      repository under the cache root and that the worktree and its
+      registration are gone afterwards.
+    - [X] Suite guard: =scripts/check-real-git-worktrees.sh=, run by
+      =scripts/run-test-suite.sh= next to the HL14 guard, records the entries
+      of =.cache/ah/git-worktrees= under every home a test could take for the
+      real one (the passwd entry, =$HOME=, =_AH_TEST_HOME=) and
+      =$XDG_CACHE_HOME= before the run, and fails the run, naming each new
+      entry and the repository it is registered in, when one is left that is
+      registered in the run's checkout or in a repository under the run's
+      temp root, or has no registration. It never removes anything. A new
+      entry registered in another repository (another checkout's concurrent
+      run, whose live worktree can exist at that moment) is listed as a
+      warning and does not fail the run.
+    - [X] The 16 leftovers registered in this checkout were removed (below);
+      the 2026-10-14 issue is marked fixed; the 2026-10-24 sandbox issue
+      points real sandboxes outliving a =SIGKILL=ed =ah= to the db-isolation
+      campaign.
+
+*** Verification
+    - Guard design. As for HL14, the writer is an =ah= child of a test, so
+      only a comparison around the whole run sees it, and the wrapper's
+      EXIT trap is where that sits. Unlike the Grok config, a worktree names
+      the repository it belongs to (its =.git= file), so the guard can tell
+      this run's leftovers from another run's live worktree instead of
+      failing on both. The snapshot is taken after the wrapper exports the
+      run's =AH_TEST_TMPDIR=, which is how fixture repositories of this run
+      are attributed.
+    - Mutation proof (scratch stand-in only). The new
+      =run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache=
+      fails with the wrapper's verify call replaced by =true= ("the foreign
+      worktree must be named") and with the guard's failing =exit 1= made
+      =exit 0= ("a run that left a worktree of this checkout must fail"); it
+      passes unmutated. End to end with a real =ah= child: the wrapper run
+      from a scratch repository with =HOME= and =_AH_TEST_HOME= naming a
+      scratch home ran =ah branch create --json --fs-snapshots git
+      --working-copy worktree= (which hands its worktree to its caller), and
+      the run failed with "ERROR: the test run left Git worktrees in the real
+      Agent Harbor cache: <scratch home>/.cache/ah/git-worktrees/ah_…_0_main
+      (registered in <scratch repo>/.git)", the entry left in place.
+    - Production fix. On the unmodified tree the test's launch left
+      =ah_594839_…_0_main= registered in the checkout (the watcher run
+      above). With the fix, the same command by hand in a scratch repository
+      with a scratch cache showed the worktree created
+      (=ah_3017241_…_0_main=), the launch failing with "Account
+      'nonexistent-account' not found", and the cache and =git worktree
+      list= empty afterwards.
+    - Cleanup of the existing leftovers (2026-10-27). Of 41 entries, 16 were
+      registered in this checkout's =git worktree list=, detached, unlocked
+      and clean, and no process had its working directory in them
+      (=/proc/*/cwd=); each was removed with =git worktree remove --force=,
+      then =git worktree prune= (1.7 GB). Left in place: 5 registered in
+      other checkouts (=history-backfill=, =credential-automation=,
+      =inbound-email=, =safety-prompts=, =dev='s =.repo= project), and 20
+      small entries whose =.git= points into removed temporary fixture
+      repositories under =~/.aht-*/run-*= (2026-09-30 to 2026-10-09; not
+      registered here). The baseline run's own =ah_594839_…= was removed the
+      same way after the fix was verified.
+    - test_name: agent_start_account_not_found_error
+      description: `ah agent start --agent codex --account nonexistent-account --fs-snapshots git --working-copy worktree` in a scratch repository with a scratch cache root fails with "not found", and leaves no entry in the cache and no worktree registered in the repository.
+      file: crates/ah-cli/tests/account_selection_integration.rs
+      status: passing 2026-10-28
+    - test_name: integration_test_codex_git_isolation
+      description: A non-sandboxed `ah agent start --agent codex --working-copy isolated --fs-snapshots git` session writes test.txt in a Git worktree of the source repository under the test's cache root (recorded by the session itself), never in the source checkout, and the worktree and its registration are gone when the launch exits.
+      file: crates/ah-cli/src/task.rs
+      status: passing 2026-10-28; its previous form ("expected exactly one Git-isolated workspace ... found []") fails once the launch removes its worktree
+    - test_name: run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache
+      description: `scripts/run-test-suite.sh` around a command, with `HOME` and `_AH_TEST_HOME` naming a scratch home and a scratch repository as the checkout: a run that leaves no new entry passes; a new worktree registered in another repository is named but passes; a new worktree of the checkout fails the run although the command succeeded, named with its repository; an entry from before the run is not reported; nothing is removed.
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      status: passing 2026-10-28; fails with the wrapper's verify disabled or the guard's exit status forced to 0
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-cli -E 'binary(account_selection_integration)'=
+    and =just test-rust-package-focused cargo-test-catalog -E 'test(/run_test_suite_fails_a_run_that/)'=.
+
+    - =crates/ah-cli/src/agent/start.rs=: =GitWorktreeRemovedOnReturn=
+      (armed right after =settle_launch_workspace=, a no-op when the
+      worktree is already gone), =is_launch_owned_git_worktree=, and the
+      worktree passed through =exec_agent_with_optional_request_capture= to
+      =run_prepared_command_and_exit=, which removes it after the agent
+      exits (a failed removal turns a successful exit into 1, as the
+      desktop path does).
+    - =crates/ah-cli/tests/account_selection_integration.rs=: the scratch
+      repository and cache root, and the no-leftover assertion.
+    - =crates/ah-cli/src/task.rs=: =integration_test_codex_git_isolation=.
+    - =crates/ah-cli/tests/{account_limits_capture_launch,agent_launch_developer_caches,remote_llm_proxy_e2e}.rs=,
+      =crates/ah-cli/tests/common/host_names.rs=: the probes' scratch
+      directory and cache root.
+    - =scripts/check-real-git-worktrees.sh= (new), =scripts/run-test-suite.sh=.
+    - Suites (2026-10-28, dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=,
+      every run through the new guard, which passed every time; the watcher
+      saw no new entry of this checkout in the real cache after the fix).
+      Baseline, unmodified tree: ah-cli =kind(test) & binary(/^a/)= 217/219,
+      =account_limits_capture_launch ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper=
+      failing ("a proxy_header row …: []", the 2026-10-23 capture-launch
+      issue's test) and =acp_models_merge access_point_merges_models_with_prefixes=
+      timing out at 720 s under a host load of about 150. With the change:
+      ah-cli =binary(/^a/)= (which also selects the =ah-cli= lib and =ah= bin
+      unit tests), =remote_llm_proxy_e2e=, =held_login_remote_launch_e2e=,
+      3693/3699. Of the six failures, =tool_probe::tests::a_hung_tool_is_unavailable_within_the_limit=
+      passed rerun alone (load); the capture-wrapper test fails on the
+      baseline too; =vm::recipe::tests::layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds=
+      (a source-line scan of =ah-vm/src/backends/lima.rs=) and
+      =vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=
+      (=issues/2026-10-18-the-layer4-dockerfile-budget-test-fails-when-agent-harbor-public-is-not-checked-out.org=)
+      do not involve the launch; =task::tests::integration_test_dirty_starting_point_preserves_staged_changes=
+      fails alone in =ah task create='s dirty-tree refusal, before any launch
+      (=issues/2026-10-10-an-explicit-dirty-starting-point-is-refused-under-default-flags.org=);
+      =task::tests::integration_test_codex_git_isolation= failed because it
+      asserted the leak, and was rewritten (above). After that:
+      =integration_test_codex_*=, =account_selection_integration= and the
+      =agent::start= unit tests 315/315. cargo-test-catalog 821/824: the three
+      HL14 failures (=detected_pty_test_sources_are_accounted_for_by_resource_group=,
+      =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=,
+      and the 600 s timeout of
+      =e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout=).
+      Clippy (=-D warnings=, all targets) on ah-cli and cargo-test-catalog
+      and rustfmt are clean.
+    - After rebasing on origin/agents 002ad8113c9 (upstream changed
+      =start.rs=, =remote_llm_proxy_e2e.rs=, =held_login_remote_launch_e2e.rs=
+      and =nextest_resource_config_tests.rs=): ah-cli
+      =account_selection_integration=, =integration_test_codex_*=,
+      =agent::start=, =remote_llm_proxy_e2e=, =account_limits_capture_launch=,
+      =agent_launch_developer_caches=, =held_login_remote_launch_e2e= 364/367:
+      the baseline capture-wrapper failure, and two goose cells added upstream
+      that day (=e2e_real_goose_runs_on_a_held_chatgpt_login_and_its_refresh_never_reaches_the_provider=,
+      the real goose exiting 2; =e2e_a_switched_goose_session_adopts_its_new_login_through_the_credential_shim=,
+      no =shim_attached= event), both failing again alone. Their launches use
+      =--fs-snapshots disable=, so no Git worktree is prepared and this
+      change's launch code is not reached. cargo-test-catalog
+      =run_test_suite_*= 9/9.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - The launch's worktree removal.
+    - crates/ah-cli/tests/account_selection_integration.rs - The leaking test and its regression assertion.
+    - crates/ah-cli/src/task.rs - The Git-isolation test, now asserting removal at session end.
+    - scripts/check-real-git-worktrees.sh - The suite guard.
+    - scripts/run-test-suite.sh - Snapshot and verify around every run.
+    - crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The guard's own test.
+
+*** Outstanding Tasks
+    - [ ] Other production paths still leave a Git worktree (found while
+      auditing; not changed here): =ah sandbox= returns early without
+      cleanup at two =?= on Linux (=directory_exposure=, =create_sandbox=)
+      and at several on macOS/Windows, and its macOS =execv= fallback never
+      cleans up; the Linux delegated-scope relaunch =SIGKILL=s the inner =ah=
+      250 ms after a stop signal, before a Git cleanup can finish; a stop
+      signal before the agent spawns (=stop_before_spawn=) exits without
+      cleanup; the local task manager never removes a Git task session's
+      worktree (=cleanup_arena_workspace= has no production caller); the
+      REST executor's in-memory cleanup map is lost on a daemon restart. A
+      =SIGKILL=ed =ah= leaves its worktree on every path; with
+      =AH_BRANCH_EPHEMERAL_OWNER= the worktree is not in the branch catalog,
+      so =ah branch rm= cannot reclaim it either. Age-based collection of such
+      leftovers belongs with the db-isolation campaign's GC.
+    - [ ] The 20 orphaned fixture worktrees and the 5 registered in other
+      checkouts remain in the shared cache for their owners.
+
+** HL17: A remote-mode Claude Code on a setup-token account runs as a subscription session (UXFIX 4, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL15
+   :complexity: small
+   :END:
+
+   Found by the operator in an interactive =ai --ah-lite claude= on a fleet
+   host whose =[llm-proxy]= routes =claude= to the remote proxy. The banner
+   read "API Usage Billing", and Claude Code warned "claude.ai connectors are
+   disabled because ANTHROPIC_API_KEY or another auth source is set and takes
+   precedence over your claude.ai login". The session was a subscription
+   session. No new flag, subcommand or environment variable of Agent
+   Harbor's (=CLAUDE_CODE_OAUTH_TOKEN= is Claude Code's own).
+
+   Root cause, from the bundle of Claude Code 2.1.300 and checked with the
+   real TUI. The proxy presents a setup-token account without custody,
+   like an API key, so the device's Claude Code got the remote-mode
+   placeholder in =ANTHROPIC_AUTH_TOKEN=. HL15 had moved it there from
+   =ANTHROPIC_API_KEY=. Claude Code counts a session as a claude.ai
+   subscriber only when no =ANTHROPIC_AUTH_TOKEN=, used =ANTHROPIC_API_KEY=
+   or =apiKeyHelper= is set. Otherwise the banner's billing segment is
+   "API Usage Billing". When a stored claude.ai login also has
+   =user:mcp_servers= (the user's own =~/.claude/.credentials.json=, with
+   the caller's HOME), it shows the connectors notice and loads no
+   connectors. Before HL15 the operator answered "No" to the API-key
+   question, which left Claude Code on the user's own login, and the
+   proxy swapped the credential anyway. That is why the label looked right
+   before.
+
+   What the spec prescribes. A claude.ai login the proxy holds already gets
+   a placeholder =.credentials.json= in a session-scoped
+   =CLAUDE_SECURESTORAGE_CONFIG_DIR= (Q40), which is subscription mode. The
+   spec covered no subscription presentation for a setup token. Decision
+   Q99 (specs/Remote-LLM-Proxy-Placeholder-Logins.md) adds one. The
+   capture-session answer describes a static Claude subscription token as
+   ={"shape": "claude-oauth-token"}=, and the device's Claude Code runs
+   with the placeholder in =CLAUDE_CODE_OAUTH_TOKEN=. Every other credential
+   variable is removed and the launch passes ={"apiKeyHelper": ""}=, as for a
+   held login. Nothing is written, so with the host HOME the user's
+   =~/.claude= is untouched. Claude Code takes that variable as a claude.ai
+   bearer with no refresh token, the way it treats the setup token itself.
+   It never refreshes, contacts no token host, and the proxy replaces the
+   bearer with the setup token. The banner then reads "Claude API", which is
+   what Claude Code shows for a setup token: the token carries no plan. No
+   connectors load and no notice appears, because a setup token lacks
+   =user:mcp_servers=, and connectors need a held login. An API-key account
+   keeps =ANTHROPIC_AUTH_TOKEN= and "API Usage Billing", because it is API
+   usage. A placeholder =.credentials.json= for a setup token was
+   rejected. Its refresh token would send Claude Code to
+   =platform.claude.com= after a =401=, a host the proxy intercepts only for
+   held logins.
+
+*** Deliverables
+    - [X] =PlaceholderDescriptor::ClaudeOauthToken= (=claude-oauth-token=):
+      Claude only, no fields, no file, no token host. A setup-token
+      account holding the placeholder counts as placeholder material
+      (=is_placeholder_login=).
+    - [X] The proxy describes a Claude account with an Anthropic OAuth
+      subscription token that it does not hold (a minted setup token, or an
+      =sk-ant-oat= key) as =claude-oauth-token=
+      (=claude_oauth_token_placeholder=, =remote/injection.rs=).
+    - [X] The device runs Claude Code on that descriptor with
+      =CLAUDE_CODE_OAUTH_TOKEN=ah-proxy-managed=. The credential variables
+      and the held-login removals are taken away first, and helpers are
+      disabled. The adapter sees the variable, so it projects nothing else
+      and its one-shot preflight passes. This holds for host-home,
+      isolated, one-shot, interactive and devcontainer/VM guest launches
+      (=held_placeholder::claude_oauth_token_env=, =remote_llm_proxy.rs=,
+      =guest.rs=).
+    - [X] Specs: Remote-LLM-Proxy-Placeholder-Logins.md (§ What the device's
+      agent sees, Verification, decision Q99), Remote-LLM-Proxy.md (Q99
+      index), 3rd-Party-Agents/Claude-Code.md (billing label and connectors
+      rules), Credentials-Management.md (§ Placeholder credentials and
+      interactive Claude Code).
+
+*** Verification
+    - test_name: e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
+      description: The real Claude Code TUI through =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <acct>= in remote mode (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated Anthropic API), in a private tmux pane (=tmux -L <unique>=, own =TMUX_TMPDIR=). The caller's HOME is a scratch one (=_AH_TEST_HOME=) with the user's own fake claude.ai login carrying =user:mcp_servers=. Setup token: the banner never shows "API Usage Billing" and shows "Claude API", no connectors notice appears, Claude Code's only credential variable is =CLAUDE_CODE_OAUTH_TOKEN=ah-proxy-managed=, and a submitted prompt is answered with every upstream =/v1/messages= carrying =Bearer <setup token>= (status 200). API key, the contrast: "API Usage Billing", the connectors notice, and =ANTHROPIC_AUTH_TOKEN=ah-proxy-managed=.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-28 with Claude Code 2.1.300 and the dev shell's 2.1.272. Banners captured: setup token "Fable 5.1 · Claude API", API key "Fable 5.1 · API Usage Billing". Before the fix the setup-token run is what the API-key run shows now: the same =ANTHROPIC_AUTH_TOKEN= carrier, the same label and notice. Skips without Claude Code or tmux
+    - test_name: e2e_real_claude_code_runs_on_a_proxy_setup_token_account / e2e_real_claude_code_runs_on_a_proxy_api_key_account
+      description: (extended) one-shot =claude -p= through =ah agent start=. A wrapper records which credential variables the real Claude Code ran with: the placeholder in =CLAUDE_CODE_OAUTH_TOKEN= alone on the setup token, in =ANTHROPIC_AUTH_TOKEN= alone on the API key. On the setup token a 200 model request carries the setup token.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-28 (2.1.300), together with the held-login and default-sandbox Claude runs. No mutation run was made. The API-key run, whose placeholder still travels in =ANTHROPIC_AUTH_TOKEN=, shows what the variable check would see on the old carrier
+    - test_name: claude_oauth_token_descriptor_is_claude_only_and_writes_nothing
+      description: The =claude-oauth-token= shape parses only bare, serves Claude Code only, names no token host and no file, and a setup-token account holding the placeholder counts as placeholder material.
+      file: crates/ah-credentials/src/held_placeholder.rs
+      status: passing 2026-10-28
+    - test_name: a_claude_setup_token_is_described_as_a_subscription_token
+      description: Setup-token and =sk-ant-oat= key payloads get the descriptor, and their placeholder bearer is replaced by the token. An API key gets none.
+      file: crates/llm-api-proxy/src/remote/injection.rs
+      status: passing 2026-10-28
+    - test_name: claude_oauth_token_is_an_environment_only_placeholder / a_guest_claude_on_a_setup_token_gets_the_placeholder_token_alone
+      description: The device and guest logins for the shape are =CLAUDE_CODE_OAUTH_TOKEN=ah-proxy-managed= alone, after the removals that would outrank it. No file is written, and other agents and shapes are refused.
+      file: crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs, crates/ah-cli/src/agent/remote_llm_proxy/guest.rs
+      status: passing 2026-10-28
+
+*** Key Source Files
+    - crates/ah-credentials/src/held_placeholder.rs - The =claude-oauth-token= descriptor.
+    - crates/llm-api-proxy/src/remote/injection.rs - The proxy describes setup-token accounts.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - The device's environment-only placeholder login.
+    - crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs - =claude_oauth_token_env=.
+    - crates/ah-cli/src/agent/remote_llm_proxy/guest.rs - Guest launches.
+
+*** Outstanding Tasks
+    - [ ] Verify on a fleet host (interactive =ai --ah-lite claude= on the
+      fleet proxy's setup-token account). A device older than Q99 cannot
+      parse the new shape, so the devices are updated before or with the
+      proxy host.
+    - [ ] A host-home =--account= launch in local mode (no remote proxy)
+      still carries a projected claude.ai OAuth account as
+      =ANTHROPIC_AUTH_TOKEN= (HL5), which shows the same label. Presenting it
+      as =CLAUDE_CODE_OAUTH_TOKEN= with its scopes and plan
+      (=CLAUDE_CODE_OAUTH_SCOPES=, =CLAUDE_CODE_SUBSCRIPTION_TYPE=) would keep
+      its connectors. Not changed here.
+
+** HL18: Codex starts without reviewing hooks the user already trusted (UXFIX 5, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL15
+   :complexity: small
+   :END:
+
+   Reported by the operator as "codex hooks review at start": an interactive
+   =ai --ah-lite codex= on a fleet host whose =[llm-proxy]= routes =codex=
+   to the remote proxy opened Codex's startup review. No new flag,
+   subcommand or environment variable of Agent Harbor's.
+
+   Reproduced with the real Codex 0.165.0 on a scratch HOME in a private
+   tmux server, with a =~/.codex/hooks.json= hook the user had trusted
+   (Codex's own "Trust all", which records the trust in =config.toml=), and
+   =CODEX_HOME= a directory linking every entry of that =~/.codex= except
+   =auth.json=, the layout of a held-login session directory. Codex shows:
+
+   #+begin_example
+   Hooks need review
+   1 hook is new or changed.
+   Hooks can run outside the sandbox after you trust them.
+   › 1. Review hooks
+     2. Trust all and continue
+     3. Continue without trusting (hooks won't run)
+   #+end_example
+
+   Root cause. The hooks under review are the user's own, not Agent
+   Harbor's: on Codex 0.165 a plain launch installs no hook of Agent
+   Harbor's (the notification hook is verified for 0.162.1 only, and the
+   compaction observer is a persistent-agent feature), and the ones it does
+   install carry their trust in the same =-c hooks={…}= override, which
+   Codex 0.165 still accepts. Codex keys a hook's trust by the absolute path
+   of the file declaring it (=hooks.state."<CODEX_HOME>/hooks.json:<event>:
+   <group>:<handler>".trusted_hash=). A remote-mode launch on a login the
+   proxy holds runs Codex in the session-scoped =held-login-<id>/=, whose
+   linked =hooks.json= and =config.toml= are new paths, so every hook the
+   user had trusted was "new". An isolated session home does the same to
+   the =[hooks]= of the =config.toml= it copies. Answering "Trust all" there
+   would have written trust for the throwaway path through the link into
+   the user's real =config.toml=.
+
+   What the spec prescribes. =3rd-Party-Agents/Codex.md= had Agent
+   Harbor's own =-c= hooks trusted, and nothing for a relocated
+   =CODEX_HOME=. Decision Q101 (=Remote-LLM-Proxy-Placeholder-Logins.md=)
+   and § "Hook trust follows a relocated =CODEX_HOME=" of =Codex.md= add it:
+   each =hooks.state= entry of the relocated =config.toml= whose source is
+   =config.toml= or =hooks.json= directly in the directory the files came
+   from is re-keyed onto the relocated home with its hash unchanged, and
+   handed to Codex in the session-flags layer, merged into the launch's one
+   =-c hooks={…}= override. Nothing is written. A hook changed since the
+   user trusted it, one never trusted, and every hook a repository ships
+   still need review. =--dangerously-bypass-hook-trust= was rejected.
+
+*** Deliverables
+    - [X] =ah_agents::codex_hook_trust=: =relocated_hook_states= (re-key the
+      user's trust onto a relocated =CODEX_HOME=) and
+      =merge_hook_states_into_args= (merge it into the last =-c hooks==
+      override, or put =-c hooks={state={…}}= first).
+    - [X] Isolated session homes carry the trust of the copied
+      =config.toml= (=CodexAgent::prepare_launch=).
+    - [X] Held-login session directories carry the trust of the linked
+      files (=held_placeholder::codex_args_with_carried_hook_trust=, applied
+      in =wrap_in_relay=; an ACP client's bridged Codex is not covered).
+    - [X] Specs: 3rd-Party-Agents/Codex.md (§ Hook trust follows a relocated
+      =CODEX_HOME=), Remote-LLM-Proxy-Placeholder-Logins.md (§ What the
+      device's agent sees, decision Q101), Remote-LLM-Proxy.md (Q101 index).
+
+*** Verification
+    - test_name: e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review
+      description: The real Codex TUI through =ah codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host= (and =isolated=) in remote mode on a held ChatGPT login (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated provider, the relay refusing local tunnels), in a private tmux pane (=tmux -L <unique>=, own =TMUX_TMPDIR=). The directory the session-scoped one links (the scratch =~/.codex= via =_AH_TEST_HOME=, or the managed home's =.codex=) has a =config.toml= hook and a =hooks.json= hook, both trusted under that directory's paths. Codex starts without "Hooks need review", a submitted prompt is answered by the simulator, both hooks ran, and no trust entry was added to that =config.toml=.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0, together with the existing real-Codex held-login run, the stand-in launch-path run and =real_codex_tui_accepts_keys_through_the_recorder=. With the carry disabled (a one-line mutation of =merge_hook_states_into_args=) the host-home leg shows the operator's screen, "Hooks need review / 2 hooks are new or changed". Skips without Codex or tmux
+    - test_name: real_codex_isolated_home_keeps_the_users_hook_trust / real_codex_isolated_home_still_reviews_a_changed_hook
+      description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copies the user's =config.toml= with a trusted =[hooks]= entry. Codex starts without a review, and its =/hooks= browser shows =UserPromptSubmit= 2 installed / 2 active (the user's hook and Agent Harbor's notification hook, installed through a =--version= seam that reports 0.162.1) and =PostToolUse= 1 / 1; the user's =config.toml= is byte-identical afterwards. The same hook recorded with another hash (changed since trusted) still opens "Hooks need review / 1 hook is new or changed".
+      file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
+      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0. The first fails with the carry disabled (the review opens)
+    - test_name: codex_hook_trust::tests (5 tests)
+      description: Hook keys split from the right (Windows drives); only the user's =config.toml= / =hooks.json= entries of an origin directory are re-keyed, with their values; existing entries of the relocated home are kept; missing, unparsable or empty configs carry nothing; the merge goes into the last =-c hooks== override keeping Agent Harbor's hooks and trust, or puts =-c hooks={state={…}}= first; an unparsable override is left alone.
+      file: crates/ah-agents/src/codex_hook_trust.rs
+      status: passing 2026-10-29
+
+*** Key Source Files
+    - crates/ah-agents/src/codex_hook_trust.rs - Re-keying and merging the user's hook trust.
+    - crates/ah-agents/src/codex.rs - Isolated session homes carry the trust.
+    - crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs - =codex_args_with_carried_hook_trust=.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - =wrap_in_relay= applies it to Codex's arguments.
+    - crates/ah-cli/tests/common/private_tmux.rs - Private tmux server and Codex start-up driver for real-TUI tests.
+
+*** Outstanding Tasks
+    - [ ] Verify on a fleet host (interactive =ai --ah-lite codex= on the
+      fleet proxy's held login, with the operator's own trusted
+      =~/.codex/hooks.json=).
+    - [ ] A host-home =--account= launch in local mode runs Codex with a
+      projection =CODEX_HOME= holding only =auth.json= (HL5), so the user's
+      =config.toml= and =hooks.json= are not read at all there: no review,
+      but the user's settings and hooks are absent. Not changed here.
+    - [ ] An ACP client's bridged Codex on a held login (Q96) gets no carry:
+      its arguments are the client's.

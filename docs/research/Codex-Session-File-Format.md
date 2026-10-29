@@ -422,6 +422,21 @@ it. The converted one was most likely the injected instructions, which
 converted as a prompt before the "Injected user messages" rules; it is now
 `injected-context` as well.
 
+Such a rollout therefore holds no conversation at all, and the import reads
+it as an empty session (Native-Session-Migration.md R2): its header and the
+records of this table are Codex's own, so it is not a file of the wrong
+kind, and there is nothing to import. Until FSA8 the import refused it as
+having "no conversation events" and reported it `unconvertible`: 1,863
+rollouts on one host, all of exactly that shape (`cli_version` 0.0.0,
+`source` `unknown`, the `# AGENTS.md instructions` fragment and then the
+`<environment_context>` block, 2026-09 and 2026-10). It is now excluded as
+`empty`. A rollout with a record of a type Codex is not known to write, or
+without its `session_meta`, is still refused, and so is one that holds the
+user's input in a record that converts to no event: an `event_msg/user_message`
+whose `response_item` is missing (Codex persists the item first,
+`record_user_prompt_and_emit_turn_item`), or a prompt of images only
+(`CodexSessionWatcher::carries_user_input`).
+
 ### Response items
 
 `ResponseItem` (`codex-rs/protocol/src/models.rs`) is the model history, and

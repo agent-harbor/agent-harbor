@@ -738,7 +738,62 @@ pub enum ControlMessage {
 
     /// Server→executor: nothing of the batch was stored.
     AccountLimitObservationsRefused(ah_executor_control_proto::AccountLimitObservationsRefused),
+
+    /// Executor→server: this executor renewed its SVID and now holds the one
+    /// with the named serial. See [`SvidRenewed`]. The gateway answers on the
+    /// same stream with [`ControlMessage::SvidRenewalAccepted`] or
+    /// [`ControlMessage::SvidRenewalRefused`].
+    SvidRenewed(SvidRenewed),
+
+    /// Server→executor: the connection now answers for the renewed SVID.
+    SvidRenewalAccepted(SvidRenewalAccepted),
+
+    /// Server→executor: the connection keeps answering for the SVID it
+    /// presented, and is closed when that one stops being active.
+    SvidRenewalRefused(SvidRenewalRefused),
 }
+
+/// The QUIC application close code a gateway closes an executor's connection
+/// with when the SVID the connection answers for is no longer active: it was
+/// revoked or it expired (`specs/Executor-Enrollment.md` §3.1.1, "A live
+/// connection follows its SVID"). The close reason is
+/// [`HELLO_ACK_SVID_NOT_ACTIVE`], so the executor's next `Hello` meets the
+/// same, expected refusal.
+pub const SVID_NOT_ACTIVE_CLOSE_CODE: u32 = 0x5356_4944;
+
+/// The executor renewed its SVID over the enrollment endpoint
+/// (`specs/Executor-Enrollment.md` §3.7, "Renewal") and tells the gateway
+/// that terminates its connection which serial it holds now.
+///
+/// The gateway adopts the serial for this connection only when it is an
+/// active issuance of the very identity the connection authenticated as: the
+/// same executor id, SPIFFE id, organization and scope. It then rebinds its
+/// lease to the serial, so placement and every later check read the renewed
+/// SVID, and the connection outlives the old certificate's expiry. Nothing
+/// else about the connection changes; the next reconnect presents the new
+/// certificate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewed {
+    /// The renewed SVID's serial (lowercase hex, no separators).
+    pub serial_hex: String,
+}
+
+/// An accepted [`SvidRenewed`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewalAccepted {}
+
+/// A refused [`SvidRenewed`]. Every refusal carries the same `code`
+/// ([`SVID_RENEWED_REFUSED_CODE`]); the reason is audited on the gateway.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewalRefused {
+    pub code: String,
+}
+
+/// The code of every [`SvidRenewalRefused`].
+pub const SVID_RENEWED_REFUSED_CODE: &str = "svid_renewed_refused";
 
 /// Redeem the single-use credential reference an `ExecuteAgent` command
 /// carries (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived
@@ -949,6 +1004,11 @@ impl ControlMessage {
             ControlMessage::ReportAccountLimitObservations(_) => None,
             ControlMessage::AccountLimitObservationsReported(_) => None,
             ControlMessage::AccountLimitObservationsRefused(_) => None,
+            // A renewal names a serial the gateway checks against the
+            // connection's own validated identity; it carries no tenant.
+            ControlMessage::SvidRenewed(_) => None,
+            ControlMessage::SvidRenewalAccepted(_) => None,
+            ControlMessage::SvidRenewalRefused(_) => None,
         }
     }
 
@@ -1008,6 +1068,9 @@ impl ControlMessage {
             ControlMessage::ReportAccountLimitObservations(_) => Ok(()),
             ControlMessage::AccountLimitObservationsReported(_) => Ok(()),
             ControlMessage::AccountLimitObservationsRefused(_) => Ok(()),
+            ControlMessage::SvidRenewed(_) => Ok(()),
+            ControlMessage::SvidRenewalAccepted(_) => Ok(()),
+            ControlMessage::SvidRenewalRefused(_) => Ok(()),
         }
     }
 }

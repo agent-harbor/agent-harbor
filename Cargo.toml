@@ -166,6 +166,10 @@ members = [
   # distribution, and the downgrade-resistance chain that must complete before
   # any DEK or credential material is released.
   "crates/ah-iwa-executor",
+  # SDS13 proof of concept: per-OS app binding of sensitive-store read keys
+  # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
+  # broker and the Secret Service negative control.
+  "crates/ah-key-custody",
   "crates/ah-lib-loader",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
@@ -744,6 +748,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+# The ECDSA primitive behind rcgen's and rustls's default provider; used
+# directly for executor SVID renewal's proof of possession.
+ring = "0.17"
 rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement

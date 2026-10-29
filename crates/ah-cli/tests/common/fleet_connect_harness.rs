@@ -860,6 +860,10 @@ impl UserHost {
             // hide its log from `daemon_log_path`.
             .env_remove("XDG_DATA_HOME")
             .env("APPDATA", &self.appdata)
+            // This host's logs live at the standard path under its own
+            // HOME/APPDATA (`daemon_log_path`); a suite-level `AH_LOG_FILE`
+            // would move them to the run's shared log instead.
+            .env_remove("AH_LOG_FILE")
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("AH_DAEMON_DB_PATH", &self.db_path)

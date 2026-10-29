@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # F16: AgentHarborFS Sandbox Integration Test Harness
-# Tests the `ah agent sandbox --fs-snapshots agentharborfs` command
+# Tests the `ah sandbox --fs-snapshots agentharborfs` command
 #
 # Prerequisites:
 #   - AgentHarborFS daemon must be running: just start-ah-fs-snapshots-daemon
@@ -450,7 +450,7 @@ run_sandbox() {
   local test_log="$1"
   shift
   local provider="${ACTIVE_PROVIDER:-${DEFAULT_PROVIDER:-agentharborfs}}"
-  local cmd=("$AH_BINARY" agent sandbox --fs-snapshots "$provider")
+  local cmd=("$AH_BINARY" sandbox --fs-snapshots "$provider")
   if [[ $AGENTHARBORFS_SOCKET_AVAILABLE -eq 1 ]]; then
     cmd+=(--agentharborfs-socket "$AGENTHARBORFS_SOCKET")
   fi
@@ -471,7 +471,7 @@ run_sandbox() {
 run_sandbox_external() {
   local test_log="$1"
   shift
-  local cmd=("$AH_BINARY" agent sandbox --fs-snapshots agentharborfs)
+  local cmd=("$AH_BINARY" sandbox --fs-snapshots agentharborfs)
 
   if [[ $AGENTHARBORFS_SOCKET_AVAILABLE -eq 1 ]]; then
     # Use the interpose/daemon socket if available
@@ -499,7 +499,7 @@ run_sandbox_with_provider() {
   elif [[ $AGENTHARBORFS_SOCKET_AVAILABLE -eq 1 ]]; then
     export AH_FS_SNAPSHOTS_DAEMON_SOCKET="$AGENTHARBORFS_SOCKET"
   fi
-  "$AH_BINARY" agent sandbox --fs-snapshots "$provider" "$@" 2>&1 | tee "$test_log"
+  "$AH_BINARY" sandbox --fs-snapshots "$provider" "$@" 2>&1 | tee "$test_log"
   return "${PIPESTATUS[0]}"
 }
 

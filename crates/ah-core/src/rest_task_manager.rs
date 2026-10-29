@@ -747,6 +747,29 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // Captured LLM traffic (HD-AREQ5) is evidence read from the AHR file,
+        // not an Activity card: a trace-level line keeps hydration lossless.
+        ah_rest_api_contract::SessionEvent::LlmTraffic(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!(
+                "llm-traffic({} {} chunk {}/{})",
+                String::from_utf8_lossy(&event.exchange_id),
+                String::from_utf8_lossy(&event.part),
+                event.chunk_index + 1,
+                event.chunk_count
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::LlmTrafficCapReached(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "LLM traffic capture stopped at its cap ({} of {} bytes)",
+                event.captured_bytes, event.max_bytes
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -895,6 +918,7 @@ where
             )),
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // Make the API call

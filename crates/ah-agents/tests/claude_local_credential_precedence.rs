@@ -342,7 +342,11 @@ async fn placeholder_preserves_per_launch_api_key_verbatim() {
 }
 
 /// When the role is genuinely unsatisfied, the placeholder still performs its
-/// only intended job: giving the non-interactive CLI a launchable API-key form.
+/// only intended job: giving the CLI a launchable credential form. For Claude
+/// Code that form is `ANTHROPIC_AUTH_TOKEN`, never `ANTHROPIC_API_KEY`, which
+/// would stop an interactive launch at "Do you want to use this API key?"
+/// (`specs/Credentials-Management.md` § "Placeholder credentials and
+/// interactive Claude Code"; FC4 UXFIX, HL15).
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn placeholder_is_injected_only_for_an_unsatisfied_role() {
@@ -363,13 +367,10 @@ async fn placeholder_is_injected_only_for_an_unsatisfied_role() {
         .placeholder_api_key("ah-proxy-managed");
 
     let env = launch_and_capture(&binary, home.path(), config, &log).await;
-    assert_eq!(
-        env.get("ANTHROPIC_API_KEY").map(String::as_str),
-        Some("ah-proxy-managed")
-    );
+    assert_eq!(env.get("ANTHROPIC_API_KEY").map(String::as_str), Some(""));
     assert_eq!(
         env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
-        Some("")
+        Some("ah-proxy-managed")
     );
     assert_eq!(
         env.get("ANTHROPIC_API_KEY_FILE").map(String::as_str),

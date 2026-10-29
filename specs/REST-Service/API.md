@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll -->
+<!-- cspell:words unenroll underutilization -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -915,9 +915,13 @@ Notes:
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
   - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `read-only-workspace`: `true` binds the session's workspace read-only onto itself, sealed after the writable areas are opened, so nothing the agent runs can change it; `rw-paths` outside it stay writable. For a session that reads a repository and only reports (an investigation): with `mode: "static"` the agent then writes only to its `rw-paths`, the private `/tmp` and its own managed home. Linux sandbox only (`ah agent start --read-only-workspace` refuses a launch without it); refused with `400` for an agent launched over ACP, whose launcher carries no sandbox posture.
+  - How the posture reaches the agent: `mode`, each `rw-paths` entry and `read-only-workspace` are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said.
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
   - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
   - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
+
+- `allowedTools` (optional): the **per-task tool allow-list**. See [Per-task tool allow-list](#per-task-tool-allow-list) below.
 
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
@@ -1067,6 +1071,70 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Workspace baselines (clean clone, clean build, dirty capture) are managed as **starting points** with a dedicated lifecycle, storage backend, and cost-based selection policy. See [Session-Starting-Points.md](../Session-Starting-Points.md) for the full design, including the three starting-point types, environment models (ephemeral vs long-lived), and the cost model used to pick among cached baselines.
    - The REST surface for managing starting points lives at `/api/v1/starting-points/*` (see [Starting Points](#starting-points)). On task creation the server resolves an appropriate starting point — either a pre-existing one matching the requested repo + commit + build flavour, or a fresh one created on demand — and provisions the task workspace from it.
    - The cache is global across all repositories managed by the server with per-repository quotas; LRU eviction keeps the cache within configured disk limits. Snapshots are keyed by `(repoUrl, baseCommit, kind)` where `kind` is one of `clean-clone`, `clean-build`, or `dirty` (per [Session-Starting-Points §Starting Point Types](../Session-Starting-Points.md#starting-point-types)).
+
+#### Per-task tool allow-list
+
+`allowedTools` bounds what the session's agent CLI may do, independently of the
+sandbox. It is an array of strings in the agent CLI's own vocabulary.
+
+- **Absent** (the default): the launch is as it always was. The launcher starts
+  the agent CLI with its permission prompts bypassed (for Claude Code,
+  `--dangerously-skip-permissions`), so the agent holds every tool its CLI has
+  and the sandbox is the only bound.
+- **Present**: the agent CLI runs with exactly these tools, its prompts are NOT
+  bypassed, and a call the list does not allow is refused without asking
+  anyone. `[]` allows no tool at all.
+- **Supported agents**: an agent whose launcher maps the list onto the CLI's own
+  allow-list (`AgentSoftware::supports_tool_allow_list`; today `claude`). A
+  task that sets `allowedTools` for any other agent, or names no agent, or has a
+  blank entry, is refused with `400` before any row exists: a list that was
+  accepted and then ignored would run the agent with every tool while the
+  caller believed it bounded.
+- **Where it is refused**: only this server's own native launch carries the
+  list to the agent, so a task is refused with `400` when it would be launched
+  somewhere that does not: a session placed on an enrolled executor (hosted or
+  single-user placement; `PullRpcRequest::ExecuteAgent` has no field for it),
+  and a `task_executor.engine` other than `native` (an orchestrated task
+  starts its sub-sessions itself). A session under a list is not delegated to
+  a remote REST executor (a target that predates the field would drop it), and
+  a continuation of one is not launched on an executor
+  (`POST /sessions/{id}/continuations/launch`); a continuation registered after
+  it already ran is a record and launches nothing.
+- **Work it spawns stays under it**: an SDK sub-session (`POST
+  /tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
+  cannot enforce it is refused; a branch or fork of a session inherits its
+  parent's list and is refused onto an executor or to an agent that cannot
+  enforce it; an SDK `ask`, whose fan-out runs agents the list does not bound,
+  is refused for a task under a list. A dormant session's relaunch renders the
+  same sandbox and list flags as its first launch.
+- **The session reports it**: `GET /api/v1/sessions/{id}` carries
+  `allowedTools` as the server applies it, so a dispatcher can read back the
+  authority the session runs under. It survives admission (the request rebuilt
+  from an execution profile keeps it; a profile cannot set or widen it) and a
+  dormant session's relaunch.
+
+For **Claude Code** an entry is a built-in tool name (`Read`, `Grep`, `Glob`,
+`Bash`, …), a permission rule `Tool(specifier)` (`Edit(./report/**)`,
+`Edit(//srv/report/**)` for an absolute path), or an MCP tool
+`mcp__<server>__<tool>`. The launcher maps the list onto three Claude Code
+options at once, because none of them alone bounds a session
+([Claude Code permissions](https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions)):
+
+| Claude Code option | Set to | Why |
+| --- | --- | --- |
+| `--tools` | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all |
+| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules) |
+| `--permission-mode dontAsk` | | a call no rule allows is refused, never prompted |
+| `--setting-sources ""` | | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
+
+Operator passthrough after `--` that could widen the list
+(`--dangerously-skip-permissions`, `--permission-mode`, `--allowedTools`,
+`--tools`, `--settings`, `--setting-sources`, `--add-dir`, `--mcp-config`, …)
+is refused. Measured with Claude Code 2.1.310 against a real `ah server` and a
+scripted model: with `["Read","Grep","Glob","Edit(//<report dir>/**)"]` and a writable
+workspace, a scripted model's `Write` outside the report directory and into
+the workspace was refused, `Bash` answered "No such tool available", and the
+report was written.
 
 #### List Tasks
 
@@ -1237,6 +1305,7 @@ Each session object includes:
 - `forkedFrom`: (optional) Durable fork point for snapshot-backed session branches.
 - `agentharborfsBranchId`: (optional) AgentHarborFS branch backing this session's writable fork workspace.
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
+- `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1869,6 +1938,18 @@ Query parameters for events endpoint:
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
 
+#### Session Lifecycle Feed (Federated-Remote-Daemon M2)
+
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2).
+
+Frames:
+
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "at"}`. `session_completed` covers every terminal status; `status` says which.
+- `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
+- `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
+
+The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording
@@ -1915,6 +1996,8 @@ them identically:
   { "acknowledgedSeq": 4287 }
   ```
 
+  The body may be up to 64 MiB (`RECORDING_APPEND_MAX_BODY_BYTES`), above the server's 2 MiB default for other routes: one frame is one record, and the AHR format bounds a frame only by its `u32` length, so a single large record (an imported tool output of several MiB) must fit in an append of its own. A larger body is `413 Payload Too Large`. Clients batch ordinary frames into much smaller appends; the import bounds its frames at 32 MiB ([Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Upload format").
+
   Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes, frame-count mismatch). Response `415 Unsupported Media Type` if the body's content type is neither `application/vnd.ah.ahr-frames` nor `application/json`. Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
 
 - `POST /api/v1/sessions/{id}/recording/finalize`
@@ -1934,6 +2017,47 @@ them identically:
   ```
 
   The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
+
+- `PUT /api/v1/sessions/{id}/direct`
+
+  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status changes. Served by a single-user server; a multi-tenant server answers `404`.
+
+  Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
+
+  Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
+
+  ```json
+  {
+    "agent": "claude-code",
+    "status": "running",
+    "startedAt": "2026-10-27T10:00:00Z",
+    "endedAt": null
+  }
+  ```
+
+  `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`); `status` is a session status; `endedAt` is set once the status is terminal. Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…" }`. Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. `400` for a missing device id or a malformed body.
+
+  The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
+
+  For a registered direct session, `recording/append` and `recording/finalize` (above) without `X-AH-Device-Id`, or naming another origin, are `403 Forbidden` and write nothing. An append for an id the server does not hold stays `404`; the daemon then registers the session again.
+
+- `GET /api/v1/daemon-channel`
+
+  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`; each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
+  - `attach`: `{"id", "kind": "attach", "sessionId", "attach": <AttachSessionTerminal>}` — the same request the enrollment channel carries ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md), `AttachSessionTerminal`): mode, backlog and viewport. The daemon answers on `POST /api/v1/daemon-channel/{id}` below.
+  - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
+  - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
+  - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
+
+  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
+
+- `POST /api/v1/daemon-channel/{requestId}`
+
+  The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
+  - For `diff`: `application/json` `{"status": <http status>, "body": <the diff response or the error body>}`.
+  - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
+
+  While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`; `ah session list`, `show` and `logs` keep answering from what the daemon uploaded.
 
 - `POST /api/v1/sessions/import`
 
@@ -1970,6 +2094,79 @@ them identically:
   ```
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
+- `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
+
+  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "query": "jittered backoff after a lease conflict",
+    "hits": [
+      {
+        "session_kind": "agent_harbor",
+        "session_id": "6c1e…",
+        "task_id": null,
+        "title": "Open a pull request for the ledger flush retry.",
+        "origin_node": "byo-…",
+        "origin_server": null,
+        "agent_type": "claude-code",
+        "created_at": "2026-10-01T10:00:00Z",
+        "updated_at": "2026-10-01T10:00:03Z",
+        "matched_snippet": "…The ledger flush now retries with jittered backoff after a lease conflict…",
+        "score": 0.96,
+        "has_filesystem_snapshots": false,
+        "imported": true,
+        "native_session_id": "c3c3…",
+        "native_file_path": "/home/u/.claude/projects/-work-ledger/c3c3….jsonl",
+        "node_hostname": "build-03",
+        "working_directory": "/work/ledger",
+        "matched_in": "pull_request_call"
+      }
+    ],
+    "total_hits": 1,
+    "truncated": false,
+    "elapsed_ms": 12
+  }
+  ```
+
+  With `stream=true` the hits arrive as `hit` events, then the server's `progress` and a `done` event ([Federated-Session-Search.md §3.1](../Federated-Session-Search.md#31-asynchronous-streaming-architecture)): Server-Sent Events when the request accepts `text/event-stream`, newline-delimited `{"event": …, "data": …}` objects otherwise. Before searching, the server indexes the tenant's sessions whose entry is missing or older than their recording. `503 history-unavailable` when the server has no chat history master key.
+
+  On a single-user server this route and the excerpt below are SDS5 **data endpoints** of the `session-history` source ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication as implemented (SDS5)): they accept the GUI token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated REST credential, or a session capability token whose grant lists `session-history`; anything else is `401` `data-auth-required`, and a session token without the grant `403` `data-source-not-granted`. Each read is charged to the caller's read budget (a search one snippet per hit, an excerpt one transcript; over budget `403 step-up-required` for a human, `429 read-budget-exhausted` otherwise), credentials in titles, snippets, paths and turns are masked, and the read is audited (SDS6). A multi-tenant server keeps its tenant authentication and scoping and does not budget, mask or audit these reads.
+
+- `GET /api/v1/sessions/{id}/excerpt?around=<query>&context=<n>&max=<n>`
+
+  The turns of session `{id}`'s index entry around the first `max` (default 3, at most 20) turns that match `around`, with `context` turns (default 2, at most 10) on each side (`ah session show {id} --around`). A session route: the session team scope applies, and another tenant's session is `404`. On a single-user server it is a `session-history` data endpoint, as the search above is.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "session_id": "6c1e…",
+    "query": "jittered backoff",
+    "title": "Open a pull request for the ledger flush retry.",
+    "agent_type": "claude-code",
+    "total_matches": 1,
+    "windows": [
+      {
+        "matched_turn_index": 5,
+        "tier": "created",
+        "phrase": true,
+        "turns": [
+          { "turn_index": 4, "kind": "assistant_message", "text": "Running it.", "matched": false },
+          {
+            "turn_index": 5,
+            "kind": "pull_request_call",
+            "text": "Bash command: gh pr create …",
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+  ```
 
 - `POST /api/v1/sessions/{id}/continuations`
 
@@ -5438,8 +5635,18 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 window, observed_at_ms, freshness, source, device_id, confirmed}` (omitted
   otherwise; 0 is served): Codex's banked count, or Claude's usable-now
   count and next availability (`confirmed: false`), derived from the
-  account's `credits` / `reset_credits` window, which stays in `windows`. Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
-  are computed at `now_ms`; a `rolled_over` window is served as surfaces show
+  account's `credits` / `reset_credits` window, which stays in `windows`.
+  From milestone AL28 every account also carries `pacing {state, score,
+used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
+  the 5-hour underutilization score and its inputs at `now_ms` (`state` is
+  `paced`, `unknown` or `depleted`; `score` is `null` unless `paced`, since
+  JSON has no infinity), and a registry account `created_at_ms` (when it was
+  added to the registry; omitted for an account known only from stored rows).
+  Both are optional on the wire (a server before AL28 omits them) and are in
+  the list, the one-account route and the SSE `snapshot`
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). Freshness (`held`,
+  `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the
   accounts with a row written after it. An unknown `sort` is `400`; other

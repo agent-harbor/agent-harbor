@@ -383,6 +383,14 @@ struct State {
     anthropic_backend: Option<String>,
     /// The `scope` of every Claude-style refresh grant received.
     claude_grant_scopes: Vec<String>,
+    /// Families whose model requests are answered with OpenAI's
+    /// `usage_limit_reached`, with the seconds to the reset
+    /// ([`RotatingProviderSim::limit_family`]).
+    limited_families: HashMap<usize, u64>,
+    /// Of [`Self::limited_families`], those limited only for model requests
+    /// whose body contains the text
+    /// ([`RotatingProviderSim::limit_family_requests_containing`]).
+    limited_only_containing: HashMap<usize, String>,
 }
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
@@ -825,6 +833,34 @@ impl RotatingProviderSim {
     /// Inject `failure` into the next refresh grant of `style`.
     pub fn inject(&self, style: Style, failure: Inject) {
         State::lock(&self.state).inject.entry(style).or_default().push_back(failure);
+    }
+
+    /// Answer every model request presenting an access token of `family`
+    /// with a `429` usage limit in OpenAI's shape (`usage_limit_reached`,
+    /// `resets_in_seconds`), as ChatGPT answers a ChatGPT login that hit
+    /// its plan's limit, until [`Self::unlimit_family`].
+    pub fn limit_family(&self, family: usize, resets_in_seconds: u64) {
+        State::lock(&self.state).limited_families.insert(family, resets_in_seconds);
+    }
+
+    /// [`Self::limit_family`] for the model requests whose body contains
+    /// `marker` only (an agent's turn, which carries its `"tools"`, not
+    /// the title request it sends beside it), so a check decides which
+    /// request meets the limit.
+    pub fn limit_family_requests_containing(
+        &self,
+        family: usize,
+        resets_in_seconds: u64,
+        marker: &str,
+    ) {
+        let mut state = State::lock(&self.state);
+        state.limited_families.insert(family, resets_in_seconds);
+        state.limited_only_containing.insert(family, marker.to_string());
+    }
+
+    /// Serve `family`'s model requests again.
+    pub fn unlimit_family(&self, family: usize) {
+        State::lock(&self.state).limited_families.remove(&family);
     }
 
     /// Answer the next inference request of `style` with `401`.
@@ -1287,14 +1323,19 @@ impl RotatingProviderSim {
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
+        let mut token_family = None;
         // An Amp API key is static: valid while the test accepts it.
         let mut valid = (style == Style::Amp && state.amp_keys.contains(&token))
             || (style == Style::Claude
                 && (state.claude_keys.contains(&token) || state.claude_keys.contains(&api_key)));
-        for family in state.families.iter().filter(|family| family.style == style) {
+        for (index, family) in state.families.iter().enumerate() {
+            if family.style != style {
+                continue;
+            }
             if let Some((issued_generation, exp)) = family.access.get(&token) {
                 generation = Some((*issued_generation, family.generation));
                 valid = !family.revoked && *exp > now;
+                token_family = Some(index);
             }
         }
         // A forced 401 answers the next model request (a POST to a
@@ -1314,8 +1355,20 @@ impl RotatingProviderSim {
                 })
             })
             .flatten();
+        let limited = model_request
+            .then(|| token_family.and_then(|family| state.limited_families.get(&family).copied()))
+            .flatten()
+            .filter(|_| {
+                token_family
+                    .and_then(|family| state.limited_only_containing.get(&family))
+                    .is_none_or(|marker| {
+                        String::from_utf8_lossy(&request.body).contains(marker.as_str())
+                    })
+            });
         let status = if upgrade {
             426
+        } else if valid && forced.is_none() && limited.is_some() {
+            429
         } else if valid && forced.is_none() {
             200
         } else {
@@ -1331,6 +1384,18 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            429 => (
+                429,
+                "application/json",
+                serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": limited.unwrap_or_default(),
+                    }
+                })
+                .to_string(),
+            ),
             200 if style == Style::Amp => {
                 state.serial += 1;
                 let query = request.target().split_once('?').map(|(_, query)| query.to_string());
@@ -1343,6 +1408,29 @@ impl RotatingProviderSim {
             200 if method == "POST" && path.ends_with("/responses") => {
                 state.serial += 1;
                 (200, "text/event-stream", responses_sse(state.serial))
+            }
+            // grok's main loop runs on chat completions for a model its
+            // catalog lists without a Responses backend (grok 1.0.70 with
+            // the simulated `/v1/models`); a generic JSON answer would make
+            // it retry an "empty response" for minutes.
+            200 if style == Style::Grok
+                && method == "POST"
+                && path.ends_with("/chat/completions") =>
+            {
+                state.serial += 1;
+                (200, "text/event-stream", chat_completions_sse(state.serial))
+            }
+            // xAI's tokenizer (`POST /v1/tokenize-text`), which grok calls
+            // for its context snapshot: one token per call is enough.
+            200 if style == Style::Grok && method == "POST" && path.ends_with("/tokenize-text") => {
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "token_ids": [{ "token_id": 1, "string_token": "x", "token_bytes": [120] }],
+                    })
+                    .to_string(),
+                )
             }
             // Claude Code's profile lookup, as Anthropic answers it for a
             // Max plan (non-personal fake values).
@@ -1548,6 +1636,35 @@ fn responses_sse(serial: usize) -> String {
         out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
     }
     out
+}
+
+/// A minimal OpenAI chat-completions SSE stream for answer number `serial`:
+/// the assistant role, one content delta, a `stop` chunk with usage and the
+/// `[DONE]` sentinel
+/// (<https://platform.openai.com/docs/api-reference/chat-streaming>).
+fn chat_completions_sse(serial: usize) -> String {
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        let mut chunk = serde_json::json!({
+            "id": format!("chatcmpl-sim-{serial}"),
+            "object": "chat.completion.chunk",
+            "created": chrono::Utc::now().timestamp(),
+            "model": "sim-model",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+        });
+        if finish.is_some() {
+            chunk["usage"] = serde_json::json!({ "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 });
+        }
+        format!("data: {chunk}\n\n")
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            serde_json::json!({ "role": "assistant", "content": "" }),
+            None
+        ),
+        chunk(serde_json::json!({ "content": SIM_ANSWER_TEXT }), None),
+        chunk(serde_json::json!({}), Some("stop")),
+    )
 }
 
 /// Forward a Cloud Code request to `backend` (plain HTTP) without its

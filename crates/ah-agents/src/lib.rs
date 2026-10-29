@@ -228,6 +228,10 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// The ledger of native sessions Agent Harbor recorded, which the import skips
+// (specs/Fleet-Session-Archive.md §3 "Exclusions", FSA6)
+pub mod recorded_native_sessions;
+
 // Whether a live process owns a native session, before it is resumed in place
 // (specs/Fleet-Session-Archive.md §5, FSA7b)
 pub mod native_session_owner;
@@ -241,6 +245,7 @@ pub mod claude;
 
 #[cfg(feature = "codex")]
 pub mod codex;
+pub mod codex_hook_trust;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
@@ -700,6 +705,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 

@@ -132,6 +132,7 @@ async fn reaped_executor_triggers_restart_policy() {
         issued_at: 0,
         expires_at: 9_999_999_999,
         revoked_at: None,
+        session: None,
     };
     svid_store.record_issued(&row).await.expect("record svid");
 

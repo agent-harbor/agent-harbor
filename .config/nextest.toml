@@ -143,6 +143,25 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
 setup = 'build-cmdtrace-shim'
 
+# ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
+# `ah-cli`'s parity tests run `ah-fleetctl`, `ah-followerd` and
+# `ah-access-pointd` next to `ah` and compare their help. Those binaries
+# belong to sibling packages, so `cargo nextest run -p ah-cli` neither builds
+# them nor sets their `CARGO_BIN_EXE_*`. Built here, once per run, in the
+# setup phase and outside the per-test timeout, and only when one of these
+# binaries is selected; the script exports each path as
+# `CARGO_BIN_EXE_<name>` (`-` spelled `_`, as nextest's environment file
+# requires), which the tests' locator
+# (`crates/ah-cli/tests/common/workspace_bin.rs`) prefers over its own
+# fallback build. Same rationale as `build-sbx-helper` above.
+[scripts.setup.build-standalone-cli-binaries]
+command = ['bash', 'scripts/build-standalone-cli-binaries-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & (binary(=standalone_binary_parity_test) | binary(=agent_followers_parity_test) | binary(=agent_enroll_parity_test))'
+setup = 'build-standalone-cli-binaries'
+
 [profile.default]
 fail-fast = false
 
@@ -396,7 +415,7 @@ test-group = 'hang-diagnosis-fixtures'
 # crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, which is the
 # same treatment `ah-migrate-hosted` already has and for the same reason.
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -1146,6 +1165,20 @@ test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The O(1) creation check (agentharborfs-e2e-tests, interpose_persistence.rs)
+# writes a 20 000-file tree through a FUSE branch view before it times the
+# creations, one FUSE create per file. That set-up, not the creation being
+# measured, is what the wall clock pays for: 66-84s run alone on a host at
+# load ~100, and 135s under nextest at load ~140 (2026-10-27), past the
+# default 60s kill. The assertion itself is relative (the 20 000-file
+# creation against the 20-file one, plus exact metadata row counts), so the
+# host's speed does not decide pass or fail; only this budget did. 60s x 5 =
+# 300s gives ~2x headroom over the slowest observed run and still kills a
+# wedged mount well before the suite stalls.
+filter = 'package(=agentharborfs-e2e-tests) & test(=interpose_persistence::interpose_persistent_store_snapshot_and_branch_creation_is_o1)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The native-TUI matrix drives all nine generic smoke agents sequentially with
 # a 100s per-agent cap, so the worst case is 100s x 9 + 30s = 930s. Nextest's
 # 60s periods round that up to 960s. This override must grow in lockstep with
@@ -1258,6 +1291,15 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Self-Hosted-Fleet M20: each test starts one or two real `ah server start`
+# hubs (migrating a fresh database), a launching daemon and a fake agent, and
+# restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
+# right at the default profile's 60 s termination, and wait on bounded polls
+# (180 s each) of their own.
+filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
@@ -1275,7 +1317,7 @@ slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 # Everything that drives the single shared AgentHarborFS mount. `sandbox_path_classes`
 # belongs here for the same reason as its per-OS siblings: on Windows it runs
-# `ah agent sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
+# `ah sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
 # same per-user WinFsp mount the `sandbox_workspace_agentharborfs_*` binaries assert
 # on. It was previously left ungrouped, so it ran fully parallel against them —
 # an `ah.exe` from this binary would spawn the shared host, and its exit tore
@@ -1302,6 +1344,20 @@ package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provi
 '''
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Real Codex TUIs in private tmux panes (FC4 UXFIX 5, HL18 of
+# milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org). Each
+# launch waits up to 60s per screen in the test itself, and the held-login
+# test drives two interactive launches through a real REST server and remote
+# proxy, so the default 60-second budget would kill them before their own
+# diagnostics.
+filter = '''
+package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review)
+'''
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
@@ -1570,7 +1626,7 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -2020,8 +2076,16 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync)$/)
 '''
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Fleet-Session-Archive FSA5: the one session-search case that runs `ah`
+# against a real daemon it starts (the rest of the binary drives in-process
+# servers), so it shares the daemon-spawn cap and timeout above.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_reads_the_local_daemons_session_search_with_a_ui_token)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 

@@ -324,7 +324,12 @@ pub struct AccountEventLine {
     /// When.
     pub at: DateTime<Utc>,
     /// `account_selected`, `account_switched`, `waiting_for_limit_reset` or
-    /// `limit_wait_completed`.
+    /// `limit_wait_completed`; for a switched session with a credential
+    /// shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`),
+    /// `switch_ordered` (the shim wrote the new login, the request got the
+    /// agent's retryable answer), `switch_substituted` (the request was
+    /// substituted; the reason says why), `switch_adopted` and
+    /// `switch_not_adopted`.
     pub event: String,
     /// The account the session is (now) bound to.
     pub account: String,

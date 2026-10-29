@@ -321,6 +321,13 @@ pub struct SessionShowArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+    /// Show the turns of the session around the turns that match this text,
+    /// from the server's session index, instead of the session itself.
+    #[arg(long, value_name = "QUERY")]
+    pub around: Option<String>,
+    /// With `--around`: turns shown on each side of a match (default 2).
+    #[arg(long, value_name = "N", requires = "around")]
+    pub context: Option<usize>,
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -1000,14 +1007,46 @@ pub struct ExportArgs {
 
 #[derive(Args)]
 pub struct ImportArgs {
-    /// Path to the native session file to import.
-    pub session_file: PathBuf,
+    /// Path to the native session file to import. Required unless
+    /// `--upload`, which discovers this host's stores without it.
+    #[arg(required_unless_present = "upload")]
+    pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
     pub agent: Option<String>,
     /// Output AHR file path.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "upload")]
     pub output: Option<PathBuf>,
+    /// Upload to a central server what it lacks: every native session of
+    /// this host (or the session file given), converted and registered as
+    /// an imported session (Fleet-Session-Archive.md §3). A re-run uploads
+    /// only grown or rewritten sessions.
+    #[arg(long)]
+    pub upload: bool,
+    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
+    /// Default: `[import] server`, else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    pub server: Option<String>,
+    /// Consider every session, not only those changed since the last
+    /// completed upload run.
+    #[arg(long, requires = "upload", conflicts_with = "since")]
+    pub all: bool,
+    /// Consider only sessions changed at or after this time (RFC 3339, or
+    /// YYYY-MM-DD for midnight UTC).
+    #[arg(long, value_name = "DATE", requires = "upload", value_parser = crate::session_import_upload::parse_since)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only these agent formats (comma-separated or repeated). Default:
+    /// every format.
+    #[arg(
+        long = "agents",
+        value_enum,
+        value_delimiter = ',',
+        requires = "upload"
+    )]
+    pub agents: Vec<SessionFileAgent>,
+    /// Report what would be uploaded; contact no server and write nothing.
+    #[arg(long, requires = "upload")]
+    pub dry_run: bool,
 }
 
 pub async fn handle_session_command(
@@ -1059,6 +1098,18 @@ pub async fn handle_session_command(
                 }
                 Ok(())
             }
+        }
+        SessionCommands::Show(args) | SessionCommands::Get(args) if args.around.is_some() => {
+            let around = args.around.as_deref().unwrap_or_default();
+            crate::session_search_cmd::run_session_excerpt(
+                &args.rest,
+                config,
+                &args.session_id,
+                around,
+                args.context.unwrap_or(2),
+                json,
+            )
+            .await
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -1621,7 +1672,6 @@ pub async fn handle_session_command(
         }
         SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
-            tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
                 tracing::info!("Agent type: {}", agent);
                 Some(SessionFileAgent::from_export_format(agent)?)
@@ -1629,12 +1679,27 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
-            let result = import_native_session_file_to_ahr(
-                &args.session_file,
-                agent,
-                args.output.as_deref(),
-            )
-            .await?;
+            if args.upload {
+                return crate::session_import_upload::run(
+                    crate::session_import_upload::UploadArgs {
+                        session_file: args.session_file,
+                        agent,
+                        server: args.server,
+                        all: args.all,
+                        since: args.since,
+                        agents: args.agents,
+                        dry_run: args.dry_run,
+                    },
+                    json,
+                )
+                .await;
+            }
+            let session_file =
+                args.session_file.context("a session file is required without --upload")?;
+            tracing::info!("Importing {}", session_file.display());
+            let result =
+                import_native_session_file_to_ahr(&session_file, agent, args.output.as_deref())
+                    .await?;
             if json {
                 print_json(&result)
             } else {
@@ -1856,7 +1921,7 @@ async fn resolve_rest_slot(
     let resolved = expand_unless_resolvable(id, probe_rest_target(&target, id), async {
         let mut candidates = list_rest_target(&target).await;
         if local {
-            candidates.extend(report_store_ids());
+            candidates.ids.extend(report_store_ids());
         }
         candidates
     })
@@ -1874,6 +1939,7 @@ async fn resolve_rest_slot(
 async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
     use crate::session_id_resolve::{
         OriginalLookup, is_full_session_id, list_rest_target, match_session_id, probe_report_store,
+        resolve_against,
     };
     for (rest, slot, id) in session_id_slots(cmd) {
         if is_full_session_id(id.trim()) {
@@ -1904,11 +1970,7 @@ async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config)
                     // full name. Never starts a daemon, and bounded by the
                     // lookup timeout.
                     None => match slot_rest_target(&rest, config, false).await {
-                        Some(target) => {
-                            let listed = list_rest_target(&target).await;
-                            match_session_id(id, listed.iter().map(String::as_str))?
-                                .unwrap_or_else(|| id.clone())
-                        }
+                        Some(target) => resolve_against(id, &list_rest_target(&target).await)?,
                         None => id.clone(),
                     },
                 }
@@ -3757,29 +3819,56 @@ fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Res
 }
 
 async fn follow_session_logs(config: &Config, json: bool, args: SessionLogsArgs) -> Result<()> {
-    if json {
-        bail!("--json cannot be combined with ah session logs --follow");
-    }
-
     let mut seen = BTreeSet::new();
     let mut since = None;
     loop {
         let response =
             fetch_session_logs(config, &args, args.tail.filter(|_| since.is_none()), since).await?;
-        for entry in response.items {
-            let key = format!(
-                "{}|{}|{}",
-                entry.ts.to_rfc3339(),
-                entry.level,
-                entry.message
-            );
-            since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
-            if seen.insert(key) {
-                write_stdout_line(format_log_entry(&entry))?;
-            }
-        }
+        write_followed_log_entries(
+            &mut std::io::stdout().lock(),
+            json,
+            response.items,
+            &mut seen,
+            &mut since,
+        )?;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Print the entries of one `--follow` poll that have not been printed yet,
+/// one per line, advancing the follower's `seen` set and `since` cursor.
+///
+/// Without `--json` each line is `format_log_entry`'s text. With `--json` each
+/// line is one `LogEntry` object (NDJSON) — the record the non-follow `--json`
+/// lists under `items` — encoded with `to_string`, which emits no raw newline,
+/// so one entry is exactly one line. Flushed per line, so a reader sees each
+/// record as it arrives rather than when a buffer fills.
+fn write_followed_log_entries(
+    out: &mut impl std::io::Write,
+    json: bool,
+    items: Vec<ah_rest_api_contract::LogEntry>,
+    seen: &mut BTreeSet<String>,
+    since: &mut Option<DateTime<Utc>>,
+) -> Result<()> {
+    for entry in items {
+        let key = format!(
+            "{}|{}|{}",
+            entry.ts.to_rfc3339(),
+            entry.level,
+            entry.message
+        );
+        *since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
+        if seen.insert(key) {
+            let line = if json {
+                serde_json::to_string(&entry).context("failed to encode a log entry")?
+            } else {
+                format_log_entry(&entry)
+            };
+            writeln!(out, "{line}").context("failed to write stdout")?;
+            out.flush().context("failed to flush stdout")?;
+        }
+    }
+    Ok(())
 }
 
 async fn post_session_control(
@@ -4589,12 +4678,18 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
 /// One `ah session list` row: id, status, the agent's reported `outcome:`
 /// once its report states one, and whether it awaits input.
 ///
+/// The status is the `Display` word (`running`, not `Running`): the one
+/// `ah session show` prints, the JSON `status` field carries and
+/// `--status <STATUS>` accepts (`specs/CLI/session.md` § "ah session list":
+/// `ah session list --status running`), so a listed status feeds straight
+/// back as a filter.
+///
 /// The outcome is there so a coordinator can triage twenty sessions from this
 /// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
 /// "How the result reaches the parent").
 fn format_session_list_row(session: &Session) -> String {
     format!(
-        "{}\t{:?}{}{}",
+        "{}\t{}{}{}",
         session.id,
         session.status,
         session
@@ -5302,6 +5397,7 @@ mod tests {
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -5321,9 +5417,53 @@ mod tests {
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
             format_session_list_row(&session),
-            format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
+            "demo-repo/feature\trunning\toutcome: partial"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// `ah session list` and `ah session show` print one status vocabulary:
+    /// the `Display` word, which is also the JSON `status` value and what
+    /// `--status <STATUS>` takes (`specs/CLI/session.md` § "ah session list":
+    /// `ah session list --status running`). `list` used to render the status
+    /// with `{:?}` (`Running`) while `show` rendered it with `Display`
+    /// (`running`), so the same state read as two words.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_a_status_with_one_vocabulary() {
+        use SessionStatus::*;
+        for status in [
+            Queued,
+            Provisioning,
+            Running,
+            Pausing,
+            Paused,
+            Resuming,
+            Stopping,
+            Stopped,
+            Completed,
+            Failed,
+            Cancelled,
+            Finished,
+            Reclaimed,
+        ] {
+            let mut session = sample_session();
+            session.status = status.clone();
+            let row = format_session_list_row(&session);
+            let listed = row.split('\t').nth(1).expect("the row has a status column");
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Status:"))
+                .map(str::trim)
+                .expect("the detail has a Status: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+            assert_eq!(
+                serde_json::to_value(&status).unwrap(),
+                serde_json::Value::String(listed.to_string()),
+                "the listed word is not the wire/--status word"
+            );
+        }
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its
@@ -5486,6 +5626,93 @@ mod tests {
             next_page: None,
         };
         assert!(format_session_logs(&response).is_empty());
+    }
+
+    /// `ah session logs --follow --json` is accepted and streams NDJSON: one
+    /// `LogEntry` object per line — the record the non-follow `--json` lists
+    /// under `items` — with the follower's de-duplication and `since` cursor
+    /// behaving as they do for text.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_json_streams_one_items_record_per_line() {
+        let entries = vec![
+            LogEntry {
+                level: LogLevel::Info,
+                message: "boot complete".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Warn,
+                // A newline and quotes inside the message must not break the
+                // one-object-per-line framing.
+                message: "model \"retry\"\nsecond line".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Error,
+                message: "gave up".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_003, 0).unwrap(),
+            },
+        ];
+        let mut seen = BTreeSet::new();
+        let mut since = None;
+        let mut out = Vec::new();
+        // Two polls whose pages overlap on the second entry, as `since`-based
+        // polling produces: the overlap prints once.
+        write_followed_log_entries(&mut out, true, entries[..2].to_vec(), &mut seen, &mut since)
+            .unwrap();
+        write_followed_log_entries(&mut out, true, entries[1..].to_vec(), &mut seen, &mut since)
+            .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), entries.len(), "one line per entry:\n{text}");
+        let batch = serde_json::to_value(SessionLogsResponse {
+            items: entries.clone(),
+            next_page: None,
+        })
+        .unwrap();
+        for (line, item) in lines.iter().zip(batch["items"].as_array().unwrap()) {
+            let record: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("not one JSON object: {line}: {e}"));
+            assert_eq!(&record, item);
+        }
+        assert_eq!(since, Some(entries[2].ts));
+    }
+
+    /// Without `--json`, `--follow` prints exactly the lines `ah session logs`
+    /// prints for the same entries.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_text_prints_the_batch_lines() {
+        let response = SessionLogsResponse {
+            items: vec![
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "boot complete".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+                },
+                LogEntry {
+                    level: LogLevel::Warn,
+                    message: "model retry".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+                },
+            ],
+            next_page: None,
+        };
+        let mut out = Vec::new();
+        write_followed_log_entries(
+            &mut out,
+            false,
+            response.items.clone(),
+            &mut BTreeSet::new(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format_session_logs(&response)
+        );
     }
 
     #[test]

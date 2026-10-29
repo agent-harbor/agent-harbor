@@ -15,6 +15,7 @@ pub mod branch_workspaces;
 pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
+pub mod chat_history_lock;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -26,6 +27,7 @@ pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
+pub mod direct_sessions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -159,7 +161,8 @@ pub use delegated_agents::{
 /// rotation eligibility / revocation table.
 pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
+    SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
@@ -284,6 +287,7 @@ pub use config_fragments::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
+pub use direct_sessions::{DirectSessionRecord, DirectSessions};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -486,8 +490,12 @@ pub use executor_gateways::{
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
-    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
-    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
+    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
@@ -711,6 +719,14 @@ pub use vm_lifecycle::{
     open_in_memory_cv14_only,
 };
 
+/// The server's index of recorded sessions under tenancy
+/// (`specs/Fleet-Session-Archive.md` §4, FSA5).
+pub use chat_history::session_index::{
+    IndexedTurnKind, MatchTier, SessionExcerptTurn, SessionExcerptWindow, SessionIndexAppend,
+    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument, SessionIndexEntry,
+    SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata, SessionIndexQuery,
+    SessionIndexSearch,
+};
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
 /// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).

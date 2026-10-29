@@ -71,14 +71,14 @@ when invoked through `just bench-chromium-multi` or `just bench-ah-run`. A
 provider that silently passes writes through to the host source tree shows
 up immediately in that field.
 
-If you bypass the harness and invoke `ah agent sandbox` directly against a
-project repo — e.g. `cd <project> && ah agent sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-<x>.sh` —
+If you bypass the harness and invoke `ah sandbox` directly against a
+project repo — e.g. `cd <project> && ah sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-<x>.sh` —
 no Python wrapper is in the loop, so the integrity check does NOT fire. Use
 `bench/scripts/check-workspace-isolation.sh` to wrap the call:
 
 ```bash
 ./bench/scripts/check-workspace-isolation.sh both <workspace> -- \
-  ah agent sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-x.sh
+  ah sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-x.sh
 ```
 
 The wrapper records `git status` before the sandbox starts, runs the

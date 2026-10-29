@@ -226,6 +226,12 @@ kind shows up there until it is decided. The decisions, by format:
 | Gemini CLI   | `$set`, `$patch`, `$rewindTo`, `info`/`warning`/`error` notices, a message appended again that adds nothing, an empty message                                                                                                                                                                                                                        | `metadata-update`, `history-rewrite`, `rewind`, `notice`, `message-update`, `empty-message` | See specs/3rd-Party-Agents/Gemini-CLI.md, "Session file records"; `$patch` and `$rewindTo` are kept as `Unknown`                                                                                                                                                                |
 | Grok         | `system`                                                                                                                                                                                                                                                                                                                                             | `instructions`                                                                              | The system prompt                                                                                                                                                                                                                                                               |
 | Grok         | `reasoning` without summary text, `user` without text                                                                                                                                                                                                                                                                                                | `unreadable-reasoning`, `empty-content`                                                     | Only an encrypted body, or no text                                                                                                                                                                                                                                              |
+| Muse         | `runtime.session.metadata` after the first, `run.model.configured`, `session.opened.observed`, `session.started`, `session.resumed`, `session.name.changed`, `session.end`, `runtime.session` kinds `agent_tree_initialized` and `security_mode`                                                                                                     | `session-metadata`                                                                          | Session identity and state beside the conversation; the first metadata record is the session header                                                                                                                                                                             |
+| Muse         | the permission records of `session_permission_transaction` frames, `runtime.approval_reconfigure`                                                                                                                                                                                                                                                    | `runtime-state`                                                                             | The session's permission profile                                                                                                                                                                                                                                                |
+| Muse         | `runtime.command_intake.*`, `runtime.user_intent.*`, `runtime.retained_fact`                                                                                                                                                                                                                                                                         | `queue-log`                                                                                 | The input queue; the prompt converts once, from the run's `started` event                                                                                                                                                                                                       |
+| Muse         | task lifecycle (`runtime.session.task`, kind `task`), `tool_batch.effect.*`, `approval_wait.effect.*`, run events `model_completed`, `goal_usage_attribution`, `resource_usage_sampled`, `task_stream_linked`                                                                                                                                        | `telemetry`                                                                                 | Status and usage of calls whose call and result are the tool-call and result-batch records                                                                                                                                                                                      |
+| Muse         | run events `model_request_configured`, `context_block_*`; `provider_request_options_configured`, `model_input_trace_recorded`, `model_response_created`                                                                                                                                                                                              | `instructions`, `api-request-log`                                                           | The model's instructions and request bookkeeping                                                                                                                                                                                                                                |
+| Muse         | run events `hook_run_*`, `user_input_prompt_*`, kind `approval`; `reminder_*`, `skill_reminder_decision`; `terminal`; `run_fatal_error_classified`                                                                                                                                                                                                   | `ui-notice`, `injected-context`, `turn-boundary`, `error-notice`                            | Hook runs, question and approval prompts (the tool call and its result carry them), reminders, the end of a turn, a fatal error                                                                                                                                                 |
 | Copilot      | `system.message`                                                                                                                                                                                                                                                                                                                                     | `instructions`                                                                              | The system prompt                                                                                                                                                                                                                                                               |
 | Copilot      | `assistant.turn_start`, `assistant.turn_end`                                                                                                                                                                                                                                                                                                         | `ui-event`                                                                                  | Turn bookkeeping                                                                                                                                                                                                                                                                |
 | Copilot      | `session.model_change`, `session.shutdown`                                                                                                                                                                                                                                                                                                           | `runtime-state`                                                                             | A model switch; the session's closing totals                                                                                                                                                                                                                                    |
@@ -276,16 +282,51 @@ records are all the agent's own non-conversational ones has nothing to
 convert, which is not an error: it reads as an empty session, with its
 records counted and no conversation events. Telling such a file from the
 wrong file, or the wrong `--agent`, takes the format's record vocabulary.
-Today that vocabulary is pinned for Claude Code only: its top-level `type`
-values, listed in
-[docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
-under "Non-message records". So a Claude Code transcript of only `mode`,
-`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot`,
-`agent-setting` or `system` records is an empty session (Claude Code 2.1.280
-writes one of each but the snapshot for a session that never got a prompt). A file of records Claude Code does not
-write is still refused. For every other agent, zero conversation events
-remains a refusal until fixtures pin that agent's non-conversational records
-too. Example: an AntiGravity transcript of only `SYSTEM_MESSAGE` scaffolding.
+That vocabulary is pinned for three agents:
+
+- **Claude Code:** its top-level `type` values, listed in
+  [docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
+  under "Non-message records". So a Claude Code transcript of only `mode`,
+  `permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot`,
+  `agent-setting` or `system` records is an empty session (Claude Code
+  2.1.280 writes one of each but the snapshot for a session that never got a
+  prompt).
+- **Codex:** the records listed in
+  [docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+  under "Records that convert to no event", and the records it carries raw by
+  design (`task_complete`, `thread_rolled_back`, `error`, `<turn_aborted>`).
+  The rollout must also hold its `session_meta` header, which is what says
+  the file is a Codex rollout. So a rollout of its header and the injected
+  `AGENTS.md` instructions and environment context, which Codex writes for a
+  session that never got a prompt, is an empty session (FSA8: 1,863 such
+  rollouts of `cli_version` 0.0.0 on one host). A record of the user's
+  input is never in that vocabulary, even when it converts to no event: an
+  `event_msg/user_message` (the UI copy of a prompt, which converts from the
+  `response_item` Codex persists before it) or a user message that is not
+  only injected context (a prompt of images only). A rollout with no
+  conversation event that holds one has lost or could not convert a prompt,
+  and is refused.
+- **Muse:** its reader names a reason for every record it knows and does not
+  convert, and hands on any other as an `Unknown` event
+  ([docs/research/Muse-Session-File-Format.md](../docs/research/Muse-Session-File-Format.md)).
+  So a log whose only event is its `runtime.session.metadata` header (a
+  session opened, named and closed without a turn) is an empty session.
+
+A file of records the agent does not write is still refused. For every other
+agent, zero conversation events remains a refusal until fixtures pin that
+agent's non-conversational records too. Example: an AntiGravity transcript of
+only `SYSTEM_MESSAGE` scaffolding.
+
+A session of a store, which the store itself identifies (an AntiGravity
+trajectory store, a Goose or OpenCode session row), and whose store holds no
+record of it, is an empty session too: an AntiGravity conversation whose
+trajectory never got a step holds its `trajectory_meta` row and no `steps`.
+
+An empty session has nothing to import. `ah session import <file>` refuses it
+with a message that says so (not "is this the right file"), and
+`ah session import --upload` reports it `excluded` with the reason `empty`
+(Fleet-Session-Archive.md §3 "Exclusions"); the import audit counts it
+`empty`.
 
 A read of a native file is deterministic: the same file always yields the
 same events, however loaded the host is. The parser reads the file once, to
@@ -611,6 +652,11 @@ target's tools.
   refused): the editors reopen them from their own stores
   ([docs/research/VSCode-Copilot-Chat-Session-Format.md](../docs/research/VSCode-Copilot-Chat-Session-Format.md),
   [docs/research/Windsurf-Session-Format.md](../docs/research/Windsurf-Session-Format.md)).
+- Writing Muse Code session logs. Muse is a read-only source
+  (`convert --to muse` is refused): its transaction frames carry a content
+  hash whose input is unknown, and a Muse conversation is forked or resumed
+  through its MSP session host
+  ([docs/research/Muse-Session-File-Format.md](../docs/research/Muse-Session-File-Format.md)).
 - Writing Zed threads. Zed is a read-only source (`convert --to zed` is
   refused): Zed reopens a thread from its own `threads.db`
   ([docs/research/Zed-Agent-Thread-Format.md](../docs/research/Zed-Agent-Thread-Format.md)).

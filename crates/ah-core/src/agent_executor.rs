@@ -2978,6 +2978,7 @@ else:
             mmap_exec_allowlist: Vec::new(),
             allow_escape: None,
             sudo: None,
+            read_only_workspace: None,
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
 

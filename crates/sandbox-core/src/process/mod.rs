@@ -1376,6 +1376,22 @@ impl ProcessManager {
         self
     }
 
+    /// Only the death half of [`Self::with_launcher_lifecycle`]: the setup
+    /// helper and the PID-namespace init get `PR_SET_PDEATHSIG(SIGKILL)`, so
+    /// the death of this process (even by `SIGKILL`) kills the init, and the
+    /// kernel then kills every process in the namespace — including ones that
+    /// left the init's session or process group. Termination signals are not
+    /// forwarded; the caller handles its own.
+    ///
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits
+    /// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>);
+    /// the launch forks and then waits on the same thread, which therefore
+    /// lives exactly as long as the sandbox does.
+    pub fn dying_with_parent(mut self) -> Self {
+        self.launch_options.die_with_parent = true;
+        self
+    }
+
     /// Give the sandbox a minimal `/dev` (see `LaunchOptions::minimal_dev`).
     /// Requires the full sandbox mount tree; the launch fails closed if the
     /// minimal `/dev` cannot be built.
@@ -4066,20 +4082,45 @@ impl ProcessManager {
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
-        let child = StdCommand::new("slirp4netns")
+        let mut command = StdCommand::new("slirp4netns");
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                error!("Failed to spawn slirp4netns: {}", e);
-                Error::Execution(format!(
-                    "Failed to spawn slirp4netns for internet access: {}. \
+            .stderr(Stdio::piped());
+        if self.launch_options.die_with_parent {
+            // slirp4netns is this launcher's child, not the namespace's, so the
+            // init's death does not end it, and only `reap` stops it on the
+            // normal path. A launcher that is killed would leave it running
+            // (found by `agent_start_owner_death_linux`): it dies with the
+            // launcher like the rest of the sandbox. The forking thread is the
+            // one that waits for the sandbox, so it lives as long as needed.
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `getpid` is async-signal-safe.
+            let parent = unsafe { nix::libc::getpid() };
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL, 0, 0, 0)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent {
+                        nix::libc::raise(nix::libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(|e| {
+            error!("Failed to spawn slirp4netns: {}", e);
+            Error::Execution(format!(
+                "Failed to spawn slirp4netns for internet access: {}. \
                      Make sure slirp4netns is installed (e.g., 'apt install slirp4netns')",
-                    e
-                ))
-            })?;
+                e
+            ))
+        })?;
 
         info!("slirp4netns started with PID {}", child.id());
         Ok(child)

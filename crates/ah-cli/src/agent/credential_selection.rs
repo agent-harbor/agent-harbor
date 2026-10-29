@@ -59,6 +59,10 @@ pub enum SelectionReason {
     /// operators can distinguish "policy was happy with the choice" from
     /// "policy gave up and we picked the least-bad option".
     PolicyFallbackMostRecentlyUsed,
+    /// Every candidate account is known to be at a limit (FC10): the one
+    /// whose limit lifts first was chosen, so that a launch which must start
+    /// anyway waits the least. `until` is when its limit lifts.
+    AllAtLimit { until: chrono::DateTime<Utc> },
 }
 
 impl std::fmt::Display for SelectionReason {
@@ -90,6 +94,11 @@ impl std::fmt::Display for SelectionReason {
                     "scored-policy excluded every account; fell back to most-recently-used"
                 )
             }
+            SelectionReason::AllAtLimit { until } => write!(
+                f,
+                "every account is at a usage limit; this one's lifts first, at {}",
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
         }
     }
 }
@@ -196,6 +205,44 @@ pub async fn select_credential_with_load(
         }
         None => active_accounts.to_vec(),
     };
+
+    // FC10: an account known to be at a limit (a plan window reported at its
+    // limit with the reset still ahead, `AccountLimits::limited_until`) is
+    // never selected while a permitted account is not, whatever the strategy:
+    // an account with no data is usable. It is removed here, before the
+    // single-account shortcut and every strategy. When every permitted
+    // account is at a limit, the one whose limit lifts first is selected.
+    let now = Utc::now();
+    let (permitted, held): (Vec<Account>, Vec<Account>) = permitted
+        .into_iter()
+        .partition(|account| limits.account_limits(account).limited_until(now).is_none());
+    if !held.is_empty() {
+        info!(
+            agent = %agent.cli_arg(),
+            at_limit = ?held.iter().map(|account| account.name.as_str()).collect::<Vec<_>>(),
+            "Accounts known to be at a usage limit are not selected while another is free"
+        );
+    }
+    if permitted.is_empty() {
+        let (account, until) = held
+            .into_iter()
+            .filter_map(|account| {
+                let until = limits.account_limits(&account).limited_until(now)?;
+                Some((account, until))
+            })
+            .min_by_key(|(_, until)| *until)
+            .ok_or_else(|| anyhow::anyhow!("No active accounts available for {:?}", agent))?;
+        warn!(
+            account = %account.name,
+            agent = %agent.cli_arg(),
+            until = %until,
+            "Every account is at a usage limit; selected the one whose limit lifts first"
+        );
+        return Ok(SelectedCredential {
+            account,
+            reason: SelectionReason::AllAtLimit { until },
+        });
+    }
 
     if permitted.len() == 1 {
         let account = permitted[0].clone();
@@ -1061,6 +1108,123 @@ mod tests {
             .unwrap();
         assert_eq!(selected.account.name, "solo");
         assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
+    }
+
+    // =========================================================================
+    // FC10: an account known to be at a limit
+    // =========================================================================
+
+    /// Seed `name`'s weekly window as at its limit: 100 % used, the reset
+    /// `reset_in` ahead, observed 12 minutes ago (the fleet report's reading).
+    fn seed_weekly_at_limit(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        reset_in: chrono::Duration,
+    ) {
+        let now = Utc::now();
+        limits.insert(
+            AgentSoftware::Claude,
+            name,
+            WindowKind::Weekly,
+            "",
+            RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(now + reset_in),
+                window_seconds: Some(604_800),
+                observed_at: now - chrono::Duration::minutes(12),
+                ..RateLimitInfo::default()
+            },
+        );
+    }
+
+    /// FC10: whatever the strategy, a launch never selects an account whose
+    /// weekly limit is reached (reset ahead) while an account with no data
+    /// is active. The exhausted account is the most recently used one, so
+    /// `default` (most recently used), the rotation's first index and the
+    /// scored policy's rotation hint all used to land on it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_no_strategy_selects_an_account_at_its_limit_over_one_with_no_data() {
+        let mut limits = no_usage();
+        seed_weekly_at_limit(
+            &mut limits,
+            "exhausted",
+            chrono::Duration::days(2) + chrono::Duration::hours(22),
+        );
+        let mut accounts: Vec<Account> = ["exhausted", "no-data-1", "no-data-2", "no-data-3"]
+            .iter()
+            .map(|name| make_account(name, AgentSoftware::Claude))
+            .collect();
+        // Most recently used first, as `resolve_account` sorts them.
+        let base = Utc::now();
+        for (age, account) in accounts.iter_mut().enumerate() {
+            account.last_used = base - chrono::Duration::hours(age as i64);
+        }
+
+        for strategy in [
+            SelectionStrategy::Auto,
+            SelectionStrategy::Default,
+            SelectionStrategy::RoundRobin,
+            SelectionStrategy::HighestLimit,
+        ] {
+            // A fresh rotation per strategy and per launch: each pick below
+            // is the first launch's.
+            for launch in 0..3 {
+                let temp_dir = TempDir::new().unwrap();
+                setup_storage(&temp_dir).await;
+                let mut config = make_test_config(&temp_dir);
+                config.selection_strategy = strategy;
+                let selected =
+                    select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+                        .await
+                        .unwrap();
+                assert_ne!(
+                    selected.account.name, "exhausted",
+                    "{strategy:?}, launch {launch}: {:?}",
+                    selected.reason
+                );
+            }
+        }
+
+        // With only the exhausted account and one other, the other is used,
+        // not the single-account shortcut's "only account".
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let config = make_test_config(&temp_dir);
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts[..2], &limits)
+            .await
+            .unwrap();
+        assert_eq!(selected.account.name, "no-data-1");
+    }
+
+    /// FC10: when every account is at a limit the launch is not refused: the
+    /// account whose limit lifts first is selected, with a reason that says
+    /// so.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_when_every_account_is_at_its_limit_the_soonest_reset_is_selected() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut limits = no_usage();
+        seed_weekly_at_limit(&mut limits, "late", chrono::Duration::days(4));
+        seed_weekly_at_limit(&mut limits, "soon", chrono::Duration::hours(2));
+        let accounts = vec![
+            make_account("late", AgentSoftware::Claude),
+            make_account("soon", AgentSoftware::Claude),
+        ];
+        for strategy in [SelectionStrategy::Auto, SelectionStrategy::Default] {
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = strategy;
+            let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+                .await
+                .unwrap();
+            assert_eq!(selected.account.name, "soon", "{strategy:?}");
+            assert!(
+                matches!(selected.reason, SelectionReason::AllAtLimit { .. }),
+                "{strategy:?}: {:?}",
+                selected.reason
+            );
+        }
     }
 
     // =========================================================================

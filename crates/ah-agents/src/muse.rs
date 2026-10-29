@@ -93,6 +93,30 @@ pub const SEED_SETTINGS_JSON: &str =
 /// Name of the archive [`MuseAgent::export_session`] writes into the home.
 const SESSION_ARCHIVE: &str = "muse-session.tar.gz";
 
+/// The id of Agent Harbor's own Muse plugin, which runs the filesystem
+/// snapshot command after each tool call (Agent Time Travel).
+pub const SNAPSHOT_PLUGIN_ID: &str = "ah-snapshot";
+/// Its one hook: Muse names it `plugin:ah-snapshot:post-tool-use-snapshot`
+/// in `hookRun` items and in the `runtime_capabilities` trust it records.
+pub const SNAPSHOT_HOOK_ID: &str = "post-tool-use-snapshot";
+/// Where the plugin's bundle is written, relative to an isolated launch
+/// home: outside Muse's roots, because `muse plugins install` copies the
+/// bundle into its own content-addressed cache
+/// (`$XDG_DATA_HOME/muse/plugins/cache/local/ah-snapshot/<sha256>/`).
+const SNAPSHOT_PLUGIN_BUNDLE: &str = ".ah/muse-plugins/ah-snapshot";
+/// The hook script inside the bundle.
+const SNAPSHOT_HOOK_SCRIPT: &str = "hooks/post-tool-use.sh";
+/// The variables `ah agent fs snapshot` reads to find what to snapshot and
+/// how (`crates/ah-cli/src/agent/fs.rs`): Muse runs hooks with a scrubbed
+/// environment, so the hook command sets the launch's values itself.
+const SNAPSHOT_HOOK_ENV: &[&str] = &[
+    "AH_RECORDER_IPC_SOCKET",
+    "AH_BRANCH_EXEC_PATH",
+    "AH_SNAPSHOT_PROVIDER",
+    "AH_SNAPSHOT_CLEANUP_TOKEN",
+    "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+];
+
 /// Prefixes of the provider variables Muse 1.4.8 carries next to its own
 /// provider settings (`ANTHROPIC_API_KEY`/`_BASE_URL`, `OPENAI_…`,
 /// `OPENROUTER_…`). Offline they were inert — neither `echo` nor `meta`
@@ -202,6 +226,192 @@ impl MuseAgent {
         Err(AgentError::VersionDetectionFailed(format!(
             "not a Muse Code version banner: {output:?}"
         )))
+    }
+
+    /// The manifest of the AH snapshot plugin
+    /// (`.muse-plugin/plugin.json`, the native plugin contract Muse 1.4.8
+    /// validates): one `PostToolUse` hook running [`SNAPSHOT_HOOK_SCRIPT`].
+    /// Native plugin hooks take no `matcher` (`muse plugins validate`
+    /// refuses it), so the hook runs after every tool call, as OpenCode's
+    /// `tool.execute.after` plugin does; a failed call does not fire
+    /// `PostToolUse` and takes no snapshot.
+    pub fn snapshot_plugin_manifest() -> String {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "name": SNAPSHOT_PLUGIN_ID,
+            "displayName": "Agent Harbor snapshots",
+            "version": "1.0.0",
+            "description": "Runs the Agent Harbor filesystem snapshot command after each tool call.",
+            "compat": { "source": "native", "manifestDir": ".muse-plugin" },
+            "capabilities": {
+                "hooks": [{
+                    "id": SNAPSHOT_HOOK_ID,
+                    "event": "PostToolUse",
+                    "command": ["sh", SNAPSHOT_HOOK_SCRIPT],
+                    "timeoutMs": 30_000
+                }]
+            }
+        })
+        .to_string()
+    }
+
+    /// The plugin's hook script. Muse runs a plugin hook with a scrubbed
+    /// environment (`HOME`, `PATH`, `TERM`, `TMPDIR` and its own `MUSE_*` /
+    /// `*PLUGIN_*` variables, verified with 1.4.8), so the snapshot command —
+    /// recorder socket included — is written into the script rather than
+    /// passed through the environment (see [`Self::snapshot_hook_command`]
+    /// for the variables it needs). The hook's JSON payload is drained
+    /// from stdin, and the command's output is discarded so that Muse never
+    /// reads it as a hook decision; a failed snapshot never fails the tool.
+    pub fn snapshot_hook_script(snapshot_cmd: &str) -> String {
+        format!(
+            "#!/bin/sh\n\
+             # Agent Harbor ({SNAPSHOT_PLUGIN_ID}): take a filesystem snapshot after a Muse tool \
+             call.\n\
+             # Generated for each launch; edits are overwritten.\n\
+             cat >/dev/null\n\
+             {snapshot_cmd} </dev/null >/dev/null 2>&1 || true\n\
+             exit 0\n"
+        )
+    }
+
+    /// The shell command a snapshot hook runs: `snapshot_cmd`, after
+    /// exporting the launch's [`SNAPSHOT_HOOK_ENV`] values (the launch's own
+    /// `env_vars` win over the inherited environment), which the hook's
+    /// scrubbed environment would otherwise drop.
+    fn snapshot_hook_command(config: &AgentLaunchConfig, snapshot_cmd: &str) -> String {
+        let exports: Vec<String> = SNAPSHOT_HOOK_ENV
+            .iter()
+            .filter_map(|name| {
+                let value = config
+                    .env_vars
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+                    .or_else(|| std::env::var(name).ok());
+                value
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!("{name}={}", shell_words::quote(&value)))
+            })
+            .collect();
+        if exports.is_empty() {
+            snapshot_cmd.to_string()
+        } else {
+            format!("export {}; {snapshot_cmd}", exports.join(" "))
+        }
+    }
+
+    /// The `-c` setting that gives a launch in the caller's own home the
+    /// same hook for that process only: Muse also reads Claude-style hooks
+    /// from `settings.json` and from `-c hooks.<Event>=…` (both verified
+    /// with 1.4.8, spec Q9), and a `-c` override writes nothing. A plugin
+    /// installed into the operator's own home would outlive the session and
+    /// fire in every later Muse session there.
+    pub fn snapshot_hooks_config_override(snapshot_cmd: &str) -> String {
+        let hooks = serde_json::json!([{
+            "matcher": ".*",
+            "hooks": [{ "type": "command", "command": format!("{snapshot_cmd} || true") }]
+        }]);
+        format!("hooks.PostToolUse={hooks}")
+    }
+
+    /// Install and trust the AH snapshot plugin in an isolated launch home
+    /// through Muse's own commands (`muse plugins install <bundle> --scope
+    /// user`, then `muse plugins approve`: a third-party plugin's hooks stay
+    /// inactive until approved, which records the hook's trusted definition
+    /// hash in `settings.json`). Both are idempotent and rewrite the cached
+    /// copy when the bundle changed, so every launch reinstalls the bundle
+    /// with its own snapshot command.
+    async fn install_snapshot_plugin(
+        &self,
+        config: &AgentLaunchConfig,
+        snapshot_cmd: &str,
+    ) -> AgentResult<()> {
+        let bundle = config.home_dir.join(SNAPSHOT_PLUGIN_BUNDLE);
+        for (relative, content) in [
+            (".muse-plugin/plugin.json", Self::snapshot_plugin_manifest()),
+            (
+                SNAPSHOT_HOOK_SCRIPT,
+                Self::snapshot_hook_script(snapshot_cmd),
+            ),
+        ] {
+            let path = bundle.join(relative);
+            let written = async {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&path, content).await
+            };
+            written.await.map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write the Muse snapshot plugin file {path:?}: {e}"
+                ))
+            })?;
+        }
+
+        let bundle_arg = bundle.to_string_lossy().into_owned();
+        for step in [
+            vec![
+                "plugins",
+                "install",
+                bundle_arg.as_str(),
+                "--scope",
+                "user",
+                "--json",
+            ],
+            vec!["plugins", "approve", SNAPSHOT_PLUGIN_ID, "--json"],
+        ] {
+            let mut cmd = binary_resolver::agent_command(&self.binary_path);
+            Self::apply_env(&mut cmd, config);
+            let output =
+                cmd.args(&step).stdin(Stdio::null()).kill_on_drop(true).output().await.map_err(
+                    |e| {
+                        AgentError::ConfigCreationFailed(format!(
+                            "Failed to run `muse {}`: {e}",
+                            step.join(" ")
+                        ))
+                    },
+                )?;
+            if !output.status.success() {
+                return Err(AgentError::ConfigCreationFailed(format!(
+                    "`muse {}` failed ({}): {}",
+                    step.join(" "),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        debug!(bundle = %bundle.display(), "Muse snapshot plugin installed and approved");
+        Ok(())
+    }
+
+    /// Give the launch its snapshot hook when one is requested: the AH plugin
+    /// in an isolated home, or (returned) a `-c` override for a launch in the
+    /// caller's own home.
+    async fn prepare_snapshot_hook(
+        &self,
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<Option<String>> {
+        let Some(snapshot_cmd) = config.snapshot_cmd.as_deref() else {
+            return Ok(None);
+        };
+        let snapshot_cmd = Self::snapshot_hook_command(
+            config,
+            &crate::snapshot::build_snapshot_command(snapshot_cmd),
+        );
+        if config.uses_isolated_home() {
+            self.install_snapshot_plugin(config, &snapshot_cmd).await?;
+            Ok(None)
+        } else {
+            Ok(Some(Self::snapshot_hooks_config_override(&snapshot_cmd)))
+        }
+    }
+
+    fn apply_hook_override(cmd: &mut Command, hook_override: &Option<String>) {
+        if let Some(setting) = hook_override {
+            cmd.arg("-c").arg(setting);
+        }
     }
 
     /// The config root of a launch home.
@@ -477,6 +687,7 @@ impl MuseAgent {
             );
         }
         Self::seed_settings(&config).await?;
+        let hook_override = self.prepare_snapshot_hook(&config).await?;
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
         Self::apply_env(&mut cmd, &config);
@@ -489,6 +700,7 @@ impl MuseAgent {
                     cmd.arg("--base-url").arg(url);
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
+                Self::apply_hook_override(&mut cmd, &hook_override);
                 // Root options may stand on either side of `resume`
                 // (`muse resume --help`), so the operator's arguments keep
                 // their place before the subcommand.
@@ -540,6 +752,7 @@ impl MuseAgent {
                     cmd.arg("--session-id").arg(session_id);
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
+                Self::apply_hook_override(&mut cmd, &hook_override);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 cmd.arg(prompt);
                 cmd.stdin(Stdio::null());
@@ -557,6 +770,7 @@ impl MuseAgent {
                     cmd.arg("-c").arg(Self::endpoint_config_override(url));
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
+                Self::apply_hook_override(&mut cmd, &hook_override);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 // The MSP client owns stdin and stdout; it is the host's only
                 // connection (`muse serve --help`).
@@ -1925,5 +2139,320 @@ done
         let home = Path::new("/invented/home");
         assert_eq!(agent.config_dir(home), home.join(".config/muse"));
         assert_eq!(agent.state_dir(home), home.join(".local/share/muse"));
+    }
+
+    /// The AH snapshot plugin's bundle is a valid native plugin with one
+    /// `PostToolUse` hook, its script runs the command with the payload
+    /// drained and the output discarded, and the host-home form is a `-c`
+    /// setting in the shape Muse 1.4.8 reads (spec Q9).
+    #[test]
+    fn muse_snapshot_plugin_bundle_and_host_home_override() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(&MuseAgent::snapshot_plugin_manifest()).expect("JSON manifest");
+        assert_eq!(manifest["name"], SNAPSHOT_PLUGIN_ID);
+        assert_eq!(
+            manifest["capabilities"]["hooks"],
+            serde_json::json!([{
+                "id": SNAPSHOT_HOOK_ID,
+                "event": "PostToolUse",
+                "command": ["sh", SNAPSHOT_HOOK_SCRIPT],
+                "timeoutMs": 30_000
+            }])
+        );
+        let script = MuseAgent::snapshot_hook_script("ah agent fs snapshot --label x");
+        assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+        assert!(script.contains("\ncat >/dev/null\n"), "{script}");
+        assert!(
+            script
+                .contains("\nah agent fs snapshot --label x </dev/null >/dev/null 2>&1 || true\n"),
+            "{script}"
+        );
+        let config = AgentLaunchConfig::new("/invented/home")
+            .env("AH_SNAPSHOT_PROVIDER", "git")
+            .env("AH_BRANCH_EXEC_PATH", "/invented/branch path")
+            .env("AH_UNRELATED", "kept out");
+        let command = MuseAgent::snapshot_hook_command(&config, "snap");
+        assert!(command.ends_with("; snap"), "{command}");
+        assert!(command.contains("AH_SNAPSHOT_PROVIDER=git"), "{command}");
+        assert!(
+            command.contains("AH_BRANCH_EXEC_PATH='/invented/branch path'"),
+            "{command}"
+        );
+        assert!(!command.contains("AH_UNRELATED"), "{command}");
+        assert_eq!(
+            MuseAgent::snapshot_hooks_config_override("snap"),
+            r#"hooks.PostToolUse=[{"hooks":[{"command":"snap || true","type":"command"}],"matcher":".*"}]"#
+        );
+    }
+
+    /// A launch in the caller's own home (`--home-isolation host`) gets the
+    /// snapshot hook for that one process, as a `-c hooks.PostToolUse=…`
+    /// setting, and writes nothing into that home: no plugin bundle, no
+    /// `muse plugins install` (the binary here cannot run, so attempting it
+    /// would fail the launch), no seeded or rewritten `settings.json`. A
+    /// plugin installed into the operator's home would fire in every later
+    /// Muse session there. The stand-in real home is set through `HOME` and
+    /// `_AH_TEST_HOME`.
+    ///
+    /// @spec specs/3rd-Party-Agents/Muse.md#support-for-custom-hooks
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn host_home_launch_passes_the_snapshot_hook_per_process_and_writes_nothing() {
+        use crate::test_support::EnvVarGuard;
+
+        fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut pending = vec![root.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read the stand-in home") {
+                    let path = entry.expect("entry").path();
+                    let relative = path.strip_prefix(root).expect("below root");
+                    let relative = relative.to_string_lossy().into_owned();
+                    if path.is_dir() {
+                        out.push((format!("{relative}/"), Vec::new()));
+                        pending.push(path);
+                    } else {
+                        out.push((relative, std::fs::read(&path).expect("read a file")));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        for seeded in [true, false] {
+            let real_home = TempDir::new().expect("temp home");
+            let work = TempDir::new().expect("temp workspace");
+            if seeded {
+                let config_root = real_home.path().join(".config/muse");
+                std::fs::create_dir_all(&config_root).expect("create the config root");
+                std::fs::write(config_root.join("settings.json"), "{\"invented\":true}\n")
+                    .expect("seed the operator's settings");
+            }
+            let _home = EnvVarGuard::set_home(real_home.path());
+            let _recorder = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+            let before = tree(real_home.path());
+
+            let config = base_config(real_home.path(), work.path())
+                .prompt("Invented host-home prompt")
+                .snapshot_cmd("ah agent fs snapshot");
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must be the caller's home"
+            );
+            let cmd = MuseAgent::with_binary("/nonexistent/invented-muse")
+                .prepare_launch(config)
+                .await
+                .expect("a host-home launch runs no muse subcommand while preparing");
+
+            assert_eq!(
+                tree(real_home.path()),
+                before,
+                "a host-home Muse launch wrote into the caller's home (seeded: {seeded})"
+            );
+            let args = args(&cmd);
+            let at = args
+                .iter()
+                .position(|arg| arg.starts_with("hooks.PostToolUse="))
+                .unwrap_or_else(|| panic!("no per-process hook setting: {args:?}"));
+            assert_eq!(args[at - 1], "-c", "{args:?}");
+            assert!(args[at].contains("ah agent fs snapshot"), "{}", args[at]);
+            assert!(!args.iter().any(|arg| arg == "plugins"), "{args:?}");
+        }
+    }
+
+    /// The scenario test server (`llm-api-proxy test-server --agent-type
+    /// muse`), killed when dropped.
+    struct ScenarioMock {
+        child: std::process::Child,
+        port: u16,
+    }
+
+    impl ScenarioMock {
+        fn start(scenario: &Path, dir: &Path, log: &TestLog) -> Self {
+            let log_path = dir.join("llm-api-proxy.log");
+            let output = std::fs::File::create(&log_path).expect("mock log file");
+            let mut command = std::process::Command::new(crate::test_utils::llm_api_proxy_bin());
+            for (name, _) in std::env::vars_os() {
+                if let Some(name) = name.to_str() {
+                    if ["AH_", "ANTHROPIC_", "OPENAI_", "META_", "MUSE_"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                    {
+                        command.env_remove(name);
+                    }
+                }
+            }
+            let mut child = command
+                .args(["test-server", "--port", "0", "--agent-type", "muse"])
+                .args(["--agent-version", "1.4.8", "--scenario-file"])
+                .arg(scenario)
+                .stdout(output.try_clone().expect("clone the mock log"))
+                .stderr(output)
+                .spawn()
+                .unwrap_or_else(|e| log.fail(&format!("start llm-api-proxy test-server: {e}")));
+            let started = std::time::Instant::now();
+            let port = loop {
+                let announced = std::fs::read_to_string(&log_path).unwrap_or_default();
+                if let Some(port) = announced.lines().find_map(|line| {
+                    line.split("Server listening on port ")
+                        .nth(1)
+                        .and_then(|port| port.trim().parse::<u16>().ok())
+                }) {
+                    break port;
+                }
+                if child.try_wait().ok().flatten().is_some() || started.elapsed().as_secs() > 60 {
+                    let _ = child.kill();
+                    log.record("llm-api-proxy output", &announced);
+                    log.fail("llm-api-proxy test-server did not announce its port");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            Self { child, port }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+    }
+
+    impl Drop for ScenarioMock {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The Muse M5 verification test `test_muse_snapshot_hook_fires_after_tool_use`.
+    ///
+    /// A non-interactive launch with a snapshot command installs and approves
+    /// the AH plugin in the synthetic home through the real binary's own
+    /// `muse plugins` commands, and the real `muse exec`, against the
+    /// scenario LLM mock (`tests/scenarios/e2e/muse-simple-message.yaml`: one
+    /// scripted `read_file` call), runs the snapshot command exactly once,
+    /// after that call. The session log records the plugin's one hook run;
+    /// the seeded `settings.json` keeps its key beside the hook's trust
+    /// record; nothing reaches the proxy tripwire. Only the LLM is mocked.
+    ///
+    /// @spec specs/3rd-Party-Agents/Muse.md#support-for-custom-hooks
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_snapshot_hook_fires_after_tool_use() {
+        let Some(binary) = muse_binary() else {
+            ci_skip_tracker::skip_void!(NO_MUSE);
+        };
+        let log = TestLog::new("test_muse_snapshot_hook_fires_after_tool_use");
+        let sandbox = Sandbox::new();
+        let home = sandbox.home("home");
+        let work = sandbox.workspace();
+        std::fs::write(work.join("notes.txt"), "The code word is periwinkle.\n")
+            .expect("write the scenario's file");
+        let snapshot_log = sandbox.root.path().join("snapshots.log");
+        let snapshot_script = sandbox.root.path().join("snapshot.sh");
+        std::fs::write(
+            &snapshot_script,
+            format!(
+                "#!/bin/sh\necho \"snapshot $*\" >> '{}'\n",
+                snapshot_log.display()
+            ),
+        )
+        .expect("write the invented snapshot command");
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mock = ScenarioMock::start(
+            &repo.join("tests/scenarios/e2e/muse-simple-message.yaml"),
+            sandbox.root.path(),
+            &log,
+        );
+        let tripwire = Tripwire::new();
+        let mut config = base_config(&home, &work)
+            .prompt("Read notes.txt and tell me the code word it contains")
+            .api_server(mock.base_url())
+            .snapshot_cmd(format!("sh {}", snapshot_script.display()))
+            .env("META_API_KEY", "invented-meta-key-for-the-hook-test")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("TMPDIR", home.join("tmp").to_string_lossy().into_owned());
+        for proxy in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+        ] {
+            config = config.env(proxy, tripwire.url());
+        }
+        // Muse 1.4.8 inspects a finished hook's process with the first `ps`
+        // on PATH; with nixpkgs' `procps` there (this repository's dev shell
+        // puts it there) every hook run is reported `timed_out` after its
+        // whole timeout although the hook finished (specs/3rd-Party-Agents/Muse.md
+        // #known-issues-and-quirks; the launch-environment fix is an open
+        // deliverable of milestone M14 in
+        // milestones/Muse-Build-Integration.milestones.org).
+        // The run is otherwise the same, so the test gives Muse the PATH
+        // without that directory.
+        let path = std::env::var("PATH").unwrap_or_default();
+        let path: Vec<&str> = path.split(':').filter(|dir| !dir.contains("-procps-")).collect();
+        config = config.env("PATH", path.join(":"));
+        config.output_config.output_format = OutputFormat::Json;
+
+        let agent = MuseAgent::with_binary(binary.to_string_lossy());
+        let cmd = agent
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|e| log.fail(&format!("prepare the launch: {e}")));
+        let (ok, stdout, stderr) = run(cmd, &log).await;
+        log.check(ok, "muse exec must succeed against the mock");
+        log.check(
+            stdout.contains("The code word in notes.txt is periwinkle."),
+            "the scripted reply",
+        );
+        log.check(
+            !stderr.contains("invented-meta-key"),
+            "the key is never printed",
+        );
+
+        let snapshots = std::fs::read_to_string(&snapshot_log).unwrap_or_default();
+        log.record("snapshot invocations", &snapshots);
+        log.check(
+            snapshots.lines().count() == 1,
+            &format!(
+                "exactly one snapshot invocation expected, got {:?}",
+                snapshots
+            ),
+        );
+
+        let sessions = files_named(&home.join(".local/share/muse/sessions"), "session.jsonl");
+        log.check(
+            sessions.len() == 1,
+            &format!("one session log: {sessions:?}"),
+        );
+        let session = std::fs::read_to_string(&sessions[0]).expect("read the session log");
+        let hook_key = format!("plugin:{SNAPSHOT_PLUGIN_ID}:{SNAPSHOT_HOOK_ID}");
+        let terminal: Vec<_> =
+            session.lines().filter(|line| line.contains("\"hook_run_terminal\"")).collect();
+        log.check(
+            terminal.len() == 1
+                && terminal[0].contains(&hook_key)
+                && terminal[0].contains("\"status\":\"completed\""),
+            &format!("one completed {hook_key} hook run: {terminal:?}"),
+        );
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".config/muse/settings.json"))
+                .expect("read settings.json"),
+        )
+        .expect("settings.json is JSON");
+        log.check(
+            settings["tui"]["foreign_context_notice_shown"] == true
+                && settings["runtime_capabilities"]
+                    [format!("plugin:{SNAPSHOT_PLUGIN_ID}:hook:{SNAPSHOT_HOOK_ID}")]["enabled"]
+                    == true,
+            &format!("seeded key and hook trust both in settings.json: {settings}"),
+        );
+        log.check(
+            !tripwire.was_contacted(),
+            "no request may reach the proxy tripwire",
+        );
     }
 }

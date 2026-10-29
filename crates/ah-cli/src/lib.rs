@@ -65,6 +65,8 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+/// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
+pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -121,12 +123,14 @@ pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
 pub mod session_import;
+pub mod session_import_upload;
 pub mod session_join;
 pub mod session_migrate_cmd;
 pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_resume_archived;
+pub mod session_search_cmd;
 pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
@@ -151,6 +155,8 @@ pub(crate) mod tmux_binary;
 pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
+#[cfg(test)]
+pub(crate) mod unit_test_log;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;

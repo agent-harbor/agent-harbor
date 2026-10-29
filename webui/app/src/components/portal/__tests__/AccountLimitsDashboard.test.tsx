@@ -580,6 +580,31 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     expect(cell('copilot-work-a').className).toContain('opacity-60');
   });
 
+  it('shows a Claude or Codex account without a reading as not observed yet, not unsupported (R13)', () => {
+    const accounts = [
+      account('codex:work-a', { limit_provider: 'openai-chatgpt' }, [fiveHour(10, HOUR)]),
+      account('claude:work-a', {}, [fiveHour(10, HOUR)]),
+      account('copilot:work-a', { limit_provider: 'github-copilot' }, [
+        window({ window_kind: 'monthly', reset_at_ms: NOW + 9 * 24 * HOUR }),
+      ]),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC));
+    const cell = (id: string) => screen.getByTestId(`account-limits-bankable-${id}`);
+    for (const id of ['codex-work-a', 'claude-work-a']) {
+      expect(cell(id).textContent).toBe('—');
+      expect(cell(id).getAttribute('data-supported')).toBe('true');
+      expect(cell(id).getAttribute('data-observed')).toBe('false');
+      expect(cell(id).getAttribute('title')).toBe('No reset count observed yet');
+      expect(cell(id).className).not.toContain('opacity-60');
+    }
+    // The provider without the feature keeps its greyed dash and its title.
+    expect(cell('copilot-work-a').getAttribute('data-supported')).toBe('false');
+    expect(cell('copilot-work-a').getAttribute('data-observed')).toBeNull();
+    expect(cell('copilot-work-a').getAttribute('title')).toBe(
+      'This provider reports no bankable resets',
+    );
+  });
+
   it('re-sorts and updates a row in place when a live window_updated arrives', () => {
     const accounts = [
       account('claude:work-a', {}, [fiveHour(10, 150 * MINUTE)]),

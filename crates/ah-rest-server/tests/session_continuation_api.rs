@@ -76,6 +76,12 @@ impl Drop for Harness {
 }
 
 async fn spawn_server(mode: DeploymentMode) -> Harness {
+    spawn_server_placing(mode, false).await
+}
+
+/// [`spawn_server`], optionally placing sessions on enrolled executors
+/// (`platform.byo_executor_enabled`), which `continuations/launch` requires.
+async fn spawn_server_placing(mode: DeploymentMode, byo_executor_enabled: bool) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -90,6 +96,8 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
         api_keys: Some(HashMap::new()),
         ..Default::default()
     };
+    let mut config = config;
+    config.platform.byo_executor_enabled = byo_executor_enabled;
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let db = state.db.clone();
@@ -705,5 +713,50 @@ async fn launching_a_continuation_places_nothing_it_may_not() {
     assert!(
         response.to_string().contains("places no sessions on enrolled executors"),
         "{response}"
+    );
+}
+
+/// `POST …/continuations/launch` refuses a source session that ran under a
+/// tool allow-list (`allowedTools`): an executor's resume launches the agent
+/// with no list, so the continuation would hold every tool the source was
+/// denied. The same request for a source with no list is not refused for that
+/// reason (it goes on to placement, which finds no executor here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launching_a_continuation_of_an_allow_listed_session_is_refused() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let body = json!({"executor": "byo-executor-a", "agent": "claude-code", "prompt": "go on"});
+    let (bounded, _) = import(&harness, &owner, "native-allow-listed", true).await;
+    let (plain, _) = import(&harness, &owner, "native-plain", true).await;
+    sqlx::query("UPDATE sessions SET runtime_config = ? WHERE id = ?")
+        .bind(r#"{"allowed_tools":["Read","Grep"]}"#)
+        .bind(&bounded)
+        .execute(harness.db.pool())
+        .await
+        .expect("mark the source as allow-listed");
+
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{bounded}/continuations/launch"),
+            &owner,
+            &body,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response.to_string().contains("tool allow-list"),
+        "{response}"
+    );
+
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{plain}/continuations/launch"),
+            &owner,
+            &body,
+        )
+        .await;
+    assert!(
+        !response.to_string().contains("tool allow-list"),
+        "a source with no list is not refused for one: {status} {response}"
     );
 }
