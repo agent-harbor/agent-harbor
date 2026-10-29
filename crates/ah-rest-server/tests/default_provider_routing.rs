@@ -115,6 +115,7 @@ fn webui_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 

@@ -2717,6 +2717,7 @@ fn legacy_internal_session_from_summary(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -3874,6 +3875,7 @@ pub async fn create_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4784,6 +4786,35 @@ async fn resolve_hosted_branch_snapshot(
     Ok(snapshot)
 }
 
+/// A branch or fork of a session that runs under a tool allow-list
+/// (`Session::allowed_tools`) inherits the list; refuse it where the child
+/// could not run under it: a child agent whose launcher cannot enforce it, or
+/// a hosted branch, whose executor launch carries no list.
+pub(crate) fn refuse_branching_an_allow_listed_session(
+    parent: &Session,
+    child_agent: &AgentChoice,
+    hosted: bool,
+) -> ServerResult<()> {
+    if parent.allowed_tools.is_none() {
+        return Ok(());
+    }
+    if hosted {
+        return Err(ServerError::BadRequest(
+            "a session under a tool allow-list (allowedTools) cannot be branched onto an \
+             executor, whose launch does not carry the list"
+                .to_string(),
+        ));
+    }
+    if !child_agent.agent.software.supports_tool_allow_list() {
+        return Err(ServerError::BadRequest(format!(
+            "a session under a tool allow-list (allowedTools) cannot be branched to agent '{}', \
+             whose launcher cannot enforce it",
+            child_agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
 /// Branch a hosted session (`Hosted-Tenant-Isolation.md` §"Hosted session
 /// placement", "Branches"): the parent's executor forks the parent's workspace
 /// at the snapshot it holds, into a new workspace beside the parent's, with an
@@ -4945,6 +4976,9 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
@@ -5289,6 +5323,10 @@ async fn create_session_branch_from_request(
     .await?;
 
     if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted branch launches on an executor whose `ExecuteAgent` carries
+        // no tool allow-list (task creation refuses one for a hosted session):
+        // refused here, before anything is forked on the executor.
+        refuse_branching_an_allow_listed_session(&parent.session, &parent.session.agent, true)?;
         // A hosted branch runs on its parent's executor, forked there from the
         // parent's snapshot, which that executor holds.
         return create_hosted_session_branch(
@@ -5356,6 +5394,7 @@ async fn create_session_branch_from_request(
         .as_ref()
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    refuse_branching_an_allow_listed_session(&parent.session, &child_agent, false)?;
 
     // The parent's history is seeded for the agent the child runs, before the
     // branch is recorded: a branch whose history cannot be seeded is refused,
@@ -5469,6 +5508,9 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
 
     let mut child_events = vec![status_event];
@@ -13530,6 +13572,270 @@ mod tests {
         );
     }
 
+    /// A branch of a session that runs under a tool allow-list runs under it
+    /// too: the list is read back from the parent's stored record and the
+    /// child's record carries it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branched_session_inherits_parent_tool_allow_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let parent_id = "allow-listed-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ? WHERE id = ?")
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(r#"{"allowed_tools":["Read","Edit(./report/**)"]}"#)
+            .bind(parent_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let parent = state.session_store.get_session(parent_id).await.unwrap().expect("parent");
+        assert_eq!(
+            parent.session.allowed_tools,
+            Some(vec!["Read".to_string(), "Edit(./report/**)".to_string()]),
+            "the parent's stored list reads back"
+        );
+        let snapshot = state
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("allow-list-branch-point".to_string()),
+                org_id: Some(tenant.org_id().as_str().to_string()),
+            })
+            .unwrap();
+        let child = create_session_branch_from_request(
+            &state,
+            &tenant,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some(snapshot.id),
+                name: Some("allow-list-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect("branch an allow-listed parent");
+        let child = state.session_store.get_session(&child.id).await.unwrap().expect("child");
+        assert_eq!(child.session.allowed_tools, parent.session.allowed_tools);
+    }
+
+    /// The branch handler refuses, at its call site, a branch of an
+    /// allow-listed session whose child agent cannot enforce the list (the
+    /// child runs the parent's agent, here codex), and the same branch of a
+    /// claude parent is admitted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_handler_refuses_a_child_agent_that_cannot_enforce_the_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        for (parent_id, software) in [
+            ("allow-listed-codex-parent", AgentSoftware::Codex),
+            ("allow-listed-claude-parent", AgentSoftware::Claude),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            let agent = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: "m".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            };
+            sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ?, agent_config = ? WHERE id = ?")
+                .bind(workspace.path().to_string_lossy().as_ref())
+                .bind(r#"{"allowed_tools":["Read"]}"#)
+                .bind(serde_json::to_string(&agent).unwrap())
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let snapshot = state
+                .agentharborfs_snapshots
+                .create_snapshot(CreateAgentHarborFsSnapshot {
+                    workspace_path: workspace.path().to_string_lossy().to_string(),
+                    session_id: Some(parent_id.to_string()),
+                    branch_id: None,
+                    name: Some(format!("{parent_id}-point")),
+                    org_id: Some(tenant.org_id().as_str().to_string()),
+                })
+                .unwrap();
+            let outcome = create_session_branch_from_request(
+                &state,
+                &tenant,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id),
+                    name: Some(format!("{parent_id}-child")),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await;
+            match software {
+                AgentSoftware::Codex => {
+                    let refused = outcome.expect_err("a codex child of an allow-listed parent");
+                    assert!(
+                        refused.to_string().contains("cannot be branched to agent 'codex'"),
+                        "{refused}"
+                    );
+                }
+                _ => {
+                    outcome.expect("a claude child of an allow-listed parent is admitted");
+                }
+            }
+        }
+    }
+
+    /// In a hosted deployment the branch handler refuses an allow-listed
+    /// parent before it reaches the executor (whose launch carries no list);
+    /// a parent without a list goes on to the hosted branch path, which here
+    /// fails for want of an executor, with a different error.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_hosted_branch_handler_refuses_an_allow_listed_parent() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        assert!(
+            crate::hosted_workspace::served_by_executors(&state),
+            "a hosted deployment"
+        );
+        let org = TenantContext::new(
+            ah_local_db::TenantId::new("44444444-4444-4444-8444-444444444444").unwrap(),
+        );
+        let team = ah_local_db::TeamId::new("55555555-5555-4555-8555-555555555555").unwrap();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted', 'active') ON CONFLICT(id) DO NOTHING")
+            .bind(org.org_id().as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'T', 't', 'active')",
+        )
+        .bind(team.as_str())
+        .bind(org.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let mut errors = Vec::new();
+        for (parent_id, runtime_config) in [
+            (
+                "hosted-allow-listed-parent",
+                r#"{"allowed_tools":["Read"]}"#,
+            ),
+            ("hosted-plain-parent", r#"{}"#),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                org.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sessions SET team_id = ?, workspace_path = ?, runtime_config = ? WHERE id = ?")
+                .bind(team.as_str())
+                .bind("/srv/hosted/workspace")
+                .bind(runtime_config)
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let refused = create_session_branch_from_request(
+                &state,
+                &org,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some("snap".to_string()),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await
+            .expect_err("no executor serves this test, so neither branch is created");
+            errors.push(refused.to_string());
+        }
+        assert!(
+            errors[0].contains("cannot be branched onto an executor"),
+            "{}",
+            errors[0]
+        );
+        assert!(!errors[1].contains("tool allow-list"), "{}", errors[1]);
+    }
+
+    /// Where a branch child could not run under its parent's list, the branch
+    /// is refused: a child agent that cannot enforce it, or a hosted branch.
+    #[test]
+    fn branching_an_allow_listed_session_is_refused_where_the_child_could_not_enforce_it() {
+        let parent = crate::handlers::session_continuation::tests_support_session();
+        let claude = parent.agent.clone();
+        let mut codex = claude.clone();
+        codex.agent.software = AgentSoftware::Codex;
+        assert!(
+            refuse_branching_an_allow_listed_session(&parent, &codex, true).is_ok(),
+            "no list"
+        );
+        let mut bounded = parent.clone();
+        bounded.allowed_tools = Some(vec!["Read".to_string()]);
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, false).is_ok());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &codex, false).is_err());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, true).is_err());
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
@@ -13933,6 +14239,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 

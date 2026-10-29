@@ -1228,6 +1228,7 @@ async fn seed_event_backed_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     let events = vec![
         SessionEvent::status(SessionStatus::Running, timestamp - 1_000),

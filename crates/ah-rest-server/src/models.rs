@@ -370,6 +370,8 @@ struct PersistedSessionRuntimeParts {
     org_id: Option<String>,
     project_id: Option<String>,
     starting_point_selection: Option<StartingPointSelection>,
+    /// The task's tool allow-list ([`Session::allowed_tools`]).
+    allowed_tools: Option<Vec<String>>,
 }
 
 fn default_runtime_config() -> RuntimeConfig {
@@ -417,6 +419,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(allowed_tools) = session.allowed_tools.as_ref() {
+            map.insert(
+                "allowed_tools".to_string(),
+                serde_json::json!(allowed_tools),
+            );
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -457,6 +465,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let output = value
         .get("output")
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
+    let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -465,6 +474,31 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         org_id,
         project_id,
         starting_point_selection,
+        allowed_tools,
+    }
+}
+
+/// Read a persisted tool allow-list back, failing CLOSED.
+///
+/// The other persisted parts fall back to a default when they cannot be read,
+/// which for them only loses detail. An allow-list that could not be read
+/// must not fall back to "none set", because that relaunches the agent with
+/// every tool of its CLI. A present but unreadable value (not an array of
+/// strings) is therefore read as the empty list: the agent may use no tool.
+fn persisted_allowed_tools(raw: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match raw {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<Vec<String>>(value.clone()).unwrap_or_else(|error| {
+                tracing::warn!(
+                    component = "ah-rest-server",
+                    operation = "persisted_allowed_tools",
+                    %error,
+                    "the persisted tool allow-list cannot be read; the session gets no tools"
+                );
+                Vec::new()
+            }),
+        ),
     }
 }
 
@@ -1263,6 +1297,7 @@ impl SessionStore for InMemorySessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority,
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
@@ -2601,6 +2636,7 @@ impl DatabaseSessionStore {
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
                 priority: record.priority,
+                allowed_tools: persisted.allowed_tools.clone(),
             },
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
@@ -3752,6 +3788,7 @@ impl SessionStore for DatabaseSessionStore {
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                         priority,
+                        allowed_tools: request.allowed_tools.clone(),
                     },
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -4996,6 +5033,56 @@ mod tests {
         file: File,
     }
 
+    /// The list a session is created with is written to its row and read back
+    /// from the row, not only from a store's in-memory copy (a relaunch, a
+    /// restarted server and a branch read the row).
+    #[test]
+    fn a_sessions_tool_allow_list_is_stored_in_its_row() {
+        let tools = vec!["Read".to_string(), "Edit(./report/**)".to_string()];
+        let mut session = crate::handlers::session_continuation::tests_support_internal_session();
+        session.session.allowed_tools = Some(tools.clone());
+        let record = DatabaseSessionStore::record_for_insert(&session, None).unwrap();
+        let read_back = DatabaseSessionStore::record_to_internal_session(record, None);
+        assert_eq!(
+            read_back.session.allowed_tools,
+            Some(tools.clone()),
+            "the row carries the list"
+        );
+        let mut plain = session.clone();
+        plain.session.allowed_tools = None;
+        let record = DatabaseSessionStore::record_for_insert(&plain, None).unwrap();
+        assert_eq!(
+            DatabaseSessionStore::record_to_internal_session(record, None)
+                .session
+                .allowed_tools,
+            None
+        );
+    }
+
+    /// A persisted tool allow-list reads back as written, an absent one as
+    /// none, and one that cannot be read as the EMPTY list (no tools), never
+    /// as "none set", which would relaunch the agent with every tool.
+    #[test]
+    fn a_persisted_tool_allow_list_reads_back_and_fails_closed() {
+        assert_eq!(persisted_allowed_tools(None), None);
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::Value::Null)),
+            None
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!(["Read", "Edit(./r/**)"]))),
+            Some(vec!["Read".to_string(), "Edit(./r/**)".to_string()])
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!("Read"))),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!([1, 2]))),
+            Some(Vec::new())
+        );
+    }
+
     impl TestLog {
         fn new(name: &str) -> anyhow::Result<Self> {
             let path = std::env::temp_dir().join(format!(
@@ -5394,6 +5481,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -6812,6 +6900,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                allowed_tools: None,
             },
             logs: Vec::new(),
             events: Vec::new(),

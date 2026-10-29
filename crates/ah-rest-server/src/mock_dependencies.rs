@@ -869,6 +869,7 @@ impl SessionStore for ScenarioSessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let internal_session = InternalSession {

@@ -473,6 +473,20 @@ impl AgentSoftware {
         )
     }
 
+    /// Whether this agent's launcher maps a per-task tool allow-list
+    /// (`CreateTaskRequest::allowedTools`, `ah agent start --allowed-tools`)
+    /// onto the agent CLI's own allow-list and stops bypassing its permission
+    /// prompts (`specs/REST-Service/API.md` § "Per-task tool allow-list").
+    ///
+    /// An agent belongs here only once its launcher enforces the list. Every
+    /// other agent REFUSES a launch that carries one, at task creation and in
+    /// `ah agent start`: running it with its full tool set while the caller
+    /// believed it bounded would be the silent widening the field exists to
+    /// prevent.
+    pub fn supports_tool_allow_list(&self) -> bool {
+        matches!(self, AgentSoftware::Claude)
+    }
+
     /// Check if this agent has native ACP (Agent Client Protocol) support.
     ///
     /// Muse is absent on purpose: it has no ACP endpoint (its structured

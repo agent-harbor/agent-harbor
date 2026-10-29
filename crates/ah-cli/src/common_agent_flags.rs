@@ -350,6 +350,36 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub web: bool,
 
+    /// Run the agent CLI with exactly these tools (a JSON array in the CLI's
+    /// own vocabulary); its permission prompts are then not bypassed. See
+    /// `ah agent start --allowed-tools`. Hidden: it is the REST server's
+    /// launch surface for a task's `allowedTools`.
+    #[arg(
+        long = "allowed-tools",
+        value_name = "JSON",
+        value_parser = crate::agent::start::parse_allowed_tools,
+        hide = true
+    )]
+    pub allowed_tools: Option<crate::agent::start::AllowedToolsArg>,
+
+    /// The sandbox posture (`ah agent start --sandbox-mode`). Hidden: the
+    /// REST server's launch surface for a task's `sandbox.mode`, which a
+    /// launcher otherwise always ran in the dynamic posture.
+    #[arg(long = "sandbox-mode", value_enum, hide = true)]
+    pub sandbox_mode: Option<crate::sandbox::SandboxModeArg>,
+
+    /// Additional writable paths bound into the sandbox (`ah agent start
+    /// --mount-rw`). Hidden: the REST server's launch surface for a task's
+    /// `sandbox.rw-paths`.
+    #[arg(long = "mount-rw", value_name = "PATH", hide = true)]
+    pub mount_rw: Vec<std::path::PathBuf>,
+
+    /// Mount the workspace read-only in the sandbox (`ah agent start
+    /// --read-only-workspace`). Hidden: the REST server's launch surface for
+    /// a task's `sandbox.read-only-workspace`.
+    #[arg(long = "read-only-workspace", hide = true)]
+    pub read_only_workspace: bool,
+
     /// Enable desktop automation session.
     /// Use without a value for auto-allocation, or specify a session name.
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
@@ -837,7 +867,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
-            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
@@ -880,6 +910,7 @@ impl CommonAgentFlags {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: self.web,
+            allowed_tools: self.allowed_tools,
             model: self.model,
             codex_model: None,
             copilot_model: None,
@@ -887,7 +918,7 @@ impl CommonAgentFlags {
             gemini_model: None,
             grok_model: self.grok_model,
             muse_model: self.muse_model,
-            mount_rw: Vec::new(),
+            mount_rw: self.mount_rw,
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
@@ -934,6 +965,7 @@ impl CommonAgentFlags {
             sudo_run_as: self.sudo_run_as,
             no_sudo_daemon: self.no_sudo_daemon,
             allow_dynamic_domains: self.allow_dynamic_domains,
+            read_only_workspace: self.read_only_workspace,
         })
     }
 }
@@ -2344,6 +2376,10 @@ mod tests {
             mcp: McpConvenienceFlags::default(),
             priority: None,
             native_bypass: NativeSandboxBypassFlags::default(),
+            allowed_tools: None,
+            sandbox_mode: None,
+            mount_rw: Vec::new(),
+            read_only_workspace: false,
         }
     }
 

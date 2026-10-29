@@ -1802,6 +1802,19 @@ OPTIONS
   --allow-containers <yes|no>   Permit nested containers (default: yes)
   --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents
+  --allowed-tools <JSON>        Run the agent CLI with exactly these tools: a JSON array
+                                 of the CLI's own tool names and permission rules, e.g.
+                                 '["Read","Edit(./report/**)"]'. The agent's permission
+                                 prompts are then NOT bypassed and a call outside the
+                                 list is refused without asking; `[]` allows no tool.
+                                 Only an agent whose launcher enforces it accepts it
+                                 (today `claude`); any other agent refuses to start. The
+                                 REST server passes a task's `allowedTools` here
+                                 ([REST-Service/API.md](../REST-Service/API.md),
+                                 "Per-task tool allow-list").
+  --read-only-workspace         Bind the workspace read-only in the Linux sandbox
+                                 (needs --sandbox); --mount-rw paths outside it stay
+                                 writable. Refused without the Linux sandbox.
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)

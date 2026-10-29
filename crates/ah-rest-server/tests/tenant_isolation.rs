@@ -462,6 +462,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -741,6 +742,7 @@ async fn insert_poisoned_task_session_with_branch(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     state
         .session_store

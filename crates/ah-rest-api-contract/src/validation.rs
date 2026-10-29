@@ -308,6 +308,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -371,6 +372,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -483,6 +485,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -784,6 +787,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
