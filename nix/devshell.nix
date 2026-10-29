@@ -130,13 +130,19 @@
       # A hook that re-entered the shell sets AH_GIT_HOOK_IN_DEV_SHELL. Hooks
       # are not reinstalled from inside a running hook: git is mid-commit or
       # mid-push, and the wrapper being run is one of the files written.
+      #
+      # The installer also keeps a Reprobuild dispatcher that ANOTHER hook
+      # manager displaced (python `pre-commit install` moves it to
+      # `pre-commit.legacy`, where prek's install would overwrite it); see
+      # "Keeping Reprobuild's dispatchers" in the script. Its stderr is left
+      # visible so that a restore, or a hook it refused to touch, is reported.
       prekHookInstaller = ''
         ah_install_prek_hooks() {
           local hook top
           [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
           top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
           if [ -n "$top" ] && [ -x "$top/scripts/install-git-hooks.sh" ]; then
-            "$top/scripts/install-git-hooks.sh" --install-hooks >/dev/null 2>&1 || true
+            "$top/scripts/install-git-hooks.sh" --install-hooks >/dev/null || true
             return 0
           fi
           hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"

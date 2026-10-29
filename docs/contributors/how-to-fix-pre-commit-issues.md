@@ -33,6 +33,16 @@ the wrappers with prek's plain shims; the next dev-shell entry wraps them
 again. `scripts/test_install_git_hooks.py` (`just test-git-hook-install`)
 specifies the wrapper's behaviour.
 
+If another hook manager has displaced the dispatcher (python `pre-commit
+install` moves it to `pre-commit.legacy`), the installer puts it back on the
+next dev-shell entry, prints `restored the Reprobuild dispatcher` or `kept the
+Reprobuild dispatcher`, and chains prek as `pre-commit.repro-local`. Without
+that, prek's own install would overwrite `.legacy` and every commit would fail
+with pre-commit's "migration mode" error. When the installer instead says a hook
+is not a pre-commit/prek shim, it has left that hook alone; run
+`repro hooks ensure --vcs`. `nix build .#checks.<system>.git-hook-install-real-tools`
+drives this with the real pre-commit and prek.
+
 ## cspell (Spell Checking) Issues
 
 ### Problem
