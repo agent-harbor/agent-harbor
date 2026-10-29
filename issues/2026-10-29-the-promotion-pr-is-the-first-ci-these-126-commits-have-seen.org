@@ -1,0 +1,70 @@
+#+TITLE: The promotion PR is the first CI 126 commits have seen, and six darwin tests fail there
+
+* Issue
+  :PROPERTIES:
+  :status: open -- recorded, not triaged; none of these are promotion-branch regressions
+  :recorded: 2026-10-29
+  :observed_in: PR #663, run 40825415863 (Rust tests | aarch64-darwin, job 123294055866)
+  :area: branch policy (`agents` has no CI), six crates
+  :END:
+
+* The structural part
+
+  =241b895ec0= ("ci: run no workflow on agents, per the 2026-09-29 operator
+  policy") removed every trigger from =agents=: =ci.yml= now runs on
+  =pull_request= into =dev=, =merge_group= and =workflow_dispatch= only. Work
+  lands on =agents= directly, so between two promotions NOTHING runs the suite.
+
+  PR #663 promotes 126 commits. Its darwin leg ran *19430* tests where the
+  previous promotion ran 17081 -- +2349 tests arrived unexercised -- and six
+  fail. They are not regressions of the promotion branch and not flakes of the
+  fixes in it: the failures that leg used to carry (the five rustdesk
+  fake-host timeouts, the four devshell nix-eval timeouts) are absent, and
+  these six are in code that landed after it.
+
+  The cost is attribution. Each of these failed on a push whose author was
+  still holding the context, and the first person to see it is whoever opens
+  the next promotion. That is the same shape as the gates this campaign spent
+  itself on -- a required check that never got to speak -- moved from a job to
+  a branch policy.
+
+* The six, with the assertion each one makes
+
+  | Crate            | Test                                                                   | What it says                                                               |
+  |------------------+------------------------------------------------------------------------+----------------------------------------------------------------------------|
+  | ah-agents        | =muse::tests::muse_snapshot_plugin_bundle_and_host_home_override=      | =hooks.PostToolUse= renders a =snap \vert\vert true= command the test does not expect |
+  | ah-cli           | =session_import::frame_bound_tests::a_payload_of_many_small_values...= | =message.starts_with(payload[..64])= fails: the marked raw record's prefix moved |
+  | ah-cli           | =vm::recipe::tests::layer3_cache_key_uses_stable_ah_source_identity...= | "production identity did not stop at the known test boundary in ah-vm/src/backends/lima.rs", left 67136 |
+  | ah-domain-types  | =model_defaults::tests::default_model_ids_have_one_source_of_truth=    | "scattered model defaults": =llm-api-proxy/src/remote/shim_link.rs= names =grok-home= outside the one source |
+  | ah-workflows     | =prompt_program::tests::test_prompt_program_runs_isolated_and_fails_loudly= | "the working directory is empty" -- the isolated run saw no files        |
+  | ah-workflows     | =prompt_program::tests::..._deadline_kills_a_backgrounded_grandchild...= | "the program succeeds: TimedOut { seconds: 1 }" -- a ONE-second deadline  |
+
+  Two of these have a known shape rather than a mystery:
+
+  - =model_defaults= is a drift guard doing its job. It is not broken; a new
+    model id was written somewhere other than the single source it requires,
+    and it names the file and the id. Whoever added =grok-home= to
+    =shim_link.rs= owns the move.
+
+  - =..._deadline_kills_a_backgrounded_grandchild_holding_stdout= budgets a
+    *one-second* deadline on a self-hosted runner that this campaign has
+    repeatedly measured as loaded enough to turn a 2s poll and a 5s probe into
+    failures. It is the same class as
+    [[file:2026-10-18-what-is-left-of-the-shared-rust-test-failure-layer.org][the shared failure layer]]:
+    a budget sized against unloaded wall time. Read it as load-dependent until
+    a second run says otherwise -- and note the same file's sibling
+    (=runs_isolated_and_fails_loudly=) failing in the same leg makes a shared
+    fixture at least as likely as two independent bugs.
+
+* Why this file exists rather than six fixes
+
+  They belong to six other commits, in five crates, and none was observed by
+  the author who could attribute it in one line. Fixing them from here means
+  guessing intent in code whose design discussion I did not see -- and the
+  =model_defaults= one wants a decision (where =grok-home= belongs), not a
+  patch. Recorded so the next promotion does not rediscover them.
+
+  The structural half is the one worth deciding: either the promotion PR is
+  accepted as the gate and its failures are triaged as a batch each time, or
+  =agents= gets back a cheap always-on subset so a push is attributable again.
+  The 2026-09-29 policy chose the former; this is what it costs at 126 commits.
