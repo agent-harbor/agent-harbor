@@ -7577,6 +7577,10 @@
               }
             ]
           },
+          "sessionRoot": {
+            "$ref": "#/components/schemas/SessionRootReport",
+            "description": "Whether the account this executor runs agent sessions as can become\nroot (Executor-Enrollment.md §3.1.1, the `session.root_access`\nfeature): an informational exposure label that no placement rule\nreads. `access` is `\"unknown\"` when the executor does not report it\n(one that predates the label, or a row with no advertised features)."
+          },
           "snapshotCapabilities": {
             "type": "array",
             "items": {
@@ -18347,6 +18351,46 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionRootAccess": {
+        "type": "string",
+        "description": "Can the session account become root (or Administrator) without a\ncredential it does not hold?",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
+      "SessionRootReport": {
+        "type": "object",
+        "description": "What an executor reports about its session account's root access.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SessionRootAccess",
+            "description": "The verdict."
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session account the probe examined, when one was resolved."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The probe's one-line explanation of its verdict."
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the account gains root, when it can (`sudo`, `doas`, `uid0`,\n`administrators`)."
           }
         }
       },

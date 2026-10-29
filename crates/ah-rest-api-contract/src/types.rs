@@ -6840,6 +6840,14 @@ pub struct Executor {
     /// [`ExecutorCapabilities`] for why an unknown capability is *absent*
     /// here instead.
     pub capabilities: ExecutorCapabilities,
+
+    /// Whether the account this executor runs agent sessions as can become
+    /// root (Executor-Enrollment.md §3.1.1, the `session.root_access`
+    /// feature): an informational exposure label that no placement rule
+    /// reads. `access` is `"unknown"` when the executor does not report it
+    /// (one that predates the label, or a row with no advertised features).
+    #[serde(rename = "sessionRoot", default)]
+    pub session_root: ah_domain_types::executor_features::session_root::SessionRootReport,
 }
 
 /// What an agent matches an executor against before choosing it as a target.

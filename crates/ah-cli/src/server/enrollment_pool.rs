@@ -2222,6 +2222,31 @@ async fn advertised_features(
         features.retain(|f| f.name != vault_device.name);
         features.push(vault_device);
     }
+    // Whether the account this executor runs agent sessions as can become
+    // root (Executor-Enrollment §3.1.1): an informational label that no
+    // placement rule reads. Appended after the manifest merge, like the vault
+    // device, so a manifest cannot rewrite it.
+    let session_root =
+        tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+            .await
+            .unwrap_or_else(|error| {
+                ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                    None,
+                    format!("the probe did not complete: {error}"),
+                )
+            });
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        access = session_root.access.as_str(),
+        account = ?session_root.account,
+        via = ?session_root.via,
+        detail = ?session_root.detail,
+        "reporting whether the session account can become root (informational)"
+    );
+    let session_root = session_root.to_feature();
+    features.retain(|f| f.name != session_root.name);
+    features.push(session_root);
     features
 }
 
