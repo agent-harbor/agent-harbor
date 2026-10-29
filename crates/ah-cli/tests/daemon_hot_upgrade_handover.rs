@@ -958,3 +958,277 @@ fn session_runner_survives_the_predecessors_force_termination_and_reconnects() -
     stop_successor(&s.env, successor.pid);
     Ok(())
 }
+
+/// Successor-side regression for issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting` (defect A): a committed
+/// successor that is still starting when the coordinator's takeover backstop
+/// expires. The coordinator must report the state truthfully — the successor
+/// is running, holds the instance lock, and is in a named startup step; no
+/// "no daemon is running" — and the activation pointer must already name N+1
+/// (published at commit), so when the successor finishes, the running daemon
+/// and the pointer agree.
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_activation()
+-> Result<()> {
+    let mut s = start_scenario(
+        "committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_activation",
+        &[],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    let (output, elapsed) = run_activation(
+        &mut s.env,
+        &root_np1,
+        &version_np1,
+        &[
+            // The backstop counts from the spawn and is never shorter than
+            // the prepare budget, so both are short here; committing takes
+            // the successor about a second.
+            ("AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS", "6"),
+            ("AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS", "6"),
+            // Models a cold start that outlasts the backstop.
+            ("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "25000"),
+        ],
+        "activation",
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the activation should report the backstop; {}",
+        s.env.hint()
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the coordinator should stop waiting at its 6 s backstop, not when the successor finishes (took {elapsed:?}); {}",
+        s.env.hint()
+    );
+    let successor_pid = successor_pid_from(&stderr).with_context(|| {
+        format!(
+            "no successor pid in: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        )
+    })?;
+    for needed in [
+        "is still running",
+        "It was left running to finish the takeover",
+        "last phase starting (startup step: test hook: delaying the rebind",
+        "the activation pointer already names",
+        "is held, so `ah` commands wait for the successor",
+        "Follow its progress in",
+    ] {
+        assert!(
+            stderr.contains(needed),
+            "the report should say {needed:?}: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    for contradiction in ["no daemon is running", "activation pointer was not changed"] {
+        assert!(
+            !stderr.contains(contradiction),
+            "the report must not claim {contradiction:?} while the successor runs: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    // The state the report describes, checked directly.
+    assert!(
+        pid_running(successor_pid),
+        "successor pid {successor_pid} should still be running; {}",
+        s.env.hint()
+    );
+    assert!(
+        ah_server::pidfile::daemon_instance_running(&s.env.pid_file),
+        "the starting successor should hold the instance lock; {}",
+        s.env.hint()
+    );
+    assert_eq!(
+        s.store.current_version()?.as_ref(),
+        Some(&s.version_np1),
+        "the activation pointer must name N+1 once the successor committed; {}",
+        s.env.hint()
+    );
+    // The successor finishes on its own and agrees with the pointer.
+    let successor = wait_for_pid_file(&s.env, Duration::from_secs(90), |pf| {
+        pf.pid == successor_pid
+    })?;
+    assert_eq!(successor.version, "N-plus-1", "{}", s.env.hint());
+    assert_eq!(
+        s.store.current_version()?.as_ref(),
+        Some(&s.version_np1),
+        "{}",
+        s.env.hint()
+    );
+    assert_pid_file_invariant(&s.env, &mut [&mut s.daemon_n], &[successor.pid]);
+    stop_successor(&s.env, successor.pid);
+    Ok(())
+}
+
+/// The pid of the successor named in an activation report.
+fn successor_pid_from(stderr: &str) -> Option<u32> {
+    let rest = stderr.split("successor daemon pid ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// A fake `zfs` and `mount` for the resource reconciler, so a test can give it
+/// a ledger and a slow substrate without touching the host's pools or mounts:
+/// every call costs `latency_s` (a loaded pool's control-plane latency) and is
+/// logged with its wall-clock time; every named dataset or snapshot is absent;
+/// a whole-pool listing and the mount table are empty.
+fn fake_substrate_bin(env: &Env, latency_s: &str) -> Result<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = env.root.join("fake-substrate-bin");
+    std::fs::create_dir_all(&dir)?;
+    let log = env.root.join("fake-zfs-calls.log");
+    let zfs = format!(
+        r#"#!/bin/sh
+echo "$(date +%s.%N) $*" >> '{log}'
+sleep {latency_s}
+case "$1" in
+  list)
+    case " $* " in *" -d 0 "*) echo fxpool; exit 0 ;; esac
+    shift
+    missing=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o|-t|-d|-s|-S) shift 2 ;;
+        -*) shift ;;
+        *) echo "cannot open '$1': dataset does not exist" >&2; missing=1; shift ;;
+      esac
+    done
+    exit $missing ;;
+  get)
+    for last in "$@"; do :; done
+    echo "cannot open '$last': dataset does not exist" >&2; exit 1 ;;
+  *) echo "fake zfs: unsupported: $*" >&2; exit 2 ;;
+esac
+"#,
+        log = log.display()
+    );
+    for (name, body) in [("zfs", zfs.as_str()), ("mount", "#!/bin/sh\nexit 0\n")] {
+        let path = dir.join(name);
+        std::fs::write(&path, body)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok((dir, log))
+}
+
+/// Add `count` running ZFS branch intents on the fake pool to the daemon
+/// ledger, as a busy host accumulates one per session branch.
+fn seed_ledger(env: &Env, count: usize) -> Result<Vec<String>> {
+    let db_url = format!(
+        "sqlite:{}",
+        env.root.join("ah-home").join("daemon.sqlite").display()
+    );
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let db = ah_local_db::Database::open(&db_url, &Default::default()).await?;
+        let store = ah_local_db::ResourceIntentStore::new(db.pool());
+        let mut names = Vec::with_capacity(count);
+        for i in 0..count {
+            let branch = format!("fxbr{i:05}");
+            let planned = format!("fxpool/ws-ah_branch_{branch}");
+            store.ensure_branch(&branch).await?;
+            let intent = store
+                .commit_intent(&ah_local_db::ResourceIntentPlan {
+                    branch_id: branch.clone(),
+                    provider: ah_local_db::ResourceProvider::Zfs,
+                    resource_kind: "clone".to_string(),
+                    planned_name: planned.clone(),
+                    idempotency_token: format!("zfs:clone:fxpool/ws:{branch}"),
+                })
+                .await?;
+            store.record_identity(&intent.id, &planned).await?;
+            names.push(planned);
+        }
+        db.close().await;
+        Ok::<_, anyhow::Error>(names)
+    })
+}
+
+/// Startup regression for issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting` (defect B): the
+/// successor's PID file must not wait for the resource reconciler's per-row
+/// work. With 120 ledger rows on a substrate answering in 0.1 s the startup
+/// passes alone take about 50 s (four probes per row); the hand-over must still
+/// complete well before that (the bound is 40 s; it takes 1 to 5 s), and the
+/// probes must still happen, after the PID file. The second check is the
+/// load-independent one: with the passes awaited before the PID file (the
+/// defect), every probe of a ledger target precedes the takeover and none
+/// follows it, however slow the host is. The time bound stays generous so a
+/// loaded host does not fail the fixed build.
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() -> Result<()> {
+    const ROWS: usize = 120;
+    let mut s = start_scenario(
+        "successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation",
+        &[],
+    )?;
+    let targets = seed_ledger(&s.env, ROWS)?;
+    let (fake_bin, zfs_log) = fake_substrate_bin(&s.env, "0.1")?;
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let snapshots_socket = s.env.root.join("run").join("no-snapshots-daemon.sock");
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    let (output, elapsed) = run_activation(
+        &mut s.env,
+        &root_np1,
+        &version_np1,
+        &[
+            // The successor runs the reconciler, against the fake substrate
+            // only: its own deployment id, pool and privileged-daemon socket.
+            ("AH_FS_RECONCILE_ENABLED", "1"),
+            ("PATH", path.as_str()),
+            ("AH_ZFS_BASE_DATASET", "fxpool/ws"),
+            ("AH_DEPLOYMENT_ID", "ahho-fixture"),
+            (
+                "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+                snapshots_socket.to_str().context("socket path")?,
+            ),
+        ],
+        "activation",
+    )?;
+    let took_over_at = std::time::SystemTime::now();
+    let successor = assert_handover_succeeded(&mut s, &output)?;
+    assert!(
+        elapsed < Duration::from_secs(40),
+        "the hand-over took {elapsed:?}: the successor's PID file waited for per-row reconciliation; {}",
+        s.env.hint()
+    );
+    // The reconciler still does its work, in the background, after the PID
+    // file: a ledger target is probed after the takeover.
+    let took_over_secs = took_over_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let calls = std::fs::read_to_string(&zfs_log).unwrap_or_default();
+        let probed_after = calls.lines().any(|line| {
+            let mut fields = line.splitn(2, ' ');
+            let at = fields.next().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+            let args = fields.next().unwrap_or("");
+            at > took_over_secs && targets.iter().any(|t| args.contains(t.as_str()))
+        });
+        if probed_after {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the resource reconciler never probed a ledger target after the takeover ({} calls logged in {}); {}",
+                calls.lines().count(),
+                zfs_log.display(),
+                s.env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_pid_file_invariant(&s.env, &mut [&mut s.daemon_n], &[successor.pid]);
+    stop_successor(&s.env, successor.pid);
+    Ok(())
+}

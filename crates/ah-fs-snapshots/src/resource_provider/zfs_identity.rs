@@ -1158,10 +1158,9 @@ impl ResourceProvider for ZfsResourceProvider {
         // pool-wide lock, so two scans do not overlap even when they are
         // issued concurrently — they queue, and on a host whose ZFS control
         // plane is already busy they queue behind everyone else's scans too.
-        // Since this inventory runs inside the M3/M4 startup passes the daemon
-        // awaits before publishing its PID file, every avoidable enumeration
-        // is added directly to how long the daemon takes to become
-        // discoverable. `-t filesystem,snapshot` returns exactly the union of
+        // Since this inventory runs inside the M3/M4 startup passes, every
+        // avoidable enumeration is added directly to how long they take (the
+        // daemon used to await them before publishing its PID file). `-t filesystem,snapshot` returns exactly the union of
         // the two separate listings, so the rows below are identical; they
         // simply arrive interleaved (each dataset followed by its snapshots)
         // instead of grouped.
@@ -1642,10 +1641,10 @@ impl ResourceProvider for ZfsResourceProvider {
         // takes, so a missing binary, a missing module and a permission denial
         // all still surface identically. Enumerating the whole pool to answer
         // it is a third full-pool scan on top of the two the inventory already
-        // runs, and it sits inside the startup reconcile pass the daemon awaits
-        // before publishing its PID file: on a host whose ZFS control plane is
-        // busy, that scan alone has pushed daemon startup past the budget its
-        // callers wait on.
+        // runs, and it sits inside the startup reconcile pass (which the daemon
+        // awaited before publishing its PID file until it moved to the
+        // background): on a host whose ZFS control plane is busy, that scan
+        // alone pushed daemon startup past the budget its callers wait on.
         let output = self.runner.run("zfs", &["list", "-H", "-o", "name", "-d", "0"]);
         if output.success {
             ProviderHealth::Ok

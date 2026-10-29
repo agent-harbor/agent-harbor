@@ -57,6 +57,7 @@ use super::serve::{
     resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
+use super::startup_progress::StartupProgress;
 use super::upgrade::{
     DEFAULT_UPGRADE_DRAIN_TIMEOUT, UPGRADE_DRAIN_TIMEOUT_ENV, send_drain_signal,
     should_fail_upgrade_before_drain, signal_readiness_if_requested,
@@ -653,6 +654,97 @@ fn reconcile_startup_image_artifacts(
     })
 }
 
+/// Whether the local resource reconciler runs (`AH_FS_RECONCILE_ENABLED`,
+/// default on).
+fn fs_reconcile_enabled() -> bool {
+    std::env::var("AH_FS_RECONCILE_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+/// Start the LOCAL resource reconciler (Task-Resource-Management M3/M4/M10)
+/// in the background and return its task. `None` when it is disabled.
+///
+/// The engine and providers live in `ah-fs-snapshots` (the crate that sees
+/// both the provider contract and the ledger); this entry point links them.
+/// The task opens the daemon database, runs the startup re-establishment pass
+/// (re-mount/re-attach durable branches, reap intents whose on-disk data is
+/// gone), the startup reconcile pass and the cleanup-candidate publish, then
+/// the background full inventory and the periodic loop, in that order.
+///
+/// None of it is awaited before the PID file is written. Those passes do work
+/// per ledger row — existence probes, lease renewals, re-establishment, reaps
+/// — and every one of them is a substrate command (`zfs list`, `zfs set` via
+/// the privileged daemon, a mount). On a busy host with a large ledger and a
+/// loaded pool they took longer than the hot-upgrade coordinator's 600 s
+/// backstop, with the daemon unreachable all that time (issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting`). Accepting connections
+/// needs none of it: new launches create their own intents, a resumed session
+/// re-mounts its branch on demand, and the periodic pass already runs while
+/// the daemon serves (`specs/Task-Resource-Management.md` § 7). All passes are
+/// best-effort: a substrate or database error is logged, never fatal.
+fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
+    if !fs_reconcile_enabled() {
+        info!(
+            "Task-Resource-Management: local resource reconciler disabled via AH_FS_RECONCILE_ENABLED"
+        );
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let fs_db_path = ah_server::recorder::default_daemon_db_path();
+        if let Some(parent) = fs_db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
+        let db = match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+            Ok(db) => db,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Task-Resource-Management: could not open the daemon DB; local resource \
+                     reconciler not started"
+                );
+                return;
+            }
+        };
+        let deployment_id =
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300);
+        let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
+        // The cloned pool is an Arc-backed handle that keeps the file-backed
+        // connections alive after `db` drops.
+        let pool = db.pool().clone();
+        // M10: passing the daemon DB URL turns on the cleanup inbox publish +
+        // response-consumer loop, in the same store the REST inbox serves.
+        // M16: a control-transport BranchControl gives the reconciler an
+        // inventory of logical AgentHarborFS branches; it lists nothing when
+        // no AgentHarborFS control plane is mounted.
+        let branch_control: std::sync::Arc<dyn ah_fs_snapshots::resource_provider::BranchControl> =
+            std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(None));
+        let started = Instant::now();
+        // Returns once the startup passes are done; the periodic loop it
+        // spawns keeps running detached, as before.
+        let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
+            pool,
+            config,
+            Duration::from_secs(interval_secs.max(1)),
+            Some(fs_db_url),
+            Some(branch_control),
+        )
+        .await;
+        info!(
+            interval_secs,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile + \
+             cleanup-candidate publish complete (in the background); periodic reaper running"
+        );
+    }))
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -742,6 +834,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // could not see the first daemon's pid removed its PID file. A hot-upgrade
     // successor takes the lock after its predecessor drains (below).
     let is_upgrade_successor = upgrade_from.as_deref() == Some(pid_file_path.as_path());
+    // Names every step between here and the PID file in the log and, for a
+    // committed hot-upgrade successor, in the hand-over record.
+    let mut startup = StartupProgress::new();
+    startup.step("taking the daemon instance lock");
     let mut instance_lock = if is_upgrade_successor {
         None
     } else {
@@ -812,6 +908,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     &handover,
                 )
                 .await?;
+                startup.step("taking the instance lock the predecessor released");
                 // Take the instance lock the predecessor just released before
                 // anything slow (the database open and migration below, the
                 // cold start). Clients treat a held lock as a running daemon,
@@ -825,7 +922,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     )
                     .await?,
                 );
-                handover.record(HandoverPhase::Starting, None);
+                // From here until the PID file, `starting` names the step.
+                startup.step(
+                    "publishing the salvage-window extension (opens and migrates the daemon database)",
+                );
+                startup.report_into(handover.clone());
 
                 // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
                 // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
@@ -892,6 +993,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .parse::<u64>()
                         .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
                     if delay_ms > 0 {
+                        startup.step("test hook: delaying the rebind");
                         info!(
                             delay_ms,
                             "delaying daemon rebind for deterministic hot-upgrade tests"
@@ -941,6 +1043,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         remove_stale_socket_file(tm);
     }
 
+    startup.step("reading the REST API keys");
     // M8: shared tray-metrics aggregator. Constructed once and shared
     // between the recording aggregator (producer) and the REST server's
     // AppState (consumer). When the daemon runs without recording, we
@@ -984,91 +1087,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
 
-    // Task-Resource-Management M3/M4: the LOCAL resource reconciler + reboot
-    // re-establishment. This is the concrete daemon-lifecycle wiring the M3
-    // pass primitive (`Reconciler::reconcile_once`) and the M4 re-establishment
-    // pass (`Reconciler::reestablish_once`) were factored to accept: it runs the
-    // startup re-establishment pass (re-mount/re-attach durable branches, reap
-    // intents whose on-disk data is gone) AND the startup reconcile pass BEFORE
-    // any work-serving surface is spawned — before the REST server binds/serves,
-    // before any socket is bound, and before the accept loop starts — i.e. the
-    // startup passes are AWAITED before the daemon serves new work. Only then is
-    // the periodic reconcile spawned on a timer. The engine + providers live in
-    // `ah-fs-snapshots` (the crate that can see both the M2 provider contract and
-    // the M1 ledger; the daemon crate cannot, because
-    // `ah-fs-snapshots -> ah-fs-snapshots-daemon` already exists), and this
-    // ah-cli entry point links them. All passes are best-effort: a substrate/DB
-    // error is logged and never blocks daemon startup. Opt out via
-    // `AH_FS_RECONCILE_ENABLED=0`.
-    {
-        let fs_reconcile_enabled = std::env::var("AH_FS_RECONCILE_ENABLED")
-            .ok()
-            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
-            .unwrap_or(true);
-        if !fs_reconcile_enabled {
-            info!(
-                "Task-Resource-Management: local resource reconciler disabled via \
-                 AH_FS_RECONCILE_ENABLED"
-            );
-        } else {
-            let fs_db_path = ah_server::recorder::default_daemon_db_path();
-            if let Some(parent) = fs_db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
-            match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
-                Ok(db) => {
-                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                        .unwrap_or_else(|_| "ah-local".to_string());
-                    let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
-                        .ok()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(300);
-                    let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
-                    // The cloned pool is an Arc-backed handle that keeps the
-                    // file-backed connections alive after `db` drops — same
-                    // pattern the M3/M4/M5 HA workers above use.
-                    let pool = db.pool().clone();
-                    // M10: the level-triggered cleanup inbox loop publishes into
-                    // the SAME on-disk store the REST notification inbox serves
-                    // (the daemon DB file), scoped to the local single-user
-                    // tenant/recipient. Passing the URL turns on the publish +
-                    // response-consumer loop inside `spawn_local_reconciler`.
-                    // M16: inject a control-transport BranchControl so the
-                    // reconciler gains a first-class inventory of *logical*
-                    // AgentHarborFS branches (which the path-based FSKit/FUSE
-                    // inventories cannot see). Uses the default mount; lists
-                    // gracefully (empty) when no AgentHarborFS control plane is up.
-                    let branch_control: std::sync::Arc<
-                        dyn ah_fs_snapshots::resource_provider::BranchControl,
-                    > = std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(
-                        None,
-                    ));
-                    let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
-                        pool,
-                        config,
-                        Duration::from_secs(interval_secs.max(1)),
-                        Some(fs_db_url.clone()),
-                        Some(branch_control),
-                    )
-                    .await;
-                    info!(
-                        interval_secs,
-                        "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile \
-                         + cleanup-candidate publish complete (before serving new work); periodic \
-                         reaper running"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "Task-Resource-Management: could not open the daemon DB; local resource \
-                         reconciler not started"
-                    );
-                }
-            }
-        }
-    }
+    // Task-Resource-Management M3/M4/M10: the LOCAL resource reconciler. Its
+    // startup passes run in the background and are NOT awaited before the PID
+    // file is written (see `spawn_local_resource_reconciler`).
+    startup.step("local resource reconciler (background)");
+    let _fs_reconciler = spawn_local_resource_reconciler();
 
     // The leak GC (`specs/Task-Resource-Management.md` § "Owner death and the
     // leak GC"): periodically end this user's orphaned sandboxes and destroy
@@ -1113,6 +1136,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Detached: the task ends with the runtime when the daemon exits.
         let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
     }
+    startup.step("binding the REST listener and building the REST stack");
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -1163,6 +1187,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // so it runs on every start; it never fails the daemon.
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
+        startup.step("marking stale persisted sessions stopped");
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
@@ -1324,6 +1349,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
 
+        startup.step("REST server dependencies (database, background workers)");
         let deps =
             ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
                 .await
@@ -1409,6 +1435,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         if let Some(shared_hosts) = host_registry.clone() {
             state.host_registry = shared_hosts;
         }
+        startup.step("executor presence and service activator");
         let presence_tick_interval = resolve_presence_tick_interval();
         let _presence_tick_loop = spawn_executor_presence_tick_loop(
             state.executor_presence.clone(),
@@ -1504,6 +1531,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ),
         );
 
+        startup.step("VM and devcontainer session launchers");
         // LR3: install the production Tart-backed VM session launcher
         // so the new `POST /api/v1/vm-sessions/launch` endpoint can
         // stage the BI1 share + boot a Tart VM in-process. The
@@ -1689,6 +1717,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // startup reconcile (R4: free every job a previous daemon instance
         // left live) before the REST server accepts launches. A failure only
         // disables the endpoints (501), never the daemon.
+        startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
         match crate::sandbox_jobs::open_daemon_manager().await {
             Ok(manager) => {
                 tracing::info!(?manager, "AH2 sandbox-job manager installed");
@@ -1700,6 +1729,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ),
         }
 
+        startup.step("durable-execution workers and the admission gate");
         // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
         // connection budgets + the DB-saturation-keyed admission gate ONCE, and
         // share them across the operations worker, command poller, reconciler,
@@ -1804,6 +1834,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }
         };
 
+        startup.step("cloud-lease reconciler startup pass");
         // Durable-Execution-State-and-HA M3: run the reconciler/reaper
         // STARTUP PASS before the REST server begins admitting new launches,
         // then spawn the periodic loop. The startup pass re-establishes the
@@ -1853,6 +1884,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        startup.step(
+            "durable-execution background workers (presence checkpoint, outbox, command dispatch)",
+        );
         // Durable-Execution-State-and-HA M8d (§4): keep transient executor
         // health OFF the OLTP hot path. Heartbeats only ever mutate the
         // in-memory `ExecutorPresenceRegistry`; the ONLY presence write the
@@ -2280,6 +2314,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Self-Hosted-Fleet M20: the daemon serves its sessions to every
         // connected server from this same state (`direct_upstream`).
         direct_upstream_state = Some(state.clone());
+        startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
@@ -2312,6 +2347,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     let idle_timeout = Duration::from_secs(idle_timeout_secs);
 
+    startup.step("constructing the local task manager");
     // Phase 1: construct the LocalTaskManager BEFORE binding sockets
     // and BEFORE writing the PID file. Construction can take several
     // hundred milliseconds (tmux mux setup, recorder wiring, etc.) and
@@ -2338,6 +2374,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
+    startup.step("binding the IPC sockets");
     // Phase 2a: pre-bind every IPC listener. The bind step is
     // synchronous and fast; once past it, every advertised socket path
     // is guaranteed to exist on disk and the kernel will queue
@@ -2370,6 +2407,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut pre_iter = pre_listeners.into_iter();
     let mut handlers: Vec<ah_server::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
 
+    startup.step("loading the configuration (autostart self-heal, fleet inputs)");
     // Load configuration once for autostart self-heal, fleet reconciliation,
     // and remote-server resolution (when a remote server is configured and the
     // user is logged in, an auto-spawned daemon enables session persistence and
@@ -2422,6 +2460,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    startup.step("fleet enrollment pool");
     // Fleet Connect M2: the per-user daemon owns this machine's membership in
     // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
     // It holds one connection loop per `source = "auto"` enrollment row, in the
@@ -2568,6 +2607,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         ));
     }
 
+    startup.step("recording aggregator and upstream uploader");
     let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
     let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
@@ -2679,6 +2719,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         );
     }
 
+    startup.step("spawning the accept loop and publishing the PID file");
     // Phase 3: spawn the accept loop as a background tokio task BEFORE
     // writing the PID file. Once `tokio::spawn` returns, the spawned
     // task is scheduled and the accept loop will start consuming queued
@@ -2738,6 +2779,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+    // Stop reporting steps before `serving` is recorded, so nothing overwrites it.
+    startup.finish();
     // A hot-upgrade successor has now taken over: record it for the
     // coordinator and disarm the failed-after-commit guard.
     if let Some(guard) = handover_failure_guard.take() {

@@ -190,3 +190,8 @@
   - The salvage-window extension is now published after the drain. While the
     predecessor drains, its own reconciler runs with the configured salvage
     window only.
+  - Follow-up: with this fix a committed successor that is still starting at
+    the 600 s backstop was reported as "no daemon is running" while it ran and
+    held the instance lock, the activation pointer stayed on the old version,
+    and the successor's cold start waited for per-ledger-row ZFS work. See
+    [[file:2026-10-29-hot-upgrade-successor-stuck-starting.org][2026-10-29-hot-upgrade-successor-stuck-starting]].
