@@ -1038,7 +1038,8 @@ enum Commands {
         /// Run the session's credential shim
         /// (specs/3rd-Party-Agents/Credential-Switching-Shim.md) beside the
         /// agent, rooted at this directory: the agent's configuration root
-        /// (its session home, or Goose's session `GOOSE_PATH_ROOT`). The shim
+        /// (its session home, Goose's session `GOOSE_PATH_ROOT`, grok's
+        /// session `GROK_HOME` or Claude Code's secure-storage directory). The shim
         /// writes the native login the remote proxy orders on its own link to
         /// the proxy; its key comes on the credential pipe
         /// (`credential_shim_key`). `ah agent start` sets it only when the
@@ -1056,7 +1057,9 @@ enum Commands {
         remote_proxy_credential_shim_root: Option<PathBuf>,
 
         /// What `--remote-proxy-credential-shim-root` is: `home` (the
-        /// session home) or `goose-path-root` (Goose's `GOOSE_PATH_ROOT`).
+        /// session home), `goose-path-root` (Goose's `GOOSE_PATH_ROOT`),
+        /// `grok-home` (grok's `GROK_HOME`) or `claude-secure-storage`
+        /// (Claude Code's `CLAUDE_SECURESTORAGE_CONFIG_DIR`).
         #[arg(
             long = "remote-proxy-credential-shim-layout",
             value_name = "LAYOUT",
@@ -2498,10 +2501,10 @@ impl CredentialShimCliArgs {
         if !root.is_absolute() {
             return Err("--remote-proxy-credential-shim-root must be an absolute path".into());
         }
-        let layout =
-            self.layout.as_deref().and_then(parse_layout).ok_or(
-                "--remote-proxy-credential-shim-layout must be `home` or `goose-path-root`",
-            )?;
+        let layout = self.layout.as_deref().and_then(parse_layout).ok_or(
+            "--remote-proxy-credential-shim-layout must be `home`, `goose-path-root`, \
+                 `grok-home` or `claude-secure-storage`",
+        )?;
         let agent = self
             .agent
             .as_deref()

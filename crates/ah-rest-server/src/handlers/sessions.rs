@@ -109,11 +109,17 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // the id, state, and request and always returns 410 Gone without acting on
     // a resource. An ordinary-session lookup must not replace that retirement
     // response with resource-dependent behavior.
+    // A direct session's registration (Self-Hosted-Fleet M20) addresses a
+    // session this server does not hold yet: creating it is the route's job.
+    // Its handler authorizes it itself — single-user servers only, and only
+    // the session's recorded origin may register it again
+    // (`handlers::direct_sessions`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
+            | "/api/v1/sessions/:id/direct"
     ) {
         return false;
     }
@@ -6448,6 +6454,39 @@ async fn get_session_diff_scoped(
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
+    // that registered it; that machine's daemon answers the diff over its
+    // reverse stream (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = match state
+            .daemon_channels
+            .request_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let status = axum::http::StatusCode::from_u16(answer.status)
+            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        if !status.is_success() {
+            return Ok((status, Json(answer.body)).into_response());
+        }
+        let diff: SessionDiffResponse = serde_json::from_value(answer.body).map_err(|err| {
+            ServerError::Internal(format!(
+                "the session's machine answered a malformed diff: {err}"
+            ))
+        })?;
+        return Ok(redacted_json_response(diff, policy));
+    }
+
     // M15 executor-routing path. The router returning `None` (no opinion)
     // or `Some(Local)` both fall through to the existing local-only
     // implementation; `Some(Executor)` either dispatches the RPC or
@@ -11543,6 +11582,46 @@ pub async fn stream_session_terminal(
     // it.
     gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
 
+    // Self-Hosted-Fleet M20: a direct session runs on the machine that
+    // registered it, and is attached over that machine's reverse stream
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let (cols, rows) = query.viewport();
+        let request = ah_connectivity::control_messages::AttachSessionTerminal {
+            session_id: session_id.clone(),
+            execution_id: None,
+            mode: query.attach_mode().to_string(),
+            backlog: query.backlog.clone(),
+            cols,
+            rows,
+            connection_epoch: None,
+        };
+        let attached = match state
+            .daemon_channels
+            .open_attach(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                request,
+            )
+            .await
+        {
+            Ok(attached) => attached,
+            Err(crate::daemon_channel::AttachRefusal::Refused(err)) => {
+                return Ok(attach_refusal_response(&err));
+            }
+            Err(crate::daemon_channel::AttachRefusal::Channel(err)) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let can_inject = !query.is_observer();
+        return Ok(ws.on_upgrade(move |socket| async move {
+            relay_terminal_ws_direct(socket, attached, can_inject).await;
+        }));
+    }
+
     // Fleet-Connect M10: route BEFORE reaching for the local recorder.
     //
     // A session on an enrolled executor is attached over that executor's own
@@ -12145,6 +12224,71 @@ async fn relay_terminal_ws_remote(
         _ = downstream => {}
         _ = upstream => {}
     }
+}
+
+/// Self-Hosted-Fleet M20: pump an attached WebSocket to a direct session's
+/// attachment on the daemon that runs it.
+///
+/// Downstream is the daemon's streamed answer, re-chunked so each WebSocket
+/// message carries one whole frame exactly as [`relay_terminal_ws_remote`]
+/// does; upstream goes down the daemon's reverse stream. Read-only is enforced
+/// here and again on the daemon.
+async fn relay_terminal_ws_direct(
+    socket: WebSocket,
+    attached: crate::daemon_channel::DirectAttachment,
+    can_inject: bool,
+) {
+    let crate::daemon_channel::DirectAttachment {
+        ok: _,
+        leading,
+        mut body,
+        done,
+        input,
+    } = attached;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let downstream = async move {
+        let mut carried = leading;
+        loop {
+            while let Some(frame) = take_leading_frame(&mut carried) {
+                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                    return;
+                }
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => carried.extend_from_slice(&chunk),
+                Some(Err(_)) | None => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let upstream = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => break,
+                _ => continue,
+            };
+            if !can_inject {
+                continue;
+            }
+            if !input.send(&bytes) {
+                break;
+            }
+        }
+        // Dropping `input` tells the daemon the client went away.
+        drop(input);
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    // Ends the daemon's POST.
+    let _ = done.send(());
 }
 
 /// Test hook for [`pty_to_sse`].

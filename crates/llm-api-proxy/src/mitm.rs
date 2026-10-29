@@ -1316,6 +1316,22 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         None
     }
 
+    /// Observe a request the agent sent, once per request (HTTP/1.1, each
+    /// HTTP/2 stream, a WebSocket upgrade), before anything is looked up or
+    /// forwarded: never for an attempt the proxy itself sends again (a
+    /// replay, a detour, an overload retry), which carries the agent's
+    /// headers as they were before. The remote proxy checks here whether a
+    /// switched session adopted its new login
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence,
+    /// step 4). The default observes nothing.
+    fn observe_agent_request(
+        &self,
+        _origin_host: &str,
+        _headers: &[(String, String)],
+        _body: &[u8],
+    ) {
+    }
+
     /// Answer a request without sending anything upstream: `Some(answer)` is
     /// written to the agent as the response and nothing is forwarded; `None`
     /// forwards the request as usual. Called once the whole request body has
@@ -1436,6 +1452,11 @@ pub(crate) struct ReplayHistory {
     /// ([`ReplayDecision::Detour`]), not the connection's own; `None` for the
     /// connection's account.
     pub(crate) detour: Option<String>,
+    /// The request's retry fingerprint
+    /// (`ah_credentials::switch_shim::retry_fingerprint`), set before the
+    /// first replay decision: the remote proxy recognises by it the agent's
+    /// retry of a request that M1′'s credential error answered.
+    pub(crate) request_fingerprint: Option<String>,
 }
 
 /// What an upstream attempt carried, for
@@ -1485,9 +1506,12 @@ pub(crate) enum ReplayDecision {
         account: String,
     },
     /// Answer the agent with this instead of the upstream answer, which is
-    /// dropped: the credential-switch coordinator's M1 answer, a retryable
-    /// error after the agent's native login was rewritten
-    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence).
+    /// dropped: the credential-switch coordinator's M1 or M1′ answer, a
+    /// retryable error or the `401` after the agent's native login was
+    /// rewritten (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence). It is returned as is: it is not an upstream status, so
+    /// no hook observes it (the `401` of M1′ is never evidence about an
+    /// account's health, decision Q95).
     Answer(LocalAnswer),
 }
 
@@ -1678,6 +1702,10 @@ async fn send_upstream_with_replays(
         let (response, body) = buffer_fault_body(response).await?;
         let decision = match &body {
             Some(body) => {
+                if history.request_fingerprint.is_none() {
+                    history.request_fingerprint =
+                        Some(ah_credentials::switch_shim::retry_fingerprint(request_body));
+                }
                 hooks
                     .replay_decision(origin_host, status, &answer_headers, body, &mut history)
                     .await
@@ -2514,6 +2542,7 @@ where
         return Ok(());
     }
     if let Some(hooks) = &context.upstream_hooks {
+        hooks.observe_agent_request(&origin_host, &request.headers, &request.body);
         if let Some(answer) = hooks
             .answer_locally(
                 &origin_host,
@@ -2894,6 +2923,7 @@ async fn handle_h2_request(
             .context("release h2 flow-control window")?;
     }
     if let Some(hooks) = &context.upstream_hooks {
+        hooks.observe_agent_request(&origin_host, &request_headers, &request_body);
         if let Some(answer) = hooks
             .answer_locally(
                 &origin_host,

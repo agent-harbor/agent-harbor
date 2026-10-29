@@ -1002,10 +1002,13 @@ pub(crate) struct ShimLogin<'a> {
 }
 
 /// The [`ShimLogin`] of `agent`'s launch: Goose reads its ChatGPT login from
-/// the session's `GOOSE_PATH_ROOT`; OpenCode is handed its login in
-/// `OPENCODE_AUTH_CONTENT` (G5), which it prefers to its `auth.json`
-/// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` Q4, measured
-/// 2026-10-27); every other agent has no login the shim can write.
+/// the session's `GOOSE_PATH_ROOT`; grok reads its OIDC login from the
+/// session's `GROK_HOME` and Claude Code its claude.ai login from the
+/// secure-storage directory `CLAUDE_SECURESTORAGE_CONFIG_DIR` names (both the
+/// directory [`held_placeholder::write_placeholder_home`] made); OpenCode is
+/// handed its login in `OPENCODE_AUTH_CONTENT` (G5), which it prefers to its
+/// `auth.json` (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` Q4,
+/// measured 2026-10-27); every other agent has no login the shim can write.
 fn shim_login<'a>(
     agent: AgentSoftware,
     descriptor: Option<&'a PlaceholderDescriptor>,
@@ -1025,6 +1028,16 @@ fn shim_login<'a>(
             descriptor,
             delivery: LoginDelivery::Environment,
             root: session_home.map(|home| (home.to_path_buf(), ConfigRoot::Home)),
+        },
+        AgentSoftware::Grok => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::GrokHome)),
+        },
+        AgentSoftware::Claude => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::ClaudeSecureStorage)),
         },
         _ => ShimLogin {
             descriptor,
@@ -1048,18 +1061,40 @@ fn may_run_credential_shim(
         && login.is_some()
 }
 
+/// Whether M1′ (a `401` after the shim rewrote the login, decision Q1 of
+/// `specs/3rd-Party-Agents/Credential-Switching.md`) may be planned on this
+/// host: Linux only. Every M1′ measurement ran on Linux; on macOS Claude Code
+/// reads its login from the Keychain item named after its secure-storage
+/// directory before the file (decision Q40), so a rewritten file would not
+/// be what it re-reads on the `401`, and Q2 of the shim spec (macOS Seatbelt,
+/// Windows) is open. Elsewhere Claude Code and grok stay substituted.
+const M1_PRIME_ON_THIS_HOST: bool = cfg!(target_os = "linux");
+
 /// Decide whether the session runs a credential shim
 /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Components): only
 /// when the agent's measured strategy at `version`, with the way the launch
-/// delivers its login, writes a native login (M1; M2 once its writer
-/// exists), the shim can write this agent's login, and the relay runs where
-/// the shim may (`placement`). The reason, otherwise; the session's account
-/// switches are then substituted (M6), as without a shim.
+/// delivers its login, writes a native login (M1, M1′), the shim can write
+/// this agent's login, and the relay runs where the shim may (`placement`).
+/// The reason, otherwise; the session's account switches are then
+/// substituted (M6), as without a shim.
 pub(crate) fn plan_credential_shim(
     agent: AgentSoftware,
     version: Option<&str>,
     placement: RelayPlacement,
     login: Option<ShimLogin<'_>>,
+) -> Result<llm_api_proxy::remote::shim_link::CredentialShimLaunch, &'static str> {
+    plan_credential_shim_on(agent, version, placement, login, M1_PRIME_ON_THIS_HOST)
+}
+
+/// [`plan_credential_shim`] on a host where M1′ is (`m1_prime_host`) or is
+/// not ([`M1_PRIME_ON_THIS_HOST`]) planned, so every platform's answer is
+/// tested everywhere.
+fn plan_credential_shim_on(
+    agent: AgentSoftware,
+    version: Option<&str>,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+    m1_prime_host: bool,
 ) -> Result<llm_api_proxy::remote::shim_link::CredentialShimLaunch, &'static str> {
     use ah_credentials::switch_strategy::{StrategySelection, StrategyTable};
     let table = StrategyTable::measured();
@@ -1087,10 +1122,13 @@ pub(crate) fn plan_credential_shim(
             other => other.as_str(),
         });
     }
+    if strategy.answers_with_credential_error() && !m1_prime_host {
+        return Err("credential_error_platform_unsupported");
+    }
     let (root, layout) = login.root.ok_or("no_configuration_root")?;
     // The shim writes only the logins whose native-file switch was measured
-    // (OpenCode's and Goose's ChatGPT logins); Claude Code's M2 writer does
-    // not exist yet.
+    // (OpenCode's and Goose's ChatGPT logins, Claude Code's claude.ai and
+    // grok's OIDC logins).
     if ah_credentials::switch_shim::placeholder_switch_files(
         agent,
         layout,
@@ -2078,7 +2116,19 @@ fn wrap_in_relay(
     args.push("--strip-cmdtrace-skip-guard".into());
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
-    args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
+    let agent_args: Vec<std::ffi::OsString> =
+        std_prepared.get_args().map(std::ffi::OsStr::to_os_string).collect();
+    // Codex on a held login runs in the session-scoped directory, whose
+    // linked `hooks.json` / `config.toml` are new paths to Codex's hook
+    // trust: the user's trust is carried there (decision Q101). An ACP
+    // client's arguments are the client's own, never Codex's.
+    let agent_args = match placeholder_home {
+        Some(home) if agent == AgentSoftware::Codex && !bridged => {
+            held_placeholder::codex_args_with_carried_hook_trust(std_prepared, home, agent_args)
+        }
+        _ => agent_args,
+    };
+    args.extend(agent_args);
     // Copilot is never an ACP client's bridged agent (decision Q96), whose
     // arguments would be the client's; the flag is the agent's own.
     if agent == AgentSoftware::Copilot && !bridged {
@@ -3420,10 +3470,9 @@ mod tests {
         fn agents_and_versions_without_a_native_login_plan_are_substituted() {
             let descriptor = chatgpt();
             let file = || login(&descriptor, LoginDelivery::NativeFile, ConfigRoot::Home);
-            // Measured M6, or M1' awaiting decision Q1 without an M2 turn.
+            // Measured M6.
             for (agent, version) in [
                 (AgentSoftware::Codex, "0.162.1"),
-                (AgentSoftware::Grok, "1.0.52"),
                 (AgentSoftware::Gemini, "0.64.0"),
             ] {
                 assert_eq!(
@@ -3500,22 +3549,180 @@ mod tests {
                 .unwrap_err(),
                 "no_native_login_writer"
             );
-            // Claude Code's M2 writer is deferred: no shim.
-            let claude = PlaceholderDescriptor::ClaudeAiOauth {
-                scopes: Vec::new(),
-                subscription_type: None,
-                rate_limit_tier: None,
-            };
+            // Claude Code with another agent's placeholder: no writer.
             assert_eq!(
-                plan_credential_shim(
+                plan_credential_shim_on(
                     AgentSoftware::Claude,
                     Some("2.1.300"),
                     RelayPlacement::Host,
-                    Some(login(&claude, LoginDelivery::NativeFile, ConfigRoot::Home)),
+                    Some(login(
+                        &grok,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::ClaudeSecureStorage
+                    )),
+                    true,
                 )
                 .unwrap_err(),
                 "no_native_login_writer"
             );
+        }
+
+        fn claude() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::ClaudeAiOauth {
+                scopes: Vec::new(),
+                subscription_type: None,
+                rate_limit_tier: None,
+            }
+        }
+
+        fn grok() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".to_string(),
+                client_id: "client".to_string(),
+            }
+        }
+
+        /// Decision Q1 (M1′): Claude Code and grok on a held login run a
+        /// shim on a Linux host, unsandboxed or in the Linux namespace
+        /// sandbox, rooted at the directory the launch wrote their
+        /// placeholder into (Claude Code's secure-storage directory, grok's
+        /// `GROK_HOME`), for their measured versions.
+        #[test]
+        fn claude_code_and_grok_run_a_shim_for_m1_prime_on_linux() {
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.300",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.140",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.52", ConfigRoot::GrokHome),
+                (AgentSoftware::Grok, grok(), "0.2.82", ConfigRoot::GrokHome),
+            ] {
+                let home = held_placeholder::PlaceholderHome {
+                    dir: PathBuf::from("/session/held-login"),
+                    vars: Vec::new(),
+                };
+                let delivered =
+                    shim_login(agent, Some(&descriptor), Some(&home), None).expect("a login");
+                assert_eq!(delivered.delivery, LoginDelivery::NativeFile);
+                assert_eq!(
+                    delivered.root,
+                    Some((PathBuf::from("/session/held-login"), layout))
+                );
+                for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
+                    let delivered =
+                        shim_login(agent, Some(&descriptor), Some(&home), None).expect("a login");
+                    let launch = plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        placement,
+                        Some(delivered),
+                        true,
+                    )
+                    .unwrap_or_else(|reason| panic!("{agent:?} {version}: {reason}"));
+                    assert_eq!(launch.agent, agent);
+                    assert_eq!(launch.version, version);
+                    assert_eq!(launch.layout, layout);
+                    assert_eq!(launch.root, PathBuf::from("/session/held-login"));
+                }
+                // Without the session directory there is no root.
+                let rootless = shim_login(agent, Some(&descriptor), None, None).expect("a login");
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(rootless),
+                        true
+                    )
+                    .unwrap_err(),
+                    "no_configuration_root"
+                );
+            }
+        }
+
+        /// M1′ stays off on macOS and Windows (Claude Code reads its
+        /// Keychain item first on macOS; Q2 of the shim spec is open), in a
+        /// sandbox whose shim placement is not settled, and for versions
+        /// outside the measured ranges: those sessions are substituted.
+        #[test]
+        fn m1_prime_is_substituted_off_linux_and_outside_the_measured_versions() {
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.300",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.52", ConfigRoot::GrokHome),
+            ] {
+                let file = || login(&descriptor, LoginDelivery::NativeFile, layout);
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(file()),
+                        false
+                    )
+                    .unwrap_err(),
+                    "credential_error_platform_unsupported",
+                    "{agent:?} off Linux"
+                );
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::WindowsHost,
+                        Some(file()),
+                        false
+                    )
+                    .unwrap_err(),
+                    "windows_placement_unsupported"
+                );
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::OtherSandbox,
+                        Some(file()),
+                        true
+                    )
+                    .unwrap_err(),
+                    "sandbox_placement_unsupported"
+                );
+            }
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.312",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.70", ConfigRoot::GrokHome),
+            ] {
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(login(&descriptor, LoginDelivery::NativeFile, layout)),
+                        true
+                    )
+                    .unwrap_err(),
+                    "unmeasured_version",
+                    "{agent:?} {version}"
+                );
+            }
+            // This host's own answer.
+            assert_eq!(M1_PRIME_ON_THIS_HOST, cfg!(target_os = "linux"));
         }
 
         /// Goose's login lives in the session `GOOSE_PATH_ROOT` the launch

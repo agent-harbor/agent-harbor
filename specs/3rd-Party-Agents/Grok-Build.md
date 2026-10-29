@@ -934,7 +934,7 @@ Measured 2026-10-26.
 - **UI login** (`/login` while the turn is pending): the sign-in screen opens over the pending turn ("A browser window will open … Paste your token here"); a pasted code did not complete a login against the fake endpoints, so completing it needs a real account.
 - grok 0.2.82 (the dev shell's, outside the window) runs headless, but its TUI stops at "A subscription is required" with the probe's fake account, so its next-turn cells are not measured.
 
-**Selected strategy:** Every measured version: **M1′** (rewrite the file, answer `401`) in the pending turn and after.
+**Selected strategy:** Every measured version: **M1′** (rewrite the file, answer `401`) in the pending turn and after; approved by the operator on 2026-10-28 (Credential-Switching.md Q1). Implemented for remote-mode launches on a held `grok login`, on Linux: the shim rewrites the `https://auth.x.ai::<client-id>` entry of the placeholder `auth.json` in the session `GROK_HOME` under grok's own `flock` on `auth.json.lock`, and the proxy answers the pending request with `{"error": {"message": "Your authentication token has expired.", "type": "invalid_request_error", "code": "token_expired"}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real grok 1.0.52 on 2026-10-28: a `401` to the turn's request was retried with the rewritten login; a `401` to the title request grok sends beside the turn was not (its next title request kept the old login), so the proxy judges a switch on the turn's retry only. Other versions are substituted.
 
 **Needs a real test account:** The browser sign-in of `/login` and `grok login`; whether the documented `auth.json` watcher reacts to a real `grok login` write.
 
@@ -994,6 +994,62 @@ Grok-specific behavior still matters at the proxy boundary:
 | Skip permission prompts      | `--always-approve` + `[ui] permission_mode = "always-approve"`                                | Automation                                             | Required for non-interactive matrices                      |
 | ACP process isolation        | `grok agent --no-leader`                                                                      | ACP stdio                                              | Avoid shared `~/.grok/leader.sock` backend                 |
 | MITM trust (prototype)       | `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE` (injected by `raw-tls-mitm-launch`) | Transparent capture only                               | **Not sufficient alone in M1** — see MITM findings         |
+
+### Remote LLM proxy requests
+
+What grok sends through the remote LLM proxy on a held `grok login`, which
+the proxy's allowlist must name
+([LLM-Request-Capture.md § Remote proxy service](../LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote),
+"Path allowlist"). Measured 2026-10-29 with grok 1.0.52 and 1.0.70 (Linux
+builds) through the real device relay and `serve-remote`, against the
+rotating-provider simulator, in a loopback-only network namespace, and
+with grok run directly against local fake backends
+(`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_XAI_API_BASE_URL`):
+
+| Host                      | Requests                                                                                                                                                                                                                   | When                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `cli-chat-proxy.grok.com` | `GET /`, `/v1/settings`, `/v1/models`, `/v1/bundle/archive`, `/v1/feedback/config`, `/v1/user`; `POST /v1/responses` (title and, for a Responses-backend model, the turn), `/v1/chat/completions` (the turn), `/v1/traces` | Every session                                         |
+| `cli-chat-proxy.grok.com` | `POST /v1/sessions/<id>/signals` (at start, periodically, at exit), `POST /v1/sessions/<id>/turn-deltas` (one per turn)                                                                                                    | Telemetry on                                          |
+| `api.x.ai`                | `POST /v1/tokenize-text`, three per session (system prompt, tools, `AGENTS.md`), with the login's bearer                                                                                                                   | Telemetry on (the `session_context_snapshot` event)   |
+| `auth.x.ai`               | OpenID discovery and the refresh grant, both answered by the proxy                                                                                                                                                         | A placeholder inside grok's 300-second refresh window |
+
+Telemetry is on when grok's settings say so: `[features] telemetry`,
+`GROK_TELEMETRY_ENABLED`, or the account's remote settings. A real
+SuperGrok account turns it on; the simulator's settings do not, so the
+real-binary checks set `GROK_TELEMETRY_ENABLED=1`. The Mixpanel events go
+to `api.mixpanel.com`, which the proxy does not intercept. Until decision
+Q100 the proxy refused the three telemetry requests.
+
+How grok 1.0.70 treats the answers (its `unified.jsonl` log and stderr):
+
+- A `403` to the turn's model request is final: `inference_failed
+is_retryable=false`, and `grok -p` exits 1 at once with "API error (status
+  403 Forbidden): remote_proxy_path_refused" (the body's `error` code).
+- A `403` to a session report or to the tokenizer is logged ("Signals
+  update rejected (403)", "Failed to send turn delta (non-fatal)",
+  "tokenize-text failed status=403") and skipped; the turn completes.
+- A model answer with no visible content is retried (`kind=empty_response`,
+  up to 15 attempts with growing backoff), which runs for minutes.
+
+🚧 **Open: a macOS hang.** A macOS device on release pin `54db4b6ed`
+running grok 1.0.70 (`ai --ah-lite -p hi grok`, which runs `ah grok
+--no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation
+host -- -p hi`) hung until it was killed at 300 seconds, with the proxy
+logging `remote_proxy_path_refused` for requests on both xAI hosts (the
+operator named `cli-chat-proxy.grok.com` and `api.x.ai/v1/tokenize-text`;
+the full refused paths were not reported). No Linux run reproduced a hang: with the
+refusals in place, grok 1.0.52 and 1.0.70 finished in under a second,
+over HTTP/1.1 and HTTP/2, with a project `AGENTS.md` large enough that the
+tokenizer request exceeds an HTTP/2 stream window; a refused turn failed
+at once. The refusals are therefore not shown to be the cause. Not yet
+checked: grok 1.0.70's macOS build (its per-process trust through
+`GROK_EXTRA_CA_BUNDLE` has never run on a Mac, coverage table G3), and what
+a host-home launch loads from the caller's home (`~/.claude.json` MCP
+servers, plugins, skills). The real-binary check
+`real_grok_with_telemetry_completes_its_turn_on_a_held_login`
+(`crates/llm-api-proxy/tests/remote_grok_session_service.rs`) is the
+regression test for the refusals; on a Mac it needs the macOS counterpart
+of its namespace gate.
 
 ---
 

@@ -2161,6 +2161,97 @@ impl RestClient {
         }
     }
 
+    /// [`Self::recording_append`] carrying `headers` besides the credential:
+    /// a local daemon names its device id (`X-AH-Device-Id`), the origin of
+    /// the direct session it uploads (Self-Hosted-Fleet M20). Binary upload
+    /// only.
+    pub async fn recording_append_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = self.base_url.join(&format!("/api/v1/sessions/{session_id}/recording/append"))?;
+        let mut request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
+            .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
+            .body(body.frames.clone());
+        if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
+            request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
+    }
+
+    /// [`Self::recording_finalize`] carrying `headers` besides the credential.
+    pub async fn recording_finalize_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/recording/finalize"),
+            headers,
+            Some(body),
+        )
+        .await
+    }
+
+    /// [`Self::open_event_stream`] carrying `headers` besides the credential.
+    pub async fn open_event_stream_with_headers(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<EventStream> {
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .get(url)
+            .headers(headers)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let response = self.send_authenticated(request).await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(EventStream::from_response(response))
+    }
+
+    /// POST a streamed body of `content_type` to `path`, carrying `headers`
+    /// besides the credential, and wait for the answer, which the server sends
+    /// once the stream ends (or it stops reading it). The body cannot be
+    /// replayed, so a refused credential is renewed before the request rather
+    /// than after it. A non-`2xx` answer is the server's error.
+    pub async fn post_byte_stream<S>(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        content_type: &str,
+        body: S,
+    ) -> RestClientResult<StatusCode>
+    where
+        S: futures::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static,
+    {
+        self.ensure_fresh_credential().await?;
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, content_type)
+            .body(reqwest::Body::wrap_stream(body));
+        let (response, _) = self.send_with_current_credential(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(status)
+    }
+
     /// Finalize the upstream session recording (M10).
     pub async fn recording_finalize(
         &self,

@@ -2671,3 +2671,103 @@
       as =CLAUDE_CODE_OAUTH_TOKEN= with its scopes and plan
       (=CLAUDE_CODE_OAUTH_SCOPES=, =CLAUDE_CODE_SUBSCRIPTION_TYPE=) would keep
       its connectors. Not changed here.
+
+** HL18: Codex starts without reviewing hooks the user already trusted (UXFIX 5, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL15
+   :complexity: small
+   :END:
+
+   Reported by the operator as "codex hooks review at start": an interactive
+   =ai --ah-lite codex= on a fleet host whose =[llm-proxy]= routes =codex=
+   to the remote proxy opened Codex's startup review. No new flag,
+   subcommand or environment variable of Agent Harbor's.
+
+   Reproduced with the real Codex 0.165.0 on a scratch HOME in a private
+   tmux server, with a =~/.codex/hooks.json= hook the user had trusted
+   (Codex's own "Trust all", which records the trust in =config.toml=), and
+   =CODEX_HOME= a directory linking every entry of that =~/.codex= except
+   =auth.json=, the layout of a held-login session directory. Codex shows:
+
+   #+begin_example
+   Hooks need review
+   1 hook is new or changed.
+   Hooks can run outside the sandbox after you trust them.
+   › 1. Review hooks
+     2. Trust all and continue
+     3. Continue without trusting (hooks won't run)
+   #+end_example
+
+   Root cause. The hooks under review are the user's own, not Agent
+   Harbor's: on Codex 0.165 a plain launch installs no hook of Agent
+   Harbor's (the notification hook is verified for 0.162.1 only, and the
+   compaction observer is a persistent-agent feature), and the ones it does
+   install carry their trust in the same =-c hooks={…}= override, which
+   Codex 0.165 still accepts. Codex keys a hook's trust by the absolute path
+   of the file declaring it (=hooks.state."<CODEX_HOME>/hooks.json:<event>:
+   <group>:<handler>".trusted_hash=). A remote-mode launch on a login the
+   proxy holds runs Codex in the session-scoped =held-login-<id>/=, whose
+   linked =hooks.json= and =config.toml= are new paths, so every hook the
+   user had trusted was "new". An isolated session home does the same to
+   the =[hooks]= of the =config.toml= it copies. Answering "Trust all" there
+   would have written trust for the throwaway path through the link into
+   the user's real =config.toml=.
+
+   What the spec prescribes. =3rd-Party-Agents/Codex.md= had Agent
+   Harbor's own =-c= hooks trusted, and nothing for a relocated
+   =CODEX_HOME=. Decision Q101 (=Remote-LLM-Proxy-Placeholder-Logins.md=)
+   and § "Hook trust follows a relocated =CODEX_HOME=" of =Codex.md= add it:
+   each =hooks.state= entry of the relocated =config.toml= whose source is
+   =config.toml= or =hooks.json= directly in the directory the files came
+   from is re-keyed onto the relocated home with its hash unchanged, and
+   handed to Codex in the session-flags layer, merged into the launch's one
+   =-c hooks={…}= override. Nothing is written. A hook changed since the
+   user trusted it, one never trusted, and every hook a repository ships
+   still need review. =--dangerously-bypass-hook-trust= was rejected.
+
+*** Deliverables
+    - [X] =ah_agents::codex_hook_trust=: =relocated_hook_states= (re-key the
+      user's trust onto a relocated =CODEX_HOME=) and
+      =merge_hook_states_into_args= (merge it into the last =-c hooks==
+      override, or put =-c hooks={state={…}}= first).
+    - [X] Isolated session homes carry the trust of the copied
+      =config.toml= (=CodexAgent::prepare_launch=).
+    - [X] Held-login session directories carry the trust of the linked
+      files (=held_placeholder::codex_args_with_carried_hook_trust=, applied
+      in =wrap_in_relay=; an ACP client's bridged Codex is not covered).
+    - [X] Specs: 3rd-Party-Agents/Codex.md (§ Hook trust follows a relocated
+      =CODEX_HOME=), Remote-LLM-Proxy-Placeholder-Logins.md (§ What the
+      device's agent sees, decision Q101), Remote-LLM-Proxy.md (Q101 index).
+
+*** Verification
+    - test_name: e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review
+      description: The real Codex TUI through =ah codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host= (and =isolated=) in remote mode on a held ChatGPT login (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated provider, the relay refusing local tunnels), in a private tmux pane (=tmux -L <unique>=, own =TMUX_TMPDIR=). The directory the session-scoped one links (the scratch =~/.codex= via =_AH_TEST_HOME=, or the managed home's =.codex=) has a =config.toml= hook and a =hooks.json= hook, both trusted under that directory's paths. Codex starts without "Hooks need review", a submitted prompt is answered by the simulator, both hooks ran, and no trust entry was added to that =config.toml=.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0, together with the existing real-Codex held-login run, the stand-in launch-path run and =real_codex_tui_accepts_keys_through_the_recorder=. With the carry disabled (a one-line mutation of =merge_hook_states_into_args=) the host-home leg shows the operator's screen, "Hooks need review / 2 hooks are new or changed". Skips without Codex or tmux
+    - test_name: real_codex_isolated_home_keeps_the_users_hook_trust / real_codex_isolated_home_still_reviews_a_changed_hook
+      description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copies the user's =config.toml= with a trusted =[hooks]= entry. Codex starts without a review, and its =/hooks= browser shows =UserPromptSubmit= 2 installed / 2 active (the user's hook and Agent Harbor's notification hook, installed through a =--version= seam that reports 0.162.1) and =PostToolUse= 1 / 1; the user's =config.toml= is byte-identical afterwards. The same hook recorded with another hash (changed since trusted) still opens "Hooks need review / 1 hook is new or changed".
+      file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
+      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0. The first fails with the carry disabled (the review opens)
+    - test_name: codex_hook_trust::tests (5 tests)
+      description: Hook keys split from the right (Windows drives); only the user's =config.toml= / =hooks.json= entries of an origin directory are re-keyed, with their values; existing entries of the relocated home are kept; missing, unparsable or empty configs carry nothing; the merge goes into the last =-c hooks== override keeping Agent Harbor's hooks and trust, or puts =-c hooks={state={…}}= first; an unparsable override is left alone.
+      file: crates/ah-agents/src/codex_hook_trust.rs
+      status: passing 2026-10-29
+
+*** Key Source Files
+    - crates/ah-agents/src/codex_hook_trust.rs - Re-keying and merging the user's hook trust.
+    - crates/ah-agents/src/codex.rs - Isolated session homes carry the trust.
+    - crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs - =codex_args_with_carried_hook_trust=.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - =wrap_in_relay= applies it to Codex's arguments.
+    - crates/ah-cli/tests/common/private_tmux.rs - Private tmux server and Codex start-up driver for real-TUI tests.
+
+*** Outstanding Tasks
+    - [ ] Verify on a fleet host (interactive =ai --ah-lite codex= on the
+      fleet proxy's held login, with the operator's own trusted
+      =~/.codex/hooks.json=).
+    - [ ] A host-home =--account= launch in local mode runs Codex with a
+      projection =CODEX_HOME= holding only =auth.json= (HL5), so the user's
+      =config.toml= and =hooks.json= are not read at all there: no review,
+      but the user's settings and hooks are absent. Not changed here.
+    - [ ] An ACP client's bridged Codex on a held login (Q96) gets no carry:
+      its arguments are the client's.

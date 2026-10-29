@@ -262,6 +262,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

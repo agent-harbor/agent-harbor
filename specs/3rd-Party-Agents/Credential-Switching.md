@@ -4,16 +4,22 @@
 > agy, OpenCode, Amp, Cursor Agent, Gemini CLI and Goose, with the protocol of
 > [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)
 > (2026-10-26). ✓ The requirement ACS-AREQ1 (stated by the operator on
-> 2026-10-26) is approved, 2026-10-27. ◐ Partially implemented — the shim of
-> [Credential-Switching-Shim.md](Credential-Switching-Shim.md): phase 1 (the
-> strategy table below as data in `agent-credential-switching/strategy.toml`,
-> the shim's writer and protocol, the remote proxy's switch coordinator with
-> M1 for OpenCode and Goose) and phase 2 for remote mode (the shim in the
-> device relay `ah agent start` runs, its key and link) are implemented:
-> a remote-mode Goose session on a held ChatGPT login is switched by M1;
+> 2026-10-26) is approved, 2026-10-27. ✓ M1′ approved by the operator,
+> 2026-10-28 ([§ Decisions](#decisions), Q1). ◐ Partially implemented — the
+> shim of [Credential-Switching-Shim.md](Credential-Switching-Shim.md):
+> phase 1 (the strategy table below as data in
+> `agent-credential-switching/strategy.toml`, the shim's writer and
+> protocol, the remote proxy's switch coordinator with M1 for OpenCode and
+> Goose), phase 2 for remote mode (the shim in the device relay
+> `ah agent start` runs, its key and link) and M1′ for remote mode
+> (2026-10-28: Claude Code and grok on a held login, on Linux) are
+> implemented: a remote-mode Goose session on a held ChatGPT login is
+> switched by M1, and remote-mode Claude Code and grok sessions on held
+> logins by M1′ (checked with the real Claude Code 2.1.300 and grok 1.0.52);
 > OpenCode stays substituted in remote mode because the launch hands it its
 > login in `OPENCODE_AUTH_CONTENT` (Credential-Switching-Shim.md Q4); local
-> mode, Claude Code's M2 writer and M1′ are deferred.
+> mode, a switch without a pending request (Credential-Switching-Shim.md
+> Q5), and the shim on macOS and Windows are deferred.
 >
 > Namespace `ACS` (agent credential switching): requirements `ACS-AREQn`,
 > milestones `ACS-Mn`.
@@ -152,9 +158,14 @@ column, and the switch coordinator reads it
 file and this table together; `just check-agent-credential-switch-coverage`
 fails when a pinned or recorded version lies in no row, or a row disagrees
 with what the decision rules derive from the version's records. The rows
-record the measured selection, M1′ included; while Q1 is open the
-coordinator applies the next rule instead (Claude Code: M2, with the pending
-request substituted; grok: M6).
+record the measured selection, M1′ included, and the coordinator applies it
+(decision Q1, 2026-10-28). An M1′ row also names its `credential_status`,
+the `401` the version was measured re-reading its login on; the table refuses
+a credential status on any other row and a `401` as any row's retryable
+status, and the gate fails when the row's credential status is not the one
+the version's `401` records were faulted with. A Claude Code or grok version
+outside the measured ranges is substituted and never answered with a `401`:
+whether it re-reads its login on one is not known until it is measured.
 
 ## Relation to the existing switching paths
 
@@ -198,24 +209,29 @@ request substituted; grok: M6).
 | Document                                                                   | Contents                                                                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results |
-| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1 and 2 implemented; local mode deferred)         |
+| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1, 2 and M1′ implemented; local mode deferred)    |
 | [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                             |
 | Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range             |
 
-## Open questions
+## Decisions
 
-- **Q1 (for the operator): the `401` of M1′.** ACS-AREQ1's design answers the
-  pending request with a retryable error unrelated to credentials. Claude Code
-  and grok keep their old login through every such retry (65 Claude Code
-  versions, every grok version) but re-read it on a `401`. Rule 2 selects the
-  `401` for them as their allowed alternative; the alternative is M6 for the
-  pending turn and, for Claude Code, M2 from the next turn.
+- **Q1: the `401` of M1′ — approved.** _Decided by the operator on
+  2026-10-28: "Approve M1′"._ The proxy may answer the pending request with
+  a `401` (M1′) for Claude Code and grok, only after the shim's `switched`
+  acknowledgement.
 
-  The risk of the `401` is to the old account's token family. With the file
-  unchanged, a `401` makes both agents refresh the old login: the UI-login
-  runs, which leave the file as it was, show a refresh grant for account A
-  (two of them per Claude Code run). Where the proxy holds the login and
-  intercepts the agent's auth host
+  The question, as it was put: ACS-AREQ1's design answers the pending
+  request with a retryable error unrelated to credentials. Claude Code and
+  grok keep their old login through every such retry (65 Claude Code
+  versions, every grok version) but re-read it on a `401`. Rule 2 selects
+  the `401` for them as their allowed alternative; the alternative was M6
+  for the pending turn and, for Claude Code, M2 from the next turn.
+
+  The risk the approval accepts is to the old account's token family. With
+  the file unchanged, a `401` makes both agents refresh the old login: the
+  UI-login runs, which leave the file as it was, show a refresh grant for
+  account A (two of them per Claude Code run). Where the proxy holds the
+  login and intercepts the agent's auth host
   ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)),
   the proxy answers that refresh and the provider never sees it. Where the
   agent holds the real login (a local launch without a held login), every
@@ -223,17 +239,34 @@ request substituted; grok: M6).
   refresh token on use, so the refresh spends the old account's refresh
   token from inside the agent; if another holder still has that token and
   uses it later, the provider sees a reuse and may revoke the family. The
-  design therefore sends the `401` only
-  after the shim's `switched` acknowledgement, which comes after the new file
-  is in place ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+  `401` is therefore sent only after the shim's `switched` acknowledgement,
+  which comes after the new file is in place
+  ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
   With fake auth endpoints, no run whose file already held the new login
   showed a refresh grant. What is **not known** without real test accounts
   ([Credential-Switching-Measurement.md § What needs a real test account](Credential-Switching-Measurement.md#what-needs-a-real-test-account)):
   whether a real provider ever answers that path with a refresh or a
   revocation, whether its reuse detection then revokes the family, and how
-  often a write and a `401` race in production. The probability of losing
-  a token family through M1′ is therefore unquantified; approving M1′
-  accepts that risk, bounded by the acknowledgement rule above.
+  often a write and a `401` race in production. The probability of losing a
+  token family through M1′ is unquantified; the approval accepts that risk,
+  bounded by the acknowledgement rule.
+
+  How it is applied (2026-10-28,
+  [Credential-Switching-Shim.md § Implementation](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)):
+  remote mode only, where the device holds a placeholder login and the proxy
+  answers the agent's own refresh, so a refresh the `401` might cause never
+  reaches the provider; on Linux only (the shim's placement on macOS and
+  Windows is its open Q2, and on macOS Claude Code reads its Keychain item
+  before the file); for the measured version ranges only. Without the
+  acknowledgement (a refusal, a failed channel, the deadline) the request is
+  substituted and no `401` is sent. The `401` is the proxy's own answer and
+  never counts toward an account's health (decision Q95 of
+  [Remote-LLM-Proxy-Account-Selection.md](../Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  The body is the credential error each agent was measured re-reading its
+  login on (Claude Code: Anthropic's `authentication_error` "OAuth token has
+  expired."; grok: `token_expired`), as the probe faulted with it.
+
+## Open questions
 
 - **Q2: grok's documented file watcher.** grok's bundled user guide says it
   picks up a changed `~/.grok/auth.json` "on the next API call without a

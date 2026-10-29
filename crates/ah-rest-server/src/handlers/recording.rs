@@ -152,6 +152,15 @@ pub async fn append_recording(
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
+    // A direct session's recording is uploaded by its origin only (M20,
+    // `PUT /api/v1/sessions/{id}/direct`).
+    crate::handlers::direct_sessions::require_direct_upload_origin(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &headers,
+    )
+    .await?;
 
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
         ServerError::NotImplemented("AHR event writer not configured on this server".into())
@@ -584,6 +593,15 @@ pub async fn finalize_recording(
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
+    // A direct session's recording is uploaded by its origin only (M20,
+    // `PUT /api/v1/sessions/{id}/direct`).
+    crate::handlers::direct_sessions::require_direct_upload_origin(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &headers,
+    )
+    .await?;
 
     let imported = imported_recording_generation(&state, &tenant_ctx, &session_id)
         .await

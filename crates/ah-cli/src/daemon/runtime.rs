@@ -653,7 +653,19 @@ fn reconcile_startup_image_artifacts(
     })
 }
 
+/// Run the unified per-user server until it shuts down.
+///
+/// The body is boxed: its future is very large (it holds every listener,
+/// pool and background service of the daemon across its awaits), and every
+/// caller that awaits it inline — `ah daemon serve`, `ah server start`, and
+/// through them the whole `ah` command dispatch — would otherwise carry that
+/// state in its own frame, on the 16 MiB entrypoint stack every `ah` command
+/// runs on (`ah_core::async_entrypoint`).
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
+    Box::pin(run_unified_server_inner(config)).await
+}
+
+async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Install shutdown handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
     // SIGTERM to the test process within ~40 ms of spawning the daemon,
@@ -965,6 +977,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
     // in which case the aggregator refuses such a registration.
+    // Self-Hosted-Fleet M20: the REST state the daemon answers a connected
+    // server's attach and diff requests from. `None` without REST.
+    let mut direct_upstream_state: Option<ah_rest_server::state::AppState> = None;
     let mut prompt_subscriber_controller: Option<
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
@@ -2262,6 +2277,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Self-Hosted-Fleet M20: the daemon serves its sessions to every
+        // connected server from this same state (`direct_upstream`).
+        direct_upstream_state = Some(state.clone());
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
@@ -2370,6 +2388,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             None
         }
     };
+    // Self-Hosted-Fleet M20: the M10 uploader below serves an explicit
+    // `--remote-server` only. A catalog server is served by `direct_upstream`
+    // over the upstream connection pool, which needs no `ah login`; giving
+    // the same server both would upload each session twice.
+    let explicit_remote_server = remote_server.is_some();
     let (remote_server, remote_server_access) =
         resolve_daemon_remote_server(remote_server, loaded_config.as_ref());
 
@@ -2546,6 +2569,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     }
 
     let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
+    let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
         let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
         let recordings_dir = recordings_dir
@@ -2564,7 +2588,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // strictly REST-based.
         let self_rest_url =
             rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
-        let uploader = match remote_server.as_deref() {
+        let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
                     remote = %url,
@@ -2602,6 +2626,27 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
             _ => None,
         };
+        // Self-Hosted-Fleet M20 (Auto-Daemonization.md § AHR streaming
+        // upstream): every session that registers here is registered with,
+        // and streamed to, every enabled `[servers.<name>]` entry over the
+        // pool's one connection per server, and served to it over the
+        // reverse stream. Needs the REST state (for attach and diff) and
+        // this machine's device id (the sessions' origin).
+        let direct_upstream = direct_upstream_state.clone().map(|state| {
+            ah_server::direct_upstream::DirectUpstream::start_resolving_device_id(
+                server_pool.clone(),
+                recordings_dir.clone(),
+                || {
+                    crate::daemon::account_limits_import::daemon_device_id()
+                        .map_err(|err| format!("{err:#}"))
+                },
+                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
+                    state,
+                )),
+                ah_server::direct_upstream::DirectUpstreamConfig::default(),
+            )
+        });
+        shutdown_direct_upstream = direct_upstream.clone();
         shutdown_uploader = uploader.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
@@ -2610,7 +2655,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 uploader,
                 recording_index_pool.clone(),
             )
-            .with_prompt_subscriber_controller(prompt_subscriber_controller.clone());
+            .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
+            .with_direct_upstream(direct_upstream);
         if reconcile_stale_sessions_on_startup {
             aggregator.spawn_startup_stale_recording_reconciliation();
         }
@@ -2964,6 +3010,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // stop them first.
     watchdog.phase("upstream-shutdown");
     upstream.shutdown();
+    // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
+    // first. What they still owe is on disk and paid by the next daemon.
+    if let Some(upstream) = shutdown_direct_upstream.take() {
+        upstream.shutdown();
+    }
     server_pool.shutdown();
 
     watchdog.phase("background-workers-stop");

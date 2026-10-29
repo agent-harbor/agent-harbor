@@ -1777,6 +1777,22 @@ impl Server {
                 "/native-sessions/resume",
                 post(handlers::session_continuation::resume_native_session),
             )
+            // Self-Hosted-Fleet M20 — a local daemon registers a session that
+            // runs on its machine, and serves attach and diff of such sessions
+            // over its reverse stream (Auto-Daemonization.md § Daemon as local
+            // proxy, items 5 and 6).
+            .route(
+                "/sessions/:id/direct",
+                put(handlers::direct_sessions::register_direct_session),
+            )
+            .route(
+                "/daemon-channel",
+                get(handlers::direct_sessions::daemon_channel_stream),
+            )
+            .route(
+                "/daemon-channel/:request_id",
+                post(handlers::direct_sessions::daemon_channel_answer),
+            )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame
             // (an imported tool output of several MiB); the route's own bound

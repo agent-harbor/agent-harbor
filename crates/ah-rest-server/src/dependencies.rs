@@ -155,11 +155,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// tracker persists only off the real-hosted plane, and the per-session prompt
 /// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
 /// EP2), which the local task executor writes and a hosted deployment does not
-/// run. The feed log itself has hosted
+/// run, and the direct sessions' origins (`20261029000100_direct_sessions`),
+/// whose registration route single-user servers alone serve. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
     "agents",
     "runtimes",
     "operations",
@@ -179,6 +180,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
     "account_limit_sync_devices",
     "cache_gap_samples",
     "session_prompt_snapshots",
+    "direct_sessions",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -4739,6 +4741,7 @@ impl DefaultServerDependencies {
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
             sdk_tokens,
             ui_auth: Default::default(),
             data_access,

@@ -75,6 +75,8 @@
 mod cursor_provider;
 #[path = "common/host_names.rs"]
 mod host_names;
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "../../llm-api-proxy/tests/support/remote_proxy.rs"]
@@ -5708,6 +5710,20 @@ async fn limit_the_sessions_account(
     with_shim: bool,
     release: &Path,
 ) -> Result<(String, String), String> {
+    limit_the_sessions_account_for(proxy, sim, families, with_shim, release, None).await
+}
+
+/// [`limit_the_sessions_account`], limiting only the model requests whose
+/// body contains `only_containing` when given (an agent's turn, not the
+/// title request it sends beside it).
+async fn limit_the_sessions_account_for(
+    proxy: &Proxy,
+    sim: &RotatingProviderSim,
+    families: &HashMap<String, usize>,
+    with_shim: bool,
+    release: &Path,
+    only_containing: Option<&str>,
+) -> Result<(String, String), String> {
     let wanted = if with_shim {
         "shim_attached"
     } else {
@@ -5734,7 +5750,10 @@ async fn limit_the_sessions_account(
             .ok_or_else(|| format!("no account_selected event: {events:?}"))?
             .to_string();
         let family = families.get(&account).ok_or_else(|| format!("unknown account {account}"))?;
-        sim.limit_family(*family, 3600);
+        match only_containing {
+            Some(marker) => sim.limit_family_requests_containing(*family, 3600, marker),
+            None => sim.limit_family(*family, 3600),
+        }
         Ok((session, account))
     });
     std::fs::write(release, b"go").expect("release file");
@@ -6088,74 +6107,890 @@ async fn e2e_real_opencode_remote_launch_is_switched_by_substitution_without_a_w
     );
 }
 
-/// ACS-AREQ1, Q1: the real grok (1.0.52 measured: M1' in the table) is
-/// never answered with the `401` of M1' while the operator's decision is
-/// open; its plan is substitution. Launched in remote mode on an unnamed
-/// session over two held grok logins, its session's limited account is
-/// switched, no credential shim runs (`strategy_substitution`), grok gets
-/// neither a `401` nor a `503` for its model request, and the turn
-/// completes on the other account.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_real_grok_is_never_answered_with_m1_prime_on_a_switch() {
-    let Some((grok, version)) = shim_real_agent("AH_GROK_BINARY", "grok") else {
-        return;
+// ---------------------------------------------------------------------------
+// M1′ (`specs/3rd-Party-Agents/Credential-Switching.md` decision Q1,
+// approved 2026-10-28): Claude Code and grok
+// ---------------------------------------------------------------------------
+
+/// What differs between the two M1′ agents in these checks.
+struct M1PrimeAgent {
+    /// `ah`'s name of the agent.
+    agent: &'static str,
+    /// A version whose measured strategy is M1′.
+    version_line: &'static str,
+    version: &'static str,
+    /// The shim's layout (`--remote-proxy-credential-shim-layout`).
+    layout: &'static str,
+    /// The prefix of the directory the launch writes the placeholder to.
+    dir_prefix: &'static str,
+    /// The login file in that directory.
+    login_file: &'static str,
+    /// Where the login file keeps the bearer (a JSON pointer).
+    token_pointer: String,
+    /// The variable that names the directory.
+    dir_var: &'static str,
+    /// The model request.
+    host: &'static str,
+    path: &'static str,
+    /// The measured body of the `401` (the probe's `fault_exchange`).
+    error_body: Value,
+    /// Text only the agent's turn request carries (one of its tool names),
+    /// not the title request it sends beside the turn.
+    turn_marker: &'static str,
+}
+
+fn m1_prime_agent(agent: &str) -> M1PrimeAgent {
+    match agent {
+        "claude" => M1PrimeAgent {
+            agent: "claude",
+            version_line: "2.1.300 (Claude Code)",
+            version: "2.1.300",
+            layout: "claude-secure-storage",
+            dir_prefix: CLAUDE_SECURE_STORAGE_PREFIX,
+            login_file: ".credentials.json",
+            token_pointer: "/claudeAiOauth/accessToken".to_string(),
+            dir_var: "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            host: "api.anthropic.com",
+            path: "/v1/messages",
+            error_body: json!({"type": "error", "error": {
+                "type": "authentication_error", "message": "OAuth token has expired."}}),
+            turn_marker: "\"name\":\"Bash\"",
+        },
+        _ => M1PrimeAgent {
+            agent: "grok",
+            version_line: "grok 1.0.52 (stand-in)",
+            version: "1.0.52",
+            layout: "grok-home",
+            dir_prefix: "held-login-",
+            login_file: "auth.json",
+            token_pointer: format!(
+                "/https:~1~1auth.x.ai::{}/key",
+                rotating_provider::GROK_CLIENT_ID
+            ),
+            dir_var: "GROK_HOME",
+            host: "cli-chat-proxy.grok.com",
+            path: "/v1/responses",
+            error_body: json!({"error": {
+                "message": "Your authentication token has expired.",
+                "type": "invalid_request_error", "code": "token_expired"}}),
+            turn_marker: "run_terminal_command",
+        },
+    }
+}
+
+/// Two logins of `agent` the proxy host holds, issued by `sim`, and their
+/// login families by account name.
+fn m1_prime_logins(sim: &RotatingProviderSim, agent: &str) -> (HeldLogins, HashMap<String, usize>) {
+    let mut logins = Vec::new();
+    let mut families = HashMap::new();
+    for suffix in ["a", "b"] {
+        let (software, login, family) = match agent {
+            "claude" => {
+                let issued = sim.new_login(Style::Claude);
+                (
+                    ah_credentials::AgentSoftware::Claude,
+                    issued.claude_credentials_json(),
+                    issued.family,
+                )
+            }
+            _ => {
+                let issued = sim.new_login(Style::Grok);
+                (
+                    ah_credentials::AgentSoftware::Grok,
+                    issued.grok_auth_json(),
+                    issued.family,
+                )
+            }
+        };
+        let name = format!("switch-{agent}-{suffix}");
+        logins.push((software, name.clone(), login));
+        families.insert(name, family);
+    }
+    (logins, families)
+}
+
+/// A stand-in for `agent` reporting a version whose measured strategy is
+/// M1′. It waits for the release file, then sends its model request as the
+/// agent does from its login file (`CLAUDE_SECURESTORAGE_CONFIG_DIR/
+/// .credentials.json`, `GROK_HOME/auth.json`), re-read before every attempt,
+/// a `401` retried (up to three attempts). grok's also sends, after a `401`,
+/// the refresh grant grok sends to `auth.x.ai` with its login's refresh
+/// token. Returns the stand-in, its report and the release file.
+fn m1_prime_stand_in(dir: &Path, agent: &M1PrimeAgent) -> (PathBuf, PathBuf, PathBuf) {
+    let probe = ah_test_paths::require_executable("remote-proxy-probe-agent");
+    let report = dir.join(format!("{}-m1-prime-report.json", agent.agent));
+    let release = dir.join(format!("{}-m1-prime-release", agent.agent));
+    let script = dir.join(format!("{}-m1-prime-stand-in", agent.agent));
+    let refresh = match agent.agent {
+        "grok" => format!(
+            "--refresh-on-status 401 --refresh-host auth.x.ai --refresh-path /oauth2/token \
+             --login-refresh-pointer {}",
+            shell_words::quote(&format!(
+                "/https:~1~1auth.x.ai::{}/refresh_token",
+                rotating_provider::GROK_CLIENT_ID
+            ))
+        ),
+        _ => String::new(),
     };
-    let mut log = TestLog::new("e2e_real_grok_never_m1_prime");
-    log.line(format!("grok: {} ({version})", grok.display()));
+    ah_test_process_tree::write_executable(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) echo '{version}'; exit 0 ;; esac\n\
+             exec {probe} --report {report} --host {host} --path {path} \
+             --api-key-header authorization --login-file \"${dir_var}/{file}\" \
+             --login-token-pointer {pointer} --login-account-pointer /none \
+             --retry-status 401 --max-attempts 3 {refresh} --wait-for {release} -- \"$@\"\n",
+            version = agent.version_line,
+            probe = shell_words::quote(&probe.to_string_lossy()),
+            report = shell_words::quote(&report.to_string_lossy()),
+            host = agent.host,
+            path = agent.path,
+            dir_var = agent.dir_var,
+            file = agent.login_file,
+            pointer = shell_words::quote(&agent.token_pointer),
+            release = shell_words::quote(&release.to_string_lossy()),
+        ),
+    )
+    .expect("stand-in");
+    (script, report, release)
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// The bearer the login file at `path` holds now (at `pointer`).
+fn login_token(path: &Path, pointer: &str) -> Option<String> {
+    let login: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    login.pointer(pointer)?.as_str().map(str::to_string)
+}
+
+/// Decision Q95: no account's health was touched (the `401` M1′ sends is
+/// the proxy's own, never a provider's): the session recorded no suspect or
+/// unhealthy account, and the proxy host's health file, if any, counts no
+/// `401` for any account.
+fn check_no_health_evidence(log: &mut TestLog, proxy: &Proxy, events: &[Value]) {
+    log.check(
+        !events.iter().any(|line| {
+            line["event"] == "account_suspect"
+                || line["event"] == "request_detoured"
+                || line["reason"] == "account_unhealthy"
+        }),
+        "the switch's 401 made no account suspect or unhealthy",
+    );
+    let health = ah_credentials::account_health::read_account_health(&proxy.credentials_dir);
+    log.line(format!("account health file: {health:?}"));
+    log.check(
+        health.is_none_or(|file| file.accounts.iter().all(|record| record.failures == 0)),
+        "the proxy host's health file counts no 401 for any account",
+    );
+}
+
+/// ACS-AREQ1, decision Q1 (M1′, Credential-Switching-Shim.md § Verification
+/// 1 and 4): `ah agent start` launches `agent` (a stand-in reporting a
+/// version whose measured strategy is M1′) on an unnamed session over two
+/// logins the proxy host holds. The launch runs a credential shim rooted at
+/// the directory it wrote the placeholder to. The session's account hits
+/// its usage limit; the proxy switches it, the shim rewrites the agent's
+/// login file with the new account's placeholder, and only then is the
+/// pending request answered with the measured `401`. The agent re-reads its
+/// login and retries with the new placeholder token, which the proxy records
+/// as adopted and serves on the new account. The `401` is no evidence about
+/// any account's health (Q95). grok's refresh grant after the `401` is
+/// answered by the proxy for the new account, never forwarded. No token the
+/// provider issued reaches the device.
+async fn m1_prime_switch_through_the_shim(agent: &str) {
+    let agent = m1_prime_agent(agent);
+    let mut log = TestLog::new(&format!("e2e_credential_shim_{}_m1_prime", agent.agent));
     let work = tempfile::tempdir().expect("work");
     let server = Server::start().await;
     let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
-    let mut logins = Vec::new();
-    let mut families = HashMap::new();
-    for name in ["switch-grok-a", "switch-grok-b"] {
-        let issued = sim.new_login(Style::Grok);
-        logins.push((
-            ah_credentials::AgentSoftware::Grok,
-            name.to_string(),
-            issued.grok_auth_json(),
-        ));
-        families.insert(name.to_string(), issued.family);
-    }
+    let (logins, families) = m1_prime_logins(&sim, agent.agent);
     let proxy = Proxy::start_with_held(&server, &sim, &logins, work.path(), &mut log).await;
     let device = Device::new(&server, &proxy);
-    let release = device.dir.path().join("unused-release");
+    let (stand_in, report_path, release) = m1_prime_stand_in(device.dir.path(), &agent);
+
+    let run = format!("{}-m1-prime", agent.agent);
     let (launched, driven) = tokio::join!(
-        launch(&device, "grok", "", &grok, "grok-switch", &[], &mut log),
-        limit_the_sessions_account(&proxy, &sim, &families, false, &release),
+        launch(
+            &device,
+            agent.agent,
+            "",
+            &stand_in,
+            &run,
+            &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")],
+            &mut log,
+        ),
+        limit_the_sessions_account(&proxy, &sim, &families, true, &release),
     );
-    let (session, _first) = match driven {
+    let (session, first) = match driven {
         Ok(driven) => driven,
         Err(error) => log.fail(format!("{error}\nproxy output:\n{}", proxy.output())),
     };
+    let second = families.keys().find(|name| **name != first).expect("the other account").clone();
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(&report_path).expect("report")).expect("report JSON");
+    log.line(format!("agent attempts: {}", report["attempts"]));
+    log.line(format!("agent refreshes: {}", report["refreshes"]));
+    let events = events_of(&proxy, &session);
+    log.line(format!("session events: {events:?}"));
+    log.check(
+        launched.status.success(),
+        format!("the launch succeeded ({})", launched.status),
+    );
+
+    // The relay ran the shim beside this agent and version, at the
+    // directory the launch wrote the placeholder to.
+    let launchers = relay_launchers(&device.relay_out);
+    let shim = launchers.iter().find_map(|launcher| {
+        let shim = &launcher["credential_shim"];
+        (!shim.is_null()).then_some(shim.clone())
+    });
+    log.line(format!("relay shim: {shim:?}"));
+    let root = shim
+        .as_ref()
+        .and_then(|shim| shim["root"].as_str())
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    log.check(
+        shim.as_ref().is_some_and(|shim| {
+            shim["agent"] == agent.agent
+                && shim["version"] == agent.version
+                && shim["layout"] == agent.layout
+        }) && root
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(agent.dir_prefix)),
+        "the relay ran the shim at the agent's placeholder login directory",
+    );
+
+    // The pending request got the measured 401; the retry carried the token
+    // the shim wrote.
+    let written =
+        login_token(&root.join(agent.login_file), &agent.token_pointer).unwrap_or_default();
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_token(&written),
+        "the shim wrote a placeholder login",
+    );
+    let attempts = report["attempts"].as_array().cloned().unwrap_or_default();
+    let statuses: Vec<Option<u64>> =
+        attempts.iter().map(|attempt| attempt["status"].as_u64()).collect();
+    log.check(
+        statuses == [Some(401), Some(200)],
+        format!("the pending request got 401 and the retry was served: {statuses:?}"),
+    );
+    let body: Value = attempts
+        .first()
+        .and_then(|attempt| attempt["body"].as_str())
+        .and_then(|body| serde_json::from_str(body).ok())
+        .unwrap_or(Value::Null);
+    log.check(
+        body == agent.error_body,
+        format!("the 401 has the measured body: {body}"),
+    );
+    let tokens: Vec<&str> =
+        attempts.iter().filter_map(|attempt| attempt["token_sha256"].as_str()).collect();
+    log.check(
+        tokens.len() == 2 && tokens[0] != tokens[1] && tokens[1] == sha256_hex(&written),
+        "the 401 met the old placeholder and the retry carried the one the shim wrote",
+    );
+
+    let has = |name: &str| events.iter().any(|line| line["event"] == name);
+    log.check(
+        has("shim_attached")
+            && has("account_switched")
+            && events.iter().any(|line| {
+                line["event"] == "switch_ordered"
+                    && line["reason"] == "native_file_credential_error"
+            })
+            && events
+                .iter()
+                .any(|line| line["event"] == "switch_adopted" && line["account"] == second)
+            && !has("switch_not_adopted")
+            && !has("switch_substituted"),
+        "the switch was ordered through the shim, answered by M1′ and adopted",
+    );
+    check_no_health_evidence(&mut log, &proxy, &events);
+    log.check(
+        wait_for_session_event(&proxy, &session, "shim_detached").await,
+        "the shim was detached once the agent exited",
+    );
+
+    // The provider served the limited account's request with its 429, then
+    // the retry on the other account; it never saw the placeholder.
+    let served: Vec<(u16, String)> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.method == "POST" && record.path.starts_with(agent.path))
+        .map(|record| (record.status, record.authorization))
+        .collect();
+    log.line(format!(
+        "provider model requests: {:?}",
+        served.iter().map(|(s, _)| s).collect::<Vec<_>>()
+    ));
+    log.check(
+        served.iter().map(|(status, _)| *status).collect::<Vec<_>>() == [429, 200]
+            && served.iter().all(|(_, authorization)| {
+                !authorization.contains(PLACEHOLDER)
+                    && !authorization.contains("agent-harbor-llm-proxy-placeholder")
+            }),
+        "the provider saw the limited account's request and the retry on the new account, \
+         never a placeholder",
+    );
+    if agent.agent == "grok" {
+        let refreshes = report["refreshes"].as_array().cloned().unwrap_or_default();
+        log.check(
+            refreshes.len() == 1
+                && refreshes[0]["status"] == 200
+                && refreshes[0]["refresh_token_is_placeholder"] == true,
+            format!("grok's refresh after the 401 was answered with a placeholder: {refreshes:?}"),
+        );
+        log.check(
+            proxy.output().lines().any(|line| {
+                line.contains("answered a device agent's placeholder refresh")
+                    && line.contains(&second)
+            }),
+            "the proxy answered that refresh for the new account",
+        );
+        log.check(
+            sim.grants().iter().all(|grant| grant.presented != PLACEHOLDER),
+            "the placeholder refresh never reached the provider",
+        );
+    }
+    let env = report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        !env.keys().any(|name| name.to_ascii_uppercase().contains("SHIM"))
+            && !report["argv"].to_string().contains("credential_shim_key"),
+        "the shim key is not in the agent's environment or argv",
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// [`m1_prime_switch_through_the_shim`] for Claude Code (2.1.300).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_switched_claude_code_session_adopts_its_new_login_by_m1_prime() {
+    m1_prime_switch_through_the_shim("claude").await;
+}
+
+/// [`m1_prime_switch_through_the_shim`] for grok (1.0.52).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_switched_grok_session_adopts_its_new_login_by_m1_prime() {
+    m1_prime_switch_through_the_shim("grok").await;
+}
+
+/// A wrapper that runs the real `binary` only once `release` exists (its
+/// `--version` at once), so a check can limit the session's account before
+/// the agent's first request. The agent's arguments and environment are
+/// passed through unchanged, but the wrapper refuses to start the agent
+/// (exit 97) unless every home and configuration variable it is given
+/// (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`,
+/// `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `GROK_HOME`) lies under `root`, the
+/// device's temporary directory: the real agent never sees this host's own
+/// configuration (`~/.claude`, `~/.claude.json`, `~/.grok`). It records
+/// those variables in `<dir>/real-agent-env.txt`.
+fn released_real_agent(dir: &Path, binary: &Path, release: &Path, root: &Path) -> PathBuf {
+    let script = dir.join("released-real-agent");
+    let env_file = dir.join("real-agent-env.txt");
+    ah_test_process_tree::write_executable(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) exec {binary} \"$@\" ;; esac\n\
+             : > {env_file}\n\
+             for name in HOME XDG_CONFIG_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR \
+             CLAUDE_SECURESTORAGE_CONFIG_DIR GROK_HOME; do\n\
+             eval value=\\\"\\${{$name:-}}\\\"\n\
+             echo \"$name=$value\" >> {env_file}\n\
+             [ -z \"$value\" ] && continue\n\
+             case \"$value\" in {root}/*) ;; *) echo \"refusing to run the real agent: $name is \
+             outside the test's temporary directory\" >&2; exit 97 ;; esac\n\
+             done\n\
+             [ -n \"$HOME\" ] || {{ echo 'refusing to run the real agent without HOME' >&2; exit 97; }}\n\
+             i=0\nwhile [ ! -e {release} ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done\n\
+             exec {binary} \"$@\"\n",
+            binary = shell_words::quote(&binary.to_string_lossy()),
+            release = shell_words::quote(&release.to_string_lossy()),
+            env_file = shell_words::quote(&env_file.to_string_lossy()),
+            root = shell_words::quote(&root.to_string_lossy()),
+        ),
+    )
+    .expect("wrapper");
+    script
+}
+
+/// The real-agent check of M1′ (decision Q1): the real `agent`
+/// (`binary_var`; grok 1.0.52, Claude Code 2.1.300), launched in remote mode
+/// by `ah agent start` on an unnamed session over two logins the proxy host
+/// holds, runs a credential shim; when its session's account hits its usage
+/// limit on its turn's request (the simulated provider limits only the
+/// requests that carry one of the agent's tool names, so the turn, not the
+/// title request grok sends beside it, meets the limit), the shim rewrites its placeholder
+/// login, the agent is answered with the measured `401`, re-reads its login,
+/// retries the turn with the new placeholder (recorded as adopted) and
+/// completes it on the other account. No account's health is touched, nothing is tunnelled around the
+/// proxy, and the provider never sees a placeholder. Runs only on request
+/// in an isolated network namespace ([`shim_real_agent`]); the device's
+/// homes are temporary, checked before the launch.
+async fn real_agent_is_switched_by_m1_prime(
+    agent_name: &str,
+    binary_var: &str,
+    env: &[(&str, &str)],
+) {
+    let Some((binary, version)) = shim_real_agent(binary_var, agent_name) else {
+        return;
+    };
+    let agent = m1_prime_agent(agent_name);
+    let mut log = TestLog::new(&format!("e2e_real_{agent_name}_m1_prime"));
+    log.line(format!("{agent_name}: {} ({version})", binary.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    // Claude Code's turn is answered by the scenario backend, as in the
+    // other real-Claude checks.
+    let _backend = match agent_name {
+        "claude" => {
+            let backend =
+                CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8)
+                    .await;
+            sim.set_anthropic_backend(&backend.url());
+            Some(backend)
+        }
+        _ => None,
+    };
+    let (logins, families) = m1_prime_logins(&sim, agent_name);
+    let proxy = Proxy::start_with_held(&server, &sim, &logins, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    // The agent never sees this host's own configuration: every home it can
+    // be given is under the device's temporary directory.
+    let temp = std::env::temp_dir();
+    for dir in [&device.home, &device.ah_home, &device.state, &device.work] {
+        assert!(
+            dir.starts_with(&temp) && dir.starts_with(device.dir.path()),
+            "{} is not a temporary path",
+            dir.display()
+        );
+    }
+    let release = device.dir.path().join("real-agent-release");
+    let wrapper = released_real_agent(device.dir.path(), &binary, &release, device.dir.path());
+    let run = format!("{agent_name}-m1-prime-real");
+    let (launched, driven) = tokio::join!(
+        launch(&device, agent_name, "", &wrapper, &run, env, &mut log,),
+        limit_the_sessions_account_for(
+            &proxy,
+            &sim,
+            &families,
+            true,
+            &release,
+            Some(agent.turn_marker),
+        ),
+    );
+    let (session, first) = match driven {
+        Ok(driven) => driven,
+        Err(error) => log.fail(format!("{error}\nproxy output:\n{}", proxy.output())),
+    };
+    let second = families.keys().find(|name| **name != first).expect("the other account").clone();
+    log.line(format!(
+        "the real agent's homes: {}",
+        std::fs::read_to_string(device.dir.path().join("real-agent-env.txt")).unwrap_or_default()
+    ));
     let events = events_of(&proxy, &session);
     log.line(format!("session events: {events:?}"));
     log_records(&mut log, &sim, &proxy);
+    for entry in proxy.capture_log() {
+        log.line(format!("capture: {entry}"));
+    }
+    for line in proxy.output().lines().filter(|line| {
+        [
+            "switch",
+            "shim",
+            "another login",
+            "adopt",
+            "placeholder refresh",
+        ]
+        .iter()
+        .any(|word| line.contains(word))
+    }) {
+        log.line(format!("proxy: {line}"));
+    }
+    let expected_answer = if agent_name == "claude" {
+        CLAUDE_ANSWER_TEXT
+    } else {
+        SIM_ANSWER_TEXT
+    };
     log.check(
-        launched.status.success() && launched.stdout.contains(SIM_ANSWER_TEXT),
-        format!("the real grok completed its turn ({})", launched.status),
+        launched.status.success() && launched.stdout.contains(expected_answer),
+        format!(
+            "the real {agent_name} completed its turn ({})",
+            launched.status
+        ),
     );
-    let has = |name: &str| events.iter().any(|line| line["event"] == name);
+    let launchers = relay_launchers(&device.relay_out);
     log.check(
-        has("account_switched") && !has("shim_attached") && !has("switch_ordered"),
-        "the session was switched by substitution, with no credential shim",
-    );
-    log.check(
-        relay_launchers(&device.relay_out)
+        launchers
             .iter()
-            .all(|launcher| launcher["credential_shim"].is_null()),
-        "the relay ran no credential shim",
+            .any(|launcher| launcher["credential_shim"]["layout"] == agent.layout),
+        format!("the relay ran the shim beside the real {agent_name}: {launchers:?}"),
     );
-    let statuses = model_statuses_to_agent(&proxy);
+    let ordered = events.iter().any(|line| {
+        line["event"] == "switch_ordered" && line["reason"] == "native_file_credential_error"
+    });
     log.check(
-        !statuses.contains(&401) && !statuses.contains(&503) && statuses.contains(&200),
-        format!("grok was never answered with a 401 (M1') or a 503: {statuses:?}"),
+        events.iter().any(|line| line["event"] == "account_switched")
+            && ordered
+            && events
+                .iter()
+                .any(|line| line["event"] == "switch_adopted" && line["account"] == second)
+            && !events.iter().any(|line| line["event"] == "switch_not_adopted"),
+        format!("the real {agent_name} was switched by M1′ and adopted its new login"),
     );
-    let requests = model_requests(&sim, 0);
+    let statuses_to_agent: Vec<u64> = proxy
+        .capture_log()
+        .into_iter()
+        .filter(|line| {
+            line["method"] == "POST"
+                && line["path"].as_str().is_some_and(|path| path.starts_with(agent.path))
+        })
+        .filter_map(|line| line["status"].as_u64())
+        .collect();
+    // Every model request pending on the limited account when it was
+    // switched is answered with a 401 only after the shim acknowledged the
+    // new login: one 401 per acknowledged M1′ order or per answer reusing
+    // one, each retried and served.
+    let orders = events
+        .iter()
+        .filter(|line| {
+            (line["event"] == "switch_ordered" || line["event"] == "switch_answered")
+                && line["reason"] == "native_file_credential_error"
+        })
+        .count();
+    let credential_errors = statuses_to_agent.iter().filter(|status| **status == 401).count();
     log.check(
-        requests.first().is_some_and(|(status, _)| *status == 429)
-            && requests.last().is_some_and(|(status, _)| *status == 200),
-        format!("the limited account's 429 was replayed on the other account: {requests:?}"),
+        credential_errors >= 1
+            && credential_errors == orders
+            && statuses_to_agent.iter().filter(|status| **status == 200).count()
+                >= credential_errors,
+        format!(
+            "each 401 the agent got followed an acknowledged order ({orders}), and its retry was \
+             served: {statuses_to_agent:?}"
+        ),
+    );
+    check_no_health_evidence(&mut log, &proxy, &events);
+    log.check(
+        sim.inferences().iter().all(|record| {
+            !record.authorization.contains(PLACEHOLDER)
+                && !record.authorization.contains("agent-harbor-llm-proxy-placeholder")
+        }),
+        "the provider never saw a placeholder",
     );
     assert_nothing_tunnelled_locally(&mut log, &launched);
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// ACS-AREQ1, decision Q1: the real grok (1.0.52, `AH_GROK_BINARY`) is
+/// switched by M1′ ([`real_agent_is_switched_by_m1_prime`]).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_grok_is_switched_by_m1_prime() {
+    real_agent_is_switched_by_m1_prime("grok", "AH_GROK_BINARY", &[]).await;
+}
+
+/// ACS-AREQ1, decision Q1: the real Claude Code (2.1.300,
+/// `AH_CLAUDE_BINARY`) is switched by M1′
+/// ([`real_agent_is_switched_by_m1_prime`]), with Claude Code's
+/// non-essential traffic off.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_code_is_switched_by_m1_prime() {
+    real_agent_is_switched_by_m1_prime("claude", "AH_CLAUDE_BINARY", CLAUDE_HERMETIC_ENV).await;
+}
+
+// ---------------------------------------------------------------------------
+// The interactive Codex TUI on a held login: the user's hook trust
+// ---------------------------------------------------------------------------
+
+/// The user's own Codex hooks in the Codex configuration directory
+/// `codex_dir`, trusted the way Codex records the trust (keyed by each
+/// declaring file's path): a `UserPromptSubmit` hook in `config.toml` and
+/// another in `hooks.json`, each appending a line to its marker in
+/// `device`'s directory. Returns the markers (`config.toml`'s,
+/// `hooks.json`'s).
+fn write_trusted_user_codex_hooks(device: &Device, codex_dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(codex_dir).expect("codex configuration directory");
+    let codex_dir = codex_dir.canonicalize().expect("canonical codex directory");
+    let hook = |marker: &Path| {
+        format!(
+            "cat > /dev/null; echo ran >> {}",
+            private_tmux::shell_quote(&marker.display().to_string())
+        )
+    };
+    let config_marker = device.dir.path().join("config-hook.log");
+    let json_marker = device.dir.path().join("hooks-json-hook.log");
+    let trust = |file: &str, marker: &Path| {
+        format!(
+            "[hooks.state.{}]\ntrusted_hash = {}\n",
+            toml::Value::String(format!(
+                "{}:user_prompt_submit:0:0",
+                codex_dir.join(file).display()
+            )),
+            toml::Value::String(ah_agents::agent_compaction::launch::codex_hook_trust_hash(
+                "user_prompt_submit",
+                &hook(marker),
+            )),
+        )
+    };
+    // No analytics and no update check: nothing the relay would tunnel.
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        format!(
+            "check_for_update_on_startup = false\n\n[analytics]\nenabled = false\n\n\
+             [[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\n\
+             command = {}\n\n{}\n{}",
+            toml::Value::String(hook(&config_marker)),
+            trust("config.toml", &config_marker),
+            trust("hooks.json", &json_marker),
+        ),
+    )
+    .expect("user config.toml");
+    std::fs::write(
+        codex_dir.join("hooks.json"),
+        serde_json::to_vec_pretty(&json!({"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": hook(&json_marker)}]}
+        ]}}))
+        .expect("hooks.json"),
+    )
+    .expect("user hooks.json");
+    (config_marker, json_marker)
+}
+
+/// The keys of the `hooks.state` table in `codex_dir`'s `config.toml`.
+fn user_hook_state_keys(codex_dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+    let config: toml::Table = toml::from_str(&text).unwrap_or_default();
+    let mut keys: Vec<String> = config
+        .get("hooks")
+        .and_then(|hooks| hooks.get("state"))
+        .and_then(toml::Value::as_table)
+        .map(|state| state.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// A shell command running `ah codex` interactively on `device` as `ai
+/// --ah-lite codex` does (`--no-sandbox --working-copy in-place
+/// --fs-snapshots disable --home-isolation <home_isolation>`), the proxy
+/// choosing the account, with only the device's environment; it then prints
+/// `AH-EXITED <status>` and keeps the pane open.
+fn interactive_codex_script(device: &Device, codex: &Path, home_isolation: &str) -> String {
+    let quote = private_tmux::shell_quote;
+    let mut vars: Vec<(&str, String)> = vec![
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", device.home.display().to_string()),
+        // `_AH_TEST_HOME` makes the device's HOME the caller's own home, so
+        // a host-home launch runs there and never in the real one.
+        ("_AH_TEST_HOME", device.home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            device.home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            device.home.join(".local/share").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            device.home.join(".cache").display().to_string(),
+        ),
+        ("XDG_STATE_HOME", device.state.display().to_string()),
+        ("AH_HOME", device.ah_home.display().to_string()),
+        (
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy").display().to_string(),
+        ),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR",
+            device.relay_out.display().to_string(),
+        ),
+        ("AH_CODEX_BINARY", codex.display().to_string()),
+        ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1".to_string()),
+        ("TERM", "xterm-256color".to_string()),
+    ];
+    for keep in ["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(keep) {
+            vars.push((keep, value));
+        }
+    }
+    if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+        vars.push(("AH_CMDTRACE_SHIM_PATH", shim.display().to_string()));
+    }
+    let env: Vec<String> =
+        vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
+    format!(
+        "cd {work} && env -i {env} {ah} codex --no-sandbox --working-copy in-place \
+         --fs-snapshots disable --home-isolation {home_isolation} -- \
+         --dangerously-bypass-approvals-and-sandbox; echo AH-EXITED $?; sleep 600",
+        work = quote(&device.work.display().to_string()),
+        env = env.join(" "),
+        ah = quote(env!("CARGO_BIN_EXE_ah")),
+    )
+}
+
+/// Drive one interactive launch in a private tmux pane: reach the composer
+/// (confirming folder trust on the way), submit a prompt, wait for the
+/// simulated answer, quit. `Err` names what failed, with the screen. Every
+/// screen polled is checked for Codex's hooks review, which fails the run.
+fn drive_interactive_codex(
+    script: &str,
+    tmux_dir: &Path,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    use private_tmux::{CODEX_HOOKS_REVIEW, CodexStart};
+    let tmux = private_tmux::PrivateTmux::start(tmux_dir, label, script, 160, 45);
+    let mut screens: Vec<String> = Vec::new();
+    let review: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let watch = |screen: &str| {
+        let mut review = review.borrow_mut();
+        if review.is_none() && screen.contains(CODEX_HOOKS_REVIEW) {
+            *review = Some(screen.to_string());
+        }
+    };
+    let timeout = STEP_TIMEOUT * 2;
+    match private_tmux::start_codex(&tmux, timeout)? {
+        CodexStart::Composer(screen) => screens.push(screen),
+        CodexStart::HooksReview(screen) => {
+            return Err(format!("Codex opened its hooks review; screen:\n{screen}"));
+        }
+    }
+    tmux.type_text("Reply with one short sentence.");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let answered = tmux
+        .wait_until(timeout, &watch, |screen| screen.contains(SIM_ANSWER_TEXT))
+        .map_err(|screen| format!("no simulated answer on the screen; screen:\n{screen}"))?;
+    screens.push(answered);
+    if let Some(screen) = review.borrow_mut().take() {
+        return Err(format!("Codex opened its hooks review; screen:\n{screen}"));
+    }
+    // Quit, so the relay and Codex end with the launch.
+    tmux.type_text("/quit");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let exited = tmux.wait_until(STEP_TIMEOUT, |_| {}, |screen| screen.contains("AH-EXITED"));
+    screens.push(exited.unwrap_or_else(|screen| format!("(did not exit)\n{screen}")));
+    Ok(screens)
+}
+
+/// FC4 UXFIX 5 (HL18 of
+/// `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`,
+/// decision Q101): the real Codex TUI, launched interactively in remote mode
+/// on a held login, starts without "Hooks need review" although its
+/// `CODEX_HOME` is the session-scoped `held-login-<id>/`, and the user's own
+/// trusted hooks run when a prompt is submitted; nothing adds trust state to
+/// the user's `config.toml`.
+///
+/// - **Host home** (`--home-isolation host`, the `ai --ah-lite` launch): the
+///   directory links the user's `~/.codex/config.toml` and `hooks.json`.
+/// - **Isolated home**: the directory links the managed home's
+///   `.codex/config.toml` and `hooks.json` (a held-login launch copies
+///   nothing of the caller's `~/.codex` into it), whose hooks the user
+///   trusted there.
+///
+/// In both, the `config.toml` hook and the `hooks.json` hook run.
+///
+/// That a changed or never-trusted hook is still reviewed is shown by
+/// `codex_hook_trust_e2e.rs` (`real_codex_isolated_home_still_reviews_a_changed_hook`)
+/// and the unit tests of `ah_agents::codex_hook_trust`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review() {
+    if !private_tmux::tmux_available() {
+        missing_agent("tmux is not installed");
+        return;
+    }
+    let (codex, version) = match real_agent("AH_CODEX_BINARY", "codex") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real Codex CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review");
+    log.line(format!("codex: {} ({version})", codex.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(60)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    // A short directory for the tmux socket.
+    let tmux_dir = tempfile::Builder::new().prefix("ahux").tempdir_in("/tmp").expect("tmux dir");
+
+    for home_isolation in ["host", "isolated"] {
+        let device = Device::new(&server, &proxy);
+        // The directory the session-scoped one links.
+        let codex_dir = match home_isolation {
+            "host" => device.home.join(".codex"),
+            _ => device.ah_home.join("agents/codex/.codex"),
+        };
+        let (config_marker, json_marker) = write_trusted_user_codex_hooks(&device, &codex_dir);
+        let trust_before = user_hook_state_keys(&codex_dir);
+        let script = interactive_codex_script(&device, &codex, home_isolation);
+        let tmux_path = tmux_dir.path().join(home_isolation);
+        let label = format!("held-{home_isolation}");
+        let driven = tokio::task::spawn_blocking(move || {
+            drive_interactive_codex(&script, &tmux_path, &label)
+        })
+        .await
+        .expect("drive the TUI");
+        log_records(&mut log, &sim, &proxy);
+        let screens = match driven {
+            Ok(screens) => screens,
+            Err(failure) => log.fail(format!("{home_isolation} home: {failure}")),
+        };
+        for screen in &screens {
+            log.line(format!("== {home_isolation} home screen\n{screen}"));
+        }
+        log.check(
+            sim.inferences()
+                .iter()
+                .any(|record| record.path.starts_with("/backend-api/codex/")),
+            format!("{home_isolation} home: codex ran on the held login (ChatGPT mode)"),
+        );
+        log.check(
+            std::fs::read_to_string(&config_marker).is_ok_and(|text| text.contains("ran")),
+            format!("{home_isolation} home: the user's config.toml hook ran"),
+        );
+        log.check(
+            std::fs::read_to_string(&json_marker).is_ok_and(|text| text.contains("ran")),
+            format!("{home_isolation} home: the user's hooks.json hook ran"),
+        );
+        log.check(
+            user_hook_state_keys(&codex_dir) == trust_before,
+            format!(
+                "{home_isolation} home: no hook trust was written to the user's config.toml: {:?}",
+                user_hook_state_keys(&codex_dir)
+            ),
+        );
+        let _ = std::fs::remove_file(&config_marker);
+        let _ = std::fs::remove_file(&json_marker);
+    }
 }

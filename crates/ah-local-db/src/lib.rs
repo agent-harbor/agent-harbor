@@ -26,6 +26,7 @@ pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
+pub mod direct_sessions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -285,6 +286,7 @@ pub use config_fragments::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
+pub use direct_sessions::{DirectSessionRecord, DirectSessions};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };

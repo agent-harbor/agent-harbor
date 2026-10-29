@@ -3819,29 +3819,56 @@ fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Res
 }
 
 async fn follow_session_logs(config: &Config, json: bool, args: SessionLogsArgs) -> Result<()> {
-    if json {
-        bail!("--json cannot be combined with ah session logs --follow");
-    }
-
     let mut seen = BTreeSet::new();
     let mut since = None;
     loop {
         let response =
             fetch_session_logs(config, &args, args.tail.filter(|_| since.is_none()), since).await?;
-        for entry in response.items {
-            let key = format!(
-                "{}|{}|{}",
-                entry.ts.to_rfc3339(),
-                entry.level,
-                entry.message
-            );
-            since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
-            if seen.insert(key) {
-                write_stdout_line(format_log_entry(&entry))?;
-            }
-        }
+        write_followed_log_entries(
+            &mut std::io::stdout().lock(),
+            json,
+            response.items,
+            &mut seen,
+            &mut since,
+        )?;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Print the entries of one `--follow` poll that have not been printed yet,
+/// one per line, advancing the follower's `seen` set and `since` cursor.
+///
+/// Without `--json` each line is `format_log_entry`'s text. With `--json` each
+/// line is one `LogEntry` object (NDJSON) — the record the non-follow `--json`
+/// lists under `items` — encoded with `to_string`, which emits no raw newline,
+/// so one entry is exactly one line. Flushed per line, so a reader sees each
+/// record as it arrives rather than when a buffer fills.
+fn write_followed_log_entries(
+    out: &mut impl std::io::Write,
+    json: bool,
+    items: Vec<ah_rest_api_contract::LogEntry>,
+    seen: &mut BTreeSet<String>,
+    since: &mut Option<DateTime<Utc>>,
+) -> Result<()> {
+    for entry in items {
+        let key = format!(
+            "{}|{}|{}",
+            entry.ts.to_rfc3339(),
+            entry.level,
+            entry.message
+        );
+        *since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
+        if seen.insert(key) {
+            let line = if json {
+                serde_json::to_string(&entry).context("failed to encode a log entry")?
+            } else {
+                format_log_entry(&entry)
+            };
+            writeln!(out, "{line}").context("failed to write stdout")?;
+            out.flush().context("failed to flush stdout")?;
+        }
+    }
+    Ok(())
 }
 
 async fn post_session_control(
@@ -5598,6 +5625,93 @@ mod tests {
             next_page: None,
         };
         assert!(format_session_logs(&response).is_empty());
+    }
+
+    /// `ah session logs --follow --json` is accepted and streams NDJSON: one
+    /// `LogEntry` object per line — the record the non-follow `--json` lists
+    /// under `items` — with the follower's de-duplication and `since` cursor
+    /// behaving as they do for text.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_json_streams_one_items_record_per_line() {
+        let entries = vec![
+            LogEntry {
+                level: LogLevel::Info,
+                message: "boot complete".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Warn,
+                // A newline and quotes inside the message must not break the
+                // one-object-per-line framing.
+                message: "model \"retry\"\nsecond line".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Error,
+                message: "gave up".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_003, 0).unwrap(),
+            },
+        ];
+        let mut seen = BTreeSet::new();
+        let mut since = None;
+        let mut out = Vec::new();
+        // Two polls whose pages overlap on the second entry, as `since`-based
+        // polling produces: the overlap prints once.
+        write_followed_log_entries(&mut out, true, entries[..2].to_vec(), &mut seen, &mut since)
+            .unwrap();
+        write_followed_log_entries(&mut out, true, entries[1..].to_vec(), &mut seen, &mut since)
+            .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), entries.len(), "one line per entry:\n{text}");
+        let batch = serde_json::to_value(SessionLogsResponse {
+            items: entries.clone(),
+            next_page: None,
+        })
+        .unwrap();
+        for (line, item) in lines.iter().zip(batch["items"].as_array().unwrap()) {
+            let record: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("not one JSON object: {line}: {e}"));
+            assert_eq!(&record, item);
+        }
+        assert_eq!(since, Some(entries[2].ts));
+    }
+
+    /// Without `--json`, `--follow` prints exactly the lines `ah session logs`
+    /// prints for the same entries.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_text_prints_the_batch_lines() {
+        let response = SessionLogsResponse {
+            items: vec![
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "boot complete".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+                },
+                LogEntry {
+                    level: LogLevel::Warn,
+                    message: "model retry".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+                },
+            ],
+            next_page: None,
+        };
+        let mut out = Vec::new();
+        write_followed_log_entries(
+            &mut out,
+            false,
+            response.items.clone(),
+            &mut BTreeSet::new(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format_session_logs(&response)
+        );
     }
 
     #[test]

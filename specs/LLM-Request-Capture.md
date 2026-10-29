@@ -1045,9 +1045,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   the requests on its host's allowlist: the method and path that the agents
   the proxy serves send there for inference and for the normal operation
   of a session. Any other request to an injected host is answered `403`
-  `{"error": "remote_proxy_path_refused", ...}` before any credential is
-  looked up, and nothing is forwarded, whatever the account (held login,
-  API key, setup token). This keeps a device from turning the proxy's
+  `{"error": "remote_proxy_path_refused", "message", "host", "method",
+"path"}` (the refused request, without its query; Q100) before any
+  credential is looked up, and nothing is forwarded, whatever the account
+  (held login, API key, setup token). This keeps a device from turning the proxy's
   credential into one it keeps: Anthropic's
   `/api/oauth/claude_cli/create_api_key` answers with a new API key for the
   bearer that serves `/v1/messages`. The path matched is the upstream URL's
@@ -1128,16 +1129,21 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Allowed: `POST /v1/responses` and `/v1/chat/completions`;
       `GET /v1/models`, `/v1/models/*` and `/v1/language-models`;
       `GET /v1/api-key` (the key's read-only description); grok's image and
-      video tools.
+      video tools; `POST /v1/tokenize-text`, xAI's tokenizer, which grok
+      1.0.52 and 1.0.70 call on a `grok login` for their context snapshot
+      when telemetry is on (Q100; not inference).
     - xAI's key management is on `management-api.x.ai`, which the proxy does
       not intercept.
   - `cli-chat-proxy.grok.com` (`grok login`):
     - Allowed: `GET /`; `POST /v1/responses` and `/v1/chat/completions`;
       `GET /v1/models`, `/v1/settings`, `/v1/bundle/archive`,
-      `/v1/feedback/config` and `/v1/user`; and grok's session register and
-      search, consent, trace and tokenizer calls.
-    - Observed: the responses, settings, bundle archive, feedback config,
-      user and `/` requests.
+      `/v1/feedback/config` and `/v1/user`; grok's session register and
+      search, consent, trace and tokenizer calls; and, with grok's
+      telemetry on, the session service's reports
+      `POST /v1/sessions/*/signals` and `/v1/sessions/*/turn-deltas` (Q100).
+    - Observed (grok 1.0.52 and 1.0.70): the responses, chat completions,
+      models, settings, bundle archive, feedback config, user, `/`, traces
+      and session-report requests.
   - `generativelanguage.googleapis.com` (Gemini CLI with an API key):
     - Allowed: `POST /v1beta/models/*:generateContent`,
       `:streamGenerateContent`, `:countTokens`, `:embedContent` and
@@ -1358,7 +1364,7 @@ provider traffic goes.
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
        [--remote-proxy-credential-shim-root DIR \
-        --remote-proxy-credential-shim-layout home|goose-path-root \
+        --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
         --remote-proxy-credential-shim-version VERSION] \
        [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \

@@ -1291,6 +1291,15 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Self-Hosted-Fleet M20: each test starts one or two real `ah server start`
+# hubs (migrating a fresh database), a launching daemon and a fake agent, and
+# restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
+# right at the default profile's 60 s termination, and wait on bounded polls
+# (180 s each) of their own.
+filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
@@ -1335,6 +1344,20 @@ package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provi
 '''
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Real Codex TUIs in private tmux panes (FC4 UXFIX 5, HL18 of
+# milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org). Each
+# launch waits up to 60s per screen in the test itself, and the held-login
+# test drives two interactive launches through a real REST server and remote
+# proxy, so the default 60-second budget would kill them before their own
+# diagnostics.
+filter = '''
+package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review)
+'''
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal

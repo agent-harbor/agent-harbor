@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
+pub mod direct_sessions;
 pub mod domain;
 pub mod endpoint;
 pub mod error;
@@ -42,6 +43,7 @@ pub use ah_domain_types::{
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
+pub use direct_sessions::*;
 pub use domain::*;
 pub use endpoint::*;
 pub use error::*;

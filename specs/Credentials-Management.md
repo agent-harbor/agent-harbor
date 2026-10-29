@@ -1473,9 +1473,9 @@ and `AgentStartArgs::run_prepared_command_and_exit`.
 Why the launch and not the proxy: on the capture path the agent sends its own login and the
 wrapper never substitutes another account's credential; moving a running agent to another login
 is the credential-switching shim's job, whose local mode is deferred
-([3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md); M1′ waits on
-its Q1). A limit met before the agent produced anything loses nothing when the launch is made
-again. Sessions through the local LLM API proxy (`--llm-api-proxy-url`) keep the proxy's own
+([3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md); M1′, approved
+in its Q1 on 2026-10-28, runs in remote mode only). A limit met before the agent produced
+anything loses nothing when the launch is made again. Sessions through the local LLM API proxy (`--llm-api-proxy-url`) keep the proxy's own
 `RAR5` switching, and remote mode the proxy host's roll-over (Q94).
 
 Not moved: an account named with `--account`; an interactive launch (the agent shows the limit to
@@ -5475,7 +5475,14 @@ As of 2026-05-22, credential selection has four runtime layers:
    predates those measurements and has not been reconciled with them: it
    still classifies Claude Code as a re-reading agent
    (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
-   2026-10-26 records contradict for a retryable error.
+   2026-10-26 records contradict for a retryable error. It is still not
+   reconciled after M1′ was approved (2026-10-28): M1′ runs in remote mode
+   through the switch coordinator, which reads the strategy table and not
+   this capability, while the capability's `subscription_strategy` selects
+   the local mid-session hot swap (`ah_credentials::hot_swap_to_alternate`
+   writes Claude Code's serving-token file because of it, pinned by
+   `refresh_orchestration_m5`), so changing it changes that local path and
+   belongs with the shim's local mode.
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the

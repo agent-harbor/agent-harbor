@@ -12,18 +12,20 @@
 //! `just check-agent-credential-switch-coverage`, so an agent upgrade changes
 //! the records and that file, never this code. A row says what the
 //! measurements select; [`StrategyTable::lookup`] turns it into what Agent
-//! Harbor does, which differs from the row in two ways:
+//! Harbor does:
 //!
-//! - **M1′ is not used.** Answering the pending request with a `401` after
-//!   rewriting the login (Claude Code, grok) is the operator's open decision
-//!   (Credential-Switching.md Q1). Until it is decided the selection falls to
-//!   the next decision rule: M2 with substitution for the pending request
-//!   where the next turn adopts the new login (Claude Code), else M6 (grok).
-//!   [`PendingTurnPlan`] has no variant that sends a `401`, so no lookup can
-//!   produce one.
+//! - **M1′** (Claude Code, grok): rewrite the login, then answer the pending
+//!   request with the row's `credential_status` (`401`), approved by the
+//!   operator on 2026-10-28 (Credential-Switching.md Q1, "Approve M1′").
+//!   [`PendingTurnPlan::NativeFileCredentialError`] is the only plan that
+//!   carries a credential status, and the table refuses one on any row that
+//!   does not select M1′; the coordinator sends it only after the shim's
+//!   `switched` acknowledgement (Credential-Switching-Shim.md § Sequence).
 //! - **An unmeasured agent or version is substituted (M6)**, as a session
 //!   without a shim is today: nothing is known about how it re-reads its
-//!   login, and substitution keeps every request served.
+//!   login, and substitution keeps every request served. This matters most
+//!   for M1′: a version that is not measured to re-read its login on a `401`
+//!   would refresh the old one instead.
 //!
 //! The rows were measured with the agent reading its login from its native
 //! file. A launch that hands the agent its login some other way changes
@@ -49,10 +51,10 @@ const STRATEGY_TOML: &str = include_str!("../../../agent-credential-switching/st
 /// The schema the table declares.
 pub const STRATEGY_SCHEMA: &str = "ah-agent-credential-switching-strategy/v1";
 
-/// Whether the operator approved M1′ (Credential-Switching.md Q1). Not
-/// approved: no code path sends the `401` of M1′, and this constant only
-/// records why a row that selects it is planned differently.
-pub const M1_PRIME_APPROVED: bool = false;
+/// The only credential status a row may carry ([`StrategyRow::credential_status`]):
+/// the `401` the M1′ rows were measured with (the probe's `--fault-status
+/// 401`, `scripts/probe_agent_credential_switch.py`).
+pub const M1_PRIME_STATUS: u16 = 401;
 
 /// A method of Credential-Switching.md § Methods, as a row names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,7 +64,7 @@ pub enum SwitchMethod {
     #[serde(rename = "M1")]
     NativeFileRetryable,
     /// Rewrite the native login, answer the pending request with a `401`
-    /// (pending the operator's decision Q1; never planned).
+    /// once the shim acknowledged the rewrite (decision Q1, 2026-10-28).
     #[serde(rename = "M1'")]
     NativeFileCredentialError,
     /// Rewrite the native login; the pending request is substituted, the
@@ -107,11 +109,21 @@ pub struct StrategyRow {
     pub next_turn: SwitchMethod,
     /// The agent's measured retryable non-credential status.
     pub retryable_status: u16,
+    /// The credential status M1′ answers with: present exactly on the rows
+    /// that select M1′, and always [`M1_PRIME_STATUS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_status: Option<u16>,
     /// The agent spec section the row comes from.
     pub spec: String,
 }
 
 impl StrategyRow {
+    /// Whether either column of the row selects M1′.
+    pub fn selects_m1_prime(&self) -> bool {
+        self.pending_turn == SwitchMethod::NativeFileCredentialError
+            || self.next_turn == SwitchMethod::NativeFileCredentialError
+    }
+
     /// Whether `version` lies in the row's range.
     pub fn covers(&self, version: &AgentVersion) -> bool {
         match (
@@ -175,6 +187,19 @@ pub enum StrategyTableError {
         agent: String,
         /// The row's status.
         status: u16,
+    },
+    /// A row's credential status is missing on an M1′ row, present on
+    /// another row, or not [`M1_PRIME_STATUS`]: only M1′ answers with a
+    /// credential error, and only with the `401` it was measured with.
+    #[error(
+        "the credential-switching strategy row of {agent} has credential status {status:?}; \
+         a row that selects M1' needs 401 and no other row may have one"
+    )]
+    CredentialStatus {
+        /// The row's agent.
+        agent: String,
+        /// The row's credential status.
+        status: Option<u16>,
     },
 }
 
@@ -265,9 +290,6 @@ pub enum LoginDelivery {
 }
 
 /// What the coordinator does with the request that met the switch.
-///
-/// There is deliberately no variant for M1′ (a `401` to the agent): see the
-/// module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingTurnPlan {
     /// M1: have the shim write the new account's native login, then answer
@@ -275,6 +297,16 @@ pub enum PendingTurnPlan {
     /// status) and no `Retry-After`; the agent's retry carries the new login.
     NativeFileRetryable {
         /// The status to answer with.
+        status: u16,
+    },
+    /// M1′ (decision Q1, 2026-10-28): have the shim write the new account's
+    /// native login and, **only once the shim acknowledged it**, answer the
+    /// request with `status` (the credential error, `401`); the agent's
+    /// credential recovery re-reads the login and retries with it. Without
+    /// the acknowledgement the request is substituted and the credential
+    /// error is never sent: the agent would refresh its old login instead.
+    NativeFileCredentialError {
+        /// The status to answer with ([`M1_PRIME_STATUS`]).
         status: u16,
     },
     /// M2: have the shim write the new account's native login and serve the
@@ -290,9 +322,6 @@ pub enum PendingTurnPlan {
 pub enum StrategySelection {
     /// The row's measured selection is used as it is.
     Measured,
-    /// The row selects M1′, which awaits the operator's decision Q1; the
-    /// next decision rule's method is used instead.
-    AwaitingM1PrimeDecision,
     /// The agent is measured, but no row covers this version (or the version
     /// is unknown or unparsable): substitution.
     UnmeasuredVersion,
@@ -309,7 +338,6 @@ impl StrategySelection {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Measured => "measured",
-            Self::AwaitingM1PrimeDecision => "m1_prime_awaiting_decision",
             Self::UnmeasuredVersion => "unmeasured_version",
             Self::UnmeasuredAgent => "unmeasured_agent",
             Self::LoginInEnvironment => "login_in_environment",
@@ -332,9 +360,19 @@ pub struct SelectedStrategy {
 
 impl SelectedStrategy {
     /// Whether the plan has the shim write the new account's native login
-    /// (M1 or M2): only then does a session need a shim beside its agent.
+    /// (M1, M1′ or M2): only then does a session need a shim beside its
+    /// agent.
     pub fn writes_native_login(&self) -> bool {
         self.pending_turn != PendingTurnPlan::Substitute
+    }
+
+    /// Whether the plan answers the pending request with a credential error
+    /// (M1′).
+    pub fn answers_with_credential_error(&self) -> bool {
+        matches!(
+            self.pending_turn,
+            PendingTurnPlan::NativeFileCredentialError { .. }
+        )
     }
 }
 
@@ -403,6 +441,16 @@ impl StrategyTable {
                     status: row.retryable_status,
                 });
             }
+            // A credential status only where M1′ is selected, and only the
+            // measured `401`: no other row can make the coordinator send a
+            // credential error.
+            let expected = row.selects_m1_prime().then_some(M1_PRIME_STATUS);
+            if row.credential_status != expected {
+                return Err(StrategyTableError::CredentialStatus {
+                    agent: row.agent.clone(),
+                    status: row.credential_status,
+                });
+            }
             if ranges.iter().any(|(agent, other_first, other_last)| {
                 *agent == row.agent && first <= *other_last && *other_first <= last
             }) {
@@ -427,8 +475,8 @@ impl StrategyTable {
     }
 
     /// Whether some measured version of `agent` is switched by writing its
-    /// native login (M1 or M2): a launch asks the agent its version only
-    /// then.
+    /// native login (M1, M1′ or M2): a launch asks the agent its version
+    /// only then.
     pub fn may_write_native_login(&self, agent: AgentSoftware) -> bool {
         let Some(name) = probe_agent_name(agent) else {
             return false;
@@ -489,7 +537,7 @@ impl StrategyTable {
     }
 }
 
-/// The plan for a measured row, applying decision Q1's absence to M1′.
+/// The plan for a measured row.
 fn plan_for_row(row: &StrategyRow) -> SelectedStrategy {
     let planned = |selection, pending_turn, next_turn| SelectedStrategy {
         row: Some(row.clone()),
@@ -515,28 +563,22 @@ fn plan_for_row(row: &StrategyRow) -> SelectedStrategy {
             PendingTurnPlan::Substitute,
             SwitchMethod::Substitution,
         ),
-        // Decision rule 2 selected M1′, whose use awaits the operator
-        // (Credential-Switching.md Q1). Rule 3 applies where the next turn
-        // adopts a rewritten login (M2, the pending request substituted);
-        // rule 4 (M6) otherwise. `M1_PRIME_APPROVED` is false, and even an
-        // approval would need a plan variant that sends the `401`, which
-        // does not exist.
-        SwitchMethod::NativeFileCredentialError => {
-            const { assert!(!M1_PRIME_APPROVED) };
-            if row.next_turn == SwitchMethod::NativeFileNextTurn {
-                planned(
-                    StrategySelection::AwaitingM1PrimeDecision,
-                    PendingTurnPlan::NativeFileNextTurn,
-                    SwitchMethod::NativeFileNextTurn,
-                )
-            } else {
-                planned(
-                    StrategySelection::AwaitingM1PrimeDecision,
-                    PendingTurnPlan::Substitute,
-                    SwitchMethod::Substitution,
-                )
-            }
-        }
+        // Decision rule 2 selected M1′, approved by the operator on
+        // 2026-10-28 (Credential-Switching.md Q1). The table guarantees the
+        // row's credential status is the measured `401`; a row without one
+        // cannot be parsed, and is substituted here all the same.
+        SwitchMethod::NativeFileCredentialError => match row.credential_status {
+            Some(status) => planned(
+                StrategySelection::Measured,
+                PendingTurnPlan::NativeFileCredentialError { status },
+                row.next_turn,
+            ),
+            None => planned(
+                StrategySelection::Measured,
+                PendingTurnPlan::Substitute,
+                SwitchMethod::Substitution,
+            ),
+        },
     }
 }
 
@@ -634,49 +676,121 @@ mod tests {
         }
     }
 
-    /// Claude Code and grok are measured as M1′; with decision Q1 open they
-    /// get the next rule's method and never a plan that sends a `401`.
+    /// Decision Q1 (2026-10-28, "Approve M1′"): Claude Code and grok, in
+    /// their measured version ranges, are switched by M1′, answering the
+    /// pending request with the measured `401` (Claude Code then M2 from the
+    /// next turn, grok M1′ again). Outside those ranges, or with an unknown
+    /// version, they are substituted and never get a credential error.
     #[test]
-    fn claude_code_and_grok_never_get_m1_prime() {
-        const { assert!(!M1_PRIME_APPROVED) };
-        let claude = table().lookup(AgentSoftware::Claude, Some("2.1.272"));
-        assert_eq!(
-            claude.row.as_ref().map(|row| row.pending_turn),
-            Some(SwitchMethod::NativeFileCredentialError),
-            "the row records the measured selection"
-        );
-        assert_eq!(claude.selection, StrategySelection::AwaitingM1PrimeDecision);
-        assert_eq!(claude.pending_turn, PendingTurnPlan::NativeFileNextTurn);
-        assert_eq!(claude.next_turn, SwitchMethod::NativeFileNextTurn);
-
-        let grok = table().lookup(AgentSoftware::Grok, Some("1.0.52"));
-        assert_eq!(grok.selection, StrategySelection::AwaitingM1PrimeDecision);
-        assert_eq!(grok.pending_turn, PendingTurnPlan::Substitute);
-        assert_eq!(grok.next_turn, SwitchMethod::Substitution);
-
-        // Whatever version (measured or not), the plan is never a 401: a
-        // retryable plan's status is never 401 for these agents, and the
-        // next turn is never M1′.
-        for agent in [AgentSoftware::Claude, AgentSoftware::Grok] {
-            for version in [
-                None,
-                Some("0.0.1"),
-                Some("1.0.44"),
-                Some("2.1.140"),
-                Some("2.1.300"),
-                Some("9.9.9"),
-            ] {
-                let selected = table().lookup(agent, version);
-                assert!(
-                    !matches!(
-                        selected.pending_turn,
-                        PendingTurnPlan::NativeFileRetryable { .. }
-                    ),
-                    "{agent:?} {version:?}: {selected:?}"
-                );
-                assert_ne!(selected.next_turn, SwitchMethod::NativeFileCredentialError);
-            }
+    fn claude_code_and_grok_get_m1_prime_only_in_their_measured_ranges() {
+        for (agent, version, next) in [
+            (
+                AgentSoftware::Claude,
+                "2.1.140",
+                SwitchMethod::NativeFileNextTurn,
+            ),
+            (
+                AgentSoftware::Claude,
+                "2.1.272",
+                SwitchMethod::NativeFileNextTurn,
+            ),
+            (
+                AgentSoftware::Claude,
+                "2.1.300",
+                SwitchMethod::NativeFileNextTurn,
+            ),
+            (
+                AgentSoftware::Grok,
+                "0.2.82",
+                SwitchMethod::NativeFileCredentialError,
+            ),
+            (
+                AgentSoftware::Grok,
+                "1.0.46",
+                SwitchMethod::NativeFileCredentialError,
+            ),
+            (
+                AgentSoftware::Grok,
+                "1.0.52",
+                SwitchMethod::NativeFileCredentialError,
+            ),
+        ] {
+            let selected = table().lookup(agent, Some(version));
+            assert_eq!(
+                selected.selection,
+                StrategySelection::Measured,
+                "{agent:?} {version}"
+            );
+            assert_eq!(
+                selected.pending_turn,
+                PendingTurnPlan::NativeFileCredentialError { status: 401 },
+                "{agent:?} {version}"
+            );
+            assert!(selected.writes_native_login());
+            assert!(selected.answers_with_credential_error());
+            assert_eq!(selected.next_turn, next, "{agent:?} {version}");
+            assert_eq!(
+                selected.row.as_ref().and_then(|row| row.credential_status),
+                Some(M1_PRIME_STATUS)
+            );
         }
+        for (agent, version) in [
+            (AgentSoftware::Claude, None),
+            (AgentSoftware::Claude, Some("2.1.139")),
+            (AgentSoftware::Claude, Some("2.1.301")),
+            (AgentSoftware::Claude, Some("2.1.312")),
+            (AgentSoftware::Grok, Some("0.2.81")),
+            (AgentSoftware::Grok, Some("1.0.53")),
+            (AgentSoftware::Grok, Some("1.0.70")),
+            (AgentSoftware::Grok, Some("nightly")),
+        ] {
+            let selected = table().lookup(agent, version);
+            assert_eq!(
+                selected.selection,
+                StrategySelection::UnmeasuredVersion,
+                "{agent:?} {version:?}"
+            );
+            assert_eq!(selected.pending_turn, PendingTurnPlan::Substitute);
+            assert!(!selected.answers_with_credential_error());
+        }
+        // A login in the environment would outrank the rewritten file: no
+        // credential error is spent on it.
+        let env = table().lookup_for_delivery(
+            AgentSoftware::Grok,
+            Some("1.0.52"),
+            LoginDelivery::Environment,
+        );
+        assert_eq!(env.pending_turn, PendingTurnPlan::Substitute);
+    }
+
+    /// Only the M1′ rows can plan a credential error: every other measured
+    /// agent and version is answered with a retryable status or substituted.
+    #[test]
+    fn no_other_agent_is_planned_a_credential_error() {
+        for row in table().rows() {
+            let selected = plan_for_row(row);
+            assert_eq!(
+                selected.answers_with_credential_error(),
+                row.selects_m1_prime()
+                    && row.pending_turn == SwitchMethod::NativeFileCredentialError,
+                "{row:?}"
+            );
+            if let PendingTurnPlan::NativeFileRetryable { status } = selected.pending_turn {
+                assert!(status == 429 || (500..=599).contains(&status), "{row:?}");
+            }
+            assert_eq!(
+                row.credential_status.is_some(),
+                row.selects_m1_prime(),
+                "{row:?}"
+            );
+        }
+        let m1_prime: Vec<&str> = table()
+            .rows()
+            .iter()
+            .filter(|row| row.selects_m1_prime())
+            .map(|row| row.agent.as_str())
+            .collect();
+        assert_eq!(m1_prime, ["claude", "grok"]);
     }
 
     #[test]
@@ -780,10 +894,10 @@ mod tests {
     fn only_agents_with_a_native_login_plan_are_asked_their_version() {
         assert!(table().may_write_native_login(AgentSoftware::Opencode));
         assert!(table().may_write_native_login(AgentSoftware::Goose));
-        // M2 (substitution until its writer exists, but a native-login plan).
+        // M1′ (decision Q1).
         assert!(table().may_write_native_login(AgentSoftware::Claude));
+        assert!(table().may_write_native_login(AgentSoftware::Grok));
         for agent in [
-            AgentSoftware::Grok,
             AgentSoftware::Codex,
             AgentSoftware::Gemini,
             AgentSoftware::AntiGravity,
@@ -855,5 +969,65 @@ mod tests {
         ))
         .expect("adjacent rows");
         assert_eq!(ok.rows().len(), 2);
+    }
+
+    /// A `401` is allowed only as an M1′ row's credential status, never as a
+    /// retryable status, and an M1′ row must have exactly that status.
+    #[test]
+    fn only_an_m1_prime_row_may_carry_the_401() {
+        let head = format!("schema = \"{STRATEGY_SCHEMA}\"\nmeasured = \"2026-10-26\"\n");
+        let row = |pending: &str, next: &str, retryable: u16, credential: Option<u16>| {
+            let credential = credential
+                .map(|status| format!("credential_status = {status}\n"))
+                .unwrap_or_default();
+            format!(
+                "{head}[[row]]\nagent = \"grok\"\nfirst = \"1.0.0\"\nlast = \"1.0.52\"\n\
+                 pending_turn = \"{pending}\"\nnext_turn = \"{next}\"\n\
+                 retryable_status = {retryable}\n{credential}spec = \"x\"\n"
+            )
+        };
+        let refused = |status| {
+            Err(StrategyTableError::CredentialStatus {
+                agent: "grok".to_string(),
+                status,
+            })
+        };
+        // Accepted: M1′ in either column, with the 401.
+        for (pending, next) in [("M1'", "M1'"), ("M1'", "M2"), ("M6", "M1'")] {
+            let parsed = StrategyTable::parse(&row(pending, next, 503, Some(401)))
+                .unwrap_or_else(|error| panic!("{pending}/{next}: {error}"));
+            assert_eq!(parsed.rows()[0].credential_status, Some(401));
+        }
+        // An M1′ row without its credential status, or with another one.
+        assert_eq!(
+            StrategyTable::parse(&row("M1'", "M1'", 503, None)),
+            refused(None)
+        );
+        for status in [403, 429, 503, 200] {
+            assert_eq!(
+                StrategyTable::parse(&row("M1'", "M1'", 503, Some(status))),
+                refused(Some(status)),
+                "{status}"
+            );
+        }
+        // Any other row with a credential status, the 401 included.
+        for (pending, next) in [("M1", "M1"), ("M2", "M2"), ("M6", "M6"), ("M4", "M6")] {
+            assert_eq!(
+                StrategyTable::parse(&row(pending, next, 503, Some(401))),
+                refused(Some(401)),
+                "{pending}/{next}"
+            );
+        }
+        // The 401 is never a retryable status, M1′ row or not.
+        for (pending, next, credential) in [("M1'", "M1'", Some(401)), ("M1", "M1", None)] {
+            assert_eq!(
+                StrategyTable::parse(&row(pending, next, 401, credential)),
+                Err(StrategyTableError::Status {
+                    agent: "grok".to_string(),
+                    status: 401,
+                }),
+                "{pending}"
+            );
+        }
     }
 }
