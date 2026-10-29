@@ -83,9 +83,9 @@ pub use api_collectors::{
     ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
     DEEPSEEK_BALANCE, DeepSeekBalanceCollector, GITHUB_COPILOT_COPILOT_INTERNAL_USER,
     GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA, GithubCopilotUserCollector,
-    GoogleCodeAssistQuotaCollector, MOONSHOT_BALANCE, MoonshotBalanceCollector,
-    OPENAI_CHATGPT_WHAM_USAGE, OPENROUTER_KEY, OpenRouterKeyCollector, ZAI_QUOTA_LIMIT,
-    ZaiQuotaLimitCollector,
+    GoogleCodeAssistQuotaCollector, MINIMAX_REMAINS, MOONSHOT_BALANCE, MinimaxRemainsCollector,
+    MoonshotBalanceCollector, OPENAI_CHATGPT_WHAM_USAGE, OPENROUTER_KEY, OpenRouterKeyCollector,
+    ZAI_QUOTA_LIMIT, ZaiQuotaLimitCollector,
 };
 pub use breakage::{Breakage, DriftDetail};
 pub use collector::{
@@ -104,8 +104,8 @@ pub use bodies::{
     parse_anthropic_limit_resets, parse_anthropic_oauth_usage, parse_chatgpt_reset_credits,
     parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
     parse_copilot_plan, parse_deepseek_balance, parse_gemini_retrieve_user_quota,
-    parse_moonshot_balance, parse_openrouter_key, parse_usage_body, parse_zai_plan,
-    parse_zai_quota_limit, read_usage_reading,
+    parse_minimax_remains, parse_moonshot_balance, parse_openrouter_key, parse_usage_body,
+    parse_zai_plan, parse_zai_quota_limit, read_usage_reading,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,

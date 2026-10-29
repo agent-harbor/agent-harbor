@@ -1454,6 +1454,10 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
              key"
         }
         ("zai", _) => "no refresh source: this account's stored credential presents no Z.ai key",
+        // Milestone AL29: the MiniMax collector, by the same rule.
+        ("minimax", _) => {
+            "no refresh source: this account's stored credential presents no MiniMax key"
+        }
         _ => "no refresh source yet for this account",
     }
 }
@@ -2963,6 +2967,7 @@ mod tests {
         assert!(phrase("opencode", "deepseek").contains("presents no DeepSeek key"));
         assert!(phrase("opencode", "moonshot").contains("presents no Kimi (Moonshot) key"));
         assert!(phrase("opencode", "zai").contains("presents no Z.ai key"));
+        assert!(phrase("opencode", "minimax").contains("presents no MiniMax key"));
         assert_eq!(
             phrase("cursor", "cursor"),
             "no refresh source yet for this account"

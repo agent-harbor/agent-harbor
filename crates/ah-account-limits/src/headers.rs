@@ -150,6 +150,7 @@ impl HeaderFamily {
             | LimitProvider::DeepSeek
             | LimitProvider::Moonshot
             | LimitProvider::Zai
+            | LimitProvider::Minimax
             | LimitProvider::Qwen => &[F::OpenAiRateLimit],
         }
     }

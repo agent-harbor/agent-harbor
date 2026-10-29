@@ -203,6 +203,8 @@ stored_enum! {
         Moonshot => "moonshot",
         /// Z.ai (GLM coding plan).
         Zai => "zai",
+        /// MiniMax (Token Plan; milestone AL29).
+        Minimax => "minimax",
         /// Qwen OAuth.
         Qwen => "qwen",
         /// No known limit provider: an agent that is not collected (Amp, the
@@ -400,6 +402,9 @@ stored_enum! {
         Moonshot => "moonshot",
         /// Z.ai's API (`api.z.ai`): a Z.ai (GLM Coding Plan) API key.
         Zai => "zai",
+        /// MiniMax's API: a MiniMax Token Plan API key (milestone AL29), read
+        /// from an OpenCode payload like the three above.
+        Minimax => "minimax",
     }
 }
 
@@ -493,6 +498,12 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
                 family: F::Zai,
                 auth: ApiKey,
             }) if agent == AgentSoftware::Opencode => LimitProvider::Zai,
+            // OpenCode's MiniMax key (milestone AL29; `auth.json` `minimax`,
+            // the models.dev id), under the same OpenCode-only rule.
+            Some(CredentialShape {
+                family: F::Minimax,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Minimax,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -870,6 +881,7 @@ mod tests {
             (F::DeepSeek, LimitProvider::DeepSeek),
             (F::Moonshot, LimitProvider::Moonshot),
             (F::Zai, LimitProvider::Zai),
+            (F::Minimax, LimitProvider::Minimax),
         ] {
             assert_eq!(
                 limit_provider_for(A::Opencode, Some(api_key(family))),

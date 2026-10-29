@@ -3140,3 +3140,133 @@ async fn test_history_pages_never_skip_rows_sharing_a_millisecond_on_both_backen
         log.record(format!("{:?}: {} rows paged", db.backend(), served.len()));
     }
 }
+
+/// The AL29 migration that widens both tables' `limit_provider` with
+/// `minimax` (specs/Account-Limits-Dashboard.md, milestone AL29).
+const MINIMAX_VERSION: i64 = 20261029000100;
+
+/// Insert one window row and one observation row of `provider` for
+/// `account`, returning whether each was accepted.
+async fn insert_provider_rows(
+    pool: &sqlx::AnyPool,
+    account: &'static str,
+    provider: &'static str,
+    seed: i64,
+) -> (bool, bool) {
+    let window = sqlx::query(
+        "INSERT INTO account_limit_windows (org_id, account_id, agent, limit_provider, \
+         window_kind, scope, status, observed_at_ms, source, device_id, observation_id, \
+         updated_at_ms) VALUES ('org', $1, 'opencode', $2, 'rolling_5h', '', 'unknown', 1, \
+         'provider_api', 'dev-a', $3, 1)",
+    )
+    .bind(account)
+    .bind(provider)
+    .bind(ObservationId::generate(seed).as_str().to_string())
+    .execute(pool)
+    .await;
+    let observation = sqlx::query(
+        "INSERT INTO account_limit_observations (org_id, observation_id, account_id, agent, \
+         limit_provider, window_kind, scope, status, observed_at_ms, observed_at_raw_ms, \
+         reset_basis, source, device_id, local_seq, received_at_ms) VALUES ('org', $1, $2, \
+         'opencode', $3, 'rolling_5h', '', 'unknown', 1, 1, 'absolute', 'provider_api', 'dev-a', \
+         $4, 1)",
+    )
+    .bind(ObservationId::generate(seed + 1).as_str().to_string())
+    .bind(account)
+    .bind(provider)
+    .bind(seed)
+    .execute(pool)
+    .await;
+    (window.is_ok(), observation.is_ok())
+}
+
+/// How many rows of `provider` each table holds.
+async fn provider_rows(pool: &sqlx::AnyPool, provider: &str) -> (i64, i64) {
+    let mut counts = [0i64; 2];
+    for (index, table) in ["account_limit_windows", "account_limit_observations"].iter().enumerate()
+    {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE limit_provider = $1"
+        ))
+        .bind(provider)
+        .fetch_one(pool)
+        .await
+        .expect("count rows");
+        counts[index] = row.try_get::<i64, _>("n").expect("a count");
+    }
+    (counts[0], counts[1])
+}
+
+async fn exercise_minimax_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    apply_below(pool, migrator, MINIMAX_VERSION).await;
+    // Negative control: the previous head refuses the spelling; an existing
+    // provider's rows are the ones the rebuild must keep.
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 10).await,
+        (false, false),
+        "{backend:?}: the AL1 CHECK refuses minimax"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-k", "moonshot", 20).await,
+        (true, true),
+        "{backend:?}"
+    );
+
+    apply_version(pool, migrator, MINIMAX_VERSION, false).await;
+    assert_eq!(
+        provider_rows(pool, "moonshot").await,
+        (1, 1),
+        "{backend:?}: every existing row is copied"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 30).await,
+        (true, true),
+        "{backend:?}: AL29 accepts minimax"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-x", "not-a-provider", 40).await,
+        (false, false),
+        "{backend:?}: the widened CHECK still refuses an unknown provider"
+    );
+    log.record(format!("{backend:?}: minimax accepted after AL29"));
+
+    // Down: MiniMax rows are removed, the others kept, and the AL1 list is back.
+    apply_version(pool, migrator, MINIMAX_VERSION, true).await;
+    assert_eq!(provider_rows(pool, "minimax").await, (0, 0), "{backend:?}");
+    assert_eq!(provider_rows(pool, "moonshot").await, (1, 1), "{backend:?}");
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 50).await,
+        (false, false),
+        "{backend:?}: rolled back"
+    );
+    // And forward again: the down migration left nothing that blocks it.
+    apply_version(pool, migrator, MINIMAX_VERSION, false).await;
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 60).await,
+        (true, true),
+        "{backend:?}: re-applied"
+    );
+}
+
+/// AL29: the `limit_provider` CHECK of both tables takes `minimax` after the
+/// migration, keeps every existing row through SQLite's table rebuild,
+/// still refuses an unknown provider, and rolls back cleanly, on both
+/// backends.
+#[tokio::test]
+async fn test_al29_minimax_migration_widens_the_provider_check_on_both_backends() {
+    let mut log = TestLog::new("account-limits-minimax-migration");
+    sqlx::any::install_default_drivers();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
+    exercise_minimax_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+
+    let postgres = FreshPostgres::create().await;
+    exercise_minimax_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}

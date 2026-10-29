@@ -184,7 +184,12 @@ fn gemini_oauth_headers(
 ///   (`api.z.ai`; not the BigModel China entries `zhipuai*`), for the
 ///   DeepSeek, Kimi and Z.ai collectors (milestone AL20). The provider ids
 ///   are models.dev's, as the Cline SDK's `provider-keys.ts` maps them
-///   (`moonshotai` there is models.dev's key for Moonshot).
+///   (`moonshotai` there is models.dev's key for Moonshot);
+/// * `minimax` (the MiniMax Token Plan key on the international platform;
+///   not `minimax-cn`, a separate account on `www.minimaxi.com`), for the
+///   MiniMax collector (milestone AL29). The entry may also carry the
+///   account's `group_id` beside the key (specs/Account-Onboarding.md
+///   §"Provider catalog"); the collector does not send it.
 ///
 /// `provider_headers`' OpenCode mapping presents OpenAI, Anthropic, Google
 /// and Copilot credentials and none of these; the mapping is the
@@ -199,6 +204,7 @@ const OPENCODE_COLLECTOR_KEYS: &[(&str, ah_account_limits::CredentialFamily)] = 
     ("moonshotai", ah_account_limits::CredentialFamily::Moonshot),
     ("zai-coding-plan", ah_account_limits::CredentialFamily::Zai),
     ("zai", ah_account_limits::CredentialFamily::Zai),
+    ("minimax", ah_account_limits::CredentialFamily::Minimax),
 ];
 
 /// The first key of [`OPENCODE_COLLECTOR_KEYS`] an OpenCode payload stores,
@@ -232,8 +238,8 @@ fn opencode_collector_headers(
 }
 
 /// The credential shape of [`opencode_collector_key`]: an API key of its
-/// family, whose limit provider is `openrouter`, `deepseek`, `moonshot` or
-/// `zai` (`ah_account_limits::limit_provider_for`).
+/// family, whose limit provider is `openrouter`, `deepseek`, `moonshot`,
+/// `zai` or `minimax` (`ah_account_limits::limit_provider_for`).
 fn opencode_collector_shape(
     agent: AgentSoftware,
     payload: &serde_json::Value,
@@ -645,6 +651,7 @@ mod tests {
         const ZAI_PLAN: &str = "AL20MARKER-ref-zai-plan-66ff";
         const ZAI: &str = "AL20MARKER-ref-zai-77aa";
         const OPENROUTER: &str = "sk-or-v1-AL20MARKER-ref-openrouter-88bb";
+        const MINIMAX: &str = "AL29MARKER-ref-minimax-99cc";
         let api = |key: &str| serde_json::json!({ "type": "api", "key": key });
         for (name, payload, provider, bearer) in [
             (
@@ -670,6 +677,15 @@ mod tests {
                 serde_json::json!({ "zai": { "type": "api", "api_key": ZAI } }),
                 LimitProvider::Zai,
                 ZAI,
+            ),
+            // Milestone AL29: the MiniMax entry carries its group id beside
+            // the key (specs/Account-Onboarding.md); only the key is sent.
+            (
+                "minimax",
+                serde_json::json!({ "minimax": { "type": "api", "key": MINIMAX,
+                                                 "group_id": "AL29MARKER-group" } }),
+                LimitProvider::Minimax,
+                MINIMAX,
             ),
             (
                 "openrouter-first",
@@ -701,7 +717,8 @@ mod tests {
                 AgentSoftware::Opencode,
                 "china",
                 serde_json::json!({ "moonshotai-cn": api(MOONSHOT),
-                                    "zhipuai-coding-plan": api(ZAI) }),
+                                    "zhipuai-coding-plan": api(ZAI),
+                                    "minimax-cn": api(MINIMAX) }),
             ),
             (
                 AgentSoftware::Goose,

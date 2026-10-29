@@ -921,6 +921,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
   moonshot: 'Moonshot (Kimi)',
   zai: 'Z.ai',
+  minimax: 'MiniMax',
   qwen: 'Qwen',
   unknown: 'Other providers',
 };

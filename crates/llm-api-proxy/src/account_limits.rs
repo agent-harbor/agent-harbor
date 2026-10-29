@@ -1257,12 +1257,15 @@ mod tests {
     #[test]
     fn al20_usage_bodies_are_unattributable_and_record_nothing() {
         use ah_cred_test_server::usage::{
-            deepseek_balance_body, moonshot_balance_body, zai_quota_limit_body,
+            deepseek_balance_body, minimax_remains_body, moonshot_balance_body,
+            zai_quota_limit_body,
         };
+        // Milestone AL29 adds MiniMax's remains call under the same rule.
         let bodies = [
             (UsageEndpoint::DeepSeekBalance, deepseek_balance_body()),
             (UsageEndpoint::MoonshotBalance, moonshot_balance_body()),
             (UsageEndpoint::ZaiQuotaLimit, zai_quota_limit_body()),
+            (UsageEndpoint::MinimaxRemains, minimax_remains_body()),
         ];
         for (endpoint, body) in &bodies {
             // Vacuity guard: the body is one the endpoint's parser reads.

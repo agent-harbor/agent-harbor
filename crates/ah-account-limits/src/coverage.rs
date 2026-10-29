@@ -556,6 +556,16 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
             source(ProviderApi, "moonshot.balance", C, &[]),
         ],
     },
+    // Milestone AL29: MiniMax's Token Plan, an OpenCode `minimax` key, by the
+    // same rules as AL20's providers. The remains endpoint is the community's
+    // reading until AL29's live step.
+    ProviderCoverage {
+        provider: LimitProvider::Minimax,
+        sources: &[
+            source(ProxyBody, "minimax.remains", U, &[AgentOwnUsageCall]),
+            source(ProviderApi, "minimax.remains", U, &[]),
+        ],
+    },
     ProviderCoverage {
         provider: LimitProvider::Zai,
         sources: &[
@@ -604,6 +614,8 @@ pub const AGENTS: &[AgentCoverage] = &[
             LimitProvider::DeepSeek,
             LimitProvider::Moonshot,
             LimitProvider::Zai,
+            // Milestone AL29: its MiniMax key.
+            LimitProvider::Minimax,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
@@ -729,8 +741,8 @@ mod tests {
     use super::*;
     use crate::api_collectors::{
         AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, DeepSeekBalanceCollector,
-        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MoonshotBalanceCollector,
-        OpenRouterKeyCollector, ZaiQuotaLimitCollector,
+        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MinimaxRemainsCollector,
+        MoonshotBalanceCollector, OpenRouterKeyCollector, ZaiQuotaLimitCollector,
     };
     use crate::bodies::UsageEndpoint;
     use crate::browser_pages::BrowserService;
@@ -970,6 +982,11 @@ mod tests {
                 "moonshot.balance",
             ),
             (CredentialFamily::Zai, LimitProvider::Zai, "zai.quota_limit"),
+            (
+                CredentialFamily::Minimax,
+                LimitProvider::Minimax,
+                "minimax.remains",
+            ),
         ] {
             let entry = provider_coverage(provider).expect("listed");
             assert!(!entry.sources.is_empty());
@@ -1076,6 +1093,7 @@ mod tests {
             Box::new(DeepSeekBalanceCollector::new()),
             Box::new(MoonshotBalanceCollector::new()),
             Box::new(ZaiQuotaLimitCollector::new()),
+            Box::new(MinimaxRemainsCollector::new()),
         ];
         // The setup-token probe (AL25) is its own rank.
         let probe = crate::probe::AnthropicUnifiedProbeCollector::new();

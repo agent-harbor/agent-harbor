@@ -201,6 +201,22 @@ const BODY_PATHS: &[(&str, &[&str])] = &[
             "data.limits[].usageDetails",
         ],
     ),
+    // Milestone AL29: `parse_minimax_remains`.
+    (
+        "minimax.remains",
+        &[
+            "base_resp",
+            "base_resp.status_code",
+            "model_remains",
+            "model_remains[]",
+            "model_remains[].current_interval_total_count",
+            "model_remains[].current_interval_usage_count",
+            "model_remains[].model_name",
+            "model_remains[].start_time",
+            "model_remains[].end_time",
+            "model_remains[].remains_time",
+        ],
+    ),
 ];
 
 /// Every header name of the header table in
@@ -262,6 +278,7 @@ fn test_bi1_detectors_accept_every_known_parser_path() {
             "deepseek.balance" => "deepseek",
             "moonshot.balance" => "moonshot",
             "zai.quota_limit" => "zai",
+            "minimax.remains" => "minimax",
             _ => "google-code-assist",
         };
         for collection_path in ["proxy_body", "provider_api"] {

@@ -2002,3 +2002,140 @@ async fn test_deepseek_kimi_and_zai_collectors_follow_no_redirect() {
         );
     }
 }
+
+const MINIMAX_KEY: &str = "AL29MARKER-minimax-token-plan-key-4e0d";
+
+fn minimax_account() -> AccountRef {
+    keyed_account("work-m", LimitProvider::Minimax, MINIMAX_KEY)
+}
+
+/// No error of the AL29 leg carries the key or body text.
+fn assert_no_al29_leak(error: &CollectError) {
+    let text = format!("{error} {error:?}");
+    assert!(
+        !text.contains("AL29MARKER"),
+        "no credential in an error: {text}"
+    );
+    assert!(
+        !text.contains("MiniMax-M2") && !text.contains("login fail"),
+        "no body text in an error: {text}"
+    );
+}
+
+/// Milestone AL29: the `minimax.remains` collector reads one window per
+/// metered model, scoped by the model's name: the five-hour text model is
+/// `rolling_5h`, the daily speech model `daily`, and the unmetered image
+/// model (total 0) is skipped. Each window states its total in `requests`
+/// and its reset (the interval's `end_time`), and an **unknown** used share
+/// and status: the meaning of `current_interval_usage_count` is unconfirmed,
+/// so neither reading is stored (AL-AREQ9). The key is the bearer, only the
+/// fixed headers are sent (no group id), one call per collection.
+#[tokio::test]
+async fn e2e_minimax_remains_collector_states_totals_and_resets_not_a_guessed_share() {
+    use ah_account_limits::MinimaxRemainsCollector;
+    use ah_account_limits::api_collectors::MINIMAX_REMAINS_CLIENT_HEADERS;
+    use ah_cred_test_server::usage::MINIMAX_INTERVALS_MS;
+
+    let fixture = Fixture::start().await;
+    let minimax = MinimaxRemainsCollector::with_base_url(&fixture.url);
+    let account = minimax_account();
+    assert!(minimax.supports(&account));
+    assert!(!minimax.supports(&moonshot_account()));
+    assert_eq!(minimax.id().as_str(), "minimax.remains");
+    assert_eq!(minimax.calls_per_collection(&account), 1);
+
+    let collected = minimax.collect(&account, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("minimax"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 2, "{:?}", collected.windows);
+    let [(_, text_end), (_, speech_end)] = MINIMAX_INTERVALS_MS;
+    for (scope, kind, total, reset, seconds) in [
+        (
+            "minimax-m2",
+            WindowKind::Rolling5h,
+            1500.0,
+            text_end,
+            18_000,
+        ),
+        (
+            "speech-2.6-hd",
+            WindowKind::Daily,
+            200.0,
+            speech_end,
+            86_400,
+        ),
+    ] {
+        let window = collected
+            .windows
+            .iter()
+            .find(|window| window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {scope} window in {:?}", collected.windows));
+        let values = &window.values;
+        assert_eq!(values.window_kind, kind, "{scope}");
+        assert_eq!(values.limit_value, Some(total), "{scope}: the total");
+        assert_eq!(values.unit.as_deref(), Some("requests"), "{scope}");
+        assert_eq!(values.reset_at_ms, Some(reset), "{scope}: end_time");
+        assert_eq!(values.window_seconds, Some(seconds), "{scope}");
+        assert_eq!(values.used_percent, None, "{scope}: no guessed share");
+        assert_eq!(values.used, None, "{scope}: no guessed count");
+        assert_eq!(values.status, WindowStatus::Unknown, "{scope}");
+        assert_eq!(values.limit_provider, LimitProvider::Minimax);
+        assert_eq!(values.source, LimitSource::ProviderApi);
+        assert_eq!(
+            values.source_detail.as_deref(),
+            Some("/v1/api/openplatform/coding_plan/remains")
+        );
+    }
+    assert_eq!(collected.variant, Some("v1"));
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::Minimax),
+        MINIMAX_REMAINS_CLIENT_HEADERS,
+        &[],
+    );
+    assert_no_quota_spent(&fixture);
+}
+
+/// Milestone AL29: the MiniMax leg of the mapping test. The scripted 401,
+/// 403, 429 and drifted bodies map as for the AL20 collectors; an error
+/// envelope answered with HTTP 200 (a non-zero `base_resp.status_code`) and
+/// a usage count above the total (impossible under either reading of the
+/// member) are drift. No error carries the key or body text.
+#[tokio::test]
+async fn test_minimax_remains_collector_maps_failures_and_drift() {
+    use ah_account_limits::MinimaxRemainsCollector;
+
+    let fixture = Fixture::start().await;
+    let minimax = MinimaxRemainsCollector::with_base_url(&fixture.url);
+    let account = minimax_account();
+    let endpoint = UsageFixture::Minimax;
+    for (reply, expected) in scripted_failures("minimax.remains") {
+        fixture.state.set_usage_script(UsageScript::default().with(endpoint, reply));
+        let error = minimax.collect(&account, &ctx()).await.expect_err("scripted");
+        assert_eq!(error, expected);
+        assert_no_al29_leak(&error);
+        assert_eq!(fixture.calls_of("minimax"), 1, "one call per collection");
+    }
+    for body in [
+        serde_json::json!({"model_remains": [],
+                           "base_resp": {"status_code": 1004, "status_msg": "login fail"}}),
+        serde_json::json!({"model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": 1_799_989_200_000_i64,
+             "end_time": 1_800_007_200_000_i64, "current_interval_total_count": 100,
+             "current_interval_usage_count": 101}]}),
+        serde_json::json!({"model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": 1_800_007_200_000_i64,
+             "end_time": 1_799_989_200_000_i64, "current_interval_total_count": 100,
+             "current_interval_usage_count": 1}]}),
+        serde_json::json!({"model_remains": []}),
+    ] {
+        fixture.state.set_usage_script(
+            UsageScript::default().with(endpoint, UsageReply::json(body.clone())),
+        );
+        let error = minimax.collect(&account, &ctx()).await.expect_err("drift");
+        assert!(
+            matches!(&error, CollectError::Drift { surface, .. } if *surface == "minimax.remains"),
+            "{body}: {error:?}"
+        );
+        assert_no_al29_leak(&error);
+    }
+    assert_no_quota_spent(&fixture);
+}

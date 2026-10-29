@@ -208,6 +208,8 @@ fn collectors(
         Arc::new(ah_account_limits::DeepSeekBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::MoonshotBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::ZaiQuotaLimitCollector::for_daemon()),
+        // MiniMax's Token Plan windows (milestone AL29): OpenCode's `minimax` key.
+        Arc::new(ah_account_limits::MinimaxRemainsCollector::for_daemon()),
         // The setup-token probe (milestone AL25): its own rank, run only
         // within `[credentials.account-limits.probe]`'s bounds.
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
