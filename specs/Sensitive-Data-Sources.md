@@ -152,10 +152,10 @@ Same-user malware is assumed to be able to capture the screen and run OCR on
 it, so anything an Agent Harbor UI displays can be extracted. The goal is not
 to prevent that, which is impossible on an ordinary desktop, but to make a
 **full extraction** slow, visible and incomplete: displaying content costs read
-budget like fetching it, secrets stay masked unless revealed one at a time, and
-every reveal is audited. Observed: an automated loop that pages through the
-history in the GUI exhausts the principal's read budget at the same point as
-the equivalent API loop, and gets masked secrets throughout.
+budget like fetching it, secrets stay masked unless a step-up lifts masking for
+the grant, and every reveal is audited. Observed: an automated loop that pages
+through the history in the GUI exhausts the principal's read budget at the same
+point as the equivalent API loop, and gets masked secrets throughout.
 
 ## Current state
 
@@ -717,9 +717,11 @@ principal. Methods, configured by `step-up-methods`:
   sources.
 
 A grant raises the principal's read budget and satisfies
-`human-access = "step-up"`. Lifting masking is a separate, per-item grant with
-its own small budget ([Display is disclosure](#display-is-disclosure)), so one
-step-up does not unmask a whole conversation on screen.
+`human-access = "step-up"`. The same grant also lifts masking: a step-up
+unmasks the conversation grant-wide for the grant's lifetime
+([Display is disclosure](#display-is-disclosure)), not one value at a time, and
+the lift ends when the grant does. Lifting masking is not separately budgeted;
+it rides the step-up grant.
 
 ### Read budgets
 
@@ -736,8 +738,8 @@ Before content leaves the daemon, secrets are replaced with typed placeholders
 (`[masked: api-key …1a2b]`). Masking reuses the detectors of
 [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) plus high-entropy
 token heuristics. Masking is applied server-side for every principal, so the
-WebUI, Electron, TUI and CLI all show the masked form. A per-item unmask grant
-returns that one value unmasked, for that principal only, for a short time
+WebUI, Electron, TUI and CLI all show the masked form. A live step-up grant
+lifts masking grant-wide, for that principal only, for the grant's lifetime
 ([Display is disclosure](#display-is-disclosure)). Agent sessions always get
 masked content.
 
@@ -750,13 +752,12 @@ The UIs are a read path like any other (SDS-AREQ12):
   principal's read budget exactly as the API fetch of the same content would
   be. Over budget, the UI shows titles and metadata only, with the
   step-up prompt.
-- **Unmasking is per item, short-lived and separately budgeted.** Step-up
-  reveals one masked value (one secret in one message), not a whole
-  conversation. The revealed value is shown for a short time (default 30
-  seconds) and then masked again, and it is not left on screen when the view
-  changes. Unmask grants have their own small budget (default 10 per hour),
-  separate from the read budget. Copying a revealed value to the clipboard is
-  audited, and the clipboard is cleared after a timeout where the OS allows it.
+- **Unmasking is grant-wide and rides the step-up grant.** A step-up lifts
+  masking for the whole conversation, for that principal only, and the revealed
+  content is shown for the grant's lifetime and masked again when the grant
+  ends. Lifting masking is not separately budgeted; it rides the step-up grant.
+  Copying a revealed value to the clipboard is audited, and the clipboard is
+  cleared after a timeout where the OS allows it.
 - **Capture exclusion is cheap friction, not protection.** Windows that show
   revealed secrets set `WDA_EXCLUDEFROMCAPTURE` on Windows
   (`SetWindowDisplayAffinity`) and `setContentProtection(true)` in Electron on
@@ -957,15 +958,15 @@ URL, tags and metadata values. Agent sessions always get masked content. A
 human gets masked content unless the source sets `masking = false` or, as the
 SDS6 milestone specifies, the UI credential holds a live step-up grant.
 
-**Open conflict, for the operator.** The grant-wide lift follows the SDS6
-milestone and the Key Integration Tests line "After a step-up it succeeds,
-unmasked", which SDS6's verification test implements. It conflicts with
-§ "Step-up" ("Lifting masking is a separate, per-item grant with its own
-small budget") and with § "Display is disclosure" (SDS-AREQ12, SDS27), under
-which one step-up never unmasks a whole conversation. The operator has not
-decided which governs; the Key Integration Tests line is left as written
-until they do. `ContentRead::masks` in `crate::data_access` is the one place
-the decision is made, so SDS27's per-item unmasking replaces it there.
+**Resolved by the operator (2026-10-29): masking lifts grant-wide.** The
+operator decided that a step-up lifts masking for the whole grant — the entire
+conversation, for the grant's lifetime — not one value at a time. This is the
+SDS6 behaviour as shipped, and the Key Integration Tests line "After a step-up
+it succeeds, unmasked" stands as written. The earlier per-item unmasking of
+§ "Step-up" and § "Display is disclosure" (SDS-AREQ12, SDS27) is not adopted;
+those sections now state the grant-wide rule. `ContentRead::masks` in
+`crate::data_access` remains the one place the decision is made, and SDS27
+implements the grant-wide rule there.
 
 **Audit.** Three verbs in the policy decision log: `data-source.read` (every
 read, admitted or refused), `data-source.step-up` (every attempt the lockout admits; an attempt refused during a lockout is not recorded, the lockout raises a notification instead) and
@@ -2052,6 +2053,6 @@ Planned (see the milestones file for exact names):
 - The third transcript fetch over a budget of two returns `step-up-required`. After a step-up it succeeds, unmasked.
 - Paging through history in the WebUI with a scripted browser exhausts the read
   budget after the same amount of content as the equivalent API loop.
-- A per-item unmask reveals one value, re-masks it after the timeout, and is
-  refused beyond the unmask budget; each reveal and each clipboard copy appears
-  in the audit log.
+- A step-up lifts masking grant-wide: the whole conversation is unmasked for
+  the grant's lifetime and masked again when the grant ends; each reveal and
+  each clipboard copy appears in the audit log.
