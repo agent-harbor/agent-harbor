@@ -91,9 +91,11 @@
      lease's =session_id= as the launch's VM name, not the session id
      =/vm-sessions/launch= derives (=vm-session-<vm>-<jti>=), and the
      operations worker names the substrate resource after that column. The
-     issuance binds the SVID to the real session and to the lease by id, so
-     K2b's deadline should key on the lease id, not on the lease's
-     =session_id=.
+     issuance binds the SVID to the real session and to the lease by id.
+     Decided (2026-10-29): K2a leaves the column as it is, and K2b makes it
+     hold the real session id before it keys the lease deadline on it (the
+     resource name then needs a column of its own, or the VM name kept in
+     the lease's =attributes=).
    - Found in review and fixed: reserving the lease before the token lets a
      concurrent stop find it, flip its goal and run its delete op (which
      finds no resource) /before/ a launch that had already passed its
