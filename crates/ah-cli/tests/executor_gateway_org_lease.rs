@@ -1990,22 +1990,50 @@ async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() 
 
     tokio::time::sleep(RUN_FOR).await;
 
-    let issued: Vec<(String, i64)> = sqlx::query(
-        "SELECT serial_hex, expires_at FROM issued_svids WHERE vm_id = ? ORDER BY issued_at",
-    )
-    .bind(&executor_id)
-    .fetch_all(database.pool())
-    .await
-    .expect("read the daemon's issuances")
-    .iter()
-    .map(|row| (row.get("serial_hex"), row.get("expires_at")))
-    .collect();
-    let lease_serial = ExecutorGatewayStore::new(database.pool())
-        .get(DEFAULT_CELL_ID, &executor_id, LOCAL_TENANT)
+    // The daemon keeps renewing while the test reads, and one renewal is not
+    // one write: the hub records the issuance first, then the daemon writes
+    // the new identity to disk and rebinds the gateway's lease. Renewals fall
+    // two thirds into each 12 s lifetime, every 8 s, so RUN_FOR (40 s) lands
+    // on one, and a single read taken inside it sees the new issuance with
+    // the previous lease serial. Read until the three agree on the newest
+    // serial: a renewal settles in milliseconds and the next is 8 s away, so
+    // SETTLE is ample, and a lease or identity that never follows the newest
+    // renewal still fails the assertions below with the last reading.
+    const SETTLE: Duration = Duration::from_secs(3);
+    let disk_serial = |pem: &str| {
+        use x509_parser::prelude::FromDer as _;
+        let der = rustls_pemfile::certs(&mut pem.as_bytes()).next()?.ok()?;
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der.as_ref()).ok()?;
+        Some(cert.raw_serial_as_string().to_ascii_lowercase().replace(':', ""))
+    };
+    let settle_by = tokio::time::Instant::now() + SETTLE;
+    let mut readings = 0u32;
+    let (issued, lease_serial, on_disk) = loop {
+        readings += 1;
+        let issued: Vec<(String, i64)> = sqlx::query(
+            "SELECT serial_hex, expires_at FROM issued_svids WHERE vm_id = ? ORDER BY issued_at",
+        )
+        .bind(&executor_id)
+        .fetch_all(database.pool())
         .await
-        .expect("read the lease")
-        .and_then(|lease| lease.svid_serial);
-    let on_disk = std::fs::read_to_string(identity_dir.join("cert.pem")).expect("cert");
+        .expect("read the daemon's issuances")
+        .iter()
+        .map(|row| (row.get("serial_hex"), row.get("expires_at")))
+        .collect();
+        let lease_serial = ExecutorGatewayStore::new(database.pool())
+            .get(DEFAULT_CELL_ID, &executor_id, LOCAL_TENANT)
+            .await
+            .expect("read the lease")
+            .and_then(|lease| lease.svid_serial);
+        let on_disk = std::fs::read_to_string(identity_dir.join("cert.pem")).expect("cert");
+        let newest = issued.last().map(|(serial, _)| serial.clone());
+        let settled = newest.is_some() && lease_serial == newest && disk_serial(&on_disk) == newest;
+        if settled || tokio::time::Instant::now() >= settle_by {
+            break (issued, lease_serial, on_disk);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    log.record(format!("readings until settled: {readings}"));
     let dialled = dials.load(Ordering::SeqCst);
     let finished = gateway.finished.load(Ordering::SeqCst);
     let outcomes = gateway.outcomes.lock().await.clone();
