@@ -1484,6 +1484,12 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
         refused.stderr.contains(&proxy.url()) && refused.stderr.contains("unreachable"),
         "the diagnostic names the unreachable proxy",
     );
+    // Decision Q103: a refused connection is retried within the launch's
+    // budget before the launch is refused, and the diagnostic says so.
+    log.check(
+        refused.stderr.contains("retried 4 times over 3.75 s"),
+        "the diagnostic says the connection was retried",
+    );
     log.check(
         refused.report.is_none() && !refused.report_path.exists(),
         "the agent never started",
@@ -1501,6 +1507,51 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
             "the diagnostic carries no token or key",
         );
     }
+}
+
+/// Decision Q103: a proxy that is down when the launch starts and is back
+/// (restarted on the same port) within the launch's retry budget serves the
+/// launch; the agent's request is answered through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_rides_out_a_proxy_restart() {
+    let mut log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart");
+    let (_work, server, provider, mut proxy, mut device) = topology(&mut log).await;
+
+    // A first launch caches the verified CA and the device token, so the
+    // next one reaches the proxy only for its capture session.
+    let ok = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        ok.status.success() && ok.report()["request"]["status"] == 200,
+        format!("the first launch succeeds: {}", ok.describe()),
+    );
+
+    proxy.stop();
+    let mut restart_log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart-proxy");
+    let started = std::time::Instant::now();
+    let (relaunched, ()) = tokio::join!(
+        launch(&mut device, &provider, LaunchOptions::default(), &mut log),
+        async {
+            sleep(Duration::from_millis(900)).await;
+            proxy.spawn(&server, &provider, &mut restart_log).await;
+        }
+    );
+    log.line(format!("relaunched in {:?}", started.elapsed()));
+    log.check(
+        relaunched.status.success() && relaunched.report()["request"]["status"] == 200,
+        format!(
+            "the launch is served once the proxy is back: {}",
+            relaunched.describe()
+        ),
+    );
+    // Not vacuous: the launch reached the proxy while it was down, and its
+    // retries are in `ah`'s log (wherever under the device it writes it) or
+    // on its stderr.
+    let logged = relaunched.stderr.contains("transient connection failure; retrying")
+        || files_under(&[device.dir.path()]).iter().any(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.contains("transient connection failure; retrying"))
+        });
+    log.check(logged, "the launch's retries are logged");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -418,6 +418,7 @@ in the file named.
 | Q100 | grok's session reports (`cli-chat-proxy`) and `api.x.ai/v1/tokenize-text` carry the held login; a refusal names its request               | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q101 | Codex's session-scoped directory carries the user's hook trust, re-keyed with hashes unchanged, as `-c` state (no hooks review)           | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 | Q102 | A macOS trust change nobody can approve the prompt for is refused up front, naming the Mac's screen; a failed change exits `1`            | [Trust](Remote-LLM-Proxy-Trust.md#a-session-that-cannot-answer-the-authorization-prompt)         |
+| Q103 | A call that fails while connecting is retried after 250 ms, 500 ms, 1 s, 2 s, one budget per launch; TLS failures and answers are not     | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q104 | The relay logs every request it answers (`relay-tunnels.jsonl`); Claude Code 2.1.312's connectors allowed; no auto-update                 | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions

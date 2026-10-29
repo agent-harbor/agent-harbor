@@ -663,6 +663,9 @@ access. A fallback would send traffic around the user's chosen controls.
 The only direct launches in remote mode are the configured ones of
 § Which agents remote mode applies to (Q31), each announced on stderr.
 
+A call that fails while connecting is first repeated within a bounded
+budget ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a
 channel to the host's loopback, or running an agent a guest is not yet
@@ -689,6 +692,47 @@ launch fails before the agent starts only when no proxy-host account
 satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
 RLP-AREQ6,
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
+
+### Transient connection failures (decision Q103)
+
+Before its agent starts, a launch in remote mode makes a handful of network
+calls: the server's proxy registration and, when the device holds no usable
+token, a device-token registration (`/api/v1/llm-proxy/...` on the Agent
+Harbor server); the proxy's CA certificate when the cached one is stale, and
+the capture session (`/.well-known/agent-harbor/...` on the proxy); and, for
+the Linux namespace sandbox, the lookup of the proxy's host name (Q93). A
+call that fails **while connecting** is repeated before the launch is
+refused:
+
+- **Repeated:** a connection refused, reset or timed out while connecting,
+  an unreachable host or network, and a failed name resolution (including a
+  resolver that answers `EBUSY` or `EAI_AGAIN` for a `.local` name). These
+  fail before the request is sent, so repeating a `POST` cannot open a second
+  capture session or issue a second token. A name that does not resolve is
+  repeated too: an mDNS responder that is busy can answer "no such name", so
+  the device cannot tell a transient lookup failure from a permanent one.
+- **Never repeated:** a TLS failure (an untrusted or mismatched certificate,
+  a handshake the peer did not complete), every answer from the server or
+  the proxy whatever its status (a refusal, a revoked token, `4xx`, `5xx`),
+  and every failure after the request was sent.
+
+The delays are 250 ms, 500 ms, 1 s and 2 s, **3.75 s in all, for the whole
+launch**: every call of one launch draws from the same budget, so a launch
+whose server or proxy is really down fails within a few seconds of the
+failures themselves, however many calls it makes. Each retry is logged
+(`warn`, naming the endpoint, the attempt and the failure); nothing extra is
+printed on stderr, because a retry that succeeds changes nothing the user
+sees. When the budget is spent, the launch fails with the diagnostic of
+§ Failure behaviour, which adds how often it retried, for example
+`the Agent Harbor server <url> is unreachable: <failure> (retried 4 times
+over 3.75 s as a transient connection failure)`.
+
+_Rationale._ On a fleet, a `.local` lookup or a listener can be unavailable
+for a moment, and a one-shot launch that refuses at once fails a run that
+an immediate retry would have served. A short, bounded retry keeps the
+refusal for a server or proxy that is really down, with the same diagnostic,
+and does not repeat anything a retry could apply twice or that a retry
+cannot fix. No flag, configuration key or environment variable is added.
 
 ## 🚧 Devcontainer and VM guests
 
@@ -1038,3 +1082,19 @@ ah-guest:<key>`, required on every request (`407`
   device, and it is what the session's own user does with the account; but
   it is a write into the held account that the allowlist did not admit
   before, and whether a device may make it is the operator's decision.
+
+- **A server or proxy unreachable for a moment.** A one-shot launch was
+  refused at once when the server or the proxy could not be reached, or the
+  proxy's `.local` name did not resolve, although an immediate retry
+  succeeded (3 of 35 launches in one fleet run; one resolver answered
+  `EBUSY`).
+
+  _Resolved (Q103, 2026-10-29):_ a call that fails while connecting (refused,
+  reset, timed out, unreachable, or a failed name resolution) is repeated
+  after 250 ms, 500 ms, 1 s and 2 s, a budget the launch's calls share
+  (3.75 s in all); TLS failures, answers and failures after the request was
+  sent are not. Each retry is logged; the refusal, when the budget is spent,
+  says how often it retried
+  ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+  No flag is added. A per-call budget was rejected: a launch makes up to five
+  calls, so its added latency would not be bounded by one budget.

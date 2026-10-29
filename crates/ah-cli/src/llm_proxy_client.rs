@@ -50,6 +50,15 @@
 //!    with `Proxy-Authorization: Bearer <token>`, over TLS that trusts **only**
 //!    the verified CA (Q15). Its id is what the launch records.
 //!
+//! A call that fails while connecting (refused, reset, timed out, or the
+//! name did not resolve; never a TLS failure, never an answer) is repeated
+//! after a short delay, within a budget of a few seconds that every call of
+//! one launch shares ([`RemoteProxyClient::with_connect_retry`],
+//! [`crate::connect_retry`], decision Q103). Only then does the launch fail
+//! with [`RemoteProxyClientError::ServerUnreachable`] or
+//! [`RemoteProxyClientError::ProxyUnreachable`], which say how often they
+//! retried.
+//!
 //! The token is never logged, printed or put in an error; [`DeviceProxyToken`]
 //! redacts it in `Debug`.
 
@@ -74,6 +83,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::connect_retry::ConnectRetry;
 use crate::rest_cli::RestTarget;
 
 /// The server's remote-proxy API prefix (`specs/REST-Service/API.md`).
@@ -534,20 +544,29 @@ impl CacheDir {
 }
 
 /// One server-side call of the remote-proxy API, shared by the token store
-/// and the client.
+/// and the client. A failure to connect is retried within `retry`'s budget
+/// (decision Q103); it never sent the request, so retrying a `POST` or a
+/// `DELETE` cannot apply it twice. An answer, whatever its status, is
+/// returned as it is.
 async fn server_call<B: Serialize>(
     server: &RestTarget,
     server_url: &str,
+    retry: &ConnectRetry,
     method: Method,
     route: &str,
     body: Option<&B>,
 ) -> ClientResult<(StatusCode, String)> {
-    server
-        .send_json_status(method, &format!("{API}/{route}"), body)
+    let path = format!("{API}/{route}");
+    retry
+        .run(
+            &format!("{method} {server_url}{path}"),
+            || server.send_json_status(method.clone(), &path, body),
+            crate::connect_retry::transient_connect_failure_anyhow,
+        )
         .await
-        .map_err(|error| RemoteProxyClientError::ServerUnreachable {
+        .map_err(|failed| RemoteProxyClientError::ServerUnreachable {
             server: server_url.to_string(),
-            detail: format!("{error:#}"),
+            detail: format!("{:#}{}", failed.error, failed.note()),
         })
 }
 
@@ -570,6 +589,8 @@ pub struct DeviceTokenStore {
     device_id: String,
     cache: CacheDir,
     allow_plain_http: bool,
+    /// The budget for transient connection failures (decision Q103).
+    retry: ConnectRetry,
 }
 
 impl DeviceTokenStore {
@@ -588,7 +609,15 @@ impl DeviceTokenStore {
             server,
             device_id,
             allow_plain_http: false,
+            retry: ConnectRetry::new(),
         }
+    }
+
+    /// Draw retries of transient connection failures from `retry`, a budget
+    /// shared with the launch's other calls (decision Q103).
+    pub fn with_connect_retry(mut self, retry: ConnectRetry) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Allow requesting a token over plain HTTP from a non-loopback server
@@ -787,6 +816,7 @@ impl DeviceTokenStore {
         let (status, text) = server_call(
             &self.server,
             &self.server_url,
+            &self.retry,
             Method::POST,
             "device-tokens",
             Some(&request),
@@ -820,6 +850,7 @@ impl DeviceTokenStore {
         match server_call(
             &self.server,
             &self.server_url,
+            &self.retry,
             Method::DELETE,
             &route,
             None::<&()>,
@@ -845,6 +876,9 @@ pub struct RemoteProxyClient {
     server: RestTarget,
     cache: CacheDir,
     tokens: DeviceTokenStore,
+    /// The budget for transient connection failures, shared with the token
+    /// store (decision Q103).
+    retry: ConnectRetry,
 }
 
 impl RemoteProxyClient {
@@ -868,7 +902,17 @@ impl RemoteProxyClient {
             tokens: DeviceTokenStore::new(server_url.clone(), server.clone(), device_id, state_dir),
             server_url,
             server,
+            retry: ConnectRetry::new(),
         }
+    }
+
+    /// Draw retries of transient connection failures, of the server's and
+    /// the proxy's calls alike, from `retry`: a budget shared by every call
+    /// of one launch, so the latency they add stays bounded (decision Q103).
+    pub fn with_connect_retry(mut self, retry: ConnectRetry) -> Self {
+        self.tokens = self.tokens.with_connect_retry(retry.clone());
+        self.retry = retry;
+        self
     }
 
     /// Allow requesting a device token over plain HTTP from a non-loopback
@@ -1016,6 +1060,7 @@ impl RemoteProxyClient {
         let (status, text) = server_call(
             &self.server,
             &self.server_url,
+            &self.retry,
             Method::GET,
             "registration",
             None::<&()>,
@@ -1099,7 +1144,7 @@ impl RemoteProxyClient {
             }
         })?;
         let url = format!("{}{WELL_KNOWN_CA_PEM}", self.proxy.url.origin());
-        let response = client.get(&url).send().await.map_err(|error| self.unreachable(&error))?;
+        let response = self.send_to_proxy(&url, || client.get(&url).send()).await?;
         let status = response.status();
         let body = read_limited(response, MAX_CA_PEM_BYTES)
             .await
@@ -1132,13 +1177,17 @@ impl RemoteProxyClient {
             }
         })?;
         let url = format!("{}{WELL_KNOWN_CAPTURE_SESSIONS}", self.proxy.url.origin());
-        let response = client
-            .post(&url)
-            .header("proxy-authorization", format!("Bearer {}", token.expose()))
-            .json(params)
-            .send()
-            .await
-            .map_err(|error| self.unreachable(&error))?;
+        // Retried only when it could not connect, so no capture session can
+        // be opened twice (decision Q103).
+        let response = self
+            .send_to_proxy(&url, || {
+                client
+                    .post(&url)
+                    .header("proxy-authorization", format!("Bearer {}", token.expose()))
+                    .json(params)
+                    .send()
+            })
+            .await?;
         let status = response.status();
         let body = read_limited(response, MAX_CAPTURE_RESPONSE_BYTES)
             .await
@@ -1162,7 +1211,23 @@ impl RemoteProxyClient {
         }
     }
 
-    fn unreachable(&self, error: &reqwest::Error) -> RemoteProxyClientError {
+    /// Send one request to the proxy, retrying a failure to connect within
+    /// the launch's budget (decision Q103). The URL is logged with each
+    /// retry; it carries no credential (the token travels in a header).
+    async fn send_to_proxy<F, Fut>(&self, url: &str, send: F) -> ClientResult<reqwest::Response>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    {
+        self.retry
+            .run(url, send, |error: &reqwest::Error| {
+                crate::connect_retry::transient_connect_failure(error)
+            })
+            .await
+            .map_err(|failed| self.unreachable(&failed.error, &failed.note()))
+    }
+
+    fn unreachable(&self, error: &reqwest::Error, note: &str) -> RemoteProxyClientError {
         // `{:#}`-style chain without the URL's query (there is none) or any
         // header: reqwest errors never carry request headers.
         let mut detail = error.to_string();
@@ -1172,6 +1237,7 @@ impl RemoteProxyClient {
             detail.push_str(&cause.to_string());
             source = cause.source();
         }
+        detail.push_str(note);
         RemoteProxyClientError::ProxyUnreachable {
             proxy: self.proxy.url.origin().to_string(),
             detail,

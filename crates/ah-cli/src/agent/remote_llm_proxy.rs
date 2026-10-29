@@ -56,6 +56,7 @@ use ah_domain_types::AgentSoftware;
 pub use ah_tui::record::{RECORD_LLM_PROXY_ENV, RecordedLlmProxy};
 use anyhow::Context as _;
 
+use crate::connect_retry::ConnectRetry;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
@@ -102,6 +103,11 @@ pub struct RemoteLlmProxyLaunch {
     /// address.
     #[cfg(target_os = "linux")]
     linux_sandbox_route: std::sync::OnceLock<LinuxSandboxRoute>,
+    /// The launch's one budget for retrying transient connection and name
+    /// resolution failures, drawn from by every call to the server and the
+    /// proxy and by the proxy host's lookup (decision Q103), so the latency
+    /// the retries add to the launch stays bounded.
+    connect_retry: ConnectRetry,
 }
 
 impl RemoteLlmProxyLaunch {
@@ -262,8 +268,19 @@ impl RemoteLlmProxyLaunch {
         }
         let url = &self.proxy.url;
         let addresses: Vec<std::net::IpAddr> = if names_a_host(url) {
-            tokio::net::lookup_host((url.bare_host(), url.port()))
+            // A busy resolver (an mDNS responder answering `EBUSY` for a
+            // `.local` name) is retried within the launch's budget (Q103).
+            self.connect_retry
+                .run(
+                    &format!("resolve {}", url.bare_host()),
+                    || tokio::net::lookup_host((url.bare_host(), url.port())),
+                    crate::connect_retry::transient_lookup_failure,
+                )
                 .await
+                .map_err(|failed| {
+                    let note = failed.note();
+                    anyhow::anyhow!("{}{note}", failed.error)
+                })
                 .with_context(|| {
                     format!(
                         "resolve the remote LLM proxy's host {} on this host, to route the \
@@ -665,6 +682,7 @@ pub fn resolve_for_launch(
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
+        connect_retry: ConnectRetry::new(),
     }))
 }
 
@@ -728,7 +746,8 @@ pub async fn open_capture_session(
         return Ok(Some(launch));
     }
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
     match client.prepare(&params).await {
         Ok(prepared) => {
             let issued = prepared.capture_session;
@@ -1213,7 +1232,8 @@ async fn prepare_relay(
     joined: Option<RecordedLlmProxy>,
 ) -> anyhow::Result<PreparedRelay> {
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
     let url = launch.proxy.url.origin().to_string();
     let failed = |error: crate::llm_proxy_client::RemoteProxyClientError| {
         anyhow::anyhow!(

@@ -5,7 +5,7 @@
   :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
   :last_updated: 2026-10-28
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried.
   :END:
 
 * Introduction
@@ -2856,3 +2856,107 @@
     - [ ] The headless mirror (=--no-viewer=) redraws nothing at the leave
       (see the issue above).
 
+
+** HL20: A remote-mode launch rides out a server or proxy unreachable for a moment (UXFIX 9, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL17
+   :complexity: small
+   :END:
+
+   Reported from the FC4 fleet matrix: on one pin, 3 of 35 one-shot
+   =ai --ah-lite= launches (opencode, agy and codex, on three fleet hosts)
+   failed at once with "the remote LLM proxy https://high-mem-server.local:18443
+   cannot be used, so the agent is not started … the Agent Harbor server
+   http://high-mem-server.local:39030 is unreachable", and all three passed
+   on an immediate retry. Earlier, on nixos-ci-bare-002, the cause was a
+   transient =.local= lookup failure: "dns error: Device or resource busy
+   (os error 16)". No new flag, subcommand or environment variable of Agent
+   Harbor's.
+
+   Where the error came from. =agent::remote_llm_proxy::open_capture_session=
+   and =prepare_relay= wrap every =RemoteProxyClientError= of
+   =llm_proxy_client::RemoteProxyClient= in "cannot be used, so the agent is
+   not started". Before the agent starts, the launch makes up to five network
+   calls: the server's =GET /api/v1/llm-proxy/registration= (every launch),
+   =POST /api/v1/llm-proxy/device-tokens= (no usable stored token), the
+   proxy's =GET /.well-known/agent-harbor/proxy-ca.pem= (stale CA cache) and
+   =POST /.well-known/agent-harbor/capture-sessions= (every launch that opens
+   a session), and, for the Linux namespace sandbox, =lookup_host= of the
+   proxy's name (Q93). Each failed the launch on its first transport error.
+
+   What the spec prescribes. =Remote-LLM-Proxy-Launch.md= § Failure behaviour
+   required a diagnostic for an unreachable proxy and said nothing about
+   transient failures. Decision Q103 (§ "Transient connection failures",
+   indexed in =Remote-LLM-Proxy.md=) adds: a call that fails while
+   connecting (refused, reset, timed out, unreachable, or a failed name
+   resolution, =EBUSY= / =EAI_AGAIN= included) is repeated after 250 ms,
+   500 ms, 1 s and 2 s, one budget (3.75 s) shared by all the launch's
+   calls; TLS failures, every HTTP answer (=4xx=, =5xx=, refusals) and
+   failures after the request was sent are never repeated, so a =POST= can
+   never open a second capture session or issue a second token. Each retry
+   is logged at =warn= (endpoint, attempt, failure); stderr is unchanged
+   until the budget is spent, when the existing diagnostic adds "(retried 4
+   times over 3.75 s as a transient connection failure)".
+
+*** Deliverables
+    - [X] =ah_cli::connect_retry=: =ConnectRetry= (a shared, clonable budget
+      of delays; =run= with a classifier; =Exhausted::note=),
+      =transient_connect_failure= (connect-stage =reqwest= failures with a
+      failed lookup, a transient I/O error or a connect timeout; =rustls=
+      and OpenSSL TLS failures refused) and =transient_lookup_failure=.
+    - [X] =llm_proxy_client=: =server_call=, the CA fetch and the
+      capture-session request go through the budget;
+      =RemoteProxyClient::with_connect_retry= / =DeviceTokenStore::with_connect_retry=.
+    - [X] =remote_llm_proxy=: one =ConnectRetry= per =RemoteLlmProxyLaunch=,
+      given to both clients a launch builds and to the sandbox route's
+      =lookup_host=.
+    - [X] Specs: =Remote-LLM-Proxy-Launch.md= (§ Transient connection
+      failures, § Failure behaviour, § Decisions Q103), =Remote-LLM-Proxy.md=
+      (Q103 index).
+
+*** Verification
+    - test_name: e2e_remote_proxy_launch_rides_out_a_proxy_restart
+      description: The real =ah agent start= in remote mode (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated provider). After a first launch, the proxy is stopped; a second launch starts while it is down and the proxy is restarted on the same port 0.9 s later. The launch succeeds, the agent's request is answered through the proxy, and the retries are in =ah='s log.
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      status: passing 2026-10-29; fails with retries disabled (=take_delay= returning =None=)
+    - test_name: e2e_remote_proxy_unreachable_fails_launch_without_fallback
+      description: Extended: with the proxy stopped the launch still fails with the "unreachable" diagnostic naming the proxy, which now says "retried 4 times over 3.75 s".
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      status: passing 2026-10-29
+    - test_name: remote_proxy_launch_rides_out_a_briefly_unreachable_server_and_proxy
+      description: The real server and proxy behind loopback forwarders that refuse connections for 0.6 s and 1.5 s. =RemoteProxyClient::prepare= succeeds, the shared budget is drawn down by at least three retries, and a =warn= line per retry names the server's and the proxy's endpoints.
+      file: crates/ah-cli/tests/remote_proxy_client.rs
+      status: passing 2026-10-29; fails with retries disabled
+    - test_name: remote_proxy_launch_refuses_a_server_or_proxy_that_stays_down
+      description: A server that is down, a proxy that is down and a proxy whose =.invalid= name never resolves each fail with =ServerUnreachable= / =ProxyUnreachable= saying "retried 4 times", after at least the 3.75 s budget and within it plus 3-5 s.
+      file: crates/ah-cli/tests/remote_proxy_client.rs
+      status: passing 2026-10-29
+    - test_name: remote_proxy_launch_does_not_retry_tls_failures_or_answers
+      description: A proxy listener whose leaf is from another CA fails the capture session after one connection, under 1.5 s, with no budget spent; a server answering 401 to a wrong key fails with =ServerRefused= and no budget spent.
+      file: crates/ah-cli/tests/remote_proxy_client.rs
+      status: passing 2026-10-29
+    - test_name: connect_retry::tests (10 tests)
+      description: Real refused connection, real unresolvable name (=reqwest= and =lookup_host=), =EBUSY= (os error 16) and a TLS handshake against a non-TLS listener on both linked TLS backends (OpenSSL and rustls); recovery within the budget, exhaustion with the note, clones sharing one budget, a non-transient failure not retried, the default budget of 3.75 s.
+      file: crates/ah-cli/src/connect_retry.rs
+      status: passing 2026-10-29
+    - test_name: HL20 regression runs
+      description: The remote-proxy unit tests of =ah-cli= (73), =remote_proxy_client=, =remote_llm_proxy_e2e=, =servers_proxy_cli=, =health_proxy_trust_e2e= and =held_login_remote_launch_e2e=; clippy =-D warnings= and rustfmt on =ah-cli=.
+      file: (suites)
+      status: passed 2026-10-29 apart from =e2e_a_switched_grok_session_adopts_its_new_login_by_m1_prime= and =e2e_a_switched_claude_code_session_adopts_its_new_login_by_m1_prime=, which time out at 70 s with the change stashed too, so predate it, and =e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review=, which timed out under the suite's load and passes run alone
+
+*** Key Source Files
+    - crates/ah-cli/src/connect_retry.rs - The budget and the classifiers.
+    - crates/ah-cli/src/llm_proxy_client.rs - The server and proxy calls.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - The launch's one budget.
+
+*** Outstanding Tasks
+    - [ ] Verify on the fleet (the FC4 one-shot matrix).
+    - [ ] The server client's credential refresh (=ensure_fresh_credential=,
+      not used by an =api_key= catalog entry) reports its errors as text, so
+      a transient failure there is not retried.
+    - [ ] A connect that hangs rather than fails (no RST, no ICMP) waits for
+      the client's own timeout before it counts as one failed attempt; the
+      budget bounds the delays, not the attempts' durations.
+    - [ ] A recorded launch prepares in two processes (the recorder's and the
+      inner launch), each with its own budget.

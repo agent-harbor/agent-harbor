@@ -42,6 +42,7 @@ pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
+pub mod connect_retry;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;
