@@ -22,6 +22,7 @@
 //! - `groq` - Groq Code CLI agent
 //! - `amp` - Amp agent
 //! - `grok-build` - Grok Build CLI agent
+//! - `muse` - Meta Muse Code CLI agent
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -227,6 +228,14 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// The ledger of native sessions Agent Harbor recorded, which the import skips
+// (specs/Fleet-Session-Archive.md §3 "Exclusions", FSA6)
+pub mod recorded_native_sessions;
+
+// Whether a live process owns a native session, before it is resumed in place
+// (specs/Fleet-Session-Archive.md §5, FSA7b)
+pub mod native_session_owner;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
@@ -236,6 +245,7 @@ pub mod claude;
 
 #[cfg(feature = "codex")]
 pub mod codex;
+pub mod codex_hook_trust;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
@@ -277,6 +287,9 @@ pub mod qwen;
 
 #[cfg(feature = "grok-build")]
 pub mod grok;
+
+#[cfg(feature = "muse")]
+pub mod muse;
 
 pub mod antigravity;
 pub mod antigravity_gui;
@@ -404,7 +417,7 @@ pub use message_detector_integration::{
 pub use session_watchers::{
     ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
     IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, content_hash, create_watcher_for_path,
+    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
     infer_agent_type_from_path,
 };
 
@@ -414,7 +427,7 @@ pub use session_watchers::recorder_ingest::{
     NativeSessionWatchPlan, agent_has_recorder_session_watcher,
     native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
     native_session_file_matching_metadata, prepare_recorder_session_watcher,
-    spawn_recorder_session_watcher,
+    prepare_recorder_session_watcher_resuming, spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent
@@ -476,6 +489,11 @@ pub fn amp() -> amp::AmpAgent {
 #[cfg(feature = "grok-build")]
 pub fn grok() -> grok::GrokAgent {
     grok::GrokAgent::new()
+}
+
+#[cfg(feature = "muse")]
+pub fn muse() -> muse::MuseAgent {
+    muse::MuseAgent::new()
 }
 
 pub fn antigravity() -> antigravity::AntiGravityAgent {
@@ -540,6 +558,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "grok-build")]
         "grok" => Some(Box::new(grok::GrokAgent::new())),
 
+        #[cfg(feature = "muse")]
+        "muse" => Some(Box::new(muse::MuseAgent::new())),
+
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
             let home =
@@ -598,6 +619,9 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "grok-build")]
         agents.push("grok");
+
+        #[cfg(feature = "muse")]
+        agents.push("muse");
 
         agents.push("agy");
         agents.push("antigravity");
@@ -681,6 +705,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -776,6 +801,8 @@ mod tests {
             "agy",
             #[cfg(feature = "grok-build")]
             "grok",
+            #[cfg(feature = "muse")]
+            "muse",
             #[cfg(feature = "opencode")]
             "opencode",
             #[cfg(feature = "amp")]
@@ -863,6 +890,29 @@ mod tests {
 
         #[cfg(feature = "grok-build")]
         assert!(agents.contains(&"grok"));
+
+        #[cfg(feature = "muse")]
+        assert!(agents.contains(&"muse"));
+    }
+
+    /// `agent_by_name("muse")` returns the Muse executor, and
+    /// `available_agents()` lists it, when the `muse` feature is on (Muse
+    /// campaign M3).
+    #[cfg(feature = "muse")]
+    #[test]
+    fn test_muse_registry_lookup() {
+        assert!(
+            available_agents().contains(&"muse"),
+            "available_agents() must include Muse Code when the muse feature is enabled"
+        );
+        let agent = agent_by_name("muse").expect("agent_by_name(\"muse\") should resolve");
+        assert_eq!(agent.name(), "muse");
+        assert_eq!(muse().name(), "muse");
+        // The domain spelling REST sessions carry resolves to the same adapter.
+        assert_eq!(
+            agent_by_name(ah_domain_types::AgentSoftware::Muse.cli_arg()).map(|a| a.name()),
+            Some("muse")
+        );
     }
 
     /// Verifies Grok is exposed by the public agent registry when compiled in.
@@ -1103,6 +1153,7 @@ mod tests {
             AgentSoftware::AntiGravity => Some("agy"),
             AgentSoftware::Antigravity => Some("antigravity"),
             AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
+            AgentSoftware::Muse => cfg!(feature = "muse").then_some("muse"),
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

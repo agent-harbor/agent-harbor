@@ -365,6 +365,7 @@ mod tests {
     /// This test verifies that the traits are object-safe by using trait objects.
     /// The test passes if the code compiles.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_trait_object_safety() {
         // The mere existence of the assert functions above with `&dyn Trait`
         // parameters proves the traits are object-safe. This test just ensures
@@ -374,6 +375,7 @@ mod tests {
     /// Test that Box<dyn ContainedProcess> can be returned from a function.
     /// This is important for the ProcessContainer::spawn return type.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_boxed_trait_object() {
         // This compiles only if ContainedProcess is object-safe
         fn _accepts_boxed(_: Box<dyn ContainedProcess>) {}

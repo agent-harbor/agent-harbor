@@ -28,6 +28,7 @@ pub mod issue;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;
+pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
@@ -42,6 +43,7 @@ pub mod network;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
+pub mod prompt_assembly;
 pub mod reconciler;
 pub mod remote_llm_proxy;
 pub mod repo_llm_policy;

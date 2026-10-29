@@ -209,8 +209,8 @@ The credentials are stored in the `$HOME/.config/gh` directory. Within this dire
 2. **Personal Access Token (PAT)**:
 
    ```bash
-   export GH_TOKEN="ghp_..."
-   export GITHUB_TOKEN="ghp_..."  # Alternative
+   export GH_TOKEN="github_pat_..."  # a fine-grained token; 1.0.40 refuses classic ghp_ tokens
+   export GITHUB_TOKEN="github_pat_..."  # Alternative
    ```
 
 3. **OAuth token** (via interactive login):
@@ -228,6 +228,31 @@ The credentials are stored in the `$HOME/.config/gh` directory. Within this dire
 **Copilot plan** and can be issued for **up to a year or non-expiring** — a shareable long-lived
 credential. Inside GitHub Actions the built-in `GITHUB_TOKEN` works directly (since 2026-07). See the
 cross-agent comparison in [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
+**Copilot CLI 1.0.40** reads `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` (in that order),
+then its stored login (the OS keychain, service `copilot-cli`, or the plaintext
+`$COPILOT_HOME/config.json`: `copilotTokens` keyed `<host>:<login>`), then `gh auth token`. It
+refuses classic `ghp_` tokens. It sends the token itself as `Authorization: Bearer` to the
+Copilot model API (no Copilot-token exchange). A token starting with `openshell:resolve:env:`
+is accepted without the check at `api.github.com` and sent to `api.githubcopilot.com`.
+
+**Remote LLM proxy.** A Copilot account is a `gho_` or `github_pat_` token
+(`ah credentials add copilot` / `import copilot`); the device's Copilot runs with the
+`openshell:resolve:env:` placeholder and `--disable-builtin-mcps`, and the proxy replaces the
+placeholder on `api.githubcopilot.com` only
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md), decision
+Q55).
+
+### Credential switching
+
+Not measured by the credential-switch probe
+([Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)). Copilot CLI keeps its
+login in the OS keychain (service `copilot-cli`) unless the user agrees to the plaintext
+`config.json`, whose token map's field name differs between releases (`copilot_tokens` in 1.0.21,
+`copilotTokens` reported for 1.0.40) and has not been verified on a pinned release. Its credential is
+a GitHub token sent as `Authorization: Bearer` with no client identity beside it, so the proxy's
+substitution (decision Q55) rewrites nothing of the agent's own and ACS-AREQ1 is not at stake. Adding
+a probe profile needs the verified plaintext format first.
 
 ### Agent Harbor Output Options Mapping
 

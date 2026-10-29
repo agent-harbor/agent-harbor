@@ -64,7 +64,7 @@ async fn configure_inner(
         .transpose()?
         .unwrap_or_default();
     let enclosing = std::env::var("AH_SESSION_ID").ok();
-    let supervisor = std::env::var("AH_SUPERVISOR_SESSION_ID").ok();
+    let supervisor = crate::session_progress::notify_session_from_env();
     // A bare `ah agent start` inherits clap's session-id default from its
     // parent. It must get a new identity. Recorder and daemon launches already
     // own an id, established by their context snapshot or runner socket.
@@ -180,11 +180,18 @@ async fn configure_inner(
     config
         .env_vars
         .retain(|(key, _)| !["AH_SESSION_ID", ARTIFACTS_ENV, REPORT_ENV].contains(&key.as_str()));
-    // These are routing coordinates, not access to the parent's ledger.
-    // Export deliberately through command env so the sandbox's inherited-env
-    // allowlist does not erase the parent named by the blocker command.
-    config.env_vars.retain(|(key, _)| key != "AH_SUPERVISOR_SESSION_ID");
-    config.env_vars.push(("AH_SUPERVISOR_SESSION_ID".into(), parents[0].clone()));
+    // The DIRECT parent is a routing coordinate, not access to its ledger.
+    // Export it deliberately through command env so the sandbox's
+    // inherited-env allowlist does not erase the parent named by the blocker
+    // command. It is deliberately NOT the notification recipient
+    // (`AH_NOTIFY_SESSION_ID` / its alias `AH_SUPERVISOR_SESSION_ID`): a
+    // reviewer's parent is its review-run node, whose queue no monitor reads,
+    // while its notifications belong to the agent that ran `ah review`. The
+    // recipient is inherited unchanged (specs/Agent-Notification-Channel.md
+    // § "The parent and the notification recipient are two variables").
+    let parent_env = crate::session_progress::ENV_PARENT_SESSION_ID;
+    config.env_vars.retain(|(key, _)| key != parent_env);
+    config.env_vars.push((parent_env.into(), parents[0].clone()));
     if let Ok(server) = std::env::var("AH_REMOTE_SERVER") {
         if !server.trim().is_empty() {
             config.env_vars.retain(|(key, _)| key != "AH_REMOTE_SERVER");

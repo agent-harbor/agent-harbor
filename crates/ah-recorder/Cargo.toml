@@ -27,6 +27,10 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# SDS4: the `AHRE` recipient envelope seals an `.ahr` recording to the history
+# database's X25519 recipient public key, reusing the vault's sealed-box and
+# key-committing AEAD rather than rolling new crypto (`src/recording_seal.rs`).
+ah-vault-crypto = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 # `src/agent_shell.rs` asks this crate, rather than a second probe of its

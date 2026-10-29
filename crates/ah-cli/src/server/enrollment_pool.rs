@@ -44,6 +44,7 @@ use tracing::{info, warn};
 use crate::enroll::bootstrap_token::{
     BootstrapTokenIdentity, compatible_org_id, decode_bootstrap_token_identity,
 };
+use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
 /// Per-enrollment runtime telemetry surfaced via `ah enroll status`
@@ -478,6 +479,10 @@ pub struct PoolConfig {
     /// the *repeat* that is throttled, which is what keeps a persistently
     /// revoked device from hammering the mint endpoint.
     pub remint_backoff: BackoffPolicy,
+    /// Account Limits AL17: report this host's limit observations to each
+    /// enrollment's server while it is connected ([`AccountLimitsReporting`]).
+    /// `None` (the default) reports nothing.
+    pub account_limits: Option<AccountLimitsReporting>,
 }
 
 impl PoolConfig {
@@ -488,6 +493,7 @@ impl PoolConfig {
             heartbeat: HeartbeatPolicy::production(),
             remint: None,
             remint_backoff: BackoffPolicy::production(),
+            account_limits: None,
         }
     }
 
@@ -504,6 +510,13 @@ impl PoolConfig {
     /// Install the §2.4.1 revocation recovery for every enrollment in this pool.
     pub fn with_revocation_recovery(mut self, remint: Arc<dyn RevocationRecovery>) -> Self {
         self.remint = Some(remint);
+        self
+    }
+
+    /// Report the limit observations `reporting` names over every
+    /// enrollment's connection (Account Limits AL17).
+    pub fn with_account_limits_reporting(mut self, reporting: AccountLimitsReporting) -> Self {
+        self.account_limits = Some(reporting);
         self
     }
 
@@ -1125,6 +1138,7 @@ async fn run_enrollment_task(
                         live: &live,
                         agent_results: &agent_results,
                         features: &features,
+                        account_limits: config.account_limits.as_ref(),
                     },
                     config.heartbeat,
                 )
@@ -1557,6 +1571,8 @@ struct DriveHandles<'a> {
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
     agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
     features: &'a Arc<FeatureAdvertiser>,
+    /// Account Limits AL17: the reporting this pool was configured with.
+    account_limits: Option<&'a AccountLimitsReporting>,
 }
 
 async fn drive_connection(
@@ -1573,6 +1589,7 @@ async fn drive_connection(
         live,
         agent_results,
         features,
+        account_limits,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1787,8 +1804,23 @@ async fn drive_connection(
         }
     });
 
+    // Account Limits AL17: report this host's limit observations while this
+    // connection is up; the worker stops with it (the handle is dropped on
+    // every return path) and the next connection resumes from the cursor.
+    let _account_limits_reporter =
+        account_limits.map(|reporting| reporting.spawn(name, conn, &hello_ident.executor_id));
+
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Executor-Enrollment §3.1.1 / §3.7 "Renewal": the SVID this daemon
+    // redeemed itself is renewed two thirds into its lifetime, while the
+    // connection stays up.
+    let renewal = renewable_identity(entry, &hello_ident.org_id);
+    let mut renew_at = match renewal.as_ref() {
+        Some(identity) => next_renewal_instant(identity).await,
+        None => None,
+    };
 
     // Wrap the heartbeat loop so every return path tears down the
     // dispatcher task too — leaving it orphaned across reconnects would
@@ -1841,6 +1873,13 @@ async fn drive_connection(
                 );
                 return ConnectionOutcome::Disconnected;
             }
+            () = sleep_until_renewal(renew_at) => {
+                let Some(identity) = renewal.as_ref() else {
+                    renew_at = None;
+                    continue;
+                };
+                renew_at = renew_identity(name, identity, conn).await;
+            }
             _ = notify_reload.notified() => {
                 // Reload poke; check if the parent wants us to pause.
                 let s = status.read().await;
@@ -1849,6 +1888,95 @@ async fn drive_connection(
                     return ConnectionOutcome::Disconnected;
                 }
             }
+        }
+    }
+}
+
+/// The identity this enrollment renews itself, if any: the certificate, key and
+/// CA bundle the daemon redeemed into the enrollment's identity directory
+/// (the bootstrap path, `identity-provider = "spiffe"` with a
+/// `bootstrap_source`). Material an operator supplies is rotated by whoever
+/// issued it (`crate::server::svid_renewal`).
+fn renewable_identity(
+    entry: &EnrollmentEntry,
+    org_id: &str,
+) -> Option<crate::server::svid_renewal::RenewableIdentity> {
+    if !matches!(
+        entry.identity_provider,
+        ah_enroll_config::IdentityProviderKind::Spiffe
+    ) {
+        return None;
+    }
+    let bootstrap_source = entry.bootstrap_source.as_deref()?;
+    let identity_dir =
+        production_connector::identity_dir_for_bootstrap_source(bootstrap_source, &entry.name)
+            .ok()?;
+    Some(
+        crate::server::svid_renewal::RenewableIdentity::in_identity_dir(
+            &identity_dir,
+            entry.remote_server.clone(),
+            org_id,
+        ),
+    )
+}
+
+/// When `identity` is next due for renewal, as a timer deadline; `None` when
+/// the certificate cannot be read (nothing to renew).
+async fn next_renewal_instant(
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+) -> Option<tokio::time::Instant> {
+    let due = identity.renew_at_unix().await.ok()?;
+    let wait = u64::try_from(due.saturating_sub(chrono::Utc::now().timestamp())).unwrap_or(0);
+    Some(tokio::time::Instant::now() + Duration::from_secs(wait))
+}
+
+/// A future that completes at `at`, or never.
+async fn sleep_until_renewal(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Renew `identity`, tell the gateway on `conn`, and return when to renew
+/// next: the renewed certificate's due time, or a retry
+/// ([`crate::server::svid_renewal::RENEWAL_RETRY`]) after a failure. A
+/// renewal the gateway does not adopt is still kept on disk: the next
+/// reconnect presents it.
+async fn renew_identity(
+    name: &str,
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+    conn: &quinn::Connection,
+) -> Option<tokio::time::Instant> {
+    match identity.renew().await {
+        Ok(renewed) => {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                serial = %renewed.serial_hex,
+                not_after = renewed.not_after_unix,
+                "renewed this enrollment's SVID"
+            );
+            if let Err(err) = crate::server::svid_renewal::announce(conn, &renewed.serial_hex).await
+            {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    error = %format!("{err:#}"),
+                    "the gateway did not adopt the renewed SVID; the next reconnect presents it"
+                );
+            }
+            next_renewal_instant(identity).await
+        }
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %format!("{err:#}"),
+                retry_in_secs = crate::server::svid_renewal::RENEWAL_RETRY.as_secs(),
+                "SVID renewal failed; will retry"
+            );
+            Some(tokio::time::Instant::now() + crate::server::svid_renewal::RENEWAL_RETRY)
         }
     }
 }
@@ -2060,7 +2188,16 @@ async fn advertised_features(
             FeatureManifest::default()
         }
     };
-    let merged = merge_with_manifest(probed.features, &manifest);
+    // This executor answers `ResumeAgent` (Fleet-Session-Archive.md §5,
+    // "Executor targeting"), and says so (`sessions.resume`, §6.8), so the hub
+    // never places a continuation on an executor built before it. It joins the
+    // discovered set before the manifest merge, so an operator's manifest
+    // override can force-disable it like any probed feature.
+    let mut probed_features = probed.features;
+    let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
+    probed_features.retain(|feature| feature.name != resume_feature.name);
+    probed_features.push(resume_feature);
+    let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(
             component = "ah-enrollment-pool",
@@ -2085,6 +2222,31 @@ async fn advertised_features(
         features.retain(|f| f.name != vault_device.name);
         features.push(vault_device);
     }
+    // Whether the account this executor runs agent sessions as can become
+    // root (Executor-Enrollment §3.1.1): an informational label that no
+    // placement rule reads. Appended after the manifest merge, like the vault
+    // device, so a manifest cannot rewrite it.
+    let session_root =
+        tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+            .await
+            .unwrap_or_else(|error| {
+                ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                    None,
+                    format!("the probe did not complete: {error}"),
+                )
+            });
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        access = session_root.access.as_str(),
+        account = ?session_root.account,
+        via = ?session_root.via,
+        detail = ?session_root.detail,
+        "reporting whether the session account can become root (informational)"
+    );
+    let session_root = session_root.to_feature();
+    features.retain(|f| f.name != session_root.name);
+    features.push(session_root);
     features
 }
 
@@ -2125,7 +2287,7 @@ async fn send_hello_and_await_ack(
     ident: &HelloIdentity,
     features: Vec<ah_domain_types::executor_features::FeatureDescriptor>,
 ) -> Result<HelloOutcome> {
-    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+    use ah_connectivity::control_messages::{AuthzContext, Hello};
     use anyhow::Context;
 
     let mut authz = AuthzContext::new(ident.org_id.clone());
@@ -2200,6 +2362,355 @@ async fn send_hello_and_await_ack(
             "expected HelloAck reply, got {:?}",
             std::mem::discriminant(&other)
         ),
+    }
+}
+
+// =============================================================================
+// Account Limits AL17: executor → server limit reporting
+// =============================================================================
+
+/// How long one report may take before the round counts as failed (the
+/// connection is up but the gateway does not answer).
+const ACCOUNT_LIMITS_REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest answer to a report the executor reads.
+const ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
+/// Account Limits AL17 (`specs/Account-Limits-Dashboard.md` § Multi-device
+/// synchronization, "Executor → server"): what an enrollment needs to report
+/// the limit observations of the sessions it runs to its server.
+///
+/// The sessions' proxies record into this host's database
+/// (`--account-limits-database`, sink (a)) under this host's device id. While
+/// an enrollment is connected, a worker
+/// ([`ah_rest_server::account_limits::sync::SyncWorker`], push only) sends
+/// that device's observations numbered after the last acknowledgement, in
+/// batches of at most 500, as [`ControlMessage::ReportAccountLimitObservations`]
+/// on streams of the enrollment's SVID-authenticated connection. The server
+/// stores them under the SVID's executor (`executor:<id>`), acknowledges each batch after
+/// its commit with its estimate of this executor's clock skew, and the
+/// worker moves the cursor (`account_limit_sync_cursors`, server id
+/// `executor:<enrollment>`) only then: a report lost with its connection is
+/// sent again on the next one, and the server stores a replayed observation
+/// once. An executor that lost its database is told where the server's
+/// numbering stands (`local_seq_conflict`) and renumbers above it.
+///
+/// [`ControlMessage::ReportAccountLimitObservations`]: ah_connectivity::control_messages::ControlMessage::ReportAccountLimitObservations
+#[derive(Clone)]
+pub struct AccountLimitsReporting {
+    /// The database the sessions' proxies record into.
+    pub database: Arc<ah_local_db::Database>,
+    /// The organization of that database's rows (a device database's
+    /// default).
+    pub org_id: String,
+    /// This host's device id: the device of the rows to report.
+    pub device_id: String,
+}
+
+impl AccountLimitsReporting {
+    /// Report the observations `device_id` recorded in `database`.
+    pub fn new(database: Arc<ah_local_db::Database>, device_id: impl Into<String>) -> Self {
+        Self {
+            database,
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            device_id: device_id.into(),
+        }
+    }
+
+    /// The reporting of this host: the executor's durable database (the
+    /// daemon database, where its epoch fence lives and its sessions'
+    /// proxies record) and this host's device id. `None` (logged) when
+    /// either cannot be resolved: the executor then serves on and reports
+    /// nothing.
+    pub async fn for_this_host() -> Option<Self> {
+        let device_id = match crate::daemon::account_limits_import::daemon_device_id() {
+            Ok(device_id) => device_id,
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %format!("{error:#}"),
+                    "account limits: no device id; this executor reports no limit observations"
+                );
+                return None;
+            }
+        };
+        let path = ah_server::recorder::default_daemon_db_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: no database directory; this executor reports no limit \
+                     observations"
+                );
+                return None;
+            }
+        }
+        match ah_local_db::Database::open_sqlite_path(&path, &Default::default()).await {
+            Ok(database) => Some(Self::new(Arc::new(database), device_id)),
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: the database does not open; this executor reports no limit \
+                     observations"
+                );
+                None
+            }
+        }
+    }
+
+    /// The cursor name of enrollment `name`.
+    fn server_id(name: &str) -> String {
+        format!("executor:{name}")
+    }
+
+    /// Start the push-only worker for one connection of enrollment `name`.
+    /// Dropping the handle stops it.
+    fn spawn(
+        &self,
+        name: &str,
+        conn: &quinn::Connection,
+        executor_id: &str,
+    ) -> ah_rest_server::account_limits::sync::SyncWorkerHandle {
+        use ah_rest_server::account_limits::sync::{
+            SyncStatusHandle, SyncTarget, SyncWorker, SyncWorkerDeps, TargetResolution,
+            spawn_sync_worker,
+        };
+        let target = SyncTarget {
+            server_id: Self::server_id(name),
+            transport: Arc::new(QuicObservationsTransport {
+                conn: conn.clone(),
+                executor_id: executor_id.to_string(),
+                not_served: std::sync::atomic::AtomicBool::new(false),
+            }),
+        };
+        spawn_sync_worker(SyncWorker::new(SyncWorkerDeps {
+            database: self.database.clone(),
+            org_id: self.org_id.clone(),
+            device_id: self.device_id.clone(),
+            targets: Arc::new(move || TargetResolution::Target(target.clone())),
+            clock: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            // Nobody reads an executor's state: it shows no dashboard.
+            status: SyncStatusHandle::default(),
+        }))
+    }
+}
+
+/// The executor's reports, over one enrollment connection.
+struct QuicObservationsTransport {
+    conn: quinn::Connection,
+    executor_id: String,
+    /// Set once this connection's gateway showed that it stores no reports
+    /// ([`ReportAnswer::NotServed`]). Every later round then waits for the
+    /// connection to end instead of asking again; the next connection asks
+    /// afresh (it may reach an upgraded gateway).
+    not_served: std::sync::atomic::AtomicBool,
+}
+
+/// How a gateway answered one report stream.
+#[derive(Debug, PartialEq)]
+enum ReportAnswer {
+    /// An answer to the report (boxed: a control message is large).
+    Answer(Box<ControlMessage>),
+    /// The gateway takes no reports on this connection. Either it closed the
+    /// stream without an answer (a gateway older than AL17 cannot decode the
+    /// message and only finishes the stream), or it answered `unavailable`
+    /// (no database, or a database login that may not store account limits,
+    /// such as the hosted `ah_executor_gateway`). Asked again on the same
+    /// connection it answers the same every round, and both sides would log
+    /// it each time.
+    NotServed,
+}
+
+/// Read the bytes a gateway answered a report with.
+fn decode_report_answer(answer: &[u8]) -> Result<ReportAnswer> {
+    use ah_executor_control_proto::account_limits::UNAVAILABLE_CODE;
+    use anyhow::Context as _;
+    if answer.is_empty() {
+        return Ok(ReportAnswer::NotServed);
+    }
+    let message =
+        serde_json::from_slice::<ControlMessage>(answer).context("decode the report's answer")?;
+    Ok(match message {
+        ControlMessage::AccountLimitObservationsRefused(refused)
+            if refused.code == UNAVAILABLE_CODE =>
+        {
+            ReportAnswer::NotServed
+        }
+        other => ReportAnswer::Answer(Box::new(other)),
+    })
+}
+
+#[async_trait]
+impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTransport {
+    async fn post_batch(
+        &self,
+        _device_id: &str,
+        batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitObservationsAck,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        use ah_executor_control_proto::account_limits::{
+            BAD_REQUEST_CODE, EXECUTOR_MISMATCH_CODE, LOCAL_SEQ_CONFLICT_CODE, UNAVAILABLE_CODE,
+        };
+        use ah_rest_server::account_limits::sync::SyncError;
+        use std::sync::atomic::Ordering;
+        if self.not_served.load(Ordering::Relaxed) {
+            self.conn.closed().await;
+            return Err(SyncError::Unreachable);
+        }
+        let report = ah_executor_control_proto::ReportAccountLimitObservations {
+            executor_id: self.executor_id.clone(),
+            batch: serde_json::to_value(batch)
+                .map_err(|error| SyncError::Local(format!("encode the batch: {error}")))?,
+        };
+        let answer = tokio::time::timeout(
+            ACCOUNT_LIMITS_REPORT_TIMEOUT,
+            report_account_limit_observations(&self.conn, &report),
+        )
+        .await
+        .map_err(|_| SyncError::Unreachable)?
+        .map_err(|error| {
+            tracing::debug!(
+                component = "ah-enrollment-pool",
+                error = %format!("{error:#}"),
+                "account limits: the report did not reach the server"
+            );
+            SyncError::Unreachable
+        })?;
+        let answer = match answer {
+            ReportAnswer::Answer(answer) => *answer,
+            ReportAnswer::NotServed => {
+                if !self.not_served.swap(true, Ordering::Relaxed) {
+                    info!(
+                        component = "ah-enrollment-pool",
+                        executor_id = %self.executor_id,
+                        "account limits: this gateway stores no limit observations (an older \
+                         version, or no account-limits store); not reporting on this connection"
+                    );
+                }
+                // The round waits here until the connection ends, and the
+                // worker stops with it; nothing is asked again meanwhile.
+                self.conn.closed().await;
+                return Err(SyncError::Unreachable);
+            }
+        };
+        match answer {
+            ControlMessage::AccountLimitObservationsReported(reported) => {
+                Ok(ah_rest_api_contract::AccountLimitObservationsAck {
+                    acked_through_seq: reported.acked_through_seq,
+                    clock_skew_ms: reported.clock_skew_ms,
+                })
+            }
+            ControlMessage::AccountLimitObservationsRefused(refused) => {
+                match (refused.code.as_str(), refused.resume_after_seq) {
+                    (LOCAL_SEQ_CONFLICT_CODE, Some(resume_after_seq)) => {
+                        Err(SyncError::SequenceTaken { resume_after_seq })
+                    }
+                    (code, _) => Err(SyncError::Refused {
+                        // The REST status of the same answer, for the log.
+                        status: match code {
+                            BAD_REQUEST_CODE => 400,
+                            EXECUTOR_MISMATCH_CODE => 403,
+                            UNAVAILABLE_CODE => 503,
+                            _ => 500,
+                        },
+                        device_identity: code == EXECUTOR_MISMATCH_CODE,
+                    }),
+                }
+            }
+            other => Err(SyncError::Local(format!(
+                "unexpected answer {:?}",
+                std::mem::discriminant(&other)
+            ))),
+        }
+    }
+
+    async fn pull(
+        &self,
+        _changed_since: Option<i64>,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitsSyncWindows,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        // Never called: `pulls` is false.
+        Err(ah_rest_server::account_limits::sync::SyncError::NotConfigured)
+    }
+
+    fn pulls(&self) -> bool {
+        false
+    }
+}
+
+/// Send `report` on a fresh stream of `conn` and read the gateway's answer.
+async fn report_account_limit_observations(
+    conn: &quinn::Connection,
+    report: &ah_executor_control_proto::ReportAccountLimitObservations,
+) -> Result<ReportAnswer> {
+    use anyhow::Context as _;
+    let (mut send, mut recv) = conn.open_bi().await.context("open a report stream")?;
+    let encoded = serde_json::to_vec(&ControlMessage::ReportAccountLimitObservations(
+        report.clone(),
+    ))
+    .context("encode the report")?;
+    send.write_all(&encoded).await.context("send the report")?;
+    send.finish().context("finish the report")?;
+    let answer = recv
+        .read_to_end(ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES)
+        .await
+        .context("read the report's answer")?;
+    decode_report_answer(&answer)
+}
+
+#[cfg(test)]
+mod report_answer_tests {
+    use super::*;
+    use ah_executor_control_proto::account_limits::{
+        AccountLimitObservationsRefused, AccountLimitObservationsReported, INTERNAL_CODE,
+        UNAVAILABLE_CODE,
+    };
+
+    fn encoded(message: ControlMessage) -> Vec<u8> {
+        serde_json::to_vec(&message).expect("encode")
+    }
+
+    /// A gateway that cannot take reports (an older one closes the stream
+    /// unanswered; one without an account-limits store answers
+    /// `unavailable`) is told apart from every other answer, so the executor
+    /// stops asking it on that connection. An `internal` failure may pass and
+    /// is retried; an acknowledgement is an answer.
+    #[test]
+    fn a_gateway_that_takes_no_reports_is_told_apart() {
+        assert_eq!(
+            decode_report_answer(b"").expect("empty"),
+            ReportAnswer::NotServed
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(ControlMessage::AccountLimitObservationsRefused(
+                AccountLimitObservationsRefused::new(UNAVAILABLE_CODE)
+            )))
+            .expect("unavailable"),
+            ReportAnswer::NotServed
+        );
+        let internal = ControlMessage::AccountLimitObservationsRefused(
+            AccountLimitObservationsRefused::new(INTERNAL_CODE),
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(internal.clone())).expect("internal"),
+            ReportAnswer::Answer(Box::new(internal))
+        );
+        let reported =
+            ControlMessage::AccountLimitObservationsReported(AccountLimitObservationsReported {
+                acked_through_seq: 4,
+                clock_skew_ms: 0,
+            });
+        assert_eq!(
+            decode_report_answer(&encoded(reported.clone())).expect("reported"),
+            ReportAnswer::Answer(Box::new(reported))
+        );
+        assert!(decode_report_answer(b"{not json").is_err());
     }
 }
 
@@ -2582,7 +3093,7 @@ pub mod production_connector {
         Ok(RemoteTarget { addr, host })
     }
 
-    fn identity_dir_for_bootstrap_source(
+    pub(crate) fn identity_dir_for_bootstrap_source(
         bootstrap_source: &std::path::Path,
         enrollment_name: &str,
     ) -> Result<std::path::PathBuf> {
@@ -2832,7 +3343,7 @@ pub mod production_connector {
     /// Anything that is not a regular file — a symlink, a directory, a FIFO
     /// — is refused outright rather than unlinked, so this never deletes a
     /// path whose meaning it does not own.
-    async fn write_identity_material(
+    pub(crate) async fn write_identity_material(
         path: &std::path::Path,
         contents: &str,
         mode: u32,
@@ -2880,6 +3391,24 @@ pub mod production_connector {
             .with_context(|| format!("write `{}`", path.display()))?;
         file.sync_all().await.with_context(|| format!("sync `{}`", path.display()))?;
         Ok(())
+    }
+
+    /// The HTTP client an enrollment daemon talks to its server's enrollment
+    /// endpoint with: the bootstrap redemption and the SVID renewal
+    /// (`crate::server::svid_renewal`).
+    ///
+    /// Dev-mode: the LR3 image dials a local server on the host which uses a
+    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
+    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
+    /// production should pin the CA.
+    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10));
+        if std::env::var_os("AH_INSECURE_TLS").is_some() {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder.build().context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -2930,17 +3459,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        // Dev-mode: the LR3 image dials a local server on the host
-        // which uses a self-signed dev cert. Accept invalid TLS only
-        // when explicitly opted in via AH_INSECURE_TLS=1 (set by the
-        // build script / dev runner); production should pin the CA.
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let client = builder.build().context("build reqwest client")?;
+        let client = enrollment_http_client()?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

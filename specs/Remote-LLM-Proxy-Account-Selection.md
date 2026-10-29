@@ -14,7 +14,13 @@ _Serves:_ [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-c
 
 _Implementation status:_ ✓ proxy-side selection, durable session affinity,
 the portable policy and its enforcement, runtime switching and wait-out in
-`serve-remote`, and the device side of `ah agent start` (decisions Q33-Q38).
+`serve-remote`, and the device side of `ah agent start` (decisions Q33-Q38),
+and the roll-over past every limited account (Q94).
+✓ Account health (Q95): a `401` marks an account unhealthy only when it
+persists or a second channel confirms it; in `serve-remote` and in the
+device's local switcher ([§ Local mode](#local-mode)); the second channel itself is a
+pluggable hook with no provider implementation yet
+([§ Account health](#account-health)).
 🚧 Device-side recording is limited to launches that open their own capture
 session (a recorded launch joins the recorder's session and records no
 account on the device; the proxy's own affinity record still holds).
@@ -60,6 +66,19 @@ the explanation only when nothing but known-not-entitled accounts remain. A host
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 
+> ✓ **Approved and implemented 2026-10-27** (Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86),
+> [§ Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+> when an account has credentials on several devices, selection also reads
+> the merged limits of the other devices (the limit view the custodian's sync
+> writes for the proxy: a limited window with a future reset excludes the
+> account in selection, in the switch's alternates and in the wait-out's
+> earliest release), live load counts the sessions every device reports for
+> the account (while the view is fresh), and switching and wait-out never
+> treat another credential of the same account as an alternate: the
+> candidates are accounts. Affinity stays to the account. Not yet: a
+> workstation's own `load` reports.
+
 In order; the first that applies wins:
 
 1. **A named account** (`account`). It must exist in the proxy host's
@@ -70,7 +89,10 @@ In order; the first that applies wins:
    caller chose it, as `resolve_account` treats `--account` locally.
 2. **The proxy's own affinity record** for `(agent, ah_session_id)`
    ([§ Affinity](#affinity)), when that account is still an active,
-   permitted, servable account of the agent.
+   permitted, servable account of the agent, and is not one the limit book
+   holds as limited while another permitted account is not (decision Q98:
+   affinity is a preference, never a reason to start on a spent account;
+   such an account then ranks with the limited ones after step 4).
 3. **The device's `associated_account` hint**, under the same conditions.
 4. **Scored selection** over the proxy host's accounts of the agent:
    - candidates are the `active`, unencrypted accounts, filtered by the
@@ -242,8 +264,8 @@ reset). It then decides with `decide_rate_limit_action`:
   the hold limit is `client_hold_limit(agent)`;
 - a permitted alternate is the scored selection of
   [§ Which account a session gets](#which-account-a-session-gets) step 4,
-  under the session's policy, without the current account and the limited
-  ones; a named session has none;
+  under the session's policy, without the accounts this request was already
+  sent on and without the limited ones; a named session has none;
 - **wait out, hold:** the request is held for $\Delta t$ and replayed on the
   same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
   at most the hold limit in total per request;
@@ -254,15 +276,67 @@ reset). It then decides with `decide_rate_limit_action`:
   the alternate (`account_switched`), and the request is replayed at once
   with the alternate's credential; every connection of the session uses it
   from its next request;
+- **a `401`** is decided by account health ([§ Account health](#account-health),
+  decision Q95), not by the rule above: to an account that is not
+  unhealthy, the request alone is **detoured** once to a permitted alternate
+  (`request_detoured`) and the session stays where it is; to an unhealthy
+  one, the session is switched as above (`account_switched`, reason
+  `account_unhealthy`);
 - a fault to a request sent on the account the session has since left (another
   connection switched it) is replayed at once on the session's current
-  account, when that one is not limited, instead of switching again;
+  account, when that one is not limited and this request has not been sent
+  on it, instead of switching again;
 - anything else (`FailClosed`, an overload, a request error) is passed on.
 
-At most four replays per request. A `401` to a login the proxy refreshes
-(held, Google) keeps Q21: the login is refreshed and the `401` passed on.
-Only the account-bound headers change on a replay; the body is the one the
-agent sent. Requests already streaming a response are never replayed.
+**Roll-over bound (decision Q94).** The roll-over continues while an account
+the session may use (its policy, the affinity rules, and for a named session
+only the named account) is neither limited nor already tried by this
+request; it is not cut off at a fixed count. The rules, for every agent and
+provider that goes through the replay:
+
+- **Known-limited accounts cost nothing.** An account the limit book holds as
+  limited is never an alternate, so no upstream request is sent on it. When
+  the session's own account is held as limited and the decision rule would
+  switch away from it (its reset is beyond the wait-out threshold), the
+  session is switched to a permitted alternate _before_ the request is sent
+  (`account_switched` with reason `known_limited`); a near reset is still
+  waited out on it, and with no alternate the account's own answer decides.
+- **One attempt per account per request.** Each account a fault came from is
+  noted in the request's replay history and excluded from its alternates; the
+  one replay on the same account is a wait-out hold, after its reset.
+- **Safety bound.** The upstream attempts of one request are at most one per
+  account it tried plus four holds (`replay_bound`, `MAX_HOLDS_PER_REQUEST`);
+  a request on one account is held at most four times, as before Q94. The
+  accounts tried never exceed those the session may use, so the bound grows
+  with them.
+- **Marks are shared.** An account is marked limited at its fault, before the
+  decision, so every concurrent request of every session skips it from then
+  on, however this request ends.
+- **The last `429`.** A `429` reaches the agent only when no permitted account
+  is left untried and unlimited (or a wait-out cannot hold, as above). When
+  every account the session may use is limited, it names the earliest reset
+  among them — the soonest the agent's retry can be served — not the reset
+  of the account that answered last, everywhere the agent reads a reset:
+  - `Retry-After`, always: the delay rounded up to whole seconds, at least
+    one; `retry-after-ms` too when the answer carries it (the SDKs read it
+    first);
+  - `anthropic-ratelimit-unified-reset` (Unix seconds), when present: the
+    reset Claude Code shows on a usage limit (it reads that header with
+    `-representative-claim`; Claude Code 2.1.300);
+  - in OpenAI's `usage_limit_reached` error body, `resets_at` (Unix seconds,
+    what Codex shows) and `resets_in_seconds`, each when present.
+
+  Nothing the provider did not send is added. The per-window headers
+  (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`) still describe the
+  windows of the account that answered last. A named session's `429` is the
+  provider's own, unchanged.
+
+A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
+refreshed and the `401` passed on. Only the account-bound headers change on a
+replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
+replayed, and only after its whole body (at most 64 KiB) has been read and
+before any byte of it is passed on; a response already streaming to the agent
+is never replayed.
 
 ## Telemetry and health
 
@@ -274,13 +348,210 @@ Serves: RLP-AREQ1.
   It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
   `weekly_pressure`, `new_window_bonus`) and the switcher's cached reset.
 - A time-bounded limit marks the account **limited** until its reset; a
-  limit without reset and a credential failure mark it backed off for five
-  minutes. Selection treats both as a hard exclusion (step 4).
+  limit without reset and an account-level `403` (the body names a
+  suspension, billing or the subscription) mark it backed off for five
+  minutes. Selection treats both as a hard exclusion (step 4). A `401` marks
+  nothing here: it is evidence for account health, and only an
+  **unhealthy** account is excluded, until it recovers
+  ([§ Account health](#account-health)).
 - The registry's health telemetry (`next_verify_after`, `expires_at`,
   `consecutive_failures`) applies through `score_account` unchanged.
 - The book is not persisted: a restarted proxy starts empty. Reporting it to
   the server is the remote proxy's ingest, AL17 of
   [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md).
+
+## Account health
+
+Serves: RLP-AREQ1, RAR-AREQ4. Decision Q95.
+
+The operator's rule (2026-10-27): a `401` from the provider that persists for
+a few minutes, or one independently confirmed through a second channel (the
+provider's account page, where Credential-Automation can drive it), is a good
+reason to mark the account **unhealthy** and switch sessions to another
+account. A single transient `401` is not.
+
+### What counts as a `401`
+
+A `401` the provider answered to the credential the proxy presented for the
+account, on any host the account serves (an inference call, a usage or
+identity lookup), over HTTP or as a refused WebSocket upgrade. It is
+recorded under the account's own agent (`<agent>:<name>`, as the limit book
+keys it, decision Q39), whichever session met it.
+
+Not counted, because the proxy caused them or the provider did not send them:
+
+- the proxy's own `401`/`407` answers: an unknown or malformed device token
+  on `CONNECT` or a base-URL request, a guest relay's key mismatch, a refused
+  capture session; these are answered before any upstream request;
+- the `401` a switch coordinator sends to an agent (M1′ of
+  [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md),
+  approved 2026-10-28): it replaces the provider's answer to the request
+  (the limit that switched the session) and is never an upstream status, so
+  no health hook sees it (`held_login_remote_launch_e2e`'s M1′ checks find
+  no health record and no `account_suspect` after it);
+- a `403`: an account-level `403` (suspension, billing) keeps its five-minute
+  back-off ([§ Telemetry and health](#telemetry-and-health)), a request-level
+  one is passed on.
+
+A `401` to a login the proxy refreshes (held, Google, an exchanged Cursor
+token) is counted too, and Q21 is unchanged: the login is refreshed and the
+`401` passed on. A refresh that works is followed by a success, which ends
+the episode; one that does not leaves the `401`s coming.
+
+### States
+
+```text
+            401              401s span >= window (>= min count),
+healthy ----------> suspect -- or the second channel confirms -----> unhealthy
+   ^                 |   |                                              |
+   |  success,       |   | no 401 within the window of the last one     |
+   +-- verified -----+   +---> lapsed (healthy)                         |
+   +------------------- success, verified (re-auth, new login) ---------+
+```
+
+- **Suspect**: the first `401` of an episode. The record keeps when it
+  began, how many `401`s came, the last one's class (the provider's error
+  code: `authentication_error`, `invalid_api_key`, `UNAUTHENTICATED`,
+  `invalid_token`; `http_401` when the body names none; never the message)
+  and the thresholds in effect. One second-channel check starts
+  ([§ The second channel](#the-second-channel)).
+- **Unhealthy**: the `401`s **persisted**: at least `auth-failure-min-count`
+  of them (default **2**; a smaller value counts as 2), the first and the
+  latest at least `auth-failure-persists-for` apart (default **3 minutes**,
+  clamped to 30 s - 1 h), with no gap between two of them longer than that
+  window and no success in between; or the second channel **confirmed** the
+  failure. Both keys are in `[credentials.switching]` of the proxy host's
+  configuration file (`serve-remote --credentials-config`,
+  [Configuration.md](Configuration.md)).
+- **Lapsed**: a suspect episode whose latest `401` is more than the window
+  ago without another is over: the account is healthy, and a later `401`
+  opens a new episode. One stray `401` followed by silence therefore never
+  marks an account, however long the silence. The same holds for an agent
+  that is idle between requests for longer than the window: each of its
+  `401`s opens a new episode, so persistence alone never marks its account.
+  Its requests are still served (each is detoured, below), and another
+  session's `401`s, or the second channel, mark the account; a busy agent,
+  whose requests are seconds apart, is the one that meets the rule. The gap
+  rule is deliberate: `401`s minutes apart with nothing between them are
+  not evidence that one fault persisted.
+- **Recovery**: a successful answer (status below 400) to the account's
+  credential, from any session (a named session keeps using an unhealthy
+  account, and its success heals it); or a successful verification the
+  registry records after the episode began (`ah credentials verify`, a
+  re-authentication or new login that verifies, `HealthTelemetry::record_success`),
+  which is also the operator's way to clear a mark once the credential is
+  fixed. A second-channel denial is not a recovery.
+
+### What each state does
+
+- **Suspect** (decision Q95's conservative choice): the account is **not**
+  excluded from selection, the session keeps its binding and its affinity
+  record, and nothing is switched. The failing request alone is replayed
+  once, at once, on a permitted alternate (the switch's alternate rule:
+  scored selection under the session's policy, never a limited or unhealthy
+  account, not one this request was sent on): a **detour**
+  (`request_detoured`, `from_account` the suspect account, reason
+  `suspect_401`). A detour's own fault is recorded (its limit marked, its
+  `401` counted) and its answer goes to the agent: a request is detoured at
+  most once. With no alternate (a named session, a single permitted
+  account) the `401` goes to the agent. A suspect account's first `401` is
+  logged as `account_suspect` (reason: the class) on the session that met
+  it. The detoured request's line in `requests.jsonl` names the account
+  that served it (the alternate), and its limit headers and its success
+  are that account's.
+- **Unhealthy**: the account is held back like a limited one, with no reset
+  to wait for: no new session is bound to it (except by the load fallback,
+  when every permitted account is held back), it is never an alternate,
+  and a session bound to it is switched to a permitted alternate before its
+  next request is sent (`account_switched`, reason `account_unhealthy`). The
+  request whose `401` met the rule is replayed on the alternate the same
+  way. An unhealthy account names no reset in the agent's last `429`
+  (Q94): it is left out of the earliest release. A named session is never
+  switched.
+
+### Local mode
+
+The device's own LLM API proxy (`proxy.rs`, the automated credential
+switcher of `RAR5`, used when no remote proxy serves the session) follows
+the same rule with the same state machine
+(`ah_credentials::account_health::AccountHealthBook`):
+
+- every provider `401` the switching loop meets is recorded, and every
+  success heals, keyed `<provider>:<account>` (the switcher knows an account
+  by its provider and name; an account the launcher did not name is known
+  per session, so two sessions' unnamed accounts are never pooled);
+- a `401` to an account that is not unhealthy moves nothing: after the
+  account's own refreshed token was retried (step 1 of the decision rule,
+  unchanged), the request alone is sent once more on the best permitted
+  alternate (the switcher's own rule, `SameAccount::Exclude`, under the
+  session's policy and its data-source governing set; none when that set
+  cannot be read), with the session's credential, binding and
+  `associated_account` untouched and no `SessionAccountSwitched`. The
+  detour's answer goes to the agent and is attributed to the alternate.
+  With no alternate, the provider's `401` goes to the agent (not
+  `CredentialsExhausted`: no switch was due);
+- an unhealthy account's `401` is decided as before: the session is switched
+  (`SessionAccountSwitched`, reason `auth_failure`) and the request replayed
+  on the alternate. The local switcher does not move a session before it
+  sends: the unhealthy account's next `401` moves it, which the agent does
+  not see.
+
+Local mode uses the default thresholds (3 minutes, two `401`s), keeps its
+records in memory only (no health file; `ah credentials status` shows the
+remote proxy host's) and has no second channel.
+
+### The second channel
+
+When an episode opens, the proxy starts one check of the account through
+Credential-Automation, off the request path
+(`ah_credentials::account_health::SecondChannelCheck`, installed with
+`RemoteProxyServer::set_second_channel_check`). A check:
+
+- drives the provider's account page in a browser session the account
+  already has (its synced soft credential,
+  [Credential-Automation.md § The Soft and Hard Credential Model](Credential-Automation.md#the-soft-and-hard-credential-model));
+  it **never signs in anew** and never enters a factor: a page that asks
+  for a sign-in makes the check `unavailable`;
+- only reads the page; it never changes a setting or revokes anything;
+- answers `confirmed` (the page shows the account suspended or disabled, or
+  the credential revoked or no longer listed), `denied` (the account is in
+  use and the credential listed) or `unavailable`, with the time, a fixed
+  method name (`account_page`) and a short secret-free detail; never page
+  content or a secret, in its answer or its logs.
+
+`confirmed` marks a suspect account unhealthy at once (cause
+`second_channel_confirmed`). `denied` and `unavailable` are kept as
+evidence; the persistence rule still decides. A result that arrives after
+the episode ended (or for an older episode) changes nothing.
+
+Where no check exists for the provider, `unavailable` (method `none`,
+"no account-page check is available on this proxy host") is recorded when
+the episode opens, and the persistence rule alone applies. ☐ No provider's
+check is implemented yet: the hook and its test double are; an
+implementation over the account-limits browser pages
+(`ah_account_limits::browser_pages`, which already tell a signed-out page)
+is the intended first one.
+
+### Evidence and `ah credentials status`
+
+The proxy writes its records to `account-health.json` in its credential
+store (format `ah-account-health/v1`; one writer, the proxy; mode `0600`,
+replaced atomically), and reads it back at start, so a mark survives a
+restart. Per account: `state`, `first_failure_at_ms`,
+`last_failure_at_ms`, `failures`, `failure_class`, `window_ms`,
+`min_failures`, `unhealthy_at_ms` and `cause` (`persisted`,
+`second_channel_confirmed`), `second_channel` (`outcome`, `at_ms`,
+`method`, `detail`) and `recovered` (`cause` `success` or `verified`,
+`at_ms`). It holds no secret and no response body. Records of ended
+episodes are dropped a day after their last event; an unhealthy one is
+kept until it recovers.
+
+`ah credentials status` on the proxy host reads it
+([CLI/credentials.md § ah credentials status](CLI/credentials.md#ah-credentials-status)):
+AVAILABLE reads `unhealthy (401)` (or adds `· 401 suspect`), the
+single-account view prints a "Health" block (state and since when, why, the
+`401`s and the window, the second channel), and `--json` gives each such
+account a `health` object (the record, `state` as of now, and `why`).
 
 ## Auxiliary calls
 
@@ -303,7 +574,22 @@ its session's capture session.
   [crates/llm-api-proxy/src/remote/capture.rs](../crates/llm-api-proxy/src/remote/capture.rs).
 - Replay on a fault: `UpstreamRequestHooks::replay_decision` in
   [crates/llm-api-proxy/src/mitm.rs](../crates/llm-api-proxy/src/mitm.rs),
-  decided by `ConnectionInjection` (injection.rs).
+  decided by `ConnectionInjection` (injection.rs); a detour is
+  `ReplayDecision::Detour`.
+- How a switched session's new account reaches its agent (ACS-AREQ1): the
+  switch coordinator
+  ([crates/llm-api-proxy/src/remote/switch_coordinator.rs](../crates/llm-api-proxy/src/remote/switch_coordinator.rs)),
+  consulted by `ConnectionInjection` after every fault-path switch; with no
+  credential shim attached to the session it substitutes, as above
+  ([3rd-Party-Agents/Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)).
+- Account health (Q95): the rules, the record, the health file and the
+  second-channel trait in
+  [crates/ah-credentials/src/account_health.rs](../crates/ah-credentials/src/account_health.rs);
+  the proxy's monitor in
+  [crates/llm-api-proxy/src/remote/health.rs](../crates/llm-api-proxy/src/remote/health.rs);
+  `ah credentials status` in `crates/ah-cli/src/credentials/status.rs`;
+  local mode in `LlmApiProxy::send_provider_request_with_credential_switching`
+  ([crates/llm-api-proxy/src/proxy.rs](../crates/llm-api-proxy/src/proxy.rs)).
 - Device: `agent::repo_llm_policy::resolve_launch_remote_policy` and
   `agent::remote_llm_proxy::open_capture_session` in `ah-cli`.
 
@@ -328,6 +614,48 @@ against the real `serve-remote` binary and simulated providers:
   and its affinity record on the alternate, and a named session never
   switched.
 - `a_session_without_policy_uses_scored_selection`.
+- Decision Q94, with Claude-shaped limits (`anthropic-ratelimit-unified-*`
+  headers naming a rejected window and its reset) unless noted; the
+  simulated provider counts each account's attempts:
+  - `a_request_rolls_over_past_more_than_four_limited_accounts`: six limited
+    accounts ranked before the free one; the request is served by the free
+    one, each account receiving one attempt; the session's next request and a
+    new session go straight to it.
+  - `known_limited_accounts_are_skipped_and_new_limits_roll_over`: three
+    accounts limited by an earlier request get no attempt; five newly limited
+    ones get one each; the free one serves.
+  - `every_account_limited_passes_one_429_with_the_earliest_reset`: six
+    limited accounts, one attempt each, one `429` whose `Retry-After` and
+    `anthropic-ratelimit-unified-reset` both name the earliest reset (the
+    first account's), not the last account's.
+  - `openai_limits_roll_over_the_same_way`: Codex accounts with OpenAI API
+    keys and OpenAI's `usage_limit_reached` body roll over five limited
+    accounts to the free one; once it is limited too (resetting latest), the
+    agent gets one `429` naming the earliest reset (the first account's) in
+    its `Retry-After` and its body's `resets_in_seconds`, with no attempt on
+    the known-limited accounts.
+  - `concurrent_requests_do_not_hammer_limited_accounts`: three sessions'
+    requests roll over the same six limited accounts at once, each served by
+    the free one with at most one attempt per account per request; afterwards
+    their requests, and a session bound to a limited account through its
+    hint (switched before sending, `known_limited`), cost the limited
+    accounts no attempt.
+
+- Decision Q95, `a_401_moves_sessions_only_when_it_persists`, with the
+  binary's health clock moved by the test (a `test-support` build reads
+  `AH_ACCOUNT_HEALTH_TEST_CLOCK_OFFSET_FILE`) instead of waiting: one `401`
+  detours the request once and moves nothing, and the next success heals
+  the account; `401`s at +0, +2m and +3m10s mark it unhealthy, switch the
+  session (`account_unhealthy`), cost it no further attempt and keep new
+  sessions off it although it is the host's default; the detoured request is
+  logged against the account that served it; the health file holds the
+  evidence and no key or provider message.
+
+These are the observables FC10's limit-handling verification relies on: with
+N accounts of which N−1 are limited, a request reaches the free one whatever
+N is; with all N limited, the agent gets one `429` that names the earliest
+reset: for Claude Code the `anthropic-ratelimit-unified-reset` it shows (and
+the `Retry-After`), for Codex the body's `resets_at`.
 
 End to end, `e2e_remote_proxy_serves_a_governed_session_within_its_policy`
 (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`): `ah agent start` in a
@@ -340,8 +668,20 @@ Unit tests: `portable_policy_evaluates_like_the_local_resolver`
 (`ah_credentials::config`; the portable form is the same whatever accounts
 the device has, and its evaluation equals the local resolver's),
 `remote_policy.rs`, `remote/selection.rs` (choice order, tiers, fallback,
-limit book, settings), `remote/capture.rs`
-(`bindings_are_durable_and_counted_as_live_load`), and on the device
+limit book, settings, the Q94 replay bound), `remote/injection.rs`
+(`the_last_429_names_the_earliest_reset_wherever_the_agent_reads_one`),
+`remote/capture.rs`
+(`bindings_are_durable_and_counted_as_live_load`), the state machine in
+`ah_credentials::account_health` (a single `401` then success or silence,
+persistence past the window, a gap longer than it, second-channel
+confirmation and denial, late results, recovery by success and by
+verification, the clamped thresholds, failure classes, the file),
+`remote/health.rs` (the second channel through a test double, the file
+written and restored), local mode's
+`test_local_switcher_moves_a_session_only_when_401s_persist` and
+`test_local_switcher_passes_a_single_401_on_without_an_alternate` in
+`proxy.rs`, `ah-cli`'s
+`e2e_credentials_status_shows_account_health_and_its_evidence`, and on the device
 `test_remote_launch_policy_is_sent_whatever_accounts_the_device_has` and
 `capture_session_requests_carry_the_policy_and_the_affinity_hint`.
 
@@ -383,3 +723,64 @@ The index of every decision is in
 - **Q38. Telemetry in memory until AL17.** _Resolved:_ the limit headers the
   proxy sees feed an in-memory limit book and a limit back-off used by
   selection and the switcher; nothing is persisted or reported yet.
+- **Q94. A request rolls over every account it may use, once each.**
+  _Resolved (2026-10-26, FC8):_ the fixed limit of four replays per request
+  is replaced by the rule of
+  [§ Runtime switching and wait-out](#runtime-switching-and-wait-out),
+  "Roll-over bound": known-limited accounts are skipped without an upstream
+  request (the session's own one too, before sending, when the decision rule
+  would switch away from it), each account gets at most one attempt per
+  request besides a wait-out hold, the attempts stay within one per account
+  tried plus four holds, and when every permitted account is limited the
+  agent's `429` names the earliest reset (in `Retry-After` and in the reset
+  fields Claude Code and Codex show). Rationale: the four counted real upstream
+  attempts, so a fleet with five or more accounts limited at once passed a
+  `429` to the agent while a free account was left untried; a bound derived
+  from the accounts tried still prevents a loop (an account whose mark
+  expires mid-request cannot be tried twice), and the earliest reset is the
+  soonest the agent's retry can be served.
+- **Q95. A `401` marks an account unhealthy only when it persists or a
+  second channel confirms it.** _Resolved (2026-10-27, operator decision;
+  revises the single-`401` back-off of Q38/Q94):_ a provider `401` makes the
+  account **suspect**; it becomes **unhealthy**, is excluded from selection
+  and its sessions are switched only when `401`s keep coming for the
+  persistence window (default 3 minutes, at least two of them, no gap longer
+  than the window, no success between) or when Credential-Automation's
+  account-page check confirms the failure. A suspect account keeps its
+  sessions; the failing request alone is detoured once to a permitted
+  alternate. A success, or a verification recorded after the `401`s began,
+  heals the account. The device's local switcher follows the same rule
+  ([§ Local mode](#local-mode)). The state and its evidence (since, count, window,
+  class, second-channel result, why) are kept in the store's
+  `account-health.json` and shown by `ah credentials status`
+  ([§ Account health](#account-health)). Rationale: a single `401` is often
+  transient (a token rotating under a request, a provider blip); moving
+  sessions on it breaks their prompt caches and their affinity for nothing,
+  while a credential that is really revoked keeps failing every request and
+  is caught within the window. ☐ Operator questions: whether the detour of
+  a suspect account's request is wanted (the alternative is passing the
+  `401` to the agent), and the default thresholds (3 minutes, two `401`s).
+- **Q98. An account known to be at a limit is never chosen while another is
+  free; only a named account overrides; a limit met at start moves a local
+  one-shot launch.** _Resolved (2026-10-28, fleet bug FC10; the three rules
+  are the operator's requirements from the fleet report):_ in both modes, an
+  account with a plan window reported at its limit and the reset still ahead
+  is not selected while a permitted account is free; an account with no data
+  is free. A configured default, a task hint, a continuation's affinity, this
+  proxy's affinity record and the device's hint are preferences that yield to
+  this rule; `--account` (step 1 here) does not. With every account at a
+  limit, the one whose limit lifts first is chosen. Locally, a one-shot
+  launch on a chosen account whose agent exits after meeting a limit on its
+  first request is made again on the next account
+  ([Credentials-Management.md § A limit met at start](Credentials-Management.md#a-limit-met-at-start));
+  remote mode keeps Q94's roll-over, which already serves the request on a
+  free account before the agent sees the `429`. Rationale: `ai --ah-lite -p
+hi claude` started on an account `ah credentials status` showed at 100 %
+  of its week while 19 others had no data, and failed; the scored policy
+  read a spent quota as "no telemetry" and the tie fell to the most recently
+  used account, which is the one that just spent its quota. Full rules:
+  [Credentials-Management.md § Accounts known to be at a limit](Credentials-Management.md#accounts-known-to-be-at-a-limit).
+  ☐ Operator questions: whether a re-made launch should also hide the
+  refused attempt's own output (today Claude Code's "You've hit your weekly
+  limit" is shown before the notice and the answer), and whether a launch
+  that registered its own session row should be moved too (it is not yet).

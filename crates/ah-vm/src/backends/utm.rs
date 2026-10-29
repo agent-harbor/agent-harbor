@@ -959,19 +959,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn utm_image_inventory_and_probe_propagate_list_failure() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let temp = tempfile::tempdir().expect("create UTM inventory fixture");
         let utmctl = temp.path().join("utmctl");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &utmctl,
             "#!/bin/sh\nprintf 'synthetic utmctl list failure\\n' >&2\nexit 17\n",
         )
         .expect("write failing UTM fixture");
-        let mut permissions = std::fs::metadata(&utmctl).expect("stat UTM fixture").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&utmctl, permissions).expect("make UTM fixture executable");
         let orch = UtmOrchestrator {
             utmctl_cmd: utmctl.to_string_lossy().into_owned(),
             sshpass_cmd: "sshpass".to_string(),
@@ -1026,6 +1022,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_utm_list_output_basic() {
         let raw = "UUID                                 Status  Name\n\
                    12345678-1234-1234-1234-123456789012 started ah-windows-arm-base\n\
@@ -1039,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_utm_list_output_ignores_noise() {
         let raw = "Error from event blah blah\n\
                    UUID Status Name\n\
@@ -1051,6 +1049,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_ip_address_output() {
         let raw = "192.168.64.10\n\
                    fe80::1234%en0\n\
@@ -1061,6 +1060,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_likely_host_reachable() {
         assert!(is_likely_host_reachable("192.168.64.10"));
         assert!(!is_likely_host_reachable(""));
@@ -1071,6 +1071,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guest_windows_script_embedded() {
         // Smoke-test: the vendored guest script is non-empty PowerShell.
         assert!(!GUEST_WINDOWS_SCRIPT.is_empty());
@@ -1081,6 +1082,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_utm_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<UtmOrchestrator>();

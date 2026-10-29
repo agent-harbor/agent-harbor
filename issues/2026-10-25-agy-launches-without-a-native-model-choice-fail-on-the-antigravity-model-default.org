@@ -1,0 +1,62 @@
+#+TITLE: =agy= launches without a native model choice fail: the AntiGravity model default is not a model =agy= 1.3.5 knows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ a76f4560f65 plus the HL13 changes (a real =agy= 1.3.5 and a real stored agy account, run by hand)
+  :area: crates/ah-domain-types/src/model_defaults.rs (=ANTIGRAVITY=), crates/ah-agents/src/native_model_policy.rs (the =AntiGravity= arm), crates/ah-agents/src/antigravity.rs (=--model=), specs/Configuration.md §Model defaults
+  :END:
+
+* Observed
+
+  An =ah agy= launch whose =agy= settings name no model, given no =--model=
+  and no =AGY_MODEL=, gets Agent Harbor's quality-first default as
+  =--model gemini-3.1-pro-high=. =agy= 1.3.5 refuses it before the turn:
+
+  #+begin_example
+  Error: invalid model selection (--model "gemini-3.1-pro-high" --effort ""): model gemini-3.1-pro-high is not recognized as a known model or custom model in settings
+  Available models:
+    Gemini 4 Argon (Medium)
+    ...
+    Gemini 3.8 Flash (Low)
+    Claude Opus 5.5 (Medium)
+    ...
+  #+end_example
+
+  Seen while verifying HL13: a host-home launch with a stored agy account and
+  a scratch caller HOME whose =~/.gemini/antigravity-cli/settings.json= had
+  no =model= field. With a =model= in that file Agent Harbor passes no
+  =--model= (the native choice wins) and the same launch answers.
+
+  A related gap: the native-choice check reads only
+  =~/.gemini/antigravity-cli/settings.json=. An =agy= started with
+  =--app_data_dir=<root>= (the dotfiles =ai= passes =antigravity=) reads its
+  settings from that data root, so a model chosen only there is not seen and
+  the default is passed over it.
+
+* Expected
+
+  specs/Configuration.md §"Quality-first model defaults" says native choices
+  are not displaced and the default is the provider's most capable model.
+  The default must be a model the supported =agy= accepts (=agy= model ids
+  are display names with an effort, e.g. "Gemini 4 Argon (High)", as its
+  "Available models" list shows), or no =--model= should be passed when the
+  default is not in =agy='s list. The native-choice check should read the
+  settings of the data root the launch's =--app_data_dir= selects.
+
+* Evidence
+
+  - The output above, from =agy= 1.3.5 run by =ah agy --no-sandbox
+    --working-copy in-place --fs-snapshots disable --home-isolation host --
+    --dangerously-skip-permissions --app_data_dir=antigravity -p '...'=.
+  - =ANTIGRAVITY= in crates/ah-domain-types/src/model_defaults.rs is
+    ="gemini-3.1-pro-high"=, verified "2026-10-12" per its comment.
+  - =native_policy_model= (crates/ah-agents/src/native_model_policy.rs) looks
+    at =AGY_MODEL= and =.gemini/antigravity-cli/settings.json= only.
+
+* Scope
+
+  Not expected to affect the fleet's =ai --ah-lite agy= launches: the dotfiles
+  keep a =model= in both the =antigravity-cli= and =antigravity= settings, so
+  no =--model= is passed (checked on a workstation, not on a fleet host).

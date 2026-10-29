@@ -158,6 +158,10 @@ pub struct CredentialRole {
 /// Claude Code prefers the subscription forms to `ANTHROPIC_API_KEY`, so a
 /// configured deployment key must remove them while a placeholder must defer
 /// to any one of them.
+/// Where an agent launch puts a Claude placeholder credential
+/// ([`CredentialRole::placeholder_vars`]).
+pub const CLAUDE_PLACEHOLDER_VAR: &str = "ANTHROPIC_AUTH_TOKEN";
+
 pub const CLAUDE_API_KEY_ROLE: CredentialRole = CredentialRole {
     vars: &["ANTHROPIC_API_KEY"],
     equivalents: &[
@@ -185,6 +189,15 @@ pub const XAI_API_KEY_ROLE: CredentialRole = CredentialRole {
     equivalents: &["GROK_CODE_XAI_API_KEY"],
 };
 
+/// Muse Code's Meta API key. `META_API_KEY` beats a stored account login
+/// (`muse login --help`), so supplying it masks the operator's own login for
+/// that one process without touching it (specs/3rd-Party-Agents/Muse.md,
+/// "Credentials").
+pub const META_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["META_API_KEY"],
+    equivalents: &[],
+};
+
 /// Cursor's API key and hosted-service bearer token authenticate the same
 /// agent role, but the token must retain its own spelling.
 pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
@@ -193,6 +206,30 @@ pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
 };
 
 impl CredentialRole {
+    /// The variables a [`AgentCredential::Placeholder`] is written to when an
+    /// agent launch supplies this role ([`apply_credential_role_to_command`],
+    /// and the remote LLM proxy's environment overrides).
+    ///
+    /// The role's own [`Self::vars`] for every agent but Claude Code, which
+    /// gets the placeholder as `ANTHROPIC_AUTH_TOKEN`: an interactive Claude
+    /// Code stops at "Do you want to use this API key?" for any
+    /// `ANTHROPIC_API_KEY` its global configuration has not approved
+    /// (`customApiKeyResponses`), and with the caller's own HOME that
+    /// configuration is the user's `~/.claude.json`, which Agent Harbor does
+    /// not write. `ANTHROPIC_AUTH_TOKEN` is sent as a bearer in the same
+    /// API-billing mode without the question; a placeholder is never a
+    /// credential, and the proxy that serves it replaces every account-bound
+    /// header (`authorization` as well as `x-api-key`). A configured key keeps
+    /// [`Self::vars`]. See `specs/Credentials-Management.md`
+    /// § "Placeholder credentials and interactive Claude Code".
+    pub fn placeholder_vars(&self) -> &'static [&'static str] {
+        if *self == CLAUDE_API_KEY_ROLE {
+            &[CLAUDE_PLACEHOLDER_VAR]
+        } else {
+            self.vars
+        }
+    }
+
     /// True when `name` is any accepted spelling of this role.
     fn contains(&self, name: &str) -> bool {
         self.vars.contains(&name) || self.equivalents.contains(&name)
@@ -279,6 +316,7 @@ pub fn launch_credential_roles(agent_name: &str) -> &'static [CredentialRole] {
         "opencode" => &[OPENCODE_API_KEY_ROLE],
         "goose" | "qwen" => &[OPENAI_API_KEY_ROLE],
         "grok" => &[XAI_API_KEY_ROLE],
+        "muse" => &[META_API_KEY_ROLE],
         "cursor" | "cursor-cli" | "cursor-gui" => &[CURSOR_API_KEY_ROLE],
         _ => &[],
     }
@@ -470,7 +508,7 @@ pub fn apply_credential_role_to_command(
             }
         }
         AgentCredential::Placeholder(value) if !role.is_supplied_by_operator(exported) => {
-            for name in role.vars {
+            for name in role.placeholder_vars() {
                 command.env(name, value);
             }
         }
@@ -513,9 +551,13 @@ pub const AGENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "GOOSE_OPENROUTER_API_KEY",
     "GOOSE_PROVIDER__API_KEY",
     "GROK_CODE_XAI_API_KEY",
+    // Muse Code's Meta API key (`META_API_KEY_ROLE`).
+    "META_API_KEY",
     "OPENAI_API_KEY",
     "OPENAI_API_KEY_FILE",
     "OPENCODE_API_KEY",
+    // Goose's OpenRouter provider (G9, decision Q53).
+    "OPENROUTER_API_KEY",
     "QWEN_API_KEY",
     "XAI_API_KEY",
     // `ah-cli`'s `agent::start::CREDENTIALS_STORAGE_OVERRIDE_ENV`: points a
@@ -544,6 +586,8 @@ pub fn preserved_credential_env_vars(agent_name: &str) -> Vec<&'static str> {
             "GOOSE_GEMINI_API_KEY",
             "GOOSE_OPENROUTER_API_KEY",
             "GOOSE_PROVIDER__API_KEY",
+            "XAI_API_KEY",
+            "OPENROUTER_API_KEY",
         ],
         "opencode" => &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
         "qwen" => &["QWEN_API_KEY"],
@@ -922,6 +966,7 @@ mod tests {
             "goose",
             "qwen",
             "grok",
+            "muse",
             "cursor-cli",
         ];
         for agent in agents {
@@ -956,6 +1001,12 @@ mod tests {
         assert!(!claude.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(claude.contains(&"GH_TOKEN"));
         assert!(claude.contains(&"_AH_INTERNAL_CREDENTIALS_STORAGE_PATH"));
+        // Muse reads only its Meta key; every other provider's is scrubbed.
+        let muse = unrelated_credential_env_vars("muse");
+        assert!(!muse.contains(&"META_API_KEY"));
+        assert!(muse.contains(&"OPENAI_API_KEY"));
+        assert!(muse.contains(&"ANTHROPIC_API_KEY"));
+        assert!(unrelated_credential_env_vars("claude").contains(&"META_API_KEY"));
         // An agent with no known credential table keeps none.
         assert_eq!(
             unrelated_credential_env_vars("cloud-jules").len(),

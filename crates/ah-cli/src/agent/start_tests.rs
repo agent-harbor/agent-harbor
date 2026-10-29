@@ -548,6 +548,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -575,6 +576,7 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -711,6 +713,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         },
     )
     .expect("write pid file");
@@ -1208,7 +1211,8 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 /// Three claims the M6 socket design rests on, each of which was a measured
 /// surprise rather than a guess:
 ///
-///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are
+///   1. `AH_NOTIFY_SESSION_ID` (with its deprecated alias
+///      `AH_SUPERVISOR_SESSION_ID`) and `AH_SUPERVISOR_DAEMON_DB_PATH` are
 ///      dropped by the allowlist. That is the defect
 ///      `issues/2026-10-04-...-sandbox-env-allowlist.md` recorded, and it is
 ///      asserted as *intended* here: the fix narrowed the capability instead
@@ -1233,6 +1237,10 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let parent = vec![
         (
+            crate::session_progress::ENV_NOTIFY_SESSION_ID.to_string(),
+            "ses_super".to_string(),
+        ),
+        (
             crate::session_progress::ENV_SUPERVISOR_SESSION_ID.to_string(),
             "ses_super".to_string(),
         ),
@@ -1249,6 +1257,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let environment = build_sandbox_process_environment(parent, std::iter::empty());
     let as_map: BTreeMap<_, _> = environment.into_iter().collect();
     for dropped in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
         crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
@@ -1261,6 +1270,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     }
 
     for carried in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
     ] {
@@ -1290,8 +1300,6 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
 #[test]
 #[serial_test::parallel(env)]
 fn project_just_launcher_enters_nix_before_justfile_evaluation() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let log_path = create_test_log("project-just-launcher-nix-reentry");
     let fixture = tempfile::TempDir::new().expect("create just launcher fixture");
     let fake_bin = fixture.path().join("bin");
@@ -1299,10 +1307,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
 
     let write_executable = |name: &str, contents: &str| {
         let path = fake_bin.join(name);
-        std::fs::write(&path, contents).expect("write fake executable");
-        let mut permissions = std::fs::metadata(&path).expect("stat fake executable").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("chmod fake executable");
+        ah_test_process_tree::write_executable(&path, contents).expect("write fake executable");
         path
     };
     let fake_just = write_executable(
@@ -2750,7 +2755,10 @@ async fn sub_session_reporting_launch_contract() {
     let _real_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
     let _db = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", &home.path().join("daemon.db"));
     let _recordings = EnvVarGuard::set_path("AH_RECORDINGS_DIR", &home.path().join("recordings"));
+    // The deprecated alias as the only recipient input: it must still name
+    // the waiting parent.
     let _parent = EnvVarGuard::set("AH_SUPERVISOR_SESSION_ID", "waiting-parent");
+    let _notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     let _enclosing = EnvVarGuard::remove("AH_SESSION_ID");
     let _runner = EnvVarGuard::remove("AH_TASK_MANAGER_SOCKET");
     let _launch_context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -2862,6 +2870,7 @@ async fn sub_session_reporting_launch_contract() {
         );
     }
     let _no_parent = EnvVarGuard::remove("AH_SUPERVISOR_SESSION_ID");
+    let _no_notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     for &software in AgentSoftware::all() {
         for id in [None, Some("child-claude")] {
             let mut config = AgentLaunchConfig::new(home.path()).prompt("unchanged");
@@ -3258,7 +3267,6 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     use super::super::account_resolution::ResolvedCredentials;
     use crate::agent_launchers::request_capture_codex_api_key;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[derive(Parser)]
     struct Wrapper {
@@ -3277,9 +3285,8 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         std::fs::create_dir_all(dir).expect("create case directory");
     }
     let codex = bin.join("codex");
-    std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n").expect("write codex stand-in");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-        .expect("make codex stand-in executable");
+    ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n")
+        .expect("write codex stand-in");
     let placeholder_file = bin.join("named-only");
     std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
 
@@ -3557,7 +3564,6 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
     let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[derive(Parser)]
     struct Wrapper {
@@ -3596,9 +3602,8 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
         std::fs::create_dir_all(dir).expect("create directory");
     }
     let stand_in = bin.join("agent");
-    std::fs::write(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n").expect("write stand-in");
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
-        .expect("make stand-in executable");
+    ah_test_process_tree::write_executable(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n")
+        .expect("write stand-in");
     let placeholder_file = bin.join("named-only");
     std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
 
@@ -7041,9 +7046,15 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
         AgentStartArgs::agent_home_credential_relative_path(AgentSoftware::AntiGravity),
         PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
     );
+    // The login stack's file, then the CLI stack's file in the data roots
+    // `--app_data_dir` names routinely (HL13).
     assert_eq!(
         AgentStartArgs::agent_home_credential_mirror_relative_paths(AgentSoftware::AntiGravity),
-        vec![PathBuf::from(".gemini/jetski-standalone-oauth-token")]
+        vec![
+            PathBuf::from(".gemini/jetski-standalone-oauth-token"),
+            PathBuf::from(".gemini/antigravity/antigravity-oauth-token"),
+            PathBuf::from(".gemini/antigravity-ide/antigravity-oauth-token"),
+        ]
     );
     for (agent, expected) in [
         (AgentSoftware::Claude, ".claude/.credentials.json"),
@@ -7103,7 +7114,9 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         paths,
         [
             ".gemini/antigravity-cli/antigravity-oauth-token",
-            ".gemini/jetski-standalone-oauth-token"
+            ".gemini/jetski-standalone-oauth-token",
+            ".gemini/antigravity/antigravity-oauth-token",
+            ".gemini/antigravity-ide/antigravity-oauth-token",
         ]
     );
     for file in &files {
@@ -7123,7 +7136,11 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &fallback)
             .await
             .expect("remote files");
-    assert_eq!(files.len(), 2, "host fallback must cover both token paths");
+    assert_eq!(
+        files.len(),
+        4,
+        "host fallback must cover every token path (two stacks, three data roots)"
+    );
     for file in &files {
         let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
         assert_eq!(sent, host_token, "{}", file.relative_path);
@@ -7419,6 +7436,52 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
             .agent_home_session_cleanup_target(AgentSoftware::Codex, &home_dir)
             .is_none(),
         "{PRESERVE_NATIVE_SESSION_FILES_ENV}=1 must leave native session files available for AHR agreement evidence"
+    );
+}
+
+/// Muse campaign M5: a supervised Muse run's session logs go together with
+/// the index that lists them; the credential, settings and installed
+/// plugins stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_muse_session_logs_with_their_index_without_removing_auth() {
+    let _log = create_test_log("muse-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".config/muse/auth.json"),
+        home.path().join(".config/muse/settings.json"),
+        home.path().join(".local/share/muse/plugins/installed.json"),
+    ];
+    let pruned = [
+        home.path().join(
+            ".local/share/muse/sessions/2026/10/27/01a17e1a-cd87-76d1-a186-dd70af55880e/session.jsonl",
+        ),
+        home.path().join(".local/share/muse/session-index.db"),
+        home.path().join(".local/share/muse/session-index.db-wal"),
+        home.path().join(".local/share/muse/rewind-progress-v2/01a17e1a.log"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::Muse, home.path()).await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(
+        report.removed_paths, 4,
+        "sessions/, the index, its WAL, rewind-progress-v2/"
+    );
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+    assert_eq!(
+        crate::agent::start::notification_agent_type(AgentSoftware::Muse),
+        Some(ah_core::AgentType::Muse)
     );
 }
 
@@ -8007,6 +8070,8 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -8038,6 +8103,7 @@ async fn test_mcp_config_tilde_expansion() {
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8079,6 +8145,8 @@ async fn test_mcp_config_tilde_expansion() {
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -8147,6 +8215,8 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -8178,6 +8248,7 @@ async fn test_mcp_config_absolute_path() {
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8219,6 +8290,8 @@ async fn test_mcp_config_absolute_path() {
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     };
 
     let result = args
@@ -9124,6 +9197,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         fleet: None,
         acp_sock: None,
         task_manager_sock: Some(custom.clone()),
+        build: None,
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
@@ -11403,6 +11477,8 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        prompt_snapshot: None,
+        resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
         strict_output_spec: false,
@@ -11434,6 +11510,7 @@ fn vm_orch_test_args(
         claude_model: None,
         gemini_model: None,
         grok_model: None,
+        muse_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11475,6 +11552,8 @@ fn vm_orch_test_args(
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
         priority: None,
+        allowed_tools: None,
+        read_only_workspace: false,
     }
 }
 
@@ -15013,7 +15092,7 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
     let wire = serde_json::to_value(&binding).expect("the binding serializes");
     assert_eq!(wire["device_id"], serde_json::json!(expected));
     let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
-        serde_json::from_value(wire).expect("the proxy decodes the binding");
+        serde_json::from_value(wire.clone()).expect("the proxy decodes the binding");
     assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
 
     // The id is stable: a second launch of this device stamps the same id.
@@ -15021,6 +15100,146 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
         .proxy_session_account_binding(&materials, &resolved, None)
         .expect("a stored-account launch has a binding");
     assert_eq!(again.device_id, binding.device_id);
+
+    // AL26: without a breakage outbox lease (the consent gate is off) the
+    // binding carries no outbox coordinates.
+    assert_eq!(binding.breakage_outbox, None);
+    assert!(wire.get("breakage_outbox").is_none(), "{wire}");
+}
+
+/// Account Limits Dashboard AL26 (closes AL22's deviation 4): a launch that
+/// holds a breakage outbox lease (the consent gate is on) hands its
+/// prepared proxy session the lease's coordinates in the `/prepare-session`
+/// binding, only when the session records limits (a device id); the token is
+/// not printed by the binding's `Debug`, and the proxy decodes it. A launch
+/// the daemon registry does not track (no device id) gets none, lease or
+/// not. All values are invented.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn test_al26_the_prepared_session_binding_carries_the_breakage_outbox_only_with_a_recorder() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    const TOKEN: &str = "invented-al26-gui-token-6b1f";
+    let _log = create_test_log("proxy-binding-breakage-outbox");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+    let account = ah_credentials::Account::new(
+        "al26-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al26-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al26-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+    args.launch_affinity.breakage_outbox_lease = Some(
+        crate::breakage_reports_cmd::BreakageOutboxLease::fixture("http://127.0.0.1:4711", TOKEN),
+    );
+
+    // Untracked: no device id, so no recorder and no coordinates.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.breakage_outbox, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al26-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert!(binding.device_id.is_some());
+    let coordinates = binding.breakage_outbox.clone().expect("the lease's coordinates");
+    assert_eq!(coordinates.base_url, "http://127.0.0.1:4711");
+    assert_eq!(coordinates.token, TOKEN);
+    assert!(
+        !format!("{binding:?}").contains(TOKEN),
+        "the binding's Debug never prints the token"
+    );
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.breakage_outbox, Some(coordinates.clone()));
+
+    // The review's security finding: `/prepare-session` is plain HTTP, so
+    // the coordinates go only to a proxy on this host. A proxy URL naming
+    // another machine (documentation addresses and an invented name), or not
+    // plain loopback http, gets the binding without them; a loopback proxy
+    // gets them.
+    for remote in [
+        "http://192.0.2.10:18080",
+        "http://proxy.example.invalid:18080",
+        "https://127.0.0.1:18080",
+        "http://[2001:db8::1]:18080",
+        "not a url",
+    ] {
+        assert!(
+            !AgentStartArgs::proxy_may_report_breakage(remote),
+            "{remote}"
+        );
+        let binding = args
+            .proxy_session_account_binding_for(remote, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(binding.breakage_outbox, None, "{remote}");
+        assert!(
+            binding.device_id.is_some(),
+            "{remote}: the rest of the binding stays"
+        );
+    }
+    for local in [
+        "http://127.0.0.1:18080",
+        "http://localhost:18080/",
+        "http://[::1]:18080",
+    ] {
+        assert!(AgentStartArgs::proxy_may_report_breakage(local), "{local}");
+        let binding = args
+            .proxy_session_account_binding_for(local, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(
+            binding.breakage_outbox.as_ref(),
+            Some(&coordinates),
+            "{local}"
+        );
+    }
+
+    // Negative control: no lease (the gate is off), no coordinates.
+    args.launch_affinity.breakage_outbox_lease = None;
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.breakage_outbox, None);
 }
 
 /// Account Limits Dashboard AL2b: the account the capture wrapper's limit
@@ -16008,6 +16227,9 @@ async fn hl12_agy_host_home_projection(
     for login in [
         agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
         agy_home.join(".gemini/jetski-standalone-oauth-token"),
+        // The data roots `agy --app_data_dir` names routinely (HL13).
+        agy_home.join(".gemini/antigravity/antigravity-oauth-token"),
+        agy_home.join(".gemini/antigravity-ide/antigravity-oauth-token"),
     ] {
         let metadata = std::fs::symlink_metadata(&login).expect("a projected token file");
         assert!(
@@ -16025,7 +16247,7 @@ async fn hl12_agy_host_home_projection(
             login.display()
         );
     }
-    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&agy_home) {
+    for marker in ah_agents::antigravity::projected_keyring_unavailable_marker_paths(&agy_home) {
         let age = std::fs::metadata(&marker)
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -16639,4 +16861,57 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
         "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
          reachable by name"
     );
+}
+
+/// `--allowed-tools` takes one JSON array; anything else is a usage error and
+/// never "no list" (which would launch the agent with every tool).
+#[test]
+fn allowed_tools_parse_as_one_json_array_or_are_refused() {
+    assert_eq!(
+        parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
+        vec!["Read".to_string(), "Edit(./report/**)".to_string()]
+    );
+    assert_eq!(
+        parse_allowed_tools("[]").expect("the empty list").0,
+        Vec::<String>::new()
+    );
+    for bad in ["Read", r#"{"a":1}"#, r#"["Read", ""]"#, r#"[1]"#, ""] {
+        assert!(parse_allowed_tools(bad).is_err(), "{bad:?} was accepted");
+    }
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--allowed-tools",
+            r#"["Read","Grep"]"#,
+            "--read-only-workspace",
+        ],
+    );
+    assert_eq!(
+        args.allowed_tools.map(|list| list.0),
+        Some(vec!["Read".to_string(), "Grep".to_string()])
+    );
+    assert!(args.read_only_workspace);
+}
+
+/// A sandboxed agent reaches a provider on the host's loopback at the slirp
+/// host address; any other endpoint is unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
+    let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
+    assert_eq!(
+        sandbox_reachable_llm_api("http://127.0.0.1:4100/"),
+        format!("http://{host}:4100/")
+    );
+    assert_eq!(
+        sandbox_reachable_llm_api("http://localhost:4100/v1"),
+        format!("http://{host}:4100/v1")
+    );
+    for unchanged in [
+        "https://api.anthropic.com/",
+        "http://127.0.0.1/",
+        "not a url",
+    ] {
+        assert_eq!(sandbox_reachable_llm_api(unchanged), unchanged);
+    }
 }

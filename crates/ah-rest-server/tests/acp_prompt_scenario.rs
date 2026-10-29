@@ -166,6 +166,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -193,6 +194,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         ahr_event_writers: None,
         tray_metrics: None,
         multi_server_tray: None,
+        servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
@@ -356,6 +358,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

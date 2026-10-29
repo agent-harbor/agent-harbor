@@ -22,14 +22,48 @@
 //!
 //! It also reports the command line and environment of each of its ancestor
 //! processes as `/proc` shows them to any process of the same user (Linux),
-//! whether the `--check-path` paths exist while it runs, and, with
-//! `--tunnel-target`, the result of a `CONNECT` round trip to that target.
+//! whether the `--check-path` paths exist while it runs, with
+//! `--tunnel-target`, the result of a `CONNECT` round trip to that target,
+//! and, with `--connect-probe`, whether a direct TCP connection to each
+//! address (bypassing `HTTPS_PROXY`) succeeds: what a sandbox lets the agent
+//! reach on its own.
+//!
+//! With `--login-file`, it behaves like an agent that reads its login from a
+//! native login file before every attempt (Goose's `tokens.json` for its
+//! ChatGPT login, `specs/3rd-Party-Agents/Goose.md` § Credential switching):
+//! the file's `access_token` is the bearer and its `account_id` goes in
+//! `--account-id-header`; an answer with `--retry-status` is retried, up to
+//! `--max-attempts` attempts in all, re-reading the file each time. The
+//! report lists every attempt's status and the account id it carried.
+//! `--login-token-pointer` and `--login-account-pointer` (JSON pointers,
+//! RFC 6901) name where another agent keeps the bearer and the account id
+//! (Claude Code's `/claudeAiOauth/accessToken` in `.credentials.json`,
+//! grok's `/https:~1~1auth.x.ai::<client>/key` in `auth.json`); every
+//! attempt also reports the SHA-256 of the bearer it sent, so a test can
+//! tell which login it carried without the report holding the token.
+//!
+//! With `--refresh-on-status`, an answer with that status is followed,
+//! before the retry, by the refresh grant an agent sends to its token host
+//! (`--refresh-host`, `--refresh-path`): form-encoded `grant_type=
+//! refresh_token` with the login file's refresh token
+//! (`--login-refresh-pointer`). The report lists each refresh's status,
+//! whether the answer's refresh token is the placeholder's, and the SHA-256
+//! of its access token.
+//!
+//! With `--extra-request METHOD:PATH` (repeatable), it then sends each of
+//! those requests to the provider host, each on a connection (and a
+//! `CONNECT`) of its own, as an agent's session requests are (Claude Code's
+//! connector and registry requests, decision Q104), and reports each status.
 //!
 //! Usage: `remote-proxy-probe-agent --report PATH [--host HOST] [--path PATH]
 //! [--api-key-env NAME] [--api-key-header NAME] [--direct-addr ADDR]
-//! [--tunnel-target HOST:PORT] [--check-path PATH]... [--ready-file PATH]
-//! [--wait-for PATH] [-- AGENT-ARGS...]`. `--version` prints a version and
-//! exits.
+//! [--tunnel-target HOST:PORT] [--connect-probe ADDR]... [--check-path PATH]...
+//! [--ready-file PATH] [--wait-for PATH] [--login-file PATH]
+//! [--account-id-header NAME] [--retry-status CODE] [--max-attempts N]
+//! [--login-token-pointer PTR] [--login-account-pointer PTR]
+//! [--login-refresh-pointer PTR] [--refresh-on-status CODE]
+//! [--refresh-host HOST] [--refresh-path PATH] [--extra-request METHOD:PATH]...
+//! [-- AGENT-ARGS...]`. `--version` prints a version and exits.
 
 // A test helper binary: it reports on stdout and stderr by design.
 #![allow(clippy::disallowed_methods)]
@@ -62,9 +96,24 @@ struct Options {
     api_key_header: String,
     direct_addr: Option<SocketAddr>,
     tunnel_target: Option<String>,
+    connect_probes: Vec<SocketAddr>,
     paths_to_check: Vec<PathBuf>,
     ready_file: Option<PathBuf>,
     wait_for: Option<PathBuf>,
+    login_file: Option<PathBuf>,
+    account_id_header: String,
+    retry_status: Option<u16>,
+    max_attempts: u32,
+    login_token_pointer: String,
+    login_account_pointer: String,
+    login_refresh_pointer: String,
+    refresh_on_status: Option<u16>,
+    refresh_host: String,
+    refresh_path: String,
+    /// `--extra-request METHOD:PATH`: further requests to `host`, each on a
+    /// connection (and so a `CONNECT`) of its own, after the provider
+    /// request.
+    extra_requests: Vec<(String, String)>,
     agent_args: Vec<String>,
 }
 
@@ -79,9 +128,21 @@ fn parse_options() -> Result<Option<Options>, String> {
         api_key_header: "x-api-key".to_string(),
         direct_addr: None,
         tunnel_target: None,
+        connect_probes: Vec::new(),
         paths_to_check: Vec::new(),
         ready_file: None,
         wait_for: None,
+        login_file: None,
+        account_id_header: "chatgpt-account-id".to_string(),
+        retry_status: None,
+        max_attempts: 1,
+        login_token_pointer: "/access_token".to_string(),
+        login_account_pointer: "/account_id".to_string(),
+        login_refresh_pointer: "/refresh_token".to_string(),
+        refresh_on_status: None,
+        refresh_host: String::new(),
+        refresh_path: "/oauth2/token".to_string(),
+        extra_requests: Vec::new(),
         agent_args: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -94,9 +155,55 @@ fn parse_options() -> Result<Option<Options>, String> {
             "--api-key-env" => options.api_key_env = value("--api-key-env")?,
             "--api-key-header" => options.api_key_header = value("--api-key-header")?,
             "--tunnel-target" => options.tunnel_target = Some(value("--tunnel-target")?),
+            "--connect-probe" => options.connect_probes.push(
+                value("--connect-probe")?
+                    .parse()
+                    .map_err(|error| format!("--connect-probe: {error}"))?,
+            ),
             "--check-path" => options.paths_to_check.push(PathBuf::from(value("--check-path")?)),
             "--ready-file" => options.ready_file = Some(PathBuf::from(value("--ready-file")?)),
             "--wait-for" => options.wait_for = Some(PathBuf::from(value("--wait-for")?)),
+            "--login-file" => options.login_file = Some(PathBuf::from(value("--login-file")?)),
+            "--account-id-header" => options.account_id_header = value("--account-id-header")?,
+            "--retry-status" => {
+                options.retry_status = Some(
+                    value("--retry-status")?
+                        .parse()
+                        .map_err(|error| format!("--retry-status: {error}"))?,
+                );
+            }
+            "--login-token-pointer" => {
+                options.login_token_pointer = value("--login-token-pointer")?;
+            }
+            "--login-account-pointer" => {
+                options.login_account_pointer = value("--login-account-pointer")?;
+            }
+            "--login-refresh-pointer" => {
+                options.login_refresh_pointer = value("--login-refresh-pointer")?;
+            }
+            "--refresh-on-status" => {
+                options.refresh_on_status = Some(
+                    value("--refresh-on-status")?
+                        .parse()
+                        .map_err(|error| format!("--refresh-on-status: {error}"))?,
+                );
+            }
+            "--refresh-host" => options.refresh_host = value("--refresh-host")?,
+            "--refresh-path" => options.refresh_path = value("--refresh-path")?,
+            "--extra-request" => {
+                let spec = value("--extra-request")?;
+                let (method, path) = spec
+                    .split_once(':')
+                    .filter(|(method, path)| !method.is_empty() && path.starts_with('/'))
+                    .ok_or("--extra-request takes METHOD:PATH")?;
+                options.extra_requests.push((method.to_ascii_uppercase(), path.to_string()));
+            }
+            "--max-attempts" => {
+                options.max_attempts = value("--max-attempts")?
+                    .parse::<u32>()
+                    .map_err(|error| format!("--max-attempts: {error}"))?
+                    .max(1);
+            }
             "--direct-addr" => {
                 options.direct_addr = Some(
                     value("--direct-addr")?
@@ -122,6 +229,91 @@ struct Outcome {
     status: Option<u16>,
     body: String,
     error: Option<String>,
+    /// The account id the request carried (`--login-file`).
+    account_id: Option<String>,
+    /// The SHA-256 (hex) of the bearer the request carried (`--login-file`).
+    token_sha256: Option<String>,
+}
+
+/// What the login file holds now: its bearer, account id and refresh token.
+struct LoginFile {
+    token: String,
+    account_id: Option<String>,
+    refresh_token: Option<String>,
+}
+
+/// The login file, read now, at the options' pointers.
+fn read_login_file(options: &Options, path: &std::path::Path) -> Result<LoginFile, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let login: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = |pointer: &str| {
+        login.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_string)
+    };
+    let token = text(&options.login_token_pointer).ok_or_else(|| {
+        format!(
+            "{}: no bearer at {}",
+            path.display(),
+            options.login_token_pointer
+        )
+    })?;
+    Ok(LoginFile {
+        token,
+        account_id: text(&options.login_account_pointer),
+        refresh_token: text(&options.login_refresh_pointer),
+    })
+}
+
+/// The SHA-256 of `text`, hex.
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// `--refresh-on-status`: the refresh grant an agent sends to its token host
+/// after a credential error, with the login file's refresh token; the
+/// answer's status, whether it handed back the placeholder refresh token,
+/// and the SHA-256 of the access token it issued.
+fn send_refresh(options: &Options, files_read: &mut Vec<PathBuf>) -> serde_json::Value {
+    let result = (|| -> Result<(u16, String), String> {
+        let path = options.login_file.as_ref().ok_or("--refresh-on-status needs --login-file")?;
+        let login = read_login_file(options, path)?;
+        let refresh = login
+            .refresh_token
+            .ok_or_else(|| format!("no refresh token at {}", options.login_refresh_pointer))?;
+        let body = format!(
+            "grant_type=refresh_token&refresh_token={}",
+            refresh.replace('%', "%25").replace('&', "%26").replace('=', "%3D")
+        );
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\ncontent-type: \
+             application/x-www-form-urlencoded\r\ncontent-length: {length}\r\nconnection: \
+             close\r\n\r\n{body}",
+            path = options.refresh_path,
+            host = options.refresh_host,
+            length = body.len(),
+        );
+        let mut route = String::new();
+        exchange_https(
+            &options.refresh_host,
+            &request,
+            options.direct_addr,
+            files_read,
+            &mut route,
+        )
+    })();
+    match result {
+        Ok((status, body)) => {
+            let answer: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            serde_json::json!({
+                "status": status,
+                "refresh_token_is_placeholder":
+                    answer["refresh_token"].as_str() == Some("ah-proxy-managed"),
+                "access_token_sha256": answer["access_token"].as_str().map(sha256_hex),
+            })
+        }
+        Err(error) => serde_json::json!({ "error": error }),
+    }
 }
 
 fn main() {
@@ -139,7 +331,40 @@ fn main() {
     wait_until_released(&options);
     let mut files_read = Vec::new();
     let tunnel = options.tunnel_target.as_deref().map(open_tunnel);
-    let outcome = send_request(&options, &mut files_read);
+    let connects: BTreeMap<String, String> = options
+        .connect_probes
+        .iter()
+        .map(|addr| (addr.to_string(), connect_probe(addr)))
+        .collect();
+    // Every attempt, as an agent's own retry loop makes them.
+    let mut attempts = Vec::new();
+    let mut refreshes = Vec::new();
+    let outcome = loop {
+        let outcome = send_request(&options, &mut files_read);
+        attempts.push(serde_json::json!({
+            "status": outcome.status,
+            "account_id": outcome.account_id,
+            "token_sha256": outcome.token_sha256,
+            // An error answer's body (a credential error's shape); never a
+            // successful one's, which can be a long stream.
+            "body": outcome.status.filter(|status| *status >= 400).map(|_| outcome.body.clone()),
+            "error": outcome.error,
+        }));
+        if options.refresh_on_status.is_some() && outcome.status == options.refresh_on_status {
+            refreshes.push(send_refresh(&options, &mut files_read));
+        }
+        let retry = options.retry_status.is_some() && outcome.status == options.retry_status;
+        if !retry || attempts.len() >= options.max_attempts as usize {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // `--extra-request`: each status (and an error answer's body).
+    let extra_requests: Vec<serde_json::Value> = options
+        .extra_requests
+        .iter()
+        .map(|(method, path)| send_extra_request(&options, method, path, &mut files_read))
+        .collect();
     let ancestors = ancestor_processes();
     let env: BTreeMap<String, String> = std::env::vars_os()
         .map(|(key, value)| {
@@ -161,8 +386,13 @@ fn main() {
             "status": outcome.status,
             "body": outcome.body,
             "error": outcome.error,
+            "account_id": outcome.account_id,
         },
+        "attempts": attempts,
+        "extra_requests": extra_requests,
+        "refreshes": refreshes,
         "tunnel": tunnel,
+        "connects": connects,
         "paths": options
             .paths_to_check
             .iter()
@@ -186,92 +416,46 @@ fn main() {
 
 fn send_request(options: &Options, files_read: &mut Vec<PathBuf>) -> Outcome {
     let mut outcome = Outcome::default();
-    let proxy = ["HTTPS_PROXY", "https_proxy"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()));
     let result = (|| -> Result<(u16, String), String> {
-        let mut roots = RootCertStore::empty();
-        for name in TRUST_VARS {
-            let Some(path) = std::env::var_os(name).map(PathBuf::from) else {
-                continue;
-            };
-            let pem = std::fs::read(&path).map_err(|error| format!("{name}: {error}"))?;
-            if !files_read.contains(&path) {
-                files_read.push(path);
+        let (api_key, account_header) = match &options.login_file {
+            Some(path) => {
+                if !files_read.contains(path) {
+                    files_read.push(path.clone());
+                }
+                let login = read_login_file(options, path)?;
+                outcome.account_id = login.account_id.clone();
+                outcome.token_sha256 = Some(sha256_hex(&login.token));
+                (
+                    format!("Bearer {}", login.token),
+                    login
+                        .account_id
+                        .map(|id| format!("{}: {id}\r\n", options.account_id_header))
+                        .unwrap_or_default(),
+                )
             }
-            for cert in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {
-                // A bundle may hold certificates rustls cannot use; skip them.
-                let _ = roots.add(cert);
-            }
-        }
-        if roots.is_empty() {
-            return Err("no trust variable names a CA certificate".to_string());
-        }
-        let tcp = match (&proxy, options.direct_addr) {
-            (Some(proxy), _) => {
-                outcome.route = format!("proxy {proxy}");
-                connect_through_proxy(proxy, &options.host)?
-            }
-            (None, Some(direct)) => {
-                outcome.route = format!("direct {direct}");
-                TcpStream::connect_timeout(&direct, IO_TIMEOUT)
-                    .map_err(|error| format!("direct connect: {error}"))?
-            }
-            (None, None) => {
-                outcome.route = "none".to_string();
-                return Err("no HTTPS_PROXY and no --direct-addr: nothing sent".to_string());
-            }
+            None => (
+                std::env::var(&options.api_key_env).unwrap_or_default(),
+                String::new(),
+            ),
         };
-        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
-        let mut config = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let server_name =
-            ServerName::try_from(options.host.clone()).map_err(|error| error.to_string())?;
-        let connection = ClientConnection::new(Arc::new(config), server_name)
-            .map_err(|error| error.to_string())?;
-        let mut tls = StreamOwned::new(connection, tcp);
-        let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
         let body =
             r#"{"model":"probe","max_tokens":1,"messages":[{"role":"user","content":"probe"}]}"#;
         let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\ncontent-type: \
-             application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\n{account_header}\
+             content-type: application/json\r\ncontent-length: {length}\r\nconnection: \
+             close\r\n\r\n{body}",
             path = options.path,
             host = options.host,
             header = options.api_key_header,
             length = body.len(),
         );
-        tls.write_all(request.as_bytes())
-            .map_err(|error| format!("TLS write: {error}"))?;
-        tls.flush().map_err(|error| format!("TLS flush: {error}"))?;
-        let mut raw = Vec::new();
-        match tls.read_to_end(&mut raw) {
-            Ok(_) => {}
-            // A peer that closes without close_notify still delivered its
-            // response; anything else before a head is a failure.
-            Err(error) if !raw.is_empty() => {
-                let _ = error;
-            }
-            Err(error) => return Err(format!("TLS read: {error}")),
-        }
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| "no HTTP status in the response".to_string())?;
-        let body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, body)| body.to_string())
-            .unwrap_or_default();
-        Ok((status, body))
+        exchange_https(
+            &options.host,
+            &request,
+            options.direct_addr,
+            files_read,
+            &mut outcome.route,
+        )
     })();
     match result {
         Ok((status, body)) => {
@@ -283,6 +467,143 @@ fn send_request(options: &Options, files_read: &mut Vec<PathBuf>) -> Outcome {
     outcome
 }
 
+/// Send `request` to `host` over TLS, as a proxied agent does: through
+/// `HTTPS_PROXY` (else `--direct-addr`), trusting only the roots of the
+/// process-scoped trust variables. The answer's status and body; `route`
+/// says how it went.
+fn exchange_https(
+    host: &str,
+    request: &str,
+    direct_addr: Option<SocketAddr>,
+    files_read: &mut Vec<PathBuf>,
+    route: &mut String,
+) -> Result<(u16, String), String> {
+    let proxy = ["HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()));
+    let mut roots = RootCertStore::empty();
+    for name in TRUST_VARS {
+        let Some(path) = std::env::var_os(name).map(PathBuf::from) else {
+            continue;
+        };
+        let pem = std::fs::read(&path).map_err(|error| format!("{name}: {error}"))?;
+        if !files_read.contains(&path) {
+            files_read.push(path);
+        }
+        for cert in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {
+            // A bundle may hold certificates rustls cannot use; skip them.
+            let _ = roots.add(cert);
+        }
+    }
+    if roots.is_empty() {
+        return Err("no trust variable names a CA certificate".to_string());
+    }
+    let tcp = match (&proxy, direct_addr) {
+        (Some(proxy), _) => {
+            *route = format!("proxy {proxy}");
+            connect_through_proxy(proxy, host)?
+        }
+        (None, Some(direct)) => {
+            *route = format!("direct {direct}");
+            TcpStream::connect_timeout(&direct, IO_TIMEOUT)
+                .map_err(|error| format!("direct connect: {error}"))?
+        }
+        (None, None) => {
+            *route = "none".to_string();
+            return Err("no HTTPS_PROXY and no --direct-addr: nothing sent".to_string());
+        }
+    };
+    tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| error.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server_name = ServerName::try_from(host.to_string()).map_err(|error| error.to_string())?;
+    let connection =
+        ClientConnection::new(Arc::new(config), server_name).map_err(|error| error.to_string())?;
+    let mut tls = StreamOwned::new(connection, tcp);
+    tls.write_all(request.as_bytes())
+        .map_err(|error| format!("TLS write: {error}"))?;
+    tls.flush().map_err(|error| format!("TLS flush: {error}"))?;
+    let mut raw = Vec::new();
+    match tls.read_to_end(&mut raw) {
+        Ok(_) => {}
+        // A peer that closes without close_notify still delivered its
+        // response; anything else before a head is a failure.
+        Err(error) if !raw.is_empty() => {
+            let _ = error;
+        }
+        Err(error) => return Err(format!("TLS read: {error}")),
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "no HTTP status in the response".to_string())?;
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = if chunked {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
+    Ok((status, body))
+}
+
+/// A `Transfer-Encoding: chunked` body, decoded (RFC 9112 §7.1); what does
+/// not parse is kept as it was from there on.
+fn decode_chunked(mut body: &str) -> String {
+    let mut decoded = String::new();
+    while let Some((size_line, rest)) = body.split_once("\r\n") {
+        let size = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            decoded.push_str(body);
+            return decoded;
+        };
+        if size == 0 {
+            return decoded;
+        }
+        // A chunk cut short, or cut inside a character: keep what is there.
+        let (Some(chunk), Some(after)) = (rest.get(..size), rest.get(size..)) else {
+            decoded.push_str(rest);
+            return decoded;
+        };
+        decoded.push_str(chunk);
+        body = after.strip_prefix("\r\n").unwrap_or(after);
+    }
+    decoded.push_str(body);
+    decoded
+}
+
+/// Split `user:password@host:port` (the authority of an `http://` proxy URL)
+/// into `host:port` and the `Proxy-Authorization` header line the user info
+/// becomes, as real clients (curl, reqwest, undici) send it (RFC 7617); empty
+/// without user info. A guest relay requires it (decision Q64).
+fn split_proxy_userinfo(authority: &str) -> (&str, String) {
+    use base64::Engine as _;
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (
+            host,
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                base64::engine::general_purpose::STANDARD.encode(userinfo)
+            ),
+        ),
+        None => (authority, String::new()),
+    }
+}
+
 /// `CONNECT host:443` through an `http://` proxy; the open tunnel.
 fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
     let authority = proxy
@@ -290,8 +611,7 @@ fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
         .strip_prefix("http://")
         .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
         .trim_end_matches('/');
-    // Like real clients, accept (and ignore) user info in the proxy URL.
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let (authority, proxy_auth) = split_proxy_userinfo(authority);
     let addr: SocketAddr =
         authority.parse().map_err(|error| format!("HTTPS_PROXY {proxy}: {error}"))?;
     let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
@@ -299,7 +619,7 @@ fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
     tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
     write!(
         tcp,
-        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{proxy_auth}\r\n"
     )
     .map_err(|error| format!("proxy write: {error}"))?;
     let mut head = Vec::new();
@@ -340,13 +660,16 @@ fn open_tunnel(target: &str) -> serde_json::Value {
             .strip_prefix("http://")
             .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
             .trim_end_matches('/');
-        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let (authority, proxy_auth) = split_proxy_userinfo(authority);
         let addr: SocketAddr = authority.parse().map_err(|error| format!("{error}"))?;
         let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
             .map_err(|error| format!("proxy connect: {error}"))?;
         tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
-        write!(tcp, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
-            .map_err(|error| format!("proxy write: {error}"))?;
+        write!(
+            tcp,
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{proxy_auth}\r\n"
+        )
+        .map_err(|error| format!("proxy write: {error}"))?;
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
@@ -437,5 +760,62 @@ fn wait_until_released(options: &Options) {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while !release.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long a `--connect-probe` waits: long enough for a reachable loopback
+/// or gateway address to answer, short enough that a dropped SYN (an egress
+/// firewall's answer) does not hold the agent.
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `"connected"` when a TCP connection to `addr` opens directly (no proxy),
+/// else the error.
+fn connect_probe(addr: &SocketAddr) -> String {
+    match TcpStream::connect_timeout(addr, CONNECT_PROBE_TIMEOUT) {
+        Ok(_) => "connected".to_string(),
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+/// One `--extra-request`: `method` to `path` on the provider host, with the
+/// API key of the provider request, on a connection of its own.
+fn send_extra_request(
+    options: &Options,
+    method: &str,
+    path: &str,
+    files_read: &mut Vec<PathBuf>,
+) -> serde_json::Value {
+    let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
+    let body = if method == "GET" || method == "HEAD" || method == "DELETE" {
+        ""
+    } else {
+        r#"{"jsonrpc":"2.0","id":1,"method":"probe"}"#
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\ncontent-type: \
+         application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+        host = options.host,
+        header = options.api_key_header,
+        length = body.len(),
+    );
+    let mut route = String::new();
+    match exchange_https(
+        &options.host,
+        &request,
+        options.direct_addr,
+        files_read,
+        &mut route,
+    ) {
+        Ok((status, body)) => serde_json::json!({
+            "method": method,
+            "path": path,
+            "status": status,
+            "body": body.chars().take(4096).collect::<String>(),
+        }),
+        Err(error) => serde_json::json!({
+            "method": method,
+            "path": path,
+            "error": error,
+        }),
     }
 }

@@ -529,6 +529,7 @@ mod tests {
             session_socket_grace_period: std::time::Duration::from_secs(5),
             pty_cols: 120,
             pty_rows: 40,
+            ah_binary: None,
         };
         let mut executor = crate::terminal_executor::TerminalCommandExecutor::new(config);
 
@@ -675,6 +676,7 @@ mod tests {
             session_socket_grace_period: std::time::Duration::from_secs(5),
             pty_cols: 120,
             pty_rows: 40,
+            ah_binary: None,
         };
         let mut executor = crate::terminal_executor::TerminalCommandExecutor::new(config);
 

@@ -1800,6 +1800,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hyperv_image_inventory_and_probe_propagate_store_errors() {
         use std::io::Write as _;
 
@@ -1862,6 +1863,7 @@ mod tests {
     ///
     /// Spec requirement: M38 / test_hyperv_orchestrator_available
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hyperv_orchestrator_available() {
         if cfg!(not(target_os = "windows")) {
             println!(
@@ -1926,6 +1928,7 @@ mod tests {
     /// Verify that [`powershell_escape`] properly escapes strings for
     /// PowerShell single-quoted strings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_powershell_escape() {
         assert_eq!(powershell_escape("hello"), "hello");
         assert_eq!(powershell_escape("it's"), "it''s");
@@ -1938,6 +1941,7 @@ mod tests {
     /// Verify that [`shell_escape`] properly escapes strings for shell use
     /// (used in SSH remote commands).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shell_escape() {
         assert_eq!(shell_escape("hello"), "'hello'");
         assert_eq!(shell_escape("it's"), r"'it'\''s'");
@@ -1949,6 +1953,7 @@ mod tests {
 
     /// Verify that [`generate_vm_id`] produces unique IDs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id() {
         let id1 = generate_vm_id(Some("test-vm"));
         let id2 = generate_vm_id(Some("test-vm"));
@@ -1964,6 +1969,7 @@ mod tests {
 
     /// Verify that [`generate_vm_id`] sanitizes names.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id_sanitizes() {
         let id = generate_vm_id(Some("my vm/with:specials"));
         assert!(
@@ -1976,6 +1982,7 @@ mod tests {
 
     /// Verify that [`generate_vm_id`] without a name still produces an ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id_no_name() {
         let id = generate_vm_id(None);
         assert!(
@@ -1986,6 +1993,7 @@ mod tests {
 
     /// Verify that [`is_hyperv_disk_image`] identifies Hyper-V disk formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_hyperv_disk_image() {
         assert!(is_hyperv_disk_image(Path::new("/images/ubuntu.vhdx")));
         assert!(is_hyperv_disk_image(Path::new("/images/base.vhd")));
@@ -1999,6 +2007,7 @@ mod tests {
 
     /// Verify that [`build_remote_command`] constructs correct shell commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_simple() {
         let opts = ExecOptions::default();
         let cmd = build_remote_command(&["echo", "hello"], &opts);
@@ -2007,6 +2016,7 @@ mod tests {
 
     /// Verify that [`build_remote_command`] includes working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_cwd() {
         let opts = ExecOptions {
             cwd: Some("/tmp"),
@@ -2025,6 +2035,7 @@ mod tests {
 
     /// Verify that [`build_remote_command`] includes env vars.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_env() {
         let opts = ExecOptions {
             env: std::collections::HashMap::from([("MY_VAR", "value")]),
@@ -2039,6 +2050,7 @@ mod tests {
 
     /// Verify that env vars survive user switching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_env_and_user() {
         let opts = ExecOptions {
             cwd: Some("/tmp/ah-vm-build/bootstrap"),
@@ -2055,6 +2067,7 @@ mod tests {
 
     /// Verify that [`build_remote_command`] includes user switching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_user() {
         let opts = ExecOptions {
             user: Some("root"),
@@ -2069,6 +2082,7 @@ mod tests {
 
     /// Verify that the VM config can be serialized and deserialized.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_vm_config_serde_roundtrip() {
         let config = HyperVVmConfig {
             id: "test-vm-1".to_owned(),
@@ -2097,6 +2111,7 @@ mod tests {
 
     /// Verify that [`HyperVOrchestrator`] satisfies `Send + Sync`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hyperv_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<HyperVOrchestrator>();
@@ -2105,6 +2120,7 @@ mod tests {
     /// Verify that the VM config load/save round-trips correctly via the
     /// filesystem.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_vm_config_load_save_roundtrip() {
         let temp_dir =
             std::env::temp_dir().join(format!("ah-vm-test-hyperv-config-{}", std::process::id()));
@@ -2156,6 +2172,7 @@ mod tests {
 
     /// Verify that `load_vm_config` returns `NotFound` for nonexistent VMs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_vm_config_not_found() {
         let temp_dir =
             std::env::temp_dir().join(format!("ah-vm-test-hyperv-notfound-{}", std::process::id()));

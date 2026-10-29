@@ -1762,14 +1762,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let fake = |version: &str| {
             let path = dir.path().join(format!("git-{}", version.replace(' ', "_")));
-            std::fs::write(&path, format!("#!/bin/sh\necho 'git version {version}'\n"))
-                .expect("fake git");
+            let script = format!("#!/bin/sh\necho 'git version {version}'\n");
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
+            ah_test_process_tree::write_executable(&path, script).expect("fake git");
+            #[cfg(not(unix))]
+            std::fs::write(&path, script).expect("fake git");
             GitRunner::inherited(path)
         };
         if cfg!(unix) {

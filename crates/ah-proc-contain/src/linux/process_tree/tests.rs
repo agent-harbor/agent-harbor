@@ -77,6 +77,7 @@ fn read_pid(path: &Path) -> u32 {
 /// A leftover that ignores `SIGTERM` outlives the `SIGTERM` grace and is
 /// stopped by `SIGKILL`.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_leftover_that_ignores_sigterm_is_killed_after_the_grace() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut child = trapping_shell(dir.path(), "trap '' TERM");
@@ -105,6 +106,7 @@ fn a_leftover_that_ignores_sigterm_is_killed_after_the_grace() {
 /// clean-up and exits within the grace instead of sitting it out stopped and
 /// being killed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
     let dir = tempfile::tempdir().expect("temp dir");
     let marker = dir.path().join("cleaned-up");
@@ -120,6 +122,14 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
         term_grace: Duration::from_secs(15),
         ..quick()
     };
+    // Captured BEFORE the stop, because this is the exact input
+    // `wait_for_exit` uses to decide whether to watch this member's pidfd.
+    // When this assertion fired on a self-hosted runner the message read only
+    // "25.001299642s", which is the symptom and nothing else; the elapsed time
+    // alone cannot distinguish "the exit was noticed late" from "the shell was
+    // slow to die", and the two want opposite fixes.
+    let probed = walk::probe(group as i32);
+    let restricted = walk::proc_restricted();
     let started = Instant::now();
     let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, NEVER);
     assert!(report.killed.is_empty(), "it needed SIGKILL: {report:?}");
@@ -127,8 +137,12 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
     assert!(marker.exists(), "its SIGTERM trap ran");
     assert!(
         started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
+        "{:?} (term_grace {:?} + kill_grace {:?} = {:?}); \
+         probe before the stop: {probed:?}, /proc restricted: {restricted}",
+        started.elapsed(),
+        escalation.term_grace,
+        escalation.kill_grace,
+        escalation.term_grace + escalation.kill_grace
     );
     assert_eq!(child.wait().expect("reap").code(), Some(0));
 }
@@ -136,7 +150,14 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
 /// A process that appears while the leftovers are being stopped — here one
 /// the leftover starts from its `SIGTERM` trap, orphaned at once — is
 /// stopped too. It stays a descendant because this process is a subreaper.
+///
+/// The trap resets its own `TERM` disposition before it forks: the stop may
+/// see (and ask) the late process between its fork and its exec, and a child
+/// that still carried the shell's catching handler then would lose that
+/// `SIGTERM` (the shell clears inherited traps only after the fork) and be
+/// killed at the end of the grace instead.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_process_started_during_the_grace_is_stopped_too() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -144,7 +165,7 @@ fn a_process_started_during_the_grace_is_stopped_too() {
     let mut child = trapping_shell(
         dir.path(),
         &format!(
-            "trap 'sleep 60 & echo $! > {late}.tmp && mv {late}.tmp {late}; exit 0' TERM",
+            "trap 'trap - TERM; sleep 60 & echo $! > {late}.tmp && mv {late}.tmp {late}; exit 0' TERM",
             late = late.display()
         ),
     );
@@ -174,6 +195,7 @@ extern "C" fn pause_forever(_: *mut libc::c_void) -> *mut libc::c_void {
 /// zombie leader (`Z`), but it is running — and it holds its mount namespace
 /// — so it is a living descendant, and it is stopped.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_process_whose_main_thread_exited_is_still_a_living_leftover() {
     // SAFETY: the child only creates a thread and exits its own; it never
     // returns into the test harness.
@@ -222,6 +244,7 @@ fn a_process_whose_main_thread_exited_is_still_a_living_leftover() {
 /// A process the scan listed is signalled only while it is still that process
 /// (same start time): one that took over its PID is left alone.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_signal_never_reaches_a_process_that_is_not_the_listed_one() {
     let mut child = shell("while :; do sleep 0.05; done");
     let pid = child.id() as i32;
@@ -252,6 +275,7 @@ fn a_signal_never_reaches_a_process_that_is_not_the_listed_one() {
 /// is recorded, and makes a stop skip what is left of the `SIGTERM` grace.
 /// Only one deferral can be installed, and dropping it restores the default.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_deferred_termination_signal_is_recorded_and_hurries_the_stop() {
     let deferral = TerminationDeferral::install().expect("install");
     assert_eq!(
@@ -312,6 +336,7 @@ const HELPER_READY_FD: &str = "AH_PROCESS_TREE_TEST_NON_DUMPABLE_READY_FD";
 /// [`spawn_non_dumpable`]), it makes its process non-dumpable, says so, and
 /// waits to be killed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn non_dumpable_helper() {
     let Some(fd) = std::env::var(HELPER_READY_FD).ok().and_then(|fd| fd.parse::<i32>().ok()) else {
         return;
@@ -415,6 +440,7 @@ fn spawn_non_dumpable(own_namespaces: bool) -> Option<i32> {
 /// the launcher, never the session's — and is left alone; a non-dumpable
 /// process of the session is still inspected and stopped.
 #[test]
+#[serial_test::parallel(process_state)]
 fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable() {
     let host = spawn_non_dumpable(true).expect("a non-dumpable host process");
     let Some(session) = spawn_non_dumpable(false) else {
@@ -428,6 +454,40 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
              in namespaces of its own"
         );
     };
+    // Both assertions below require this process to be able to READ a
+    // non-dumpable process's `/proc/<pid>/stat`: the host must be listed and
+    // uninspectable, the session listed and inspectable. A `/proc` carrying
+    // `hidepid`, an LSM, or a MAC policy may refuse that read, which is
+    // `walk::Probe::Hidden` -- and `Walker` records such a process by leaving
+    // it OUT of the listing and marking the listing `Partial`, exactly as its
+    // module docs say ("a listing that holds one is partial on every
+    // platform"). `find`'s `expect("listed")` would then fire on a premise
+    // that is ABSENT, which reads as a defect in the selection and is not one.
+    //
+    // `living_descendants` drops the `Listing` verdict, so the premise is
+    // checked here per process instead. Measured: both reads succeed on a
+    // NixOS workstation, and on the self-hosted `gpu-server-001` runner this
+    // test fails at `expect("listed")` while the same binary passes locally.
+    if let Some(hidden) = [(host, "host"), (session, "session")]
+        .into_iter()
+        .find(|(pid, _)| !matches!(walk::probe(*pid), walk::Probe::Live(_)))
+        .map(|(_, which)| which)
+    {
+        // SAFETY: kill and reap our own children.
+        unsafe {
+            libc::kill(host, libc::SIGKILL);
+            libc::waitpid(host, std::ptr::null_mut(), 0);
+            libc::kill(session, libc::SIGKILL);
+            libc::waitpid(session, std::ptr::null_mut(), 0);
+        }
+        let reason = format!(
+            "this process may not read a non-dumpable process's /proc entry -- the {hidden} \
+             process probes as hidden rather than live, so it is absent from the listing and \
+             the listing is partial; this test asserts which of two non-dumpable processes is \
+             inspectable, which presupposes both can be listed"
+        );
+        ci_skip_tracker::skip_void!(reason.as_str());
+    }
     let own = MountNamespace::of_this_process().expect("own namespace");
     let tree = ProcessTree::of_this_process();
     let listed = tree.living_descendants();
@@ -461,6 +521,7 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
 /// do not pile up as zombies; the child the caller waits for itself is never
 /// taken from it.
 #[test]
+#[serial_test::serial(process_state)]
 fn adopted_orphans_are_reaped_and_own_children_are_not() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -491,6 +552,7 @@ fn adopted_orphans_are_reaped_and_own_children_are_not() {
 /// while they were alive, so this one stayed a zombie until the launcher
 /// exited.
 #[test]
+#[serial_test::serial(process_state)]
 fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -519,6 +581,7 @@ fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
 /// thread that has since exited, which the kernel re-parents to the main
 /// thread like an orphan — so its owner's `wait` still finds it.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_child_started_by_this_process_is_never_reaped_even_unnamed() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let own = UserNamespace::of_this_process().expect("own user namespace");

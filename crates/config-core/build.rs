@@ -13,6 +13,17 @@ use std::{env, path::Path};
 #[path = "src/schema_gate.rs"]
 mod schema_gate;
 
+// The `[plugin-host]` table (Plugin Framework X10) is included from its one
+// declaration rather than transcribed below: the knob table generates its
+// keys, defaults, bounds and descriptions, so a transcription would be a second
+// table that could drift. The file is self-contained for exactly this use (it
+// needs only `std`, `serde` and `schemars`, all
+// `[build-dependencies]`). `dead_code`: the build script uses only the schema,
+// not the accessors the runtime crates use.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/plugin_host.rs"]
+mod plugin_host;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -454,6 +465,29 @@ mod schema {
         File,
     }
 
+    /// Minimal import section for schema generation
+    /// (mirrors `ah_config_types::import::ImportConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Import {
+        /// Whether this host uploads its native sessions with `ah session
+        /// import --upload` (default true; false uploads nothing).
+        pub upload: Option<bool>,
+        /// The server to import into: a [servers.<name>] name or an http(s)
+        /// URL (default: the default enrollment's server).
+        pub server: Option<String>,
+        /// Native session paths never imported: a path (and everything under
+        /// it) or a glob pattern; a leading ~/ is the home directory.
+        pub exclude: Option<Vec<String>>,
+        /// Sessions converted and uploaded at once, 1 to 16 (default 2).
+        pub concurrency: Option<u32>,
+        /// Upload rate limit in bytes per second (default 4194304; 0 is
+        /// unlimited).
+        pub max_upload_bytes_per_second: Option<u64>,
+        /// Run at the idle IO priority and a lowered CPU priority (default true).
+        pub low_priority: Option<bool>,
+    }
+
     /// Minimal history section for schema generation
     /// (mirrors `ah_config_types::history::HistoryConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -616,6 +650,71 @@ mod schema {
         pub api: CustomLlmProviderApi,
     }
 
+    /// The adapter that reads a history account (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryPlatform`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryPlatform {
+        Slack,
+        SlackExport,
+        DiscordExport,
+        TelegramExport,
+        WhatsappExport,
+        Gmail,
+        Outlook,
+        Imap,
+        Github,
+        Gitlab,
+        AppleMessages,
+    }
+
+    /// IMAP transport security (mirrors
+    /// `ah_config_types::data_sources::history_accounts::ImapSecurity`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ImapSecurity {
+        Tls,
+        None,
+    }
+
+    /// Minimal history account for schema generation (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`).
+    /// Defined only by layers that may widen (SDS9).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct HistoryAccount {
+        /// The adapter that reads the account.
+        pub platform: Option<HistoryPlatform>,
+        /// `vault:<name>`: the vault service credential the adapter signs in
+        /// with; never a value.
+        #[schemars(regex(pattern = r"^vault:[A-Za-z0-9][A-Za-z0-9._-]*$"))]
+        pub credential: Option<String>,
+        /// The provider's account id the credential must sign in as (an export
+        /// or a local store: the account's name, required).
+        pub account: Option<String>,
+        /// The API base URL (https://, or http:// to a loopback host).
+        pub api_base: Option<String>,
+        /// The IMAP server's host name.
+        pub host: Option<String>,
+        /// The IMAP server's port (default 993).
+        pub port: Option<u16>,
+        /// IMAP transport security (tls, the default, or none on loopback).
+        pub security: Option<ImapSecurity>,
+        /// The IMAP login name.
+        pub username: Option<String>,
+        /// The IMAP mailboxes to read (default ["INBOX"]).
+        pub mailboxes: Option<Vec<String>>,
+        /// The GitHub repositories (owner/name) or GitLab projects (group/name)
+        /// to read.
+        pub repositories: Option<Vec<String>>,
+        /// The export directory or file, or the local store.
+        pub path: Option<String>,
+        /// The author names that are the user in an export.
+        pub self_names: Option<Vec<String>>,
+        /// Pages one sync fetches at most (default 20).
+        pub max_pages: Option<u32>,
+    }
+
     /// Minimal step-up section for schema generation
     /// (mirrors `ah_config_types::data_sources::StepUpConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -625,6 +724,35 @@ mod schema {
         pub methods: Option<Vec<StepUpMethod>>,
         /// How long a step-up grant lasts (default `15m`, between `1m` and `12h`).
         pub lifetime: Option<String>,
+    }
+
+    /// Minimal screen activity section for schema generation
+    /// (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivity {
+        /// While true, no capture building block reads the screen (default false).
+        /// A repository or workspace layer may pause capture, never resume it.
+        pub paused: Option<bool>,
+        /// What the capture building blocks never capture, beyond the exclusions
+        /// that are always on (secure text fields, private browser windows,
+        /// capture-protected surfaces).
+        pub exclusions: Option<ScreenActivityExclusions>,
+    }
+
+    /// Minimal screen activity exclusions for schema generation (mirrors
+    /// `ah_config_types::screen_activity::ScreenActivityExclusionsConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivityExclusions {
+        /// Applications never captured: an application id, bundle id or
+        /// application (X11 `WM_CLASS`) name, matched case-insensitively, `*`
+        /// matching any run of characters.
+        pub deny_apps: Option<Vec<String>>,
+        /// Browser windows never captured, by URL: `host`, `host:port`,
+        /// `host/path-prefix` or a full `scheme://host[:port][/path]`; a host
+        /// covers its subdomains.
+        pub deny_urls: Option<Vec<String>>,
     }
 
     /// Minimal remote LLM proxy section for schema generation
@@ -711,16 +839,27 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        pub import: Option<Import>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "history-accounts")]
+        pub history_accounts: Option<std::collections::BTreeMap<String, HistoryAccount>>,
         #[serde(rename = "llm-providers")]
         pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]
         pub step_up: Option<StepUp>,
+        #[serde(rename = "screen-activity")]
+        pub screen_activity: Option<ScreenActivity>,
         #[serde(rename = "llm-proxy")]
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
+        // `ah-plugin-host`'s `tests/layered_config.rs`
+        // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
+        // generated snapshot's table with the runtime `SchemaRoot`'s.
+        #[serde(default, rename = "plugin-host")]
+        pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -775,6 +914,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/schema.rs");
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

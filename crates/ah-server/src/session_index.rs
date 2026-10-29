@@ -1,0 +1,488 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The daemon's in-memory index of the sessions on its connected servers
+//! (Federated-Remote-Daemon M2, `specs/Remote-Mode.md` §3.2).
+//!
+//! [`crate::lifecycle_sync::LifecycleSync`] keeps it current from each
+//! server's coarse lifecycle feed; everything else reads it. It answers which
+//! server a session lives on ([`RemoteSessionIndex::server_of`], what M3's
+//! session routing table resolves remote sessions through) and what the
+//! fleet's sessions look like right now ([`RemoteSessionIndex::sessions`],
+//! M4's federated task feed), and it publishes every change
+//! ([`RemoteSessionIndex::subscribe`]).
+//!
+//! Entries are keyed by `(server, session_id)`: two catalog entries can name
+//! the same hub, and then the same session is listed once per name.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use ah_rest_api_contract::{Session, SessionLifecycleEvent, SessionLifecycleKind, SessionStatus};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+const CHANGE_CHANNEL_CAPACITY: usize = 1024;
+
+/// What the daemon knows about one remote session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSessionEntry {
+    pub session_id: String,
+    /// The catalog name of the server it lives on.
+    pub server: String,
+    pub status: SessionStatus,
+    pub agent: Option<String>,
+    pub repo: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl RemoteSessionEntry {
+    /// The entry a lifecycle change on `server` describes.
+    pub fn from_event(server: &str, event: &SessionLifecycleEvent) -> Self {
+        Self {
+            session_id: event.session_id.clone(),
+            server: server.to_string(),
+            status: event.status.clone(),
+            agent: event.agent.clone(),
+            repo: event.repo.clone(),
+            created_at: event.created_at,
+            updated_at: event.updated_at,
+            ended_at: event.ended_at,
+        }
+    }
+
+    /// The entry a listed session on `server` describes.
+    pub fn from_session(server: &str, session: &Session) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            server: server.to_string(),
+            status: session.status.clone(),
+            agent: Some(session.agent.agent.software.to_string()),
+            repo: session
+                .vcs
+                .repo_url
+                .as_deref()
+                .and_then(ah_rest_api_contract::redact_remote_url),
+            created_at: Some(session.created_at),
+            updated_at: Some(session.updated_at),
+            ended_at: session.ended_at,
+        }
+    }
+}
+
+/// A change of the index, as [`RemoteSessionIndex::subscribe`] publishes it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexChange {
+    /// A session was added or its state changed; `kind` is the lifecycle
+    /// change that did it (`None`: a resync listed it).
+    Upserted {
+        entry: RemoteSessionEntry,
+        kind: Option<SessionLifecycleKind>,
+    },
+    /// A session left the index (deleted on its server, or absent from a
+    /// resync's list).
+    Removed { server: String, session_id: String },
+    /// A server's sessions were rebuilt from its session list.
+    Resynced { server: String, sessions: usize },
+    /// A server left the catalog; its sessions were dropped.
+    ServerDropped { server: String },
+}
+
+/// How the index of one server is being kept current.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSyncStatus {
+    pub server: String,
+    /// Whether the lifecycle feed is open right now.
+    pub live: bool,
+    /// The cursor of the last change applied (diff recovery resumes here).
+    pub cursor: Option<String>,
+    /// How often the lifecycle feed was opened.
+    pub stream_opens: u64,
+    /// Lifecycle changes applied, in all.
+    pub events_applied: u64,
+    /// Of those, how many a reconnect replayed (diff recovery).
+    pub events_replayed: u64,
+    /// How often the server's sessions were rebuilt from its session list.
+    pub full_resyncs: u64,
+    /// Whether the server lacks the lifecycle feed (an older server): its
+    /// sessions are then refreshed from the session list on every reconnect.
+    pub feed_unsupported: bool,
+    /// The last error, without credentials.
+    pub last_error: Option<String>,
+}
+
+/// The index. Cheap to clone; clones share it.
+#[derive(Clone)]
+pub struct RemoteSessionIndex {
+    inner: Arc<IndexInner>,
+}
+
+struct IndexInner {
+    state: RwLock<IndexState>,
+    changes: broadcast::Sender<IndexChange>,
+}
+
+#[derive(Default)]
+struct IndexState {
+    entries: BTreeMap<(String, String), RemoteSessionEntry>,
+    sync: BTreeMap<String, ServerSyncStatus>,
+}
+
+impl Default for RemoteSessionIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RemoteSessionIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSessionIndex").field("sessions", &self.len()).finish()
+    }
+}
+
+impl RemoteSessionIndex {
+    pub fn new() -> Self {
+        let (changes, _) = broadcast::channel(CHANGE_CHANNEL_CAPACITY);
+        Self {
+            inner: Arc::new(IndexInner {
+                state: RwLock::new(IndexState::default()),
+                changes,
+            }),
+        }
+    }
+
+    /// Every later change of the index.
+    pub fn subscribe(&self) -> broadcast::Receiver<IndexChange> {
+        self.inner.changes.subscribe()
+    }
+
+    /// The session `session_id`, on the first server (by name) that has it.
+    pub fn get(&self, session_id: &str) -> Option<RemoteSessionEntry> {
+        self.read()
+            .entries
+            .values()
+            .find(|entry| entry.session_id == session_id)
+            .cloned()
+    }
+
+    /// The session `session_id` on `server`.
+    pub fn get_on(&self, server: &str, session_id: &str) -> Option<RemoteSessionEntry> {
+        self.read().entries.get(&(server.to_string(), session_id.to_string())).cloned()
+    }
+
+    /// The server `session_id` lives on (the first by name, when several
+    /// catalog entries reach the same hub).
+    pub fn server_of(&self, session_id: &str) -> Option<String> {
+        self.get(session_id).map(|entry| entry.server)
+    }
+
+    /// Every session, ordered by server, then session id.
+    pub fn sessions(&self) -> Vec<RemoteSessionEntry> {
+        self.read().entries.values().cloned().collect()
+    }
+
+    /// The sessions on `server`.
+    pub fn sessions_on(&self, server: &str) -> Vec<RemoteSessionEntry> {
+        self.read()
+            .entries
+            .values()
+            .filter(|entry| entry.server == server)
+            .cloned()
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.read().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How each server's part of the index is kept current, by name.
+    pub fn sync_status(&self) -> Vec<ServerSyncStatus> {
+        self.read().sync.values().cloned().collect()
+    }
+
+    /// How `server`'s part of the index is kept current.
+    pub fn sync_status_of(&self, server: &str) -> Option<ServerSyncStatus> {
+        self.read().sync.get(server).cloned()
+    }
+
+    // -- writers (the lifecycle sync) ---------------------------------------
+
+    /// Apply one lifecycle change of `server`.
+    pub(crate) fn apply(&self, server: &str, event: &SessionLifecycleEvent) {
+        let key = (server.to_string(), event.session_id.clone());
+        let change = {
+            let mut state = self.write();
+            if event.kind == SessionLifecycleKind::SessionRemoved {
+                state.entries.remove(&key).map(|_| IndexChange::Removed {
+                    server: server.to_string(),
+                    session_id: event.session_id.clone(),
+                })
+            } else {
+                let mut entry = RemoteSessionEntry::from_event(server, event);
+                if let Some(existing) = state.entries.get(&key) {
+                    // A change carries the session's full coarse state, but
+                    // keep what an older server left out.
+                    entry.agent = entry.agent.or_else(|| existing.agent.clone());
+                    entry.repo = entry.repo.or_else(|| existing.repo.clone());
+                    entry.created_at = entry.created_at.or(existing.created_at);
+                }
+                state.entries.insert(key, entry.clone());
+                Some(IndexChange::Upserted {
+                    entry,
+                    kind: Some(event.kind),
+                })
+            }
+        };
+        if let Some(change) = change {
+            let _ = self.inner.changes.send(change);
+        }
+    }
+
+    /// Replace `server`'s sessions with `entries` (a resync from its list).
+    pub(crate) fn replace_server(&self, server: &str, entries: Vec<RemoteSessionEntry>) {
+        let mut changes = Vec::new();
+        {
+            let mut state = self.write();
+            let listed: std::collections::HashSet<&str> =
+                entries.iter().map(|entry| entry.session_id.as_str()).collect();
+            let gone: Vec<(String, String)> = state
+                .entries
+                .keys()
+                .filter(|(owner, id)| owner == server && !listed.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for key in gone {
+                state.entries.remove(&key);
+                changes.push(IndexChange::Removed {
+                    server: key.0,
+                    session_id: key.1,
+                });
+            }
+            let count = entries.len();
+            for entry in entries {
+                let key = (server.to_string(), entry.session_id.clone());
+                if state.entries.get(&key) != Some(&entry) {
+                    state.entries.insert(key, entry.clone());
+                    changes.push(IndexChange::Upserted { entry, kind: None });
+                }
+            }
+            changes.push(IndexChange::Resynced {
+                server: server.to_string(),
+                sessions: count,
+            });
+        }
+        for change in changes {
+            let _ = self.inner.changes.send(change);
+        }
+    }
+
+    /// Add a session that Federated-Remote-Daemon M3's routing table found on
+    /// `entry.server` by asking it directly, before the lifecycle feed listed
+    /// it. An entry the index already holds is kept as it is: the feed is the
+    /// authority on a session's state, and the lookup only fills a gap.
+    /// Returns whether the entry was added.
+    pub(crate) fn insert_discovered(&self, entry: RemoteSessionEntry) -> bool {
+        let key = (entry.server.clone(), entry.session_id.clone());
+        {
+            let mut state = self.write();
+            if state.entries.contains_key(&key) {
+                return false;
+            }
+            state.entries.insert(key, entry.clone());
+        }
+        let _ = self.inner.changes.send(IndexChange::Upserted { entry, kind: None });
+        true
+    }
+
+    /// Drop `server` and its sessions (it left the catalog).
+    pub(crate) fn drop_server(&self, server: &str) {
+        {
+            let mut state = self.write();
+            state.entries.retain(|(owner, _), _| owner != server);
+            state.sync.remove(server);
+        }
+        let _ = self.inner.changes.send(IndexChange::ServerDropped {
+            server: server.to_string(),
+        });
+    }
+
+    /// Update `server`'s sync status.
+    pub(crate) fn update_sync(&self, server: &str, update: impl FnOnce(&mut ServerSyncStatus)) {
+        let mut state = self.write();
+        let status = state.sync.entry(server.to_string()).or_insert_with(|| ServerSyncStatus {
+            server: server.to_string(),
+            ..ServerSyncStatus::default()
+        });
+        update(status);
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, IndexState> {
+        self.inner.state.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, IndexState> {
+        self.inner.state.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: SessionLifecycleKind, id: &str, status: SessionStatus) -> SessionLifecycleEvent {
+        SessionLifecycleEvent {
+            kind,
+            session_id: id.to_string(),
+            status,
+            previous_status: None,
+            agent: Some("codex".to_string()),
+            repo: None,
+            created_at: None,
+            updated_at: None,
+            ended_at: None,
+            at: Utc::now(),
+        }
+    }
+
+    fn entry(server: &str, id: &str, status: SessionStatus) -> RemoteSessionEntry {
+        RemoteSessionEntry {
+            session_id: id.to_string(),
+            server: server.to_string(),
+            status,
+            agent: None,
+            repo: None,
+            created_at: None,
+            updated_at: None,
+            ended_at: None,
+        }
+    }
+
+    #[test]
+    fn changes_upsert_and_remove_per_server() {
+        let index = RemoteSessionIndex::new();
+        let mut changes = index.subscribe();
+        index.apply(
+            "hub",
+            &event(
+                SessionLifecycleKind::SessionCreated,
+                "s-1",
+                SessionStatus::Queued,
+            ),
+        );
+        index.apply(
+            "lab",
+            &event(
+                SessionLifecycleKind::SessionCreated,
+                "s-2",
+                SessionStatus::Queued,
+            ),
+        );
+        index.apply(
+            "hub",
+            &event(
+                SessionLifecycleKind::SessionCompleted,
+                "s-1",
+                SessionStatus::Failed,
+            ),
+        );
+        assert_eq!(index.server_of("s-1").as_deref(), Some("hub"));
+        assert_eq!(
+            index.get("s-1").map(|e| e.status),
+            Some(SessionStatus::Failed)
+        );
+        assert_eq!(index.sessions_on("lab").len(), 1);
+        index.apply(
+            "lab",
+            &event(
+                SessionLifecycleKind::SessionRemoved,
+                "s-2",
+                SessionStatus::Queued,
+            ),
+        );
+        assert_eq!(index.server_of("s-2"), None);
+        // Removing what is not there publishes nothing.
+        index.apply(
+            "lab",
+            &event(
+                SessionLifecycleKind::SessionRemoved,
+                "s-2",
+                SessionStatus::Queued,
+            ),
+        );
+        let mut seen = Vec::new();
+        while let Ok(change) = changes.try_recv() {
+            seen.push(change);
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(matches!(seen[3], IndexChange::Removed { .. }));
+    }
+
+    #[test]
+    fn a_resync_replaces_only_its_own_server_and_drop_forgets_it() {
+        let index = RemoteSessionIndex::new();
+        index.replace_server(
+            "hub",
+            vec![
+                entry("hub", "a", SessionStatus::Running),
+                entry("hub", "b", SessionStatus::Running),
+            ],
+        );
+        index.replace_server("lab", vec![entry("lab", "c", SessionStatus::Running)]);
+        index.replace_server(
+            "hub",
+            vec![
+                entry("hub", "b", SessionStatus::Completed),
+                entry("hub", "d", SessionStatus::Queued),
+            ],
+        );
+        let ids: Vec<_> = index.sessions().into_iter().map(|e| e.session_id).collect();
+        assert_eq!(ids, vec!["b", "d", "c"]);
+        assert_eq!(
+            index.get("b").map(|e| e.status),
+            Some(SessionStatus::Completed)
+        );
+        index.update_sync("lab", |status| status.full_resyncs += 1);
+        index.drop_server("lab");
+        assert_eq!(index.server_of("c"), None);
+        assert_eq!(index.sync_status_of("lab"), None);
+        assert_eq!(index.len(), 2);
+    }
+
+    #[test]
+    fn a_discovered_session_fills_a_gap_but_never_overrides_the_feed() {
+        let index = RemoteSessionIndex::new();
+        let mut changes = index.subscribe();
+        assert!(index.insert_discovered(entry("hub", "s-1", SessionStatus::Running)));
+        assert_eq!(index.server_of("s-1").as_deref(), Some("hub"));
+        index.apply(
+            "hub",
+            &event(
+                SessionLifecycleKind::SessionCompleted,
+                "s-1",
+                SessionStatus::Completed,
+            ),
+        );
+        // A later lookup that saw the older state does not roll it back.
+        assert!(!index.insert_discovered(entry("hub", "s-1", SessionStatus::Running)));
+        assert_eq!(
+            index.get("s-1").map(|e| e.status),
+            Some(SessionStatus::Completed)
+        );
+        let mut seen = Vec::new();
+        while let Ok(change) = changes.try_recv() {
+            seen.push(change);
+        }
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(
+            &seen[0],
+            IndexChange::Upserted { kind: None, entry } if entry.session_id == "s-1"
+        ));
+    }
+}

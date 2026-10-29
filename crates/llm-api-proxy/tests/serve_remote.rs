@@ -25,6 +25,13 @@
 //!   blast-radius containment; it counts accepted connections so a refused
 //!   `CONNECT` is proven not to have dialed it.
 //!
+//! - **None for the server** in `e2e_remote_proxy_reports_limit_headers_to_server`
+//!   (Account Limits AL17): the real `ah-rest-server` runs in-process on a
+//!   loopback port (`RestHarness`, its real database and REST authentication),
+//!   and the proxy process reaches it only over HTTP, as it reaches a remote
+//!   server. Its store is read through `ah_local_db` to assert what was
+//!   stored.
+//!
 //! The device tokens are throwaway test values listed (as SHA-256 digests) in
 //! a static token file; nothing here touches a real credential. Since M2 a
 //! forwarded request must name a capture session, so the requests that reach
@@ -372,6 +379,19 @@ async fn serve_remote_refuses_unrouted_connect_without_dialing() {
         "the refused CONNECTs never dialed the decoy",
     );
     log.check(provider.accepted() == 0, "nor the provider");
+    // Decision Q104: each refusal is logged with its target and code.
+    let output = proxy.output();
+    let logged = |target: &str| {
+        output.lines().any(|line| {
+            line.contains("refused CONNECT to an unrouted host")
+                && line.contains(target)
+                && line.contains("remote_proxy_connect_unrouted")
+        })
+    };
+    log.check(
+        logged("www.example.com:443") && logged(&decoy.addr.to_string()),
+        "the proxy logs each refused CONNECT with its target and code",
+    );
 
     // Negative control: a routed host is tunnelled and intercepted.
     let (status, _, tunnel) = connect_tunnel(
@@ -934,4 +954,418 @@ async fn serve_remote_refuses_unauthenticated_request_before_reading_its_body() 
         observed.body == body.as_bytes(),
         "the provider receives the body read after authentication",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Account Limits AL17: the remote proxy reports limit windows to the server
+// ---------------------------------------------------------------------------
+
+/// The real server (`RestHarness`, real database, owner API key) for the
+/// limit-reporting test.
+struct LimitServer {
+    harness: ah_rest_server::test_harness::rest_harness::RestHarness,
+    http: reqwest::Client,
+    owner_key: String,
+}
+
+impl LimitServer {
+    async fn start() -> Self {
+        let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            api_key: Some(owner_key.clone()),
+            api_keys: Some(std::collections::HashMap::new()),
+            jwt_secret: Some(format!("session-secret-{}", uuid::Uuid::new_v4().simple())),
+            deployment_mode: ah_rest_server::config::DeploymentMode::SingleUser,
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+                ..ah_rest_server::config::AcpConfig::default()
+            },
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let harness = ah_rest_server::test_harness::rest_harness::RestHarness::start_with_config(
+            Arc::new(ah_rest_server::test_harness::test_controller::TestTaskController::new()),
+            config,
+        )
+        .await;
+        Self {
+            harness,
+            http: reqwest::Client::new(),
+            owner_key,
+        }
+    }
+
+    fn url(&self) -> String {
+        self.harness.rest_url.clone()
+    }
+
+    async fn post(&self, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/llm-proxy{path}", self.url()))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .json(&body)
+            .send()
+            .await
+            .expect("server request");
+        assert_eq!(response.status().as_u16(), 201, "POST {path}");
+        response.json().await.expect("JSON answer")
+    }
+
+    /// Mint a service token with `scopes`; `(token, token_id)`.
+    async fn service_token(&self, name: &str, scopes: &[&str]) -> (String, String) {
+        let body = self
+            .post(
+                "/service-tokens",
+                serde_json::json!({"name": name, "scopes": scopes}),
+            )
+            .await;
+        (
+            body["token"].as_str().expect("token").to_string(),
+            body["token_id"].as_str().expect("token_id").to_string(),
+        )
+    }
+
+    /// Issue a device proxy token for a fresh device.
+    async fn device_token(&self) -> String {
+        let device = uuid::Uuid::new_v4().simple().to_string();
+        let body = self.post("/device-tokens", serde_json::json!({"device_id": device})).await;
+        body["token"].as_str().expect("token").to_string()
+    }
+
+    /// The server's latest windows of the proxy host's Claude account, as
+    /// `(window kind, device, used %)`.
+    async fn windows(&self) -> Vec<(String, String, Option<f64>)> {
+        ah_local_db::AccountLimitStore::new(self.harness.db.pool())
+            .latest_windows(
+                ah_local_db::DEFAULT_TENANT_ID,
+                Some(&format!("claude:{HOST_CLAUDE_ACCOUNT}")),
+            )
+            .await
+            .expect("latest windows")
+            .into_iter()
+            .map(|row| {
+                (
+                    row.values.window_kind.as_str().to_string(),
+                    row.values.device_id,
+                    row.values.used_percent,
+                )
+            })
+            .collect()
+    }
+
+    /// The history rows of `device` in the 5-hour window of that account.
+    async fn history_of(&self, device: &str) -> Vec<(i64, Option<f64>)> {
+        let account = format!("claude:{HOST_CLAUDE_ACCOUNT}");
+        ah_local_db::AccountLimitStore::new(self.harness.db.pool())
+            .history(
+                ah_local_db::DEFAULT_TENANT_ID,
+                ah_local_db::WindowKey {
+                    account_id: &account,
+                    window_kind: ah_account_limits::WindowKind::Rolling5h,
+                    scope: "",
+                },
+                None,
+                1_000,
+            )
+            .await
+            .expect("history")
+            .into_iter()
+            .filter(|row| row.observation.values.device_id == device)
+            .map(|row| (row.local_seq, row.observation.values.used_percent))
+            .collect()
+    }
+}
+
+/// A provider simulator answering every request with the status `status`
+/// holds and the unified headers of the 5-hour window at the utilization
+/// `utilization` holds (a fraction).
+async fn unified_provider(
+    dir: &Path,
+    utilization: Arc<std::sync::Mutex<String>>,
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> ProviderSim {
+    ProviderSim::start_with(
+        dir,
+        Arc::new(move |_: &ObservedRequest| {
+            let used = utilization.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+            let reset = (chrono::Utc::now().timestamp() + 3_600).to_string();
+            let mut response = SimResponse::ok();
+            response.status = status.load(std::sync::atomic::Ordering::SeqCst);
+            response.headers.extend([
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    used,
+                ),
+                ("anthropic-ratelimit-unified-5h-reset".to_string(), reset),
+                (
+                    "anthropic-ratelimit-unified-5h-status".to_string(),
+                    "allowed".to_string(),
+                ),
+            ]);
+            response
+        }),
+    )
+    .await
+}
+
+/// A `serve-remote` linked to `server` with the service token `service`,
+/// in its own directory under `work`.
+async fn linked_proxy(
+    log: &mut TestLog,
+    work: &Path,
+    run: &str,
+    server: &LimitServer,
+    service: &str,
+    provider: &ProviderSim,
+) -> (ProxySetup, ProxyProcess) {
+    let dir = work.join(run);
+    std::fs::create_dir_all(&dir).expect("proxy dir");
+    let service_file = dir.join("service-token");
+    std::fs::write(&service_file, format!("{service}\n")).expect("write service token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+    }
+    let mut setup = ProxySetup::new(&dir).await.with_provider(provider);
+    setup.token_verifier_args = Some(vec![
+        "--token-verifier".to_string(),
+        format!("server:{}", server.url()),
+        "--server-service-token-file".to_string(),
+        service_file.display().to_string(),
+        "--token-cache-ttl".to_string(),
+        "0".to_string(),
+    ]);
+    let proxy = setup.start(log, run).await;
+    (setup, proxy)
+}
+
+/// One proxied request of a fresh Claude capture session through `proxy`,
+/// answered `200`.
+async fn proxied_request(proxy: &ProxyProcess, ca_pem: &str, device_token: &str) {
+    let (status, body) = proxied_request_status(proxy, ca_pem, device_token).await;
+    assert_eq!(status, 200, "proxied: {body}");
+}
+
+/// One proxied request of a fresh Claude capture session through `proxy`:
+/// the status and body the client got.
+async fn proxied_request_status(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    device_token: &str,
+) -> (u16, String) {
+    let session = open_capture_session(
+        proxy.addr(),
+        ca_pem,
+        device_token,
+        &serde_json::json!({"ah_session_id": format!("al17-{}", uuid::Uuid::new_v4()), "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(
+        session.status,
+        201,
+        "capture session: {}",
+        session.body_text()
+    );
+    let auth = basic(&capture_session_id(&session), device_token);
+    let body = r#"{"model":"test-model","messages":[]}"#;
+    let response = fetch(
+        proxy.addr(),
+        ca_pem,
+        &post(
+            &format!("/p/{PROVIDER_HOST}/v1/messages"),
+            Some(&auth),
+            body,
+        ),
+    )
+    .await;
+    (response.status, response.body_text().to_string())
+}
+
+async fn wait_until<F, Fut>(log: &mut TestLog, what: &str, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while !done().await {
+        if tokio::time::Instant::now() > deadline {
+            log.fail(format!("timed out waiting {what}"));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    log.line(format!("done waiting {what}"));
+}
+
+/// Milestone AL17 (spec § Rank 1, sink (c)): `serve-remote`, the server and
+/// the provider simulator, each on its own loopback port, the proxy a separate
+/// process. A proxied request's unified headers become the server's window,
+/// with `device_id` = `proxy:<service token id>`, the token that pushes the
+/// proxy's registration. A restarted proxy numbers its observations from 1
+/// again; the server's `409 local_seq_conflict` makes it renumber above the
+/// server's sequence, and its next reading is stored (the AL16 review's gap).
+/// A proxy whose service token lacks `account-limits:write` is refused and
+/// stores nothing, though it serves its request.
+#[tokio::test]
+async fn e2e_remote_proxy_reports_limit_headers_to_server() {
+    let mut log = TestLog::new("e2e_remote_proxy_reports_limit_headers_to_server");
+    let server = LimitServer::start().await;
+    let (scoped, scoped_id) = server.service_token("limits-proxy", &["account-limits:write"]).await;
+    let (unscoped, unscoped_id) = server.service_token("plain-proxy", &[]).await;
+    let device_token = server.device_token().await;
+    let work = tempfile::tempdir().expect("tempdir");
+    let utilization = Arc::new(std::sync::Mutex::new("0.42".to_string()));
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let provider = unified_provider(work.path(), utilization.clone(), status.clone()).await;
+    let reporting_device = format!("proxy:{scoped_id}");
+
+    // A proxied request: its unified headers become the server's window.
+    let (setup, proxy) =
+        linked_proxy(&mut log, work.path(), "scoped", &server, &scoped, &provider).await;
+    let ca_pem = setup.ca_pem();
+    proxied_request(&proxy, &ca_pem, &device_token).await;
+    wait_until(&mut log, "for the proxy's window on the server", || async {
+        server.windows().await.iter().any(|(kind, device, used)| {
+            kind == "rolling_5h"
+                && device == &reporting_device
+                && used.is_some_and(|used| (used - 42.0).abs() < 1e-6)
+        })
+    })
+    .await;
+    let registration = ah_local_db::LlmProxyStore::new(server.harness.db.pool())
+        .registration(ah_local_db::DEFAULT_TENANT_ID)
+        .await
+        .expect("registration");
+    log.line(format!("registration: {registration:?}"));
+    assert_eq!(
+        registration.map(|row| row.service_token_id),
+        Some(scoped_id.clone()),
+        "the reporting device is the token that pushes the proxy's registration"
+    );
+    let first = server.history_of(&reporting_device).await;
+    log.line(format!("history after the first proxy: {first:?}"));
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    // A restarted proxy numbers from 1 again, under a number the server
+    // holds with another observation: it renumbers and is stored.
+    drop(proxy);
+    *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) = "0.61".to_string();
+    let (_restarted_setup, restarted) = linked_proxy(
+        &mut log,
+        work.path(),
+        "restarted",
+        &server,
+        &scoped,
+        &provider,
+    )
+    .await;
+    let restarted_ca = _restarted_setup.ca_pem();
+    proxied_request(&restarted, &restarted_ca, &device_token).await;
+    wait_until(&mut log, "for the restarted proxy's reading", || async {
+        server.history_of(&reporting_device).await.len() == 2
+    })
+    .await;
+    let second = server.history_of(&reporting_device).await;
+    log.line(format!("history after the restart: {second:?}"));
+    assert!(
+        second
+            .iter()
+            .any(|(seq, used)| *seq > first[0].0
+                && used.is_some_and(|used| (used - 61.0).abs() < 1e-6)),
+        "the restarted proxy's reading is numbered above the first: {second:?}"
+    );
+    assert!(
+        server.windows().await.iter().any(|(kind, device, used)| kind == "rolling_5h"
+            && device == &reporting_device
+            && used.is_some_and(|used| (used - 61.0).abs() < 1e-6)),
+        "the newer reading is the latest row"
+    );
+
+    // AL17 review: the windows of a response that refused the credential
+    // (401, 403) are not reported (AL-INVALID-FIX), as on every other sink.
+    // The next accepted response's reading is: once it is stored, a refused
+    // reading posted before it would be stored too (one buffer, in order).
+    for refusing in [401, 403] {
+        status.store(refusing, std::sync::atomic::Ordering::SeqCst);
+        *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            format!("0.9{}", refusing % 10);
+        let (answered, body) =
+            proxied_request_status(&restarted, &restarted_ca, &device_token).await;
+        log.line(format!(
+            "a refusing provider ({refusing}): {answered} {body}"
+        ));
+        assert!(
+            answered >= 400,
+            "the client sees the provider's refusal: {answered}"
+        );
+    }
+    status.store(200, std::sync::atomic::Ordering::SeqCst);
+    *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) = "0.65".to_string();
+    proxied_request(&restarted, &restarted_ca, &device_token).await;
+    wait_until(
+        &mut log,
+        "for the accepted reading after the refusals",
+        || async {
+            server
+                .history_of(&reporting_device)
+                .await
+                .iter()
+                .any(|(_, used)| used.is_some_and(|used| (used - 65.0).abs() < 1e-6))
+        },
+    )
+    .await;
+    let after_refusals = server.history_of(&reporting_device).await;
+    log.line(format!("history after the refusals: {after_refusals:?}"));
+    for refused in [91.0, 93.0] {
+        assert!(
+            after_refusals
+                .iter()
+                .all(|(_, used)| !used.is_some_and(|used| (used - refused).abs() < 1e-6)),
+            "a refused response's reading ({refused}%) was reported: {after_refusals:?}"
+        );
+    }
+    let restarted_output = restarted.output();
+    drop(restarted);
+
+    // A token without the scope: the proxy serves the request, the server
+    // refuses its observations and stores none.
+    *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) = "0.77".to_string();
+    let (_plain_setup, plain) = linked_proxy(
+        &mut log,
+        work.path(),
+        "unscoped",
+        &server,
+        &unscoped,
+        &provider,
+    )
+    .await;
+    let plain_ca = _plain_setup.ca_pem();
+    proxied_request(&plain, &plain_ca, &device_token).await;
+    // Vacuity guard: the proxy did post and was refused (its one warning).
+    wait_until(&mut log, "for the unscoped proxy's refusal", || {
+        let output = plain.output();
+        async move { output.contains("refuses this proxy's limit observations") }
+    })
+    .await;
+    let unscoped_device = format!("proxy:{unscoped_id}");
+    assert!(
+        server.history_of(&unscoped_device).await.is_empty(),
+        "nothing of the unscoped proxy is stored"
+    );
+    assert!(
+        server.windows().await.iter().all(|(_, device, used)| device != &unscoped_device
+            && !used.is_some_and(|used| (used - 77.0).abs() < 1e-6)),
+        "no window holds the refused reading"
+    );
+    // No log line of either proxy holds a service or device token.
+    let outputs = format!("{restarted_output}\n{}", plain.output());
+    for secret in [&scoped, &unscoped, &device_token] {
+        assert!(
+            !outputs.contains(secret.as_str()),
+            "a token in the proxy's log"
+        );
+    }
 }

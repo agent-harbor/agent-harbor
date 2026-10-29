@@ -281,14 +281,15 @@ pub struct AdoptedRowLocation {
     /// The daemon database the row was registered in.
     pub database_path: PathBuf,
     /// The launch's stop-signal handling, for the launch to take over when it
-    /// spawns its agent ([`AdoptedRowLocation::stop_signals`]).
+    /// spawns its agent ([`AdoptedRowLocation::stop_signals`]). Read on Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     stop_signals: Option<crate::agent::launch_wait::AdoptedStopSignals>,
 }
 
 impl AdoptedRowLocation {
     /// The row of `session_id` in the daemon database at `database_path`, with
     /// no stop-signal handling: what a test that settles a real row needs.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_tests(session_id: &str, database_path: &Path) -> Self {
         Self {
             session_id: session_id.to_string(),
@@ -300,6 +301,7 @@ impl AdoptedRowLocation {
     /// The stop-signal handling installed before the row was registered, if
     /// any, which the launch takes over before it spawns or re-runs itself
     /// (`crate::agent::launch_wait::AdoptedStopSignals::take`).
+    #[cfg(unix)]
     pub(crate) fn stop_signals(&self) -> Option<&crate::agent::launch_wait::AdoptedStopSignals> {
         self.stop_signals.as_ref()
     }

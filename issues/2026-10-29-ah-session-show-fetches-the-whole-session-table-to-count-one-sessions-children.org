@@ -1,0 +1,182 @@
+#+TITLE: =ah session show <id>= fetches every session the caller can see, with the server opening every recording on the way, to count one session's direct children
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 631577865d7 (code read on =agents=; the sandbox runs no daemon, so nothing below is a timing)
+  :area: crates/ah-cli/src/session_cmd.rs, crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-rest-api-contract/src/types.rs, specs/REST-Service/API.md
+  :END:
+
+* Observed
+
+  =ah session show <id>= (and its alias =get=) is the per-session read: it asks
+  the server for one session view. Since =0e85a193d77= (M2, 2026-10-02) it also
+  prints a =Children:= line and, under =--json=, =childCount= and
+  =childSessionIds=. To get those it does not ask a question about the one
+  session; it asks for the whole table and filters in memory.
+
+  The =Show= arm of =session_cmd.rs= reads as:
+
+  #+begin_example
+  let response = target.rest_client().get_session_view(&args.session_id).await?;
+  ...
+  let children = match fetch_all_sessions(&target).await {
+      Ok(sessions) => {
+          resolve_session_children(&sessions, &args.session_id, false, None).ok()
+      }
+      Err(error) => { tracing::warn!("could not list sessions to count {}'s children: {error:#}", ...); None }
+  };
+  #+end_example
+
+  and =fetch_all_sessions= is, by its own doc comment, "Every session the target
+  can see, in one unbounded request":
+
+  #+begin_example
+  /// `perPage: 0` is the REST surface's own spelling of "the full list"
+  /// (`FilterQuery::per_page`), and it is what `ah session list --all` sends.
+  async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
+      let filters = FilterQuery { status: None, agent: None, project_id: None,
+                                  org_id: None, task_id: None, page: None, per_page: Some(0) };
+      Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
+  }
+  #+end_example
+
+  So showing *one* session costs =GET /api/v1/sessions?perPage=0= — a transfer
+  that grows with every session the installation has ever recorded — on every
+  invocation, and what =show= keeps of it is a =usize= and the direct children's
+  ids (=resolve_session_children= with =recursive = false=). The id-existence
+  check that justifies the full list for =ah session children= ("no children"
+  versus "no such session") does not apply here: =get_session_view= has already
+  answered that.
+
+  *The server side of =perPage: 0= is its most expensive listing mode*, not
+  merely its largest. In =handlers/sessions.rs=, =list_sessions= treats
+  =perPage == 0= as a request for full reconciliation:
+
+  #+begin_example
+  fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
+      filters.per_page == Some(0)
+  }
+  #+end_example
+
+  which routes the listing through =reconcile_listed_sessions_with_legacy_recordings=
+  instead of the cheap live-recorder check. That function, for *every* listed
+  session, calls =legacy_recording_summary=, which resolves the session's
+  =events.ahr= under =recordings_dir= and walks it with
+  =ahr_events::visit_session_info_events=. So in the single-user local
+  configuration (=allow_unscoped_sessions= and a =recordings_dir=), one
+  =ah session show= makes the daemon open and scan one recording file per
+  session in the store before it sends the list.
+
+  Nothing on the REST surface offers a narrower question. =FilterQuery=
+  (=ah-rest-api-contract/src/types.rs=) is the only filter =GET /api/v1/sessions=
+  accepts and its fields are =status=, =agent=, =projectId=, =orgId=, =taskId=,
+  =page=, =perPage=: no parent. =SessionView=, the =GET /api/v1/sessions/{id}=
+  response, is the =Session= plus =liveness= and =account_affinity=: no child
+  count. And the server's =services.rs= still returns
+  =next_page: None, // TODO: Implement pagination=, so a bounded page could not
+  be walked to completion even if the client wanted to.
+
+  The query the surface lacks already exists inside the server. For rate-limit
+  parking, =ah-local-db/src/rate_limit_parking.rs= finds a run's workers with:
+
+  #+begin_example
+  "SELECT id FROM sessions WHERE CAST(org_id AS TEXT) = ? AND parent_session_ids LIKE ? ORDER BY id"
+  -- bound with  %"<session_id>"%
+  #+end_example
+
+  That is exactly "the direct children of one session", answered without
+  leaving the database.
+
+  *Not measured.* The sandbox this was found in has no daemon (its IPC path is
+  =/dev/null=), so the wire size and the recording scan are established from the
+  code above and not timed. The scaling claim does not depend on a timing: the
+  response body is the table and the reconciliation loop is over the table.
+
+* Expected
+
+  The output is specified; the cost is not.
+
+  =specs/CLI/session.md= § "ah session children / ah session tree":
+
+  #+begin_quote
+  =ah session show <SESSION_ID>= also reports the number of direct children — as a
+  =Children:= line, and as =childCount= / =childSessionIds= under =--json= — so a
+  reader who did not know to ask still learns that the session fanned out. A leaf
+  reports =0=; a count the command could not compute reports =unknown= rather than
+  =0=.
+  #+end_quote
+
+  =specs/REST-Service/API.md= § "API Conventions":
+
+  #+begin_quote
+  - *Pagination*: =page=, =perPage= query params; responses include =nextPage= and =total=.
+  - *Filtering*: Standard filters via query params (e.g., =status=, =agent=, =projectId=).
+  #+end_quote
+
+  and § "List Sessions" documents =GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20=
+  with no parent parameter, and § "Get Session" documents no child field.
+
+  *Not specified. Proposed:* reading one session should not scale with the
+  number of sessions in the store. Two shapes satisfy that, and the second is
+  already proposed in [[file:2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.org]]:
+
+  1. The session view carries its direct children. =GET /api/v1/sessions/{id}=
+     (=SessionView=) gains =childSessionIds= (and so =childCount=), computed on
+     the server with the =parent_session_ids LIKE= query that
+     =rate_limit_parking= already runs. =show= then stays at the one round trip
+     it already makes, and the count is authoritative rather than derived from a
+     list the server may have truncated or reconciled differently.
+  2. A parent filter on =GET /api/v1/sessions= (=parentSessionId=), the
+     2026-09-30 proposal. =show= would send one bounded extra request; =children=
+     and =tree= would stop fetching the table too.
+
+  These are not alternatives: (1) is the fix for =show= and is the smaller
+  contract change; (2) is what =children= / =tree= / the WebUI / the SDK need.
+  Either removes =show='s dependence on =perPage: 0= and therefore on the
+  full-reconciliation path.
+
+* Evidence
+
+  #+begin_example
+  # the per-session read fetches the table
+  grep -n -A12 'SessionCommands::Show(args) | SessionCommands::Get(args) =>' crates/ah-cli/src/session_cmd.rs
+  grep -n -A12 'async fn fetch_all_sessions' crates/ah-cli/src/session_cmd.rs
+
+  # perPage: 0 selects full legacy-recording reconciliation, one file per session
+  grep -n -A3 'fn session_list_requests_full_reconciliation' crates/ah-rest-server/src/handlers/sessions.rs
+  grep -n -A20 '^fn reconcile_listed_sessions_with_legacy_recordings' crates/ah-rest-server/src/handlers/sessions.rs
+  grep -n -A10 '^fn legacy_recording_summary' crates/ah-rest-server/src/handlers/sessions.rs
+
+  # the surface has no parent filter, no child count, and no working pagination
+  grep -n -A18 'pub struct FilterQuery' crates/ah-rest-api-contract/src/types.rs
+  grep -n -A12 'pub struct SessionView' crates/ah-rest-api-contract/src/types.rs
+  grep -n 'TODO: Implement pagination' crates/ah-rest-server/src/services.rs
+
+  # the children-of-one-session query the server already has
+  grep -n -B2 -A8 'parent_session_ids LIKE' crates/ah-local-db/src/rate_limit_parking.rs
+  #+end_example
+
+* Suggested direction
+
+  Do (1) first: add =childSessionIds= to =SessionView= in the contract, fill it
+  in the =GET /sessions/{id}= handler from a store method that wraps the
+  =rate_limit_parking= query, and have =show= read it instead of calling
+  =fetch_all_sessions=. The =unknown= rendering stays for a server that predates
+  the field (the field is absent, not empty). Trade-off: the =LIKE= over a JSON
+  text column is itself a scan of the =sessions= table inside SQLite — far
+  cheaper than shipping the rows and opening their recordings, but not indexed;
+  if it shows up, the durable fix is an edge table or a generated column with an
+  index, which (2) would want as well.
+
+  Do *not* keep the client-side walk and page through it: pagination is
+  unimplemented on the server (=next_page: None=), and a paged walk would still
+  transfer the table, only in more requests.
+
+* Related
+
+  - [[file:2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.org]] — the same absent query, observed from =ah session children=; proposes the parent filter (2). This file records that the per-session read pays the cost too, on every call, and proposes the view-side count (1).
+  - =specs/CLI/session.md= § "ah session children / ah session tree" — what =show= must print.
+  - =specs/REST-Service/API.md= § "API Conventions", § "List Sessions" — the filters and pagination the surface claims.
+  - =milestones/2026-10-01-agentic-ux-improvements.milestones.org= § M2 — where =show='s child count was added (=0e85a193d77=).

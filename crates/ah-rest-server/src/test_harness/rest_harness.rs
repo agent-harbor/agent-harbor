@@ -245,6 +245,7 @@ impl RestHarness {
             background_db: Arc::clone(&db),
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
             agentharborfs_snapshots: Arc::new(
@@ -267,6 +268,7 @@ impl RestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
@@ -416,6 +418,7 @@ impl RestHarness {
             share_meter: None,
             grantee_sso_gate: None,
             switch_os,
+            daemon_channels: Default::default(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
@@ -521,6 +524,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 

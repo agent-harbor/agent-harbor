@@ -244,7 +244,11 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    id and organization from the connection's verified certificate, never from
    the message, and issues a token only when the hub's durable placement row
    (`hosted_executor_assignments`) places that session on that executor;
-   every refusal is answered identically and audited on the hub.
+   every refusal is answered identically and audited on the hub. A dedicated
+   hosted gateway's login holds no grant on that relation: it asks the
+   SECURITY DEFINER predicate `executor_session_placement_is_live()`, which
+   also requires the placement to be live (`assigned` or `running`)
+   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 2. The token is an HS256 JWT (`scope = recording_upload`, the session id, the
    executor id, the organization, a one-hour expiry), signed with a key
    derived (HMAC-SHA256, domain-separated) from the hub's session signing
@@ -263,9 +267,15 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    scheme of its own. A single-user hub accepts the scheme on exactly the two
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
-   issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept this
-   scope (the `session_import` scope below is accepted in both modes).
+   issued to. One more route admits it, for a continuation the hub placed on
+   the executor to resume an archived session (Fleet-Session-Archive.md §5,
+   "Executor targeting"): `GET /api/v1/sessions/{id}/recording?format=ahr`
+   of the one session that continuation continues (`continues_from`), while
+   the continuation is still placed on that executor and its run has not
+   ended. Any other route, any
+   other session, or a session placed elsewhere since, is refused. The hosted
+   platform does not accept this scope (the `session_import` scope below is
+   accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's
@@ -279,7 +289,9 @@ executor's native agent sessions as recorded sessions
 (no fields); it names no session and carries the SVID's `owner_user_id`. Single-user
 and multi-tenant servers accept it on `POST /api/v1/sessions/import` and on
 the recording routes of the sessions that executor imported, and nowhere
-else.
+else. `ah session import --upload`, which runs as the user, obtains it from
+the enrollment daemon over its control socket (`{"verb": "import-token"}`),
+which asks over the enrollment's live connection.
 
 So the credential can append to and finalize the recordings of sessions
 placed on that executor and nothing else, it lives at most an hour, and no

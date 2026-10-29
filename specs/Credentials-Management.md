@@ -32,6 +32,11 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
   management, account selection and rollover for every provider and agent `ah` launches; the
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
+- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the approved design that makes the
+  vault the one registry of every account, held logins included
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its revision
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md), which lists each account with the
+  credentials minted in it so several devices can use one account (`VAR-AREQ2`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
   the account-selection algorithms (simulator, oracles, properties, scenario catalog, mutation gate).
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
@@ -66,7 +71,9 @@ Where `{config-dir}` follows Agent Harbor's user configuration directory in the[
 
 ### Account Metadata
 
-The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents:
+The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents.
+
+Agent Harbor rewrites `accounts.toml` whenever the registry changes (`add`, `remove`, `set`, custody changes, and, since the vault became the account registry (VAR-AREQ1, [Vault-Account-Credentials.md § Local registry](Vault-Account-Credentials.md#local-registry)), every `sync`, `push` or `pull` that changes the device's view of the vault: the `[[accounts.credentials]]` and `[accounts.vault]` tables). A rewrite keeps every value but not comments or hand-made layout, so a setting written by hand (a holder record, `models`, policy weights) must be a key, not a comment.
 
 ```toml
 [[accounts]]
@@ -428,6 +435,12 @@ ah agent start --agent codex --account ? task-789
 3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
 
+Steps 2 and 3, and a continuation's re-bound account, are preferences: an
+account known to be at a usage limit is skipped by them while another account
+is free, and every strategy skips it too. Only step 1 (`--account`) uses it,
+with a warning
+([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit)).
+
 A launch with `--home-isolation host` and no `--account` never reaches step 4,
 whatever its stdin is: it chooses among the agent's active accounts with the
 selection policy (`auto` unless another strategy is configured) or, with none,
@@ -508,6 +521,46 @@ the agent's own base-URL variable) keeps that endpoint and is not wrapped
 unless capture is required
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
+#### Placeholder credentials and interactive Claude Code
+
+An interactive Claude Code stops at "Detected a custom API key in your
+environment … Do you want to use this API key?" (default "No") whenever
+`ANTHROPIC_API_KEY` holds a key whose last 20 characters are not in
+`customApiKeyResponses.approved` of the global configuration it reads
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
+It asks about no other credential form. A launch with the caller's own HOME
+(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+`~/.claude.json`, which Agent Harbor never writes, so approving the key there is
+not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
+settings, history and projects away from the session. Therefore:
+
+- **A placeholder** (remote LLM proxy mode's `ah-proxy-managed`, the custom
+  `--llm-api` placeholder) reaches Claude Code as `ANTHROPIC_AUTH_TOKEN`, never
+  as `ANTHROPIC_API_KEY` (`CredentialRole::placeholder_vars`). Claude Code sends
+  it as `Authorization: Bearer` in the same API-billing mode and does not ask.
+  The remote proxy drops every account-bound header (`authorization` and
+  `x-api-key` alike) before it adds the account's, so what the provider sees is
+  unchanged. This holds for host-home and isolated launches, with request
+  capture on or off.
+- **A placeholder for a subscription** is presented as one. When the remote
+  proxy's account is a claude.ai login it holds, the device's Claude Code runs
+  on a placeholder `.credentials.json` in a session-scoped
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`. When the account is a static subscription
+  token (a setup token, decision Q99), it runs on the placeholder in
+  `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_AUTH_TOKEN` removed. Either way
+  Claude Code runs in subscription mode: no "API Usage Billing" label, and no
+  notice that claude.ai connectors are disabled because another auth source
+  takes precedence over the user's claude.ai login. `ANTHROPIC_AUTH_TOKEN`
+  stays for the placeholders of an API-key account and of a custom
+  `--llm-api` endpoint, whose sessions are API usage
+  ([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+- **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
+  real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
+  the AH-owned session `.claude.json` approves it the way Claude Code records an
+  approval itself (the key's last 20 characters). With the caller's own HOME it
+  asks once, exactly as Claude Code does for a key the user exports.
+- **An operator-exported credential** is untouched (precedence 2 above).
+
 ### Stored accounts with the host HOME
 
 `--home-isolation host` runs the agent against the caller's real HOME. That HOME
@@ -530,6 +583,11 @@ whose agent has active accounts in the registry uses one of them:
   this choice; a configured `round-robin` or `highest-limit` applies as
   configured. The governed repositories' LLM policy narrows the candidates,
   and when it leaves none the launch is refused with the policy error.
+  An account known to be at a limit is not chosen while another is free,
+  whichever step would have named it, and a limit met at start moves a
+  one-shot launch to the next account
+  ([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit),
+  [§ A limit met at start](#a-limit-met-at-start); FC10).
 - It is **never** chosen by prompting. The interactive "Select account" picker
   of [Account Selection](#account-selection-in-ah-agent-start) does not run for
   a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
@@ -586,23 +644,35 @@ proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
 
 agy reads its login only under `$HOME/.gemini` (its CLI stack's
-`antigravity-cli/antigravity-oauth-token` and its login and language-server
+`<data root>/antigravity-oauth-token` and its login and language-server
 stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
-agy 1.3.5 has no other variable or flag for them, checked by running it) and
-from the OS keyring (service `gemini`, account `antigravity`), which it
-prefers to both files. So a host-home agy launch with a stored account runs
+agy 1.3.5 has no other variable for them, checked by running it) and from
+the OS keyring (service `gemini`, account `antigravity`), which it prefers to
+both files. The CLI stack's data root is `antigravity-cli` unless agy's
+`--app_data_dir` names another: wrappers pass `--app_data_dir=antigravity`
+to share the Antigravity app's conversations (the dotfiles `ai` does), and
+agy 1.3.5 then reads its login from `~/.gemini/antigravity/` and asks for a
+browser sign-in when only `antigravity-cli` holds it (measured with a real
+stored account, HL13). So a host-home agy launch with a stored account runs
 with a `HOME` of its own, `home/` inside the account's projection directory,
 that mirrors the caller's: every entry of the caller's HOME is a symbolic
 link to it, except `.gemini`, which is a real directory linking every entry
-of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
-`antigravity-cli/cache`) except the two token files, which hold the account
-(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
-neither reads nor writes the keyring. The launcher refreshes the markers
+of the caller's `~/.gemini` (and of its `cache` and of each data root
+`antigravity-cli`, `antigravity` and `antigravity-ide` and its `cache`)
+except the token files, which hold the account (0600: the login stack's and
+the CLI stack's in each of those data roots), the keyring-unavailable
+markers (the login stack's and each data root's), which are fresh, so agy
+neither reads nor writes the keyring. Another `--app_data_dir` is refused
+for a one-shot launch
+([direct-launchers.md § One-shot launches fail fast](CLI/direct-launchers.md#one-shot-launches-fail-fast)).
+A host-home agy launch, with or without an account, gets no settings or
+onboarding state from Agent Harbor: agy runs with the caller's own
+([3rd-Party-Agents/AntiGravity.md](3rd-Party-Agents/AntiGravity.md)). The launcher refreshes the markers
 every ten minutes while it waits for agy. agy and the commands it runs see
 the caller's files through the links. Nothing is written to the caller's agy
 login: its token files and its keyring entry. When the last launch using the
 directory ends, what agy created in the mirror's real directories (new
-entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+entries of HOME, of `~/.gemini` and of its data roots, such as
 conversation state; not caches) is moved into the caller's HOME, where an
 agy without an account would have written it, and an entry the caller's
 HOME has gained meanwhile is kept as the caller's. A token agy rotated is
@@ -743,9 +813,11 @@ push` syncs it by default
    the proxy refreshes its access token itself, keeps it in memory and never
    rewrites the key file, whatever kind the account records
    ([Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md),
-   decisions Q32 and Q48). The agent's OAuth client is recorded with the
-   login by `ah credentials add` / `import` on the proxy's store, from the
-   agent installed there; Agent Harbor carries no client secret. The
+   decisions Q32, Q48 and Q51). The agent's OAuth client is recorded with
+   the login by `ah credentials add` / `import` on any store, from the agent
+   installed there, and travels with the login when it is pushed; `pull` on
+   the proxy's store records a missing one from the agent installed on the
+   proxy host. Agent Harbor carries no client secret. The
    device's agent runs with a placeholder login, whose refresh (and, for
    Gemini CLI, token-info check) the proxy answers.
 
@@ -762,6 +834,19 @@ push` syncs it by default
    ([Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md), decisions
    Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
    launch.
+
+   ✓ **Goose, Qwen Code and Copilot CLI accounts** (G9, decisions Q53-Q55 and Q57,
+   [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)).
+   A Goose account is one key of an API-key provider (`openai`, `anthropic`,
+   `google`, `xai`, `openrouter`) and a Qwen Code account a key and its
+   endpoint (DashScope, the Coding Plan or OpenAI); the proxy presents each on
+   that provider's or endpoint's host only, and the device's agent runs that
+   provider or endpoint with the placeholder key; Goose's ChatGPT and SuperGrok
+   logins are held logins of the Codex and grok families (Q57). A Copilot account is a
+   `gho_` or `github_pat_` GitHub token, presented on `api.githubcopilot.com`
+   only in place of the device's `openshell:resolve:env:` placeholder. The
+   Antigravity GUI is not routed: remote mode refuses an `antigravity` launch
+   (Q56).
 
    ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
    (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
@@ -1092,6 +1177,104 @@ unset. `ah gc agent-home-caches` ([CLI/gc.md](CLI/gc.md)) reports these director
 Implementation: [`crates/ah-cli/src/agent/managed_home_env.rs`](../crates/ah-cli/src/agent/managed_home_env.rs);
 tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-cli/tests/agent_launch_developer_caches.rs).
 
+## Vault Account Registry
+
+☐ Approved, 2026-10-26 (commit `bd53ba150`); nothing is implemented except
+adoption (Q80). The design, decisions Q67-Q79, the migration of the current
+deployment and the resolved open questions are in
+[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Revision approved
+2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), implemented in three phases (2026-10-27; what
+remains is listed in
+[Vault-Account-Credentials.md § Implementation notes (phase 3)](Vault-Account-Credentials.md#implementation-notes-phase-3)
+and [Operations § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+accounts and the credentials minted in them are separate records, so one
+account can be used on several devices at once
+([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+Q81-Q92, `VAR-AREQ2`).
+
+### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)
+
+Stated by the operator on 2026-10-26. They change only by the operator's
+decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+
+#### VAR-AREQ1: Every account the fleet uses is managed and observed in the vault
+
+_Approved 2026-10-26 (commit `bd53ba150`)._
+
+> **Revision 2026-10-26, approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). The outcome
+> is unchanged. One phrase changes, because an account can now have several
+> credentials, each with its own holder
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so "which
+> device holds its secret" no longer names one device:
+>
+> - Approved: "and for each one which device holds its secret, whether it is
+>   active or retired"
+> - Approved 2026-10-27: "and for each one its credentials and which device holds each
+>   one's secret, whether it is active or retired"
+>
+> Nothing else in this areq changes: "single-holder login" still names each
+> rotating sign-in, which is now one credential.
+
+From any enrolled device of a vault, the operator sees every account the fleet
+uses, including single-holder logins and the logins the remote LLM proxy
+holds, and for each one its credentials and which device holds each one's
+secret, whether it is active or retired, its plan, and its limits and their
+state. From any enrolled device the operator can add, retire and remove an
+account. The secret of a single-holder login stays on its holder and is never
+distributed to another device; only a handover to a new holder moves it.
+
+- _Non-negotiable constraint:_ the vault is that one place. A host-local
+  registry may keep a copy of what the vault lists, but no host keeps, beyond
+  its next sync with the vault, an account the vault does not list.
+- _Rationale:_ today a held login is listed only in the proxy host's own
+  store, and a workstation's rotating login only on that workstation, so no
+  single device shows which accounts exist, who holds them and in what state,
+  and managing one needs a shell on its holder.
+- _Observed:_ with logins held by the proxy host, a login held by a
+  workstation and a shared API key, a third enrolled device lists all of them
+  with holder, state, plan and limits; a retire made there takes effect on the
+  holder at its next sync and shows on every device; no vault object holds the
+  token of a single-holder login, except a handover addressed to its next
+  holder; and no device's registry lists an account the third device does not
+  ([Vault-Account-Registry.md § Verification](Vault-Account-Registry.md#verification)).
+
+#### VAR-AREQ2: One account can be used on several devices at once
+
+_Stated 2026-10-26; wording approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2)._
+The operator's statement is quoted under _Rationale_; the outcome is the first
+paragraph, and the means the operator named (a credential minted per device)
+is recorded as a non-negotiable constraint.
+
+An account the operator uses on several devices (workstations, the remote LLM
+proxy host) can be used on all of them at the same time, without one device's
+use breaking another's sign-in. The account is listed once, with its plan and
+limits, and every credential minted in it is listed under it.
+
+- _Non-negotiable constraint:_ a device whose agent or client needs a
+  credential file of the account gets a credential minted for it in that
+  account, so no non-reusable credential (a rotating token family) is ever
+  used by two devices. Serving the account from the remote LLM proxy is one
+  way to use it from several devices, not the only one.
+- _Rationale:_ the operator: "we need to discriminate between accounts and
+  non-reusable credentials minted in a particular account. It's possible to
+  use the same account on multiple computers and our system should allow for
+  this by minting multiple credential files when the third-party agent/client
+  needs them." A provider counts usage per account and rotates tokens per
+  sign-in.
+- _Observed:_ two workstations and the proxy custodian use one account
+  concurrently, each with a credential of its own; the simulated provider
+  receives no refresh token from two devices and detects no reuse; every
+  device lists one account with three credentials; a limit reached through
+  one credential stops new work on the account on every device
+  ([Vault-Account-Credentials-Migration.md § Verification](Vault-Account-Credentials-Migration.md#verification)).
+
+It complements
+[CRED-AREQ1](Credential-Automation.md#cred-areq1-fleet-wide-visibility-of-credentials-sessions-and-factors)
+(fleet-wide visibility in the WebUI and TUI) and keeps
+[CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
+(one holder per rotating lineage).
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)
@@ -1214,6 +1397,103 @@ happy" from "policy gave up and we picked the least-bad option".
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
+
+<a id="accounts-known-to-be-at-a-limit"></a>
+
+#### ✓ Accounts known to be at a limit (FC10, decision Q98)
+
+An account is **known to be at a limit** when one of its plan windows (any kind and scope except
+`overage`) was reported at its limit (`limited`; for a reading in `RateLimitInfo` form, nothing
+remaining or 100 % used) and that window's reset is still ahead. This is the `held` state of
+[Account-Limits-Dashboard.md § Staleness and presumed resets](Account-Limits-Dashboard.md): a held
+limit does not age, so the freshness budget of decision Q86 (15 minutes, or twice the scheduler's
+interval) never discards it, and a limit whose reset has passed holds nothing (the window rolled
+over). An account nobody has observed ("no data yet" in `ah credentials status`) is **not** known
+to be at a limit: it is usable. The rules, for every local launch path (`ah agent start`, the
+direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the remote proxy host:
+
+1. **A launch never starts on an account known to be at a limit while another usable account
+   covers the agent.** Such an account is removed from the candidates before the single-account
+   shortcut and before every strategy (`default`, `round-robin`, `highest-limit`, `auto`), after the
+   repository policy filter (`credential_selection::select_credential_with_load`). The scored
+   policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
+   `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
+   When **every** permitted account is at a limit, the launch is not refused: the account whose
+   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and a line on stderr says so and
+   names when its limit lifts.
+2. **A pin is a preference, not an override.** A configured default
+   (`[credentials] default-accounts`), a task's account hint, and a continuation's session affinity
+   (its persisted `associated_account`, re-bound by
+   `session_affinity::rebind_continuation`, which then falls back inside the persisted policy and
+   records `SessionAccountSwitched(resume_account_unavailable)`) are skipped while their account
+   is known to be at a limit and another account is free. On the remote proxy host the affinity
+   record and the device's hint (steps 2 and 3 of
+   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
+   follow the same rule.
+3. **Only `--account` overrides.** An account the user names for this launch is used even when it
+   is known to be at a limit (the remote proxy's named account likewise, step 1), with a `warn`
+   saying until when.
+4. **The local proxy's alternates** (`--llm-api-proxy-url` sessions, the automated switcher of
+   `RAR5`) are ordered with every free account before those at a limit, so the switcher, which
+   takes alternates in order, tries free accounts first.
+
+The window component is consistent with this: a spent weekly quota is the floor of
+`weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
+
+_Before FC10:_ none of this held. The scored policy treated a spent weekly window exactly like an
+unobserved one (`weekly_pressure` returned 0 for zero remaining quota) and broke the tie with the
+rotation hint, which `auto` never advances, so the first candidate in most-recently-used order won
+every time; the other strategies, the configured default, task hints and affinity read no limit
+at all. The account that reached its limit, being the one in use, was the most recently used, and
+a launch started on it again and again (`ai --ah-lite -p hi claude` on a weekly-limited account
+while 19 other accounts had no data).
+
+<a id="a-limit-met-at-start"></a>
+
+#### ✓ A limit met at start moves the launch (FC10, decision Q98)
+
+A **one-shot** local launch (`-p`, `exec`, `--non-interactive`;
+`ah_agents::one_shot::is_one_shot_launch`) on an account the launch **chose** (no `--account`)
+whose agent exits non-zero after meeting a usage limit on its first request is made again, and
+the next selection skips the account (rule 1 above). Detection uses the transparent capture
+wrapper's limit recorder
+([Account-Limits-Dashboard.md § Rank 1](Account-Limits-Dashboard.md), sink (a), which waits for its
+writes before it exits): after the agent exits, the launcher reads the daemon database and moves
+when the account has a plan window at its limit with the reset ahead, observed during this
+launch, and the first observation of that window during this launch was already the limit (no
+request on the account succeeded first). For Claude Code that is the `429` whose
+`anthropic-ratelimit-unified-7d-status` (or `-5h-`) is `rejected`. "First" has to be provable, so
+the launch is not moved when another window of the account was observed earlier in the launch,
+when the window had a reading under its limit within the store's 10-minute deduplication period
+before the refusal (an answered request repeating that reading leaves no history row of its own),
+or when the account's `overage` window was seen open in the launch (extra usage answered the
+requests, Claude Code's `isUsingOverage`).
+
+The launch is made again from its own argv, with exactly the environment it started with (nothing
+the first attempt set on the launcher's own environment reaches it) and its assembled prompt
+handed over, as a re-run in a branch view is; a line on stderr names the account,
+the window and its reset. A continuation with the same session id re-binds through rule 2, so the
+switch is on the session row. The moves end with the registry (each needs an account newly known
+to be at a limit) and are capped at 10. Implementation: `crates/ah-cli/src/agent/limit_rollover.rs`
+and `AgentStartArgs::run_prepared_command_and_exit`.
+
+Why the launch and not the proxy: on the capture path the agent sends its own login and the
+wrapper never substitutes another account's credential; moving a running agent to another login
+is the credential-switching shim's job, whose local mode is deferred
+([3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md); M1′, approved
+in its Q1 on 2026-10-28, runs in remote mode only). A limit met before the agent produced
+anything loses nothing when the launch is made again. Sessions through the local LLM API proxy (`--llm-api-proxy-url`) keep the proxy's own
+`RAR5` switching, and remote mode the proxy host's roll-over (Q94).
+
+Not moved: an account named with `--account`; an interactive launch (the agent shows the limit to
+the person at it and keeps running); a limit met after the agent was answered, or one that cannot
+be shown to have come first; a launch whose agent shares a stdin that is a pipe, a socket or a
+file (the first agent may have read it, and a re-made launch could not give it again; under the
+session recorder the agent's stdin is the recorder's terminal); a launch whose
+capture wrapper records no limits (no daemon database, no device id, or a devcontainer or VM); a
+launch that registered its own session row (`adopted_session_row`). The refused attempt's own
+output (Claude Code's "You've hit your weekly limit") has already reached stdout when the move
+starts.
 
 ### Weekly-Limit Resets and Capacity Planning (provider-gated)
 
@@ -2368,6 +2648,18 @@ runs it reads the count and, once OD-33 allows, the list (ids hashed, status and
 probe ever calls consume**, and none sends the reserve header. How a claim changes the schedule can
 only be learned from a claim the operator makes by hand (recorded passively, question 52), never
 from a probe.
+
+_Cross-reference (2026-10-26, account-limits milestone AL27; append-only, no decision row is
+changed):_ the read of D2's reset-credit part is implemented in
+[Account-Limits-Dashboard.md § Banked resets](Account-Limits-Dashboard.md#banked-resets): per
+account, `available_count` with its `as_of_ms` (`observed_at_ms`) and source, from the usage
+body only (no list read, OD-33; no claim; no reserve header, `MAS-INV22`), served as
+`reset_credits` on REST. It also reads Claude's limit resets from the Claude Code 2.1.300
+bundle's view of its `/api/oauth/usage` body (`juniper_tide`, `cedar_ember`; mapping unconfirmed,
+`confirmed: false`), and records that `anthropic-ratelimit-unified-representative-claim` names
+the binding window, not a grant; Claude's claim is `POST
+/api/organizations/{orgId}/reset_rate_limits`, which no read path calls. The selection snapshot
+still counts banked supply as 0 (`MAS-INV26` is this spec's to apply).
 
 ##### Design element records (`E25`..`E27`)
 
@@ -4426,6 +4718,8 @@ override names the id. Live probes stay on hold whatever is decided here
 
 `OD-28` to `OD-35` (proposed — pending operator) are the banked-reset decisions of [Banked reset credits](#mas-reset-credits). They extend `OD-1` (quota-free reads, row `OD-33`), `OD-2` (`credits_only`, row `OD-31`), `OD-16` (mode ladder, row `OD-32`) and `OD-18` (the claim owner is the planner owner) without editing those rows.
 
+Cross-reference (account limits AL25, 2026-10-25; append-only, no row above is changed): the dashboard's staleness-triggered refresh and its setup-token probe ([Account-Limits-Dashboard.md § Staleness-triggered refresh and the setup-token probe](Account-Limits-Dashboard.md#staleness-triggered-refresh-and-the-setup-token-probe)) are the cadence of the reads `OD-1` admits: a quota-free read that `OD-1` lets join the collectors joins that refresh's active-path chain with no further decision, so the two must be decided as one design. The probe is the only path there that spends quota; its production default is off for the reason `OD-16` starts at `off`, and it records only the limit headers through the proxy capture's parser, which adds nothing to what `OD-3`'s metadata-only recording would hold.
+
 <a id="mas-research"></a>
 
 #### Research findings (2026-10-25)
@@ -5177,6 +5471,26 @@ As of 2026-05-22, credential selection has four runtime layers:
    - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
      or policy-permitted recovery path is known.
 
+   Which of these each agent and version supports is measured with the agent's vanilla
+   configuration, and the proposed in-agent shim that switches a session through the agent's own
+   login handling is specified, in
+   [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
+   (ACS-AREQ1). The measured selection per agent and version range is data
+   (`agent-credential-switching/strategy.toml`, read through
+   `ah_credentials::switch_strategy` by the remote proxy's switch
+   coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
+   predates those measurements and has not been reconciled with them: it
+   still classifies Claude Code as a re-reading agent
+   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   2026-10-26 records contradict for a retryable error. It is still not
+   reconciled after M1′ was approved (2026-10-28): M1′ runs in remote mode
+   through the switch coordinator, which reads the strategy table and not
+   this capability, while the capability's `subscription_strategy` selects
+   the local mid-session hot swap (`ah_credentials::hot_swap_to_alternate`
+   writes Claude Code's serving-token file because of it, pinned by
+   `refresh_orchestration_m5`), so changing it changes that local path and
+   belongs with the shim's local mode.
+
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
 compatible alternates known at launch, but before each credential switch it reloads the active
@@ -5672,26 +5986,30 @@ Credential storage configuration follows Agent Harbor's standard [configuration 
 
 ```toml
 [credentials]
-# Storage location (relative to config directory)
+# Registry directory, relative to the configuration directory (see the note
+# below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
 storage-path = "credentials"
 
-# Global encryption defaults (optional)
-encryption-enabled = false  # Default encryption for new accounts
-encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
-# Argon2id KDF cost parameters
-argon2-memory-kib = 65536   # 64 MiB
-argon2-iterations = 3
-argon2-parallelism = 1
+# Global encryption defaults (specified, not implemented; see below)
+# encryption-enabled = false  # Default encryption for new accounts
+# encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
 
-# Auto-verification settings
-auto-verify-interval = "24h"  # Check credential validity periodically
-auto-verify-on-start = true  # Verify credentials when Agent Harbor starts
+# Default account selection: the account used for an agent when none is named.
+default-accounts = { codex = "work", claude = "personal" }
 
-# Default account selection
-default-accounts = [
-  { agent = "codex", account = "work" },
-  { agent = "claude", account = "personal" },
-]
+# default | round-robin | highest-limit | auto
+selection-strategy = "default"
+
+[credentials.crypto]
+# Argon2id KDF cost parameters of an encrypted account's key
+memory-kib = 65536   # 64 MiB
+iterations = 3
+parallelism = 1
+cache-ttl-secs = 900  # how long an unlocked key stays cached
+
+[credentials.auto-verify]
+on-start = true      # Verify credentials when Agent Harbor starts
+interval = 86400     # Seconds between background checks (unset: none)
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
@@ -5727,7 +6045,24 @@ allowed-providers = ["anthropic", "openai"]
 allowed-accounts = ["blocksense"]
 ```
 
-**Note**: Individual accounts can override the global `encryption-enabled` setting with their own `encrypted` field in `accounts.toml`.
+The keys and their shapes are specified in
+[Configuration.md § `[credentials]` Section](Configuration.md#credentials-section),
+and the configuration schema rejects any other key in `[credentials]`, failing the
+whole file.
+
+**Global encryption defaults are specified but not implemented.**
+`encryption-enabled` (default `false`) chooses whether a new account is
+encrypted, and `encryption-cipher` its AEAD; an account overrides them with its
+own `encrypted` field in `accounts.toml`. The configuration schema does not
+accept either key yet, so a file that sets one fails to load. Until they are
+implemented, whether an account is encrypted is only its `encrypted` field, set
+by `ah credentials encrypt` / `decrypt`.
+
+**A relative `storage-path` is not yet resolved against the configuration
+directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
+value as given, so a relative path resolves against the process's working
+directory. Write an absolute path until the reader conforms
+(`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
 
 ### TUI Settings
 

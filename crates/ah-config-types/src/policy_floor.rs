@@ -697,6 +697,25 @@ security_critical_keys! {
         // absent floor: raw body capture is off by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The full LLM traffic in the session's AHR file (`specs/Halt-Discovery.md`
+    /// § "LLM traffic capture in AHR"). The same complete payloads as
+    /// `record-llm-bodies`, so the same lattice and the same grant pin.
+    MonitoringRecordLlmTrafficInAhr => "monitoring.record-llm-traffic-in-ahr",
+        Monotonicity::BoolSafe(false),
+        // absent floor: the AHR traffic capture is off by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The per-session cap on that capture. A byte size, which the floor's value
+    /// domain renders as text, so it is unordered: reported by
+    /// `--explain-security`, never clamped. Raising it widens nothing a
+    /// lower-trust scope could not already reach, because only a trusted scope
+    /// can turn the capture on (`record-llm-traffic-in-ahr` is `BoolSafe(false)`
+    /// with the safe value as its default).
+    MonitoringLlmTrafficMaxBytes => "monitoring.llm-traffic-max-bytes",
+        Monotonicity::Unordered,
+        // absent floor: the default (2 GiB) is not the smallest size.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// The session trust class — "third-party mode" in the deliverable's list.
     SessionTrustClass => "session.trust-class",
         Monotonicity::Ladder(&[
@@ -1006,6 +1025,101 @@ security_critical_keys! {
         Monotonicity::GrowIsRelaxing,
         // absent floor: the default is every registered subsystem, the widest
         // value, not the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] device-class`
+    /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
+    /// exercise"; milestone AL23): whether this device is a development
+    /// machine, whose default exercise ratio is above zero. A development
+    /// class means more unattended provider traffic from the operator's
+    /// accounts, so a repository's `.agents/config.toml` may only set
+    /// `production`.
+    AccountLimitsFallbackExerciseDeviceClass =>
+        "credentials.account-limits.fallback-exercise.device-class",
+        Monotonicity::Ladder(&["development", "production"]),
+        // absent floor: `production` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant has nothing to say about the operator's own
+        // limit collection.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] ratio` (milestone
+    /// AL23): the probability that a successful scheduled refresh also runs
+    /// a fallback collector. The macro has no numeric order, so the value of
+    /// an untrusted scope is ignored outright and reported.
+    AccountLimitsFallbackExerciseRatio =>
+        "credentials.account-limits.fallback-exercise.ratio",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the device class's default then stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] enabled`
+    /// (`specs/Account-Limits-Dashboard.md` § "Staleness-triggered refresh
+    /// and the setup-token probe"; milestone AL25): unattended setup-token
+    /// probes, which spend model quota. A repository may turn them off,
+    /// never on.
+    AccountLimitsProbeEnabled => "credentials.account-limits.probe.enabled",
+        Monotonicity::BoolSafe(false),
+        // absent floor: with no trusted value an untrusted `true` is clamped
+        // to the safe `false`; the resolver then applies the device class's
+        // default (`resolve_probe`), so the clamp never turns probes on.
+        AbsentFloor::SafeValueIsTheDefault,
+        // The operator's own limit collection; no grant is involved.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] min-interval` (AL25): a shorter
+    /// interval spends more quota, and the macro has no duration order, so
+    /// an untrusted scope's value is ignored and reported.
+    AccountLimitsProbeMinInterval => "credentials.account-limits.probe.min-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] stale-after` (AL25): a lower
+    /// threshold probes sooner, so trusted scopes only.
+    AccountLimitsProbeStaleAfter => "credentials.account-limits.probe.stale-after",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] max-per-day` (AL25): a higher
+    /// count probes more, so trusted scopes only (`AtMost` would let a
+    /// repository's value stand when no trusted scope named one).
+    AccountLimitsProbeMaxPerDay => "credentials.account-limits.probe.max-per-day",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] exclude-accounts` (AL25): the
+    /// accounts never probed. Adding one tightens, so a repository may only
+    /// add entries.
+    AccountLimitsProbeExcludeAccounts => "credentials.account-limits.probe.exclude-accounts",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list; a repository's
+        // additions stand.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity] paused` (SDS15; `specs/Screen-Activity-Archive.md`
+    /// § "Capture building blocks as implemented (SDS15)"): no capture
+    /// building block reads the screen while it is true. A repository or
+    /// workspace layer may pause capture, never resume it.
+    ScreenActivityPaused => "screen-activity.paused",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false` (capture runs once its owner
+        // turned it on), not the safe `true`.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-apps` (SDS15): applications never
+    /// captured. Adding one tightens, so a narrow-only layer may only add.
+    ScreenActivityDenyApps => "screen-activity.exclusions.deny-apps",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-urls` (SDS15): URL patterns whose
+    /// browser windows are never captured. Adding one tightens.
+    ScreenActivityDenyUrls => "screen-activity.exclusions.deny-urls",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
 }
@@ -2352,8 +2466,9 @@ mod tests {
         // Independently counted from the declaration: 10 sandbox keys
         // (mode, profile, allow-network, debug, containers, vm, allow-kvm,
         // rw-paths, overlay-paths, blacklist-paths), 3 secret-shielding
-        // (mode, patterns, secrets), 3 monitoring (profile, plaintext-artifacts,
-        // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extensions
+        // (mode, patterns, secrets), 5 monitoring (profile, plaintext-artifacts,
+        // record-llm-bodies, record-llm-traffic-in-ahr, llm-traffic-max-bytes —
+        // the last two Halt Discovery H2), 1 session trust class, 2 branch hooks, 3 extensions
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
         // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
@@ -2362,11 +2477,18 @@ mod tests {
         // human-access, masking, three read-budget dimensions, writable — SDS7)
         // and 4 endpoint keys (read-only, allow-dynamic, allowed-operations,
         // read-budget.rows-per-hour — SDS10), 2 step-up keys (methods,
-        // lifetime — SDS6, registered by SDS7), and 4 breakage-report keys
+        // lifetime — SDS6, registered by SDS7), 4 breakage-report keys
         // (enabled, dry-run, endpoint, subsystems — Breakage Ingestion API
-        // BI5).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4, 51);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 51);
+        // BI5), 2 account-limits fallback exercise keys (device-class,
+        // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
+        // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
+        // AL25) and 3 screen-activity capture keys (paused,
+        // exclusions.deny-apps, exclusions.deny-urls — SDS15).
+        assert_eq!(
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3,
+            63
+        );
+        assert_eq!(SecurityCriticalKey::ALL.len(), 63);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2788,6 +2910,14 @@ mod tests {
                 K::MonitoringRecordLlmBodies,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            (
+                K::MonitoringRecordLlmTrafficInAhr,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::MonitoringLlmTrafficMaxBytes,
+                AbsentFloor::LowerScopeStands,
+            ),
             (K::SessionTrustClass, AbsentFloor::LowerScopeStands),
             (K::BranchPreCreate, AbsentFloor::LowerScopeStands),
             (K::BranchPostCreate, AbsentFloor::LowerScopeStands),
@@ -2868,6 +2998,44 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // AL23: `production` is the default and the safe rung; the ratio
+            // has no value to clamp to.
+            (
+                K::AccountLimitsFallbackExerciseDeviceClass,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsFallbackExerciseRatio,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // AL25: probes are off by default on a production device, the
+            // safe value; the other probe keys have no value to clamp to,
+            // and the exclusion list's default is the empty list.
+            (
+                K::AccountLimitsProbeEnabled,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsProbeMinInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeStaleAfter,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeMaxPerDay,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeExcludeAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // SDS15: capture is not paused by default (the safe value is
+            // `true`), and both deny lists default to the empty list.
+            (K::ScreenActivityPaused, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyApps, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyUrls, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2903,6 +3071,7 @@ mod tests {
                 "sandbox.overlay-paths",
                 "monitoring.plaintext-artifacts",
                 "monitoring.record-llm-bodies",
+                "monitoring.record-llm-traffic-in-ahr",
                 "network.allow-dynamic-domains",
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",
@@ -2911,6 +3080,8 @@ mod tests {
                 "data-sources.*.allow-dynamic",
                 "data-sources.*.allowed-operations",
                 "breakage-reports.enabled",
+                "credentials.account-limits.fallback-exercise.device-class",
+                "credentials.account-limits.probe.enabled",
             ]
         );
         // And the split is observable, not decorative: each half behaves

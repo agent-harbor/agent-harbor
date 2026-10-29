@@ -38,6 +38,7 @@ use std::process::{Command, Stdio};
 use ah_agents::{AcquisitionOptions, codex::CodexAgent, gemini::GeminiAgent, run_acquisition};
 use ah_credentials::storage::{load_registry, save_registry, write_account_credentials};
 use ah_credentials::validation::validate_account_name;
+use ah_credentials::vault_account::MintedBy;
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CapturedCredential, CredentialKind, CredentialsConfig,
     setup_token_credential_json,
@@ -223,6 +224,13 @@ pub struct MintArgs {
     /// Mint by attaching to a signed-in browser profile over CDP and driving
     /// the provider's consent page (CM3) instead of running the provider CLI.
     pub cdp: Option<CdpMintRequest>,
+    /// Into an existing account whose identity, or the new login's, is not
+    /// read from claims: the operator's assertion without a terminal
+    /// (decision Q82 rule 3).
+    pub same_account: bool,
+    /// Sign in with Codex's device-code flow ([`crate::credentials::device_code`],
+    /// decision Q85 path 2).
+    pub device_code: bool,
 }
 
 /// The profile and settings of a CDP-attached mint.
@@ -243,7 +251,10 @@ const INTERACTIVE_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// (`accounts.toml` + `keys/{account}/{agent}.{json,enc}`, so `ah credentials
 /// list` and `ah agent start --account` see it) and, when this device has a
 /// vault, is sealed into it so `ah credentials push` carries it to other
-/// machines. Re-minting into an existing account replaces its credential — that
+/// machines, unless it is a rotating login (`codex login`), which stays on
+/// this device only, or, on the LLM proxy's own store, is taken into its
+/// custody (decision Q59 of `specs/Remote-LLM-Proxy.md`). Re-minting into an
+/// existing account replaces its credential — that
 /// is the recovery action for an expired or revoked token.
 pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> {
     let provider = MintProvider::parse(&args.provider)?;
@@ -272,18 +283,149 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     if args.encrypted {
         bail!("{ENCRYPTED_MINT_REFUSAL}");
     }
+    if args.device_code {
+        if provider != MintProvider::Codex {
+            bail!(
+                "{}: --device-code signs in with Codex's device-code flow, which {} does not \
+                 offer; sign in with the browser flow instead (`ah credentials mint --provider \
+                 {}`)",
+                crate::credentials::device_code::DEVICE_CODE_UNAVAILABLE,
+                provider.agent().cli_arg(),
+                provider.agent().cli_arg()
+            );
+        }
+        if args.from_stdin || args.from_file.is_some() || args.cdp.is_some() {
+            bail!(
+                "--device-code runs a sign-in; it cannot be combined with --from-stdin, \
+                 --from-file, --browser-profile or --profile-dir"
+            );
+        }
+    }
     refuse_legacy_encrypted_account(config, provider, &args.account).await?;
     let vault_passphrase = args.vault_passphrase.clone();
+    // How the credential comes to be (Q83): a login read from a file or
+    // stdin is one Agent Harbor did not see signed in, recorded as an import.
+    let minted_by = if args.device_code {
+        MintedBy::DeviceCode
+    } else if args.from_stdin || args.from_file.is_some() {
+        MintedBy::Import
+    } else {
+        MintedBy::SignIn
+    };
+    // An account the vault already lists gets a credential of this device
+    // (decision Q85); one this device already holds is re-minted in place.
+    let target = crate::credentials::vault_accounts::mint_target(
+        config,
+        &args.account,
+        provider.agent(),
+        vault_passphrase.clone(),
+    )
+    .await?;
 
     let credential = match provider {
         MintProvider::Claude => mint_claude(&args).await?,
+        MintProvider::Codex if args.device_code => {
+            crate::credentials::device_code::sign_in(&mut std::io::stderr().lock()).await?
+        }
         MintProvider::Codex | MintProvider::Gemini => {
             mint_via_provider_login(config, provider, &args).await?
         }
     };
 
-    let (account, key_path) =
+    match &target {
+        crate::credentials::vault_accounts::MintTarget::Existing(existing) => {
+            return crate::credentials::commands::store_in_existing(
+                config,
+                existing,
+                credential,
+                minted_by,
+                args.same_account,
+                vault_passphrase,
+                false,
+                "minted",
+                ah_credentials::vault_account::HolderServes::Device,
+            )
+            .await;
+        }
+        crate::credentials::vault_accounts::MintTarget::HeldHere => {
+            refuse_identity_change(config, provider, &args.account, &credential).await?;
+            crate::credentials::vault_accounts::refuse_copy_of_another_credential(
+                config,
+                &args.account,
+                provider.agent(),
+                &credential,
+                vault_passphrase.clone(),
+            )
+            .await?;
+        }
+        crate::credentials::vault_accounts::MintTarget::New => {
+            // Decision Q82 rule 2: a sign-in to an account the vault records
+            // under another name is minted there.
+            crate::credentials::vault_accounts::refuse_new_account_of_existing_identity(
+                config,
+                &args.account,
+                provider.agent(),
+                &credential,
+                vault_passphrase.clone(),
+            )
+            .await?;
+        }
+    }
+
+    let (mut account, key_path) =
         store_minted_account(config, provider, &args.account, &credential, None).await?;
+    if matches!(
+        target,
+        crate::credentials::vault_accounts::MintTarget::HeldHere
+    ) {
+        // A re-mint of the credential held here: the same credential, a new
+        // token family (Q85, "Re-authentication").
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &account.name,
+            account.agent,
+            &credential,
+        )
+        .await?;
+    }
+    if matches!(target, crate::credentials::vault_accounts::MintTarget::New) {
+        crate::credentials::vault_accounts::record_minted_in_registry(
+            config,
+            &account.name,
+            account.agent,
+            &credential,
+            minted_by,
+        )
+        .await?;
+        if let Some(recorded) = load_registry(config)
+            .await
+            .context("load the credential registry")?
+            .find_account_by_name_and_agent(&account.name, &account.agent)
+        {
+            account = recorded.clone();
+        }
+    }
+
+    // On the LLM proxy's own credential store a holdable login (a `codex
+    // login` ChatGPT login) is taken into custody, as `add` and `import` take
+    // it there (decision Q59): the proxy is its single holder, and its vault
+    // object becomes a holder tombstone.
+    if let Some(device) =
+        crate::credentials::commands::proxy_store_device_for(config, account.agent)
+    {
+        if crate::credentials::custody::holdable_login(account.agent, &credential) {
+            return crate::credentials::commands::finish_with_custody(
+                config,
+                account,
+                credential,
+                &device,
+                vault_passphrase,
+                "minted",
+                false,
+            )
+            .await;
+        }
+    }
 
     let seal = vault_bridge::seal_after_store(
         config,
@@ -313,6 +455,8 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
             key_path.display()
         )?;
     }
+    // A rotating login is kept on this device (`SealAfterStore::KeptLocal`,
+    // decision Q59); the warning says why it must stay with one holder.
     let envelope = ah_credentials::RegistryVaultPayload::from_account(&account, credential, None);
     if envelope.is_rotating() {
         writeln!(
@@ -553,6 +697,35 @@ fn legacy_encrypted_account_refusal(account: &str) -> String {
          mint no longer writes or rewrites. Mint under a new account name, or run `ah credentials \
          decrypt {account}` first to move it to the registry launch file explicitly."
     )
+}
+
+/// Refuse re-minting the credential this device holds of `account_name` with
+/// a login of another provider account (`specs/Vault-Account-Credentials-Operations.md`
+/// § Minting a credential in an existing account: a re-authentication keeps
+/// the credential and checks the identity as an attachment does).
+async fn refuse_identity_change(
+    config: &CredentialsConfig,
+    provider: MintProvider,
+    account_name: &str,
+    credential: &Value,
+) -> Result<()> {
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let Some(recorded) = registry
+        .find_account_by_name_and_agent(account_name, &provider.agent())
+        .and_then(|account| account.vault.as_ref())
+        .and_then(|view| view.identity.clone())
+    else {
+        return Ok(());
+    };
+    let identity = ah_credentials::vault_account::identity_of(provider.agent(), credential);
+    if identity.conflicts_with(&recorded) {
+        bail!(
+            "{}: the new login belongs to another provider account than '{account_name}'; nothing \
+             was stored (mint it under another account name)",
+            ah_credentials::vault_account::ACCOUNT_IDENTITY_MISMATCH
+        );
+    }
+    Ok(())
 }
 
 /// Fail if `account_name` already exists in the registry stored encrypted at rest

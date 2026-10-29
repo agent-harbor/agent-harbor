@@ -2,7 +2,7 @@
 
 # Chat History Sync State: Per-Conversation Envelopes and Bodies
 
-**Status:** ✓ Implemented (HBR6; HBR7: the reasons and the status model of §7.1) | ☐ Planned (HBR8, specified 2026-10-25): accounts keyed by the provider's stable account id, the email as a label (§4.1 to §4.1.4), and the removal of everything that served stores written under the email key, among them the automatic re-key that HBR7 phase 2 implemented | ☐ Planned: the §10 live checks of questions 1 and 4 (2 and 3 answered on 2026-10-22). Re-attribution (§6.5) was dropped on 2026-10-23  
+**Status:** ✓ Implemented (HBR6; HBR7: the reasons and the status model of §7.1; HBR8, 2026-10-25: accounts keyed by the provider's stable account id, the email as a label (§4.1 to §4.1.4), and the removal of everything that served stores written under the email key, among them the automatic re-key that HBR7 phase 2 implemented) | ☐ Planned: the live check of §10 question 12 and the operator's one-time migration (HBR8); the §10 live checks of questions 1 and 4 (2 and 3 answered on 2026-10-22). Re-attribution (§6.5) was dropped on 2026-10-23  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-cli` (`chat_history_cmd`), `electron-app` (`browser-automation/chat-history`)  
 **Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill, "Moving history between devices"), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Chat-History-Account-Key-Migration.md`](./Chat-History-Account-Key-Migration.md) (the one-time conversion of the operator's email-keyed stores, with the repair of their wrong attributions), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
 **Milestone:** HBR6, HBR7 and HBR8 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
@@ -160,7 +160,7 @@ compare it.
 not a workspace and not an email. It is identified by the **provider's
 stable per-person account id**, and `account_key` is `id:` followed by that
 id. (Operator decision, 2026-10-25, replacing the email key of HBR6 and
-HBR7; ☐ planned, HBR8.) The email is a display label only (§4.1.3): it is
+HBR7; implemented by HBR8.) The email is a display label only (§4.1.3): it is
 updated whenever the provider reports a new one, and it is never part of a
 key, an AAD or a key derivation.
 
@@ -221,7 +221,7 @@ profile fallback.
 
 ### 4.1.1 Where a sweep's account id and email come from
 
-> **Status:** ☐ Planned (HBR8, 2026-10-25). Replaces the email resolution
+> **Status:** ✓ Implemented (HBR8, 2026-10-25). Replaces the email resolution
 > that HBR7 implemented (`sweep_with_host`, `recorded_email_fallback`,
 > `reportedAccountEmail`), the fallback rules HBR6 implemented before it,
 > and the re-key of an email change (HBR7 phase 2), which are removed.
@@ -243,6 +243,21 @@ comes only from the signed-in session, as the provider reports it:
   "Reasons") and records nothing but the profile's outcome (§7.1). No
   conversation is listed into the store or read. There is no fallback to
   an email, to the profile's `metadata.json` or to the profile name.
+  Two cases are not `account-id-unavailable` (review notes of 2026-10-25,
+  implementation of HBR8):
+  - **A signed-out page.** When the session gives no id at all, the host
+    checks the login again, as after an empty listing; a page that check
+    finds signed out answers `-32003`, and the sweep is `signed-out`. An
+    id that is present but fails its check is always `-32007`.
+  - **A throttled id request.** When the request that reads the id
+    (Claude's `/api/bootstrap`, Grok's `/api/auth/session`) is refused by
+    the provider's rate limit (a throttle stop of the paced queue, §6.6 of
+    the domain spec), the host answers `-32007` with `data.check`
+    `account-id-request-throttled` and `data.throttleStop`, without the
+    login re-check. The CLI treats it as a throttle stop of any other
+    request: the sweep ends `throttled` and records the profile's throttle
+    window (§4.2 "Throttle state"); the account's window too when the sweep
+    already has its id (a replacement host). Nothing else is recorded.
 - **The account must not change during a sweep.** A sweep may span host
   sessions (a host that dies is replaced, §5). Every result carries the
   id; one that differs from the id the sweep started with is not
@@ -273,7 +288,7 @@ stores (§4.1.4).
 
 ### 4.1.2 Account ids per provider
 
-> **Status:** ☐ Planned (HBR8, 2026-10-25). This section previously
+> **Status:** ✓ Implemented (HBR8, 2026-10-25). This section previously
 > specified the automatic re-key of an email change by provider user id
 > (HBR7 phase 2). With the id as the key, an email change is a label
 > update (§4.1.3); the re-key, its table `chat_account_rekeys` and its
@@ -331,7 +346,7 @@ are compared or stored.
 
 ### 4.1.3 The email label
 
-> **Status:** ☐ Planned (HBR8, 2026-10-25).
+> **Status:** ✓ Implemented (HBR8, 2026-10-25).
 
 - **Where.** `chat_accounts.email` (§4.2), lowercased, with
   `email_reported_at`, the time of the sweep that last reported it.
@@ -365,7 +380,7 @@ are compared or stored.
 
 ### 4.1.4 Stores written under the email key
 
-> **Status:** ☐ Planned (HBR8, 2026-10-25).
+> **Status:** ✓ Implemented (HBR8, 2026-10-25).
 
 There are no external users (operator decision, 2026-10-25). The product
 therefore carries no code for a store written under the email key by HBR6
@@ -474,7 +489,7 @@ CREATE TABLE IF NOT EXISTS chat_sync_account_throttle (
     PRIMARY KEY (provider, account_key)
 ) WITHOUT ROWID;
 
--- One row per account (§4.1): its provider id and its label. Planned (HBR8).
+-- One row per account (§4.1): its provider id and its label (HBR8).
 CREATE TABLE IF NOT EXISTS chat_accounts (
     provider             TEXT NOT NULL,
     account_key          TEXT NOT NULL,  -- 'id:<provider account id>', or 'archived:<n>' (§4.1.4)
@@ -515,7 +530,7 @@ carry the provider's account id, and `chat_accounts.email` the label that
 credentials, but they identify the person at the provider. Once the
 database is page-encrypted (SDS2/SDS3) those are protected too.
 
-**Planned columns (HBR8).** `chat_sessions` gains `account_key TEXT`, the
+**Columns of HBR8.** `chat_sessions` gains `account_key TEXT`, the
 account of a chat session of the four backfill providers (§4.4 invariant
 1), with a non-unique index, exactly `CREATE INDEX IF NOT EXISTS
 idx_chat_sessions_account_conv ON chat_sessions (provider, account_key,
@@ -602,7 +617,7 @@ every run as today (§6.6 "Known limitations").
    four backfill providers and that has a `provider_conversation_id` is
    linked by exactly one `chat_sync_conversations` row, and no two such
    rows exist for one `(provider, account, conversation id)` (§6.3, §6.4).
-   Planned (HBR8): every such row carries an `account_key`, equal to its
+   HBR8: every such row carries an `account_key`, equal to its
    sync row's, and the account has a `chat_accounts` row. `upsert_session`
    refuses a chat session of these providers without an account key. No
    writer of `ah ask` sessions exists outside tests today; one that is
@@ -966,10 +981,12 @@ lists without regard to how many conversations will be read.
 
 #### 5.6.1 Conversations without an update time
 
-When Gemini's `MaZiqc` does not answer, the listing has no times at all,
-and today the host synthesizes approximate times from the sidebar order
-(`applySidebarRankTimes`, `timestampSource: 'sidebar_rank'`). Those are not
-change markers: for such items `remote_updated_at` is NULL, and change
+When Gemini's `MaZiqc` does not answer, the listing has no times at all.
+Before HBR8 the host synthesized approximate times from the sidebar order
+for the removed `backfillThreads` path (`applySidebarRankTimes`,
+`timestampSource: 'sidebar_rank'`); HBR8 removed that code and the CLI's
+handling of `timestampSource`, which the sync path never sent. Such items
+carry no time: `remote_updated_at` is NULL, and change
 detection falls back to the body. A `fetched` or `empty` row whose
 `remote_updated_at` is NULL is re-read when its `fetched_at` is older than
 `[ask] backfill-unversioned-refresh-days` (default 30). The stored body is
@@ -992,7 +1009,7 @@ end, total?, listingSource, throttleStop? }`. `contexts` (first call only)
   page token at Grok); `end` says the listing reached its end (§5.4).
   Claude and Gemini answer the whole listing as one page with `end` set.
   The CLI decides the early stop; the host sends no stored state.
-  `providerAccountId` (planned, HBR8; it replaces `providerUserId`) is
+  `providerAccountId` (HBR8; it replaces `providerUserId`) is
   the id of §4.1.2, present in every successful result of both requests;
   a host session that cannot establish it answers `-32007` instead
   (§4.1.1). `accountEmail` is the label the session reported, if any.
@@ -1081,7 +1098,7 @@ After the merge, every remaining `chat_sessions` row with `session_kind =
 'chat'`, a provider among `chatgpt`, `claude`, `gemini`, `grok` and a
 `provider_conversation_id` gets a sync row, unless one already links it:
 
-- `account_key` is the session's `account_key` (planned, HBR8). The
+- `account_key` is the session's `account_key` (HBR8). The
   conversation id is the stored one, bare for Gemini (§4.1). HBR6 and
   HBR7 seeded rows of an email key, or of the unknown key `''` for a
   session without an email, and the first listing that named the id
@@ -1123,7 +1140,7 @@ more is merged into one row. Detection never parses `session_id`; the
 profile-keyed ids of HBR6 only make such groups easy to see
 (`chatgpt:profile-2:<id>` and `chatgpt:<email-named-profile>:<id>`).
 
-The account is the session's `account_key` (planned, HBR8; HBR6 and HBR7
+The account is the session's `account_key` (HBR8; HBR6 and HBR7
 compared `account_email`, with rules for rows without an email, which no
 longer exist, §4.4 invariant 1). Sessions of one provider and one
 conversation id under two or more account keys are never merged: they are
@@ -1212,13 +1229,13 @@ merged.
 ### 6.4 Writes that cannot create duplicates
 
 After HBR6 a write resolves the row by the conversation's key, not by the
-profile. As planned for HBR8, the key's account is the account id
+profile. Since HBR8, the key's account is the account id
 (§4.1):
 
 - the backfill writes a body into the session linked by the sync row of
   `(provider, account_key, id)`, whichever profile read it. Only a
   conversation with no linked session gets a new one. Its `session_id` is
-  `<provider>:<account_key>:<id>` (planned, HBR8; HBR6 and HBR7 wrote
+  `<provider>:<account_key>:<id>` (HBR8; HBR6 and HBR7 wrote
   `<provider>:<profile>:<id>`, and stored ids keep their form, since ids
   are opaque and nothing parses them). A new id therefore cannot be held
   by another account's session: the account is part of it, and since
@@ -1278,7 +1295,7 @@ separate remedies:
   manager runs it with the operator. No release ships it, and it is
   retired once the operator's stores are migrated.
 - **An account whose email changed** (§10, question 5). With the account
-  keyed by the provider's id (§4.1, planned, HBR8), an email change is a
+  keyed by the provider's id (§4.1, HBR8), an email change is a
   label update (§4.1.3) at every provider, and nothing moves. The automatic
   re-key that HBR7 phase 2 implemented for ChatGPT and Claude in its place
   is removed.
@@ -1337,7 +1354,7 @@ The CLI spec (`specs/CLI/chat-history.md`) and `Configuration.md` gain
 > **Status:** ✓ Implemented (HBR7, 2026-10-23). The output itself (wording, order, the example,
 > `--details` and the JSON fields) is specified in
 > [CLI/chat-history.md](CLI/chat-history.md) § "ah chat-history status".
-> ☐ Planned (HBR8, 2026-10-25): accounts are the `chat_accounts` rows
+> ✓ Implemented (HBR8, 2026-10-25): accounts are the `chat_accounts` rows
 > keyed by provider id, profiles are attributed by `last_account_key`, and
 > the parts that served email-keyed stores are removed (the confirmed and
 > unconfirmed accounts, the re-keys, the legacy outcome mapping and the
@@ -1380,14 +1397,14 @@ The redesigned status reads only current state:
 like HBR3's (§6.1: an `ALTER TABLE … ADD COLUMN` guard in
 `ensure_schema`):
 
-| Column              | Meaning                                                                                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `last_outcome_at`   | When the newest sweep that ran ended (RFC 3339)                                                                           |
-| `last_reason`       | Its reason (Encrypted-Chat-History-Database.md §6.5 "Reasons"); NULL for `ok`                                             |
-| `last_timeout_secs` | The limit a `browser-unreachable` or `timed-out` sweep ran under                                                          |
-| `last_error_detail` | The first line of the sweep's error, at most 300 characters, for `--details` only                                         |
-| `last_success_at`   | When the last sweep that ended `ok` or `partial` ended                                                                    |
-| `last_account_key`  | The account key of the newest sweep that obtained an id (§4.1.1). Planned (HBR8), in place of HBR7's `last_account_email` |
+| Column              | Meaning                                                                                                         |
+| ------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `last_outcome_at`   | When the newest sweep that ran ended (RFC 3339)                                                                 |
+| `last_reason`       | Its reason (Encrypted-Chat-History-Database.md §6.5 "Reasons"); NULL for `ok`                                   |
+| `last_timeout_secs` | The limit a `browser-unreachable` or `timed-out` sweep ran under                                                |
+| `last_error_detail` | The first line of the sweep's error, at most 300 characters, for `--details` only                               |
+| `last_success_at`   | When the last sweep that ended `ok` or `partial` ended                                                          |
+| `last_account_key`  | The account key of the newest sweep that obtained an id (§4.1.1). HBR8, in place of HBR7's `last_account_email` |
 
 Every sweep that ran writes them, and so does a `no-cookies` sweep; a
 sweep not started because a throttle window was open does not. They are
@@ -1421,7 +1438,7 @@ records one, which attributes it to nothing. Its browser is
 `no-cookies` is not counted among any account's profiles.
 
 **Accounts.** The accounts of a provider are its `chat_accounts` rows
-(planned, HBR8). Each was recorded by a sweep that obtained its id from
+(HBR8). Each was recorded by a sweep that obtained its id from
 the provider, or by the one-time migration, so there is nothing left to
 confirm: HBR7's "confirmed" accounts, and the `unconfirmed-account`
 attention entry for an email no backfill had confirmed, served the email
@@ -1976,9 +1993,8 @@ at `0108f3cdaa`:
   they never did: `account-email-changed` needs a user id, which they do
   not report (§4.1 table).
 - **The one-time repair** of the wrong attributions that older releases
-  stored is
-  [Chat-History-Attribution-Repair.md](Chat-History-Attribution-Repair.md)
-  (new). The read-only checks D1 to D4 were named in the HBR7 milestone but
+  stored is `specs/Chat-History-Attribution-Repair.md` (new; superseded
+  on 2026-10-25 and deleted by HBR8). The read-only checks D1 to D4 were named in the HBR7 milestone but
   defined nowhere in the repository. They are defined there: D1 the
   conversations duplicated under another email, D2 when the sessions were
   written (`last_synced_at`) and what the store recorded around them, D3
@@ -2101,3 +2117,52 @@ is planned for HBR8; the code still keys by email and re-keys.
   (Encrypted-Chat-History-Database.md).
 - **Tests** (§9): 24 to 32, among them the migration's rehearsal (32) and
   the schema comparison of a new and a migrated store (29).
+
+## Review notes (2026-10-25, implementation of HBR8)
+
+Implemented against `agents` at `6d09d7ee94` (merge `df7ba57dec`). The
+code follows §4.1 to §4.2, §5.7, §6.2 to §6.4 and §7.1 as specified; these
+points were left to the implementation and are recorded here:
+
+- **A missing id on a signed-out page** (§4.1.1, §4.1.2). When the session
+  gives no id at all (ChatGPT without `user`, Gemini without `SNlM0e` or
+  `S06Grb`, Grok without `session.userId`), the host checks the login again,
+  as it does after an empty listing: a signed-out page answers `-32003`
+  (`signed-out`), any other `-32007`. An id that is present but fails its
+  check is always `-32007`. This keeps a signed-out profile in the signed-out
+  group of `status`, and matches how the migration's probe classifies such a
+  page (`signed-out`, Chat-History-Account-Key-Migration.md §4). `data` of
+  `-32007` is `{check, provider}`; the check names are listed on
+  `AccountIdCheck` in `electron-app/src/main/browser-automation/chat-history/backfill.ts`.
+- **When the host reads the id.** At the start of a host session's first
+  request, whichever it is (a replacement host may be asked to read before
+  it lists), once per session; a failure is kept for the session. Claude's
+  `/api/bootstrap` is that read, so its listing sends no second bootstrap.
+  A throttled id request (a 429 to Grok's session GET or to Claude's
+  bootstrap) was first answered `-32007` with the `*-missing` check, which
+  ended the sweep `account-id-unavailable`. Review decision of the same
+  day: a 429 is a throttle, and the spec gives no reason to treat this one
+  otherwise, so it now takes the throttle path (`account-id-request-throttled`
+  with the stop, the sweep `throttled`, the window recorded; §4.1.1).
+- **The CLI checks the id again.** Before anything is keyed by it, the CLI
+  checks the id of every result against its provider's shape
+  (`is_valid_provider_account_id`, the same rule as the host's and the
+  migration map's); a result without a valid id ends the sweep
+  `account-id-unavailable` and is not recorded, one with another valid id
+  `account-changed`. The store refuses a session or account key of any
+  other form (`is_valid_account_key`).
+- **`account-changed` and `last_account_key`.** Such a sweep obtained the id
+  it started with, so it records that key as the profile's
+  `last_account_key` (§7.1); its other writes are those of
+  `account-id-unavailable` (the profile's outcome only).
+- **The label of a new account row.** The account's `chat_accounts` row is
+  created in the first page's transaction from the session's report; a
+  session the import or a generic `upsert_session` writes for an account
+  the store has no row for creates it with the entry's label (an
+  `archived:<n>` key with `archived_at` the import's time).
+- **`byAccount`** (CLI page § "JSON") is a list of `{provider, accountKey,
+accountEmail, sessions}`; sessions without an account key (coding
+  sessions, other providers) are counted under a null key.
+- **`backfillThreads`.** No caller was found in the CLI or elsewhere, so
+  §5.7's removal applies: the host's method, its validation and the code
+  only it used are gone.

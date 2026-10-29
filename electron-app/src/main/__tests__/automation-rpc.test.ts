@@ -43,6 +43,7 @@ const JsonRpcErrorCode = {
   ResearchTimeout: -32004,
   StreamingError: -32005,
   BrowserUnavailable: -32006,
+  AccountIdUnavailable: -32007,
 } as const;
 
 type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcErrorCode];
@@ -217,9 +218,10 @@ interface AutomationRpcModule {
   signInAdvice: (provider: string, profileName: string, platform?: NodeJS.Platform) => string;
   BackfillNotAuthenticatedError: new (
     provider: string,
-    listing: 'empty' | 'failed',
+    listing: 'empty' | 'failed' | 'not-listed',
     loginStatus: string,
   ) => Error;
+  AccountIdUnavailableError: new (provider: string, check: string, detail: string) => Error;
 }
 
 function createAutomationRpcTestState(): AutomationRpcTestState {
@@ -2794,7 +2796,9 @@ test.describe('modern browser automation path', () => {
     });
   });
 
-  test('backfillThreads rejects invalid pacing parameters before starting a browser', async () => {
+  // HBR8 (specs/Chat-History-Sync-State.md §5.7): `backfillThreads` is gone;
+  // its pacing parameters are the sync requests', checked the same way.
+  test('sync requests reject invalid pacing parameters, and backfillThreads is no method', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
       const server = new AutomationRpcServer();
       const profilePath = testProfilePath('invalid-backfill-pacing-profile');
@@ -2812,8 +2816,8 @@ test.describe('modern browser automation path', () => {
           const id = 9301 + i;
           const messages = await invokeRpc(
             server,
-            'backfillThreads',
-            { provider: 'chatgpt', profilePath, ...extra },
+            i % 2 === 0 ? 'listConversationEnvelopes' : 'fetchConversations',
+            { provider: 'chatgpt', profilePath, items: [{ id: 'conv-1' }], ...extra },
             id,
           );
           expect(rpcResponse(messages, id).error).toMatchObject({
@@ -2821,6 +2825,15 @@ test.describe('modern browser automation path', () => {
             message,
           });
         }
+        const messages = await invokeRpc(
+          server,
+          'backfillThreads',
+          { provider: 'chatgpt', profilePath },
+          9399,
+        );
+        expect(rpcResponse(messages, 9399).error).toMatchObject({
+          code: JsonRpcErrorCode.MethodNotFound,
+        });
       } finally {
         await shutdownServer(server);
       }
@@ -2891,7 +2904,13 @@ test.describe('modern browser automation path', () => {
   test('names the swept profile in the sign-in advice of a signed-out backfill', async () => {
     await withAutomationRpcModule(
       async (
-        { AutomationRpcServer, JsonRpcErrorCode, signInAdvice, BackfillNotAuthenticatedError },
+        {
+          AutomationRpcServer,
+          JsonRpcErrorCode,
+          signInAdvice,
+          BackfillNotAuthenticatedError,
+          AccountIdUnavailableError,
+        },
         _state,
       ) => {
         const server = new AutomationRpcServer();
@@ -2944,6 +2963,23 @@ test.describe('modern browser automation path', () => {
         ) as { code: number; message: string };
         expect(answered.code).toBe(JsonRpcErrorCode.AuthenticationFailed);
         expect(answered.message).toContain(signInAdvice('claude', 'claude-minted'));
+
+        // HBR8: a session without a valid account id answers -32007, naming
+        // the failed check (specs/Encrypted-Chat-History-Database.md §6.5
+        // "Reasons"); the sign-in advice does not apply.
+        const noId = (
+          server as {
+            backfillRpcError: (e: unknown, p: string, f: unknown, path: string) => unknown;
+          }
+        ).backfillRpcError(
+          new AccountIdUnavailableError('grok', 'grok-user-id-cookie-mismatch', 'invented'),
+          'grok',
+          { url: () => 'https://grok.com/' },
+          testProfilePath('grok-profile'),
+        ) as { code: number; message: string; data: unknown };
+        expect(noId.code).toBe(JsonRpcErrorCode.AccountIdUnavailable);
+        expect(noId.data).toEqual({ check: 'grok-user-id-cookie-mismatch', provider: 'grok' });
+        expect(noId.message).not.toContain('Run ');
 
         // Linux names `login-session`; elsewhere it cannot run, so the advice
         // is the interactive import. Both name the profile, quoted when needed.

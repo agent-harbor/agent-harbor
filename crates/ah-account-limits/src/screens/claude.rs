@@ -25,6 +25,8 @@
 //!   `3pm (UTC)` for the session). A first start without a credential shows
 //!   `Select login method:`.
 
+use ah_domain_types::model_defaults::identifiers;
+
 use crate::bodies::scope_from_display_name;
 use crate::model::{FIVE_HOURS_SECONDS, ResetBasis, SEVEN_DAYS_SECONDS, WindowKind};
 use crate::variants::{FieldClass, Variant};
@@ -150,7 +152,10 @@ fn window_of_title(title: &str) -> Result<(WindowKind, String, String, i64), Fie
         .ok_or(FieldClass::TypeMismatch)?;
     let (scope, label) = match inner {
         "all models" => (String::new(), "seven_day".to_string()),
-        "Sonnet only" => ("sonnet".to_string(), "seven_day_sonnet".to_string()),
+        "Sonnet only" => (
+            identifiers::SONNET.to_string(),
+            "seven_day_sonnet".to_string(),
+        ),
         name => {
             let scope = scope_from_display_name(name);
             if scope.is_empty() {
@@ -172,7 +177,7 @@ fn used_percent_suffix(text: &str) -> Result<f64, FieldClass> {
 }
 
 /// A reset time as `wUt` prints it: `[<Mon> <D>, [<YYYY>, ]]<clock> (<zone>)`.
-fn parse_reset(text: &str, clock: &ScreenClock) -> Result<i64, FieldClass> {
+pub(crate) fn parse_reset(text: &str, clock: &ScreenClock) -> Result<i64, FieldClass> {
     let (when, zone) = text
         .trim()
         .rsplit_once(" (")

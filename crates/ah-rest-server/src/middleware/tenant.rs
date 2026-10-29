@@ -252,7 +252,14 @@ pub async fn tenant_middleware(
     if let Some(token) = recording_token {
         let path = path.to_string();
         let method = req.method().clone();
-        return match resolve_recording_upload_request(&config, &method, &path, &token) {
+        let query = req.uri().query().map(str::to_string);
+        return match resolve_recording_upload_request(
+            &config,
+            &method,
+            &path,
+            query.as_deref(),
+            &token,
+        ) {
             Ok((claims, tenant_ctx)) => {
                 tracing::info!(
                     target: "ah_audit",
@@ -407,8 +414,12 @@ const RECORDING_UPLOAD_PREFIX: &str = "AhRecordingToken ";
 ///
 /// * `recording_upload`: accepted only by a single-user server, only on
 ///   `POST /api/v1/sessions/{id}/recording/{append|finalize}`, and only for
-///   the session the token names. The hosted platform does not accept it: its
-///   executors are not placed through this path. The tenant is tenant zero.
+///   the session the token names. It is also accepted on
+///   `GET /api/v1/sessions/{id}/recording?format=ahr` of any session, which the
+///   download handler then admits only for the session the token's
+///   continuation continues (Fleet-Session-Archive.md §5). The hosted
+///   platform does not accept it: its executors are not placed through this
+///   path. The tenant is tenant zero.
 /// * `session_import` (Fleet-Session-Archive.md §3, "Authentication"):
 ///   accepted in both deployment modes, on `POST /api/v1/sessions/import` and
 ///   on the recording routes of any session (the recording handlers admit only
@@ -422,6 +433,7 @@ fn resolve_recording_upload_request(
     config: &TenantMiddlewareConfig,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     token: &str,
 ) -> Result<
     (
@@ -431,7 +443,8 @@ fn resolve_recording_upload_request(
     TenantError,
 > {
     use crate::recording_upload_auth::{
-        RecordingUploadScope, recording_upload_route, session_import_route,
+        RecordingUploadScope, continuation_source_download_route, recording_upload_route,
+        session_import_route,
     };
     let tokens = config.recording_upload_tokens.as_ref().ok_or_else(|| {
         TenantError::Unauthorized(
@@ -450,6 +463,11 @@ fn resolve_recording_upload_request(
                 return Err(TenantError::Unauthorized(
                     "recording-upload tokens are accepted by single-user servers only".to_string(),
                 ));
+            }
+            // The AHR of the session its continuation continues: the download
+            // handler checks the link and the placement.
+            if continuation_source_download_route(method, path, query).is_some() {
+                return Ok((claims, TenantContext::default()));
             }
             match recording_upload_route(method, path) {
                 Some(session_id) if session_id == claims.sid => {
@@ -1374,7 +1392,7 @@ mod tests {
             "/api/v1/sessions/sess-1/recording/finalize",
         ] {
             let (claims, tenant) =
-                resolve_recording_upload_request(&config, &Method::POST, path, &token)
+                resolve_recording_upload_request(&config, &Method::POST, path, None, &token)
                     .expect("accepted on its own recording route");
             assert_eq!(claims.executor_id, "exec-a");
             assert_eq!(
@@ -1392,10 +1410,31 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    resolve_recording_upload_request(&config, &method, path, &token),
+                    resolve_recording_upload_request(&config, &method, path, None, &token),
                     Err(TenantError::Forbidden(_))
                 ),
                 "{method} {path} must be refused"
+            );
+        }
+        // An AHR download is admitted for any session id, exactly as
+        // `format=ahr`, and only that: the download handler then admits it
+        // for the one session the token's continuation continues
+        // (Fleet-Session-Archive FSA7).
+        let source = "/api/v1/sessions/source-1/recording";
+        resolve_recording_upload_request(&config, &Method::GET, source, Some("format=ahr"), &token)
+            .expect("the AHR download route is admitted for the handler to check");
+        for (method, query) in [
+            (Method::GET, None),
+            (Method::GET, Some("format=json")),
+            (Method::GET, Some("format=ahr&start_time=1")),
+            (Method::POST, Some("format=ahr")),
+        ] {
+            assert!(
+                matches!(
+                    resolve_recording_upload_request(&config, &method, source, query, &token),
+                    Err(TenantError::Forbidden(_))
+                ),
+                "{method} {source}?{query:?} must be refused"
             );
         }
 
@@ -1413,7 +1452,7 @@ mod tests {
         };
         let route = "/api/v1/sessions/sess-1/recording/append";
         assert!(matches!(
-            resolve_recording_upload_request(&other, &Method::POST, route, &token),
+            resolve_recording_upload_request(&other, &Method::POST, route, None, &token),
             Err(TenantError::Unauthorized(_))
         ));
         let keyless = TenantMiddlewareConfig {
@@ -1425,7 +1464,7 @@ mod tests {
             ..config.clone()
         };
         assert!(matches!(
-            resolve_recording_upload_request(&keyless, &Method::POST, route, &token),
+            resolve_recording_upload_request(&keyless, &Method::POST, route, None, &token),
             Err(TenantError::Unauthorized(_))
         ));
         let hosted = TenantMiddlewareConfig {
@@ -1433,7 +1472,7 @@ mod tests {
             ..config.clone()
         };
         assert!(matches!(
-            resolve_recording_upload_request(&hosted, &Method::POST, route, &token),
+            resolve_recording_upload_request(&hosted, &Method::POST, route, None, &token),
             Err(TenantError::Unauthorized(_))
         ));
 
@@ -1459,19 +1498,26 @@ mod tests {
                 RECORDING_UPLOAD_TOKEN_TTL,
             )
             .expect("mint");
-        resolve_recording_upload_request(&ephemeral_hub, &Method::POST, route, &ephemeral_token)
-            .expect("accepted on its own recording route");
+        resolve_recording_upload_request(
+            &ephemeral_hub,
+            &Method::POST,
+            route,
+            None,
+            &ephemeral_token,
+        )
+        .expect("accepted on its own recording route");
         assert!(matches!(
             resolve_recording_upload_request(
                 &ephemeral_hub,
                 &Method::POST,
                 "/api/v1/sessions/sess-1/prompt",
+                None,
                 &ephemeral_token
             ),
             Err(TenantError::Forbidden(_))
         ));
         assert!(matches!(
-            resolve_recording_upload_request(&ephemeral_hub, &Method::POST, route, &token),
+            resolve_recording_upload_request(&ephemeral_hub, &Method::POST, route, None, &token),
             Err(TenantError::Unauthorized(_))
         ));
         assert!(ephemeral_hub.auth_config.validate_jwt(&ephemeral_token).is_err());
@@ -1539,7 +1585,7 @@ mod tests {
         ];
         for (method, path) in &accepted {
             let (claims, tenant) =
-                resolve_recording_upload_request(&multi_tenant, method, path, &owned)
+                resolve_recording_upload_request(&multi_tenant, method, path, None, &owned)
                     .expect("accepted on a multi-tenant server");
             assert_eq!(
                 claims.scope_kind(),
@@ -1549,7 +1595,7 @@ mod tests {
             assert_eq!(tenant.org_id().as_str(), org, "the token's organization");
             for token in [&owned, &ownerless] {
                 let (_, tenant) =
-                    resolve_recording_upload_request(&single_user, method, path, token)
+                    resolve_recording_upload_request(&single_user, method, path, None, token)
                         .expect("accepted on a single-user server, with or without an owner");
                 assert_eq!(
                     tenant.org_id().as_str(),
@@ -1559,7 +1605,7 @@ mod tests {
             }
             assert!(
                 matches!(
-                    resolve_recording_upload_request(&multi_tenant, method, path, &ownerless),
+                    resolve_recording_upload_request(&multi_tenant, method, path, None, &ownerless),
                     Err(TenantError::Forbidden(_))
                 ),
                 "a multi-tenant server refuses a token without an owner on {path}"
@@ -1579,7 +1625,7 @@ mod tests {
             for config in [&single_user, &multi_tenant] {
                 assert!(
                     matches!(
-                        resolve_recording_upload_request(config, &method, path, &owned),
+                        resolve_recording_upload_request(config, &method, path, None, &owned),
                         Err(TenantError::Forbidden(_))
                     ),
                     "{method} {path} must be refused"

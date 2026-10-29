@@ -81,6 +81,12 @@ pub enum ServersCommand {
     },
     /// List every configured server as a table (name, URL, auth mode, enabled).
     List,
+    /// Show the running daemon's connection to each enabled server (state,
+    /// protocol, failures, last error), read over its control socket. Never
+    /// starts a daemon; with no daemon running it says so and exits 0. With
+    /// `--json` it prints `{"daemon": "running" | "not_running", "servers":
+    /// [...]}` either way.
+    Status,
     /// Remove `[servers.<name>]` from the catalog.
     Remove {
         /// Short name of the server to drop.
@@ -116,6 +122,7 @@ impl ServersArgs {
                     user_id: user,
                     enabled: !disabled,
                 };
+                refuse_pinned_server_write(&config.provenance, &name, "add")?;
                 let reload = daemon_reload_base_url(config);
                 let outcome = run_add(&config_path, &name, entry, reload.as_deref()).await?;
                 if let Some(key_file) = &outcome.stored_key_file {
@@ -138,7 +145,21 @@ impl ServersArgs {
                 }
                 Ok(())
             }
+            ServersCommand::Status => {
+                let rows = running_daemon_server_connections().await?;
+                if json {
+                    crate::rest_cli::print_json(&server_connections_json(rows.as_deref()))?;
+                } else {
+                    match rows {
+                        Some(rows) => print!("{}", format_server_connections_table(&rows)),
+                        None => println!("no daemon running: no upstream server connections"),
+                    }
+                }
+                // Not running is an answer, not an error: exit 0 either way.
+                Ok(())
+            }
             ServersCommand::Remove { name } => {
+                refuse_pinned_server_write(&config.provenance, &name, "remove")?;
                 let reload = daemon_reload_base_url(config);
                 run_remove(&config_path, &name, reload.as_deref()).await?;
                 println!("Removed server '{name}' from {}", config_path.display());
@@ -147,6 +168,111 @@ impl ServersArgs {
             ServersCommand::Proxy(args) => args.run(config, json).await,
         }
     }
+}
+
+/// The running daemon's upstream connections (Federated-Remote-Daemon M1),
+/// read over its control socket; `None` when no daemon is running. Never
+/// spawns one: a status query must not bring up the thing it reports on.
+async fn running_daemon_server_connections()
+-> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
+    let Some(mut stream) = crate::session_broker::running_daemon_control_stream().await else {
+        return Ok(None);
+    };
+    let rows = ah_server::rpc::client::server_connections_on_stream(&mut stream)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("ask the daemon for its upstream server connections")?;
+    Ok(Some(rows))
+}
+
+/// The `--json` document of [`ServersCommand::Status`]: the same shape whether
+/// or not a daemon is running, so a script can always parse it.
+///
+/// ```json
+/// {"daemon": "running", "servers": [{"name": "hub", "state": "online", ...}]}
+/// {"daemon": "not_running", "servers": []}
+/// ```
+///
+/// `rows` is `None` when no daemon is running; each row is a
+/// [`ah_server::server_pool::ServerConnectionStatus`], which never carries a
+/// credential.
+pub fn server_connections_json(
+    rows: Option<&[ah_server::server_pool::ServerConnectionStatus]>,
+) -> serde_json::Value {
+    match rows {
+        Some(rows) => serde_json::json!({ "daemon": "running", "servers": rows }),
+        None => serde_json::json!({ "daemon": "not_running", "servers": [] }),
+    }
+}
+
+/// Render [`ServersCommand::Status`] rows as an aligned table.
+pub fn format_server_connections_table(
+    rows: &[ah_server::server_pool::ServerConnectionStatus],
+) -> String {
+    use ah_server::server_pool::ConnectionState;
+    if rows.is_empty() {
+        return "no enabled servers\n".to_string();
+    }
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|row| {
+            [
+                row.name.clone(),
+                row.url.clone(),
+                match row.state {
+                    ConnectionState::Connecting => "connecting",
+                    ConnectionState::Online => "online",
+                    ConnectionState::Offline => "offline",
+                }
+                .to_string(),
+                row.protocol.clone().unwrap_or_else(|| "-".to_string()),
+                row.consecutive_failures.to_string(),
+                row.last_error.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let header = ["NAME", "URL", "STATE", "PROTOCOL", "FAILURES", "LAST ERROR"];
+    let mut widths = header.map(str::len);
+    for row in &cells {
+        for (width, cell) in widths.iter_mut().zip(row.iter()) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cols: [&str; 6]| {
+        let rendered: Vec<String> = cols
+            .iter()
+            .zip(widths.iter())
+            .enumerate()
+            .map(|(i, (col, width))| {
+                if i + 1 == cols.len() {
+                    col.to_string()
+                } else {
+                    format!("{col:<width$}")
+                }
+            })
+            .collect();
+        out.push_str(rendered.join("  ").trim_end());
+        out.push('\n');
+    };
+    line(header);
+    for row in &cells {
+        line([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]]);
+    }
+    out
+}
+
+/// Refuse adding or removing `[servers.<name>]` in the user scope when a pin
+/// bound below it covers that entry (`enforced = ["servers"]` in the system
+/// file, say): the merge would discard the change, so reporting it done would
+/// be the failure `specs/Configuration.md` §"Admin-enforced values" forbids.
+fn refuse_pinned_server_write(
+    provenance: &config_core::provenance::Provenance,
+    name: &str,
+    verb: &'static str,
+) -> Result<()> {
+    provenance.refuse_pinned_write(verb, &format!("servers.{name}"), config_core::Scope::User)?;
+    Ok(())
 }
 
 /// The user-scope config file the catalog is written to.
@@ -529,6 +655,130 @@ fn write_catalog_document(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// Federated-Remote-Daemon M1: `ah servers status` renders one aligned
+    /// row per pooled server, with `-` for what is not known yet.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn server_connections_table_renders_state_protocol_and_failures() {
+        use ah_server::server_pool::{ConnectionState, ServerConnectionStatus};
+        assert_eq!(format_server_connections_table(&[]), "no enabled servers\n");
+        let row = |name: &str, state, protocol: Option<&str>, failures, error: Option<&str>| {
+            ServerConnectionStatus {
+                name: name.to_string(),
+                url: format!("http://127.0.0.1:1/{name}"),
+                state,
+                protocol: protocol.map(str::to_string),
+                stream: protocol.is_some(),
+                online_since: None,
+                last_seen: None,
+                probe_rtt_ms: None,
+                consecutive_failures: failures,
+                next_retry_ms: None,
+                connects: 0,
+                last_failure: None,
+                last_error: error.map(str::to_string),
+            }
+        };
+        let table = format_server_connections_table(&[
+            row("hub", ConnectionState::Online, Some("HTTP/2"), 0, None),
+            row(
+                "lab",
+                ConnectionState::Offline,
+                None,
+                3,
+                Some("connection failed"),
+            ),
+        ]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        assert!(lines[0].starts_with("NAME"), "{table}");
+        assert!(
+            lines[1].contains("online") && lines[1].contains("HTTP/2"),
+            "{table}"
+        );
+        assert!(
+            lines[2].contains("offline") && lines[2].ends_with("connection failed"),
+            "{table}"
+        );
+        // Columns line up.
+        assert_eq!(
+            lines[1].find("http://"),
+            lines[2].find("http://"),
+            "{table}"
+        );
+    }
+
+    /// `ah servers status --json` prints one document shape whether or not a
+    /// daemon is running: `daemon` says which, `servers` holds the rows (none
+    /// without a daemon).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn server_connections_json_has_one_shape_with_and_without_a_daemon() {
+        use ah_server::server_pool::{ConnectionState, ServerConnectionStatus};
+        assert_eq!(
+            server_connections_json(None),
+            serde_json::json!({ "daemon": "not_running", "servers": [] })
+        );
+        assert_eq!(
+            server_connections_json(Some(&[])),
+            serde_json::json!({ "daemon": "running", "servers": [] })
+        );
+        let row = ServerConnectionStatus {
+            name: "hub".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
+            state: ConnectionState::Online,
+            protocol: Some("HTTP/2".to_string()),
+            stream: true,
+            online_since: None,
+            last_seen: None,
+            probe_rtt_ms: Some(3),
+            consecutive_failures: 0,
+            next_retry_ms: None,
+            connects: 1,
+            last_failure: None,
+            last_error: None,
+        };
+        let running = server_connections_json(Some(std::slice::from_ref(&row)));
+        assert_eq!(running["daemon"], "running");
+        assert_eq!(running["servers"][0]["name"], "hub");
+        assert_eq!(running["servers"][0]["state"], "online");
+        assert_eq!(
+            running["servers"][0],
+            serde_json::to_value(&row).unwrap(),
+            "rows are the control socket's rows, unchanged"
+        );
+    }
+
+    /// `ah servers add|remove` refuse an entry a pin below the user scope
+    /// covers — a pin on the whole `servers` table or on the entry — naming
+    /// the pin, and let any other entry through. Before, they wrote the user
+    /// file and reported success for an entry the merge discarded.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn servers_add_and_remove_refuse_an_entry_a_lower_pin_covers() {
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers".to_owned(), config_core::Scope::System);
+        let error = refuse_pinned_server_write(&pins, "corp", "add").expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "Cannot add 'servers.corp' in user scope: it is enforced by the system scope's pin \
+             on 'servers', which a user value cannot override"
+        );
+
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers.corp".to_owned(), config_core::Scope::DbOrg);
+        let error = refuse_pinned_server_write(&pins, "corp", "remove").expect_err("refused");
+        assert!(
+            error.to_string().starts_with("Cannot remove 'servers.corp' in user scope"),
+            "{error}"
+        );
+        refuse_pinned_server_write(&pins, "other", "add").expect("an unpinned entry is writable");
+        // A pin the user scope itself bound does not refuse the user's write.
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers".to_owned(), config_core::Scope::User);
+        refuse_pinned_server_write(&pins, "corp", "add").expect("a user pin binds only above");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -353,6 +353,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        allowed_tools: None,
     }
 }
 

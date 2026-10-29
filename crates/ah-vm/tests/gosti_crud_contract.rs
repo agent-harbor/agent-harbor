@@ -34,7 +34,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ah_vm::backends::gosti::GostiOrchestrator;
@@ -47,10 +46,10 @@ fn write_stub(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("vm-harness");
     // `$1` is always `crud`; `$2` is the verb. The body decides the rest.
     let contents = format!("#!/bin/sh\nverb=\"$2\"\n{script}\n");
-    fs::write(&path, contents).expect("write stub");
-    let mut perms = fs::metadata(&path).expect("stat stub").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).expect("chmod stub");
+    // Written in a forked child, so no descriptor open for writing can be
+    // inherited by a process another test thread spawns, which would make the
+    // stub's exec fail with ETXTBSY ("Text file busy").
+    ah_test_process_tree::write_executable(&path, contents).expect("write stub");
     path
 }
 

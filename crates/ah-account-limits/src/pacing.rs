@@ -1,0 +1,589 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The 5-hour underutilization score and the other pacing figures
+//! (`specs/Account-Limits-Dashboard.md` § Pacing and the underutilization
+//! score; milestone AL28, AL-WEBUI-SORT).
+//!
+//! The score compares how much of an account's rolling five-hour limit is
+//! used with how much a linear pace would have used by now:
+//!
+//! ```text
+//! u     = used_percent / 100                       (the account-wide rolling_5h window)
+//! L     = window length (window_seconds, else 5 h)
+//! start = reset_at - L
+//! e     = min(max(now - start, 1 min) / L, 1)      (expected fraction, floored)
+//! score = u / e                                    (0 when u == 0)
+//! ```
+//!
+//! A score below 1 means the account is used more slowly than linear pacing
+//! (underutilized: listed first by the WebUI's default sort); above 1, faster.
+//! An account whose five-hour **or** weekly account-wide window is depleted
+//! (`limited`, or at least 100 % used) is `depleted`, the +infinity of the
+//! order, and is listed last. An account whose five-hour reading is missing
+//! (no window, no `used_percent`, or a used share without a reset time) is
+//! `unknown`, between every finite score and the depleted accounts.
+//!
+//! This is the one definition. The REST server serves it with each account
+//! (`AccountLimits.pacing` in `ah-rest-api-contract`), the WebUI view model
+//! (`webui/shared/src/viewmodel/account-limits-vm.ts`, `pacingOf`) evaluates
+//! the same arithmetic at render time, and account selection
+//! (`specs/Credentials-Management.md` § Multi-Account Selection Policy, the
+//! 5-hour admission stage) is pointed here as the pacing metric to reuse. The
+//! shared vectors in `tests/fixtures/pacing/vectors.json` are checked by both
+//! this module's tests and the view model's, so the two cannot drift apart.
+//!
+//! Everything is computed from windows *as served* at the reader's clock
+//! (after [`crate::view_window`]: a rolled-over window reads a presumed 0 %
+//! with status `unknown`), so it is a pure function of its inputs; nothing is
+//! stored.
+
+use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    FIVE_HOURS_SECONDS, RESET_CREDITS_SCOPE, SEVEN_DAYS_SECONDS, WindowKind, WindowStatus,
+};
+
+/// The floor of the elapsed time the score divides by: one minute. Without
+/// it a request in the first seconds of a window would score near +infinity
+/// (the expected fraction tends to 0), so a freshly opened window would look
+/// like the most over-used account of all.
+pub const MIN_PACING_ELAPSED_MS: i64 = 60_000;
+
+/// One day, the default length of a `daily` window with no stated length.
+const ONE_DAY_SECONDS: i64 = 86_400;
+
+/// The figures of one window the pacing rules read: a borrowed view of a
+/// served window, so the server (from its typed rows) and the selection
+/// snapshot (from its own) build it without copying strings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PacingWindow<'a> {
+    /// The window's period.
+    pub kind: WindowKind,
+    /// `""` for the account-wide window.
+    pub scope: &'a str,
+    /// Used share 0-100 as shown (presumed 0 once rolled over).
+    pub used_percent: Option<f64>,
+    /// Status as shown (`unknown` once rolled over).
+    pub status: WindowStatus,
+    /// Absolute reset time, Unix milliseconds.
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds, when the source states it.
+    pub window_seconds: Option<i64>,
+}
+
+impl PacingWindow<'_> {
+    /// Whether this is the account-wide window of `kind`.
+    fn is_account_wide(&self, kind: WindowKind) -> bool {
+        self.kind == kind && self.scope.is_empty()
+    }
+
+    /// Whether this is the banked-reset row (milestone AL27), whose
+    /// `reset_at_ms` is the next reset's availability, not a limit reset.
+    fn is_reset_credits_row(&self) -> bool {
+        self.kind == WindowKind::Credits && self.scope == RESET_CREDITS_SCOPE
+    }
+}
+
+/// How an account's five-hour pace reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacingState {
+    /// A finite score.
+    Paced,
+    /// No usable five-hour reading; ordered after every finite score.
+    Unknown,
+    /// The five-hour or weekly account-wide window is depleted: the
+    /// +infinity of the order, last.
+    Depleted,
+}
+
+impl PacingState {
+    /// The served spelling (`paced`, `unknown`, `depleted`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PacingState::Paced => "paced",
+            PacingState::Unknown => "unknown",
+            PacingState::Depleted => "depleted",
+        }
+    }
+
+    /// The rank of the state in the order: paced, unknown, depleted.
+    fn rank(self) -> u8 {
+        match self {
+            PacingState::Paced => 0,
+            PacingState::Unknown => 1,
+            PacingState::Depleted => 2,
+        }
+    }
+}
+
+/// An account's pacing at one moment: the underutilization score, its
+/// inputs, and the nearest reset of any of its windows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pacing {
+    /// Which of the three classes the account falls in.
+    pub state: PacingState,
+    /// `used_fraction / expected_fraction` for a `paced` account (0 when
+    /// nothing is used); `None` otherwise. Always finite and at least 0.
+    pub score: Option<f64>,
+    /// `u`: the account-wide five-hour window's used share, 0-1 (above 1
+    /// only for a depleted window), when it reports one.
+    pub used_fraction: Option<f64>,
+    /// `e`: the expected fraction the score divides by, the elapsed share
+    /// of the five-hour window floored at [`MIN_PACING_ELAPSED_MS`] and
+    /// clamped to 1; `None` without a reset time.
+    pub expected_fraction: Option<f64>,
+    /// For a `depleted` account, the window that is: `rolling_5h` when both
+    /// are.
+    pub depleted_window: Option<WindowKind>,
+    /// The earliest reset still ahead among the account's windows (the
+    /// banked-reset row excluded), Unix milliseconds; `None` when no window
+    /// states one.
+    pub nearest_reset_at_ms: Option<i64>,
+}
+
+/// The length of a window of `kind` in milliseconds: its stated
+/// `window_seconds`, else the kind's fixed period (`rolling_5h` 5 h,
+/// `weekly` 7 d, `daily` 1 d); `None` for a kind with no fixed period and
+/// no stated length. A stated length of 0 or less reads as not stated.
+pub fn window_length_ms(kind: WindowKind, window_seconds: Option<i64>) -> Option<i64> {
+    let seconds = window_seconds.filter(|seconds| *seconds > 0).or(match kind {
+        WindowKind::Rolling5h => Some(FIVE_HOURS_SECONDS),
+        WindowKind::Weekly => Some(SEVEN_DAYS_SECONDS),
+        WindowKind::Daily => Some(ONE_DAY_SECONDS),
+        _ => None,
+    })?;
+    seconds.checked_mul(1_000)
+}
+
+/// The share of a window of `kind` that has elapsed at `now_ms`, 0-1: where
+/// the dashboard draws its ideal-burn marker (`expected_pct = elapsed /
+/// window length × 100`). Unfloored, unlike the score's divisor. `None`
+/// without a reset time or a known length.
+pub fn expected_fraction(
+    kind: WindowKind,
+    reset_at_ms: Option<i64>,
+    window_seconds: Option<i64>,
+    now_ms: i64,
+) -> Option<f64> {
+    let length_ms = window_length_ms(kind, window_seconds)?;
+    let elapsed_ms = elapsed_ms(reset_at_ms?, length_ms, now_ms);
+    Some((elapsed_ms as f64 / length_ms as f64).clamp(0.0, 1.0))
+}
+
+/// `now - (reset - length)`, saturating.
+fn elapsed_ms(reset_at_ms: i64, length_ms: i64, now_ms: i64) -> i64 {
+    now_ms.saturating_sub(reset_at_ms.saturating_sub(length_ms))
+}
+
+/// Whether a window is depleted: `limited`, or at least 100 % used.
+pub fn is_depleted(window: &PacingWindow<'_>) -> bool {
+    window.status == WindowStatus::Limited
+        || window.used_percent.is_some_and(|used| used.is_finite() && used >= 100.0)
+}
+
+/// The earliest reset after `now_ms` among `windows`, leaving out the
+/// banked-reset row (its time is when a reset becomes claimable, not when a
+/// limit resets). A reset at or before `now_ms` has passed and is not
+/// "nearest".
+pub fn nearest_reset_at_ms(windows: &[PacingWindow<'_>], now_ms: i64) -> Option<i64> {
+    windows
+        .iter()
+        .filter(|window| !window.is_reset_credits_row())
+        .filter_map(|window| window.reset_at_ms)
+        .filter(|reset| *reset > now_ms)
+        .min()
+}
+
+/// An account's pacing at `now_ms`, from its windows as served (spec § Pacing
+/// and the underutilization score).
+pub fn pacing(windows: &[PacingWindow<'_>], now_ms: i64) -> Pacing {
+    let nearest_reset_at_ms = nearest_reset_at_ms(windows, now_ms);
+    let five_hour = windows.iter().find(|window| window.is_account_wide(WindowKind::Rolling5h));
+    let weekly = windows.iter().find(|window| window.is_account_wide(WindowKind::Weekly));
+    let used_fraction = five_hour
+        .and_then(|window| window.used_percent)
+        .filter(|used| used.is_finite())
+        .map(|used| used.max(0.0) / 100.0);
+
+    let depleted_window = if five_hour.is_some_and(is_depleted) {
+        Some(WindowKind::Rolling5h)
+    } else if weekly.is_some_and(is_depleted) {
+        Some(WindowKind::Weekly)
+    } else {
+        None
+    };
+
+    // The divisor: the elapsed share of the five-hour window, floored so an
+    // early request scores finite, and clamped at the window's end (a reset
+    // time already passed reads as the whole window elapsed).
+    let expected_fraction = five_hour.and_then(|window| {
+        let length_ms = window_length_ms(window.kind, window.window_seconds)?;
+        let elapsed = elapsed_ms(window.reset_at_ms?, length_ms, now_ms).max(MIN_PACING_ELAPSED_MS);
+        Some((elapsed as f64 / length_ms as f64).min(1.0))
+    });
+
+    let (state, score) = if depleted_window.is_some() {
+        (PacingState::Depleted, None)
+    } else {
+        match (used_fraction, expected_fraction) {
+            // Nothing used is the most underutilized an account can be, with
+            // or without a reset time.
+            (Some(0.0), _) => (PacingState::Paced, Some(0.0)),
+            (Some(used), Some(expected)) => (PacingState::Paced, Some(used / expected)),
+            _ => (PacingState::Unknown, None),
+        }
+    };
+
+    Pacing {
+        state,
+        score,
+        used_fraction,
+        expected_fraction,
+        depleted_window,
+        nearest_reset_at_ms,
+    }
+}
+
+/// The underutilization order of two accounts' pacing: finite scores
+/// ascending, then `unknown`, then `depleted`. Equal elements compare equal;
+/// callers break ties by account id (`.then_with(|| a_id.cmp(b_id))`) so the
+/// order is total and deterministic.
+pub fn pacing_order(a: &Pacing, b: &Pacing) -> Ordering {
+    a.state.rank().cmp(&b.state.rank()).then_with(|| match (a.score, b.score) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        _ => Ordering::Equal,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    /// 2026-10-21T12:00:00Z, the invented clock of every test.
+    const NOW: i64 = 1_792_584_000_000;
+
+    fn five_hour(used: Option<f64>, reset_in_ms: Option<i64>) -> PacingWindow<'static> {
+        PacingWindow {
+            kind: WindowKind::Rolling5h,
+            scope: "",
+            used_percent: used,
+            status: WindowStatus::Ok,
+            reset_at_ms: reset_in_ms.map(|delta| NOW + delta),
+            window_seconds: Some(FIVE_HOURS_SECONDS),
+        }
+    }
+
+    fn weekly(used: f64, status: WindowStatus) -> PacingWindow<'static> {
+        PacingWindow {
+            kind: WindowKind::Weekly,
+            scope: "",
+            used_percent: Some(used),
+            status,
+            reset_at_ms: Some(NOW + 3 * 24 * HOUR),
+            window_seconds: Some(SEVEN_DAYS_SECONDS),
+        }
+    }
+
+    fn close(actual: Option<f64>, expected: f64) {
+        let actual = actual.expect("a value");
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn test_al28_midpoint_pacing_scores_used_over_elapsed() {
+        // Half the window elapsed (reset 2h30m ahead of a 5h window).
+        let at_pace = pacing(&[five_hour(Some(50.0), Some(150 * MINUTE))], NOW);
+        assert_eq!(at_pace.state, PacingState::Paced);
+        close(at_pace.expected_fraction, 0.5);
+        close(at_pace.used_fraction, 0.5);
+        close(at_pace.score, 1.0);
+        let under = pacing(&[five_hour(Some(20.0), Some(150 * MINUTE))], NOW);
+        close(under.score, 0.4);
+        let over = pacing(&[five_hour(Some(80.0), Some(150 * MINUTE))], NOW);
+        close(over.score, 1.6);
+        assert_eq!(pacing_order(&under, &at_pace), Ordering::Less);
+        assert_eq!(pacing_order(&over, &at_pace), Ordering::Greater);
+    }
+
+    #[test]
+    fn test_al28_nothing_used_scores_zero_with_or_without_a_reset() {
+        let fresh = pacing(&[five_hour(Some(0.0), Some(5 * HOUR))], NOW);
+        assert_eq!((fresh.state, fresh.score), (PacingState::Paced, Some(0.0)));
+        let no_reset = pacing(&[five_hour(Some(0.0), None)], NOW);
+        assert_eq!(
+            (no_reset.state, no_reset.score),
+            (PacingState::Paced, Some(0.0))
+        );
+        assert_eq!(no_reset.expected_fraction, None);
+        // A negative reading is not "less than nothing".
+        let negative = pacing(&[five_hour(Some(-3.0), Some(HOUR))], NOW);
+        assert_eq!(negative.score, Some(0.0));
+    }
+
+    #[test]
+    fn test_al28_a_window_that_just_started_is_floored_at_one_minute() {
+        // Reset exactly one window ahead: nothing elapsed. 1 % used is then
+        // 1 % over one minute of 300, a finite 3.0, never +infinity.
+        let started = pacing(&[five_hour(Some(1.0), Some(5 * HOUR))], NOW);
+        assert_eq!(started.state, PacingState::Paced);
+        close(started.expected_fraction, 1.0 / 300.0);
+        close(started.score, 3.0);
+        // A reset more than a window ahead (clock skew) floors the same way.
+        let skewed = pacing(&[five_hour(Some(1.0), Some(6 * HOUR))], NOW);
+        close(skewed.score, 3.0);
+        // Thirty seconds in is still the floor; two minutes in is not.
+        let thirty_seconds = pacing(&[five_hour(Some(1.0), Some(5 * HOUR - 30_000))], NOW);
+        close(thirty_seconds.score, 3.0);
+        let two_minutes = pacing(&[five_hour(Some(1.0), Some(5 * HOUR - 2 * MINUTE))], NOW);
+        close(two_minutes.score, 1.5);
+    }
+
+    #[test]
+    fn test_al28_a_depleted_five_hour_or_weekly_window_sorts_last() {
+        let five_full = pacing(&[five_hour(Some(100.0), Some(HOUR))], NOW);
+        assert_eq!(five_full.state, PacingState::Depleted);
+        assert_eq!(five_full.score, None);
+        assert_eq!(five_full.depleted_window, Some(WindowKind::Rolling5h));
+        // Over 100 % while a limit is exceeded.
+        let over = pacing(&[five_hour(Some(104.0), Some(HOUR))], NOW);
+        assert_eq!(over.state, PacingState::Depleted);
+        let weekly_full = pacing(
+            &[
+                five_hour(Some(5.0), Some(HOUR)),
+                weekly(100.0, WindowStatus::Warning),
+            ],
+            NOW,
+        );
+        assert_eq!(weekly_full.state, PacingState::Depleted);
+        assert_eq!(weekly_full.depleted_window, Some(WindowKind::Weekly));
+        // Weekly depletion overrides even an unused five-hour window.
+        let idle_but_weekly = pacing(
+            &[
+                five_hour(Some(0.0), Some(HOUR)),
+                weekly(100.0, WindowStatus::Limited),
+            ],
+            NOW,
+        );
+        assert_eq!(idle_but_weekly.state, PacingState::Depleted);
+        // And it orders after an unknown and after any finite score.
+        let unknown = pacing(&[], NOW);
+        let busy = pacing(&[five_hour(Some(99.0), Some(4 * HOUR))], NOW);
+        assert_eq!(pacing_order(&weekly_full, &unknown), Ordering::Greater);
+        assert_eq!(pacing_order(&weekly_full, &busy), Ordering::Greater);
+        assert_eq!(pacing_order(&weekly_full, &five_full), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_al28_a_limited_status_is_depleted_whatever_the_share() {
+        let mut limited = five_hour(Some(62.0), Some(HOUR));
+        limited.status = WindowStatus::Limited;
+        let read = pacing(&[limited], NOW);
+        assert_eq!(read.state, PacingState::Depleted);
+        assert_eq!(read.depleted_window, Some(WindowKind::Rolling5h));
+        // A limited weekly with no share at all is depleted too.
+        let mut weekly_limited = weekly(0.0, WindowStatus::Limited);
+        weekly_limited.used_percent = None;
+        let read = pacing(&[five_hour(Some(10.0), Some(HOUR)), weekly_limited], NOW);
+        assert_eq!(read.state, PacingState::Depleted);
+        // Negative control: a warning (80 %) is not depleted.
+        let mut warning = five_hour(Some(85.0), Some(HOUR));
+        warning.status = WindowStatus::Warning;
+        assert_eq!(pacing(&[warning], NOW).state, PacingState::Paced);
+    }
+
+    #[test]
+    fn test_al28_unknown_data_orders_between_finite_scores_and_depleted() {
+        // No windows at all, no five-hour window (only a monthly allowance),
+        // no share, and a share with no reset time.
+        let monthly = PacingWindow {
+            kind: WindowKind::Monthly,
+            scope: "",
+            used_percent: Some(30.0),
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(NOW + 10 * 24 * HOUR),
+            window_seconds: None,
+        };
+        let scoped_five_hour = PacingWindow {
+            scope: "opus",
+            ..five_hour(Some(10.0), Some(HOUR))
+        };
+        for windows in [
+            vec![],
+            vec![monthly],
+            vec![scoped_five_hour],
+            vec![five_hour(None, Some(HOUR))],
+            vec![five_hour(Some(40.0), None)],
+        ] {
+            let read = pacing(&windows, NOW);
+            assert_eq!(read.state, PacingState::Unknown, "{windows:?}");
+            assert_eq!(read.score, None);
+        }
+        let unknown = pacing(&[], NOW);
+        let heavy = pacing(&[five_hour(Some(99.0), Some(4 * HOUR + 59 * MINUTE))], NOW);
+        assert!(heavy.score.is_some_and(|score| score > 50.0));
+        assert_eq!(pacing_order(&heavy, &unknown), Ordering::Less);
+    }
+
+    #[test]
+    fn test_al28_a_reset_already_passed_clamps_at_the_window_end() {
+        // Observed after its reset time (no rollover presumed): the whole
+        // window counts as elapsed, so the score is the used share itself.
+        let read = pacing(&[five_hour(Some(70.0), Some(-30 * MINUTE))], NOW);
+        close(read.expected_fraction, 1.0);
+        close(read.score, 0.7);
+        assert_eq!(read.nearest_reset_at_ms, None);
+        // The marker clamps the same way, and at 0 before the window opens.
+        assert_eq!(
+            expected_fraction(WindowKind::Rolling5h, Some(NOW - HOUR), None, NOW),
+            Some(1.0)
+        );
+        assert_eq!(
+            expected_fraction(WindowKind::Weekly, Some(NOW + 8 * 24 * HOUR), None, NOW),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn test_al28_equal_scores_tie_and_callers_break_ties_by_account_id() {
+        let a = pacing(&[five_hour(Some(30.0), Some(150 * MINUTE))], NOW);
+        let b = pacing(&[five_hour(Some(30.0), Some(150 * MINUTE))], NOW);
+        assert_eq!(pacing_order(&a, &b), Ordering::Equal);
+        let mut accounts = [
+            ("codex:b", b),
+            ("claude:a", a),
+            ("codex:a", pacing(&[], NOW)),
+        ];
+        accounts.sort_by(|(a_id, a), (b_id, b)| pacing_order(a, b).then_with(|| a_id.cmp(b_id)));
+        let order: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
+        assert_eq!(order, ["claude:a", "codex:b", "codex:a"]);
+    }
+
+    #[test]
+    fn test_al28_the_marker_is_elapsed_over_length_and_defaults_by_kind() {
+        // Midpoint of a five-hour window, a stated length, and a weekly window
+        // with no stated length two days in.
+        assert_eq!(
+            expected_fraction(WindowKind::Rolling5h, Some(NOW + 150 * MINUTE), None, NOW),
+            Some(0.5)
+        );
+        assert_eq!(
+            expected_fraction(WindowKind::Other, Some(NOW + HOUR), Some(4 * 3_600), NOW),
+            Some(0.75)
+        );
+        close(
+            expected_fraction(WindowKind::Weekly, Some(NOW + 5 * 24 * HOUR), None, NOW),
+            2.0 / 7.0,
+        );
+        // No reset, a kind with no period and no length, or a length of 0.
+        assert_eq!(expected_fraction(WindowKind::Weekly, None, None, NOW), None);
+        assert_eq!(
+            expected_fraction(WindowKind::Monthly, Some(NOW + HOUR), None, NOW),
+            None
+        );
+        assert_eq!(
+            expected_fraction(WindowKind::Monthly, Some(NOW + HOUR), Some(0), NOW),
+            None
+        );
+    }
+
+    /// The vectors the WebUI view model is checked against too
+    /// (`webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts`).
+    const SHARED_VECTORS: &str = include_str!("../tests/fixtures/pacing/vectors.json");
+
+    fn optional_close(name: &str, field: &str, actual: Option<f64>, expected: &serde_json::Value) {
+        match (actual, expected.as_f64()) {
+            (None, None) => assert!(expected.is_null(), "{name}: {field} is not a number"),
+            (Some(actual), Some(expected)) => {
+                assert!(
+                    (actual - expected).abs() < 1e-9,
+                    "{name}: {field} {actual} != {expected}"
+                )
+            }
+            (actual, _) => panic!("{name}: {field} {actual:?} != {expected}"),
+        }
+    }
+
+    #[test]
+    fn test_al28_the_shared_vectors_hold_for_the_server_rule() {
+        let fixture: serde_json::Value = serde_json::from_str(SHARED_VECTORS).expect("vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let vectors = fixture["vectors"].as_array().expect("vectors");
+        assert!(vectors.len() >= 10, "the fixture lost its vectors");
+        for vector in vectors {
+            let name = vector["name"].as_str().expect("name");
+            let rows = vector["windows"].as_array().expect("windows");
+            let windows: Vec<PacingWindow<'_>> = rows
+                .iter()
+                .map(|row| PacingWindow {
+                    kind: WindowKind::parse(row["window_kind"].as_str().expect("kind"))
+                        .expect("a known kind"),
+                    scope: row["scope"].as_str().expect("scope"),
+                    used_percent: row["used_percent"].as_f64(),
+                    status: WindowStatus::parse(row["status"].as_str().expect("status"))
+                        .expect("a known status"),
+                    reset_at_ms: row["reset_at_ms"].as_i64(),
+                    window_seconds: row["window_seconds"].as_i64(),
+                })
+                .collect();
+            let read = pacing(&windows, now_ms);
+            let expected = &vector["expected"];
+            assert_eq!(read.state.as_str(), expected["state"], "{name}: state");
+            optional_close(name, "score", read.score, &expected["score"]);
+            optional_close(
+                name,
+                "used_fraction",
+                read.used_fraction,
+                &expected["used_fraction"],
+            );
+            optional_close(
+                name,
+                "expected_fraction",
+                read.expected_fraction,
+                &expected["expected_fraction"],
+            );
+            assert_eq!(
+                read.depleted_window.map(WindowKind::as_str),
+                expected["depleted_window"].as_str(),
+                "{name}: depleted_window"
+            );
+            assert_eq!(
+                read.nearest_reset_at_ms,
+                expected["nearest_reset_at_ms"].as_i64(),
+                "{name}: nearest_reset_at_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn test_al28_the_nearest_reset_skips_passed_resets_and_the_banked_reset_row() {
+        let banked = PacingWindow {
+            kind: WindowKind::Credits,
+            scope: RESET_CREDITS_SCOPE,
+            used_percent: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(NOW + MINUTE),
+            window_seconds: None,
+        };
+        let windows = [
+            banked,
+            five_hour(Some(10.0), Some(-MINUTE)),
+            weekly(20.0, WindowStatus::Ok),
+            PacingWindow {
+                scope: "opus",
+                ..five_hour(Some(10.0), Some(2 * HOUR))
+            },
+        ];
+        assert_eq!(nearest_reset_at_ms(&windows, NOW), Some(NOW + 2 * HOUR));
+        assert_eq!(
+            pacing(&windows, NOW).nearest_reset_at_ms,
+            Some(NOW + 2 * HOUR)
+        );
+        assert_eq!(nearest_reset_at_ms(&[banked], NOW), None);
+    }
+}

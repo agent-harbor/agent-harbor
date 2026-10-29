@@ -2951,6 +2951,7 @@ fn apply_launcher_action(
             }
         }
         TrayAction::OpenApp => open_full_app(),
+        TrayAction::OpenAccountLimits => open_account_limits(),
         TrayAction::OpenLink(url) => open_link(&url),
         // Handled by the dispatcher, off the UI thread.
         TrayAction::ToggleAlwaysOnListening => Ok(()),
@@ -2958,6 +2959,21 @@ fn apply_launcher_action(
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
         }
+    }
+}
+
+/// The app's link to its account limits dashboard (the `account-limits`
+/// command of electron-app/src/main/protocol-handler.ts).
+const ACCOUNT_LIMITS_DEEP_LINK: &str = "agent-harbor://account-limits";
+
+/// "Account limits": the app on its account limits dashboard when it is
+/// installed to handle `agent-harbor://` links, otherwise the app as "Open
+/// Agent Harbor" opens it (a development build registers no handler).
+fn open_account_limits() -> anyhow::Result<()> {
+    if app_handles_url(ACCOUNT_LIMITS_DEEP_LINK) {
+        open_url(ACCOUNT_LIMITS_DEEP_LINK)
+    } else {
+        open_full_app()
     }
 }
 

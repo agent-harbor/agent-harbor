@@ -12,6 +12,14 @@
 //! that endpoint, which only a server under the test's control can observe.
 //! Muse's catalog parsing, request construction, stream parsing and run
 //! lifecycle all execute for real.
+//!
+//! The Muse M2 tests (`test_muse_model_catalog_route_serves_scenario_model`,
+//! `test_muse_exec_completes_scripted_turn_against_mock`,
+//! `test_muse_serve_turn_completes_against_mock`) also run the REAL `muse`
+//! binary; their only stand-in is the LLM endpoint, served by this crate's own
+//! scenario test server (`llm-api-proxy test-server --agent-type muse`), for the
+//! same reason. Muse's tools run for real on an invented file in a synthetic
+//! HOME.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3741,17 +3749,80 @@ fn kill_and_drain_stderr(child: &mut std::process::Child) -> String {
     text
 }
 
-/// Run one isolated `muse exec` against the harness and return its exit
-/// status, stdout and stderr.
-///
-/// Isolation (none of it optional — the capture must never reach `api.meta.ai`
-/// or the operator's own Muse login): the environment is cleared except for
-/// `PATH`; `HOME`, the XDG roots, `TMPDIR`, `CODEX_HOME` and
-/// `CLAUDE_CONFIG_DIR` all point inside a throwaway synthetic HOME; the
-/// credential is an invented `META_API_KEY` (which beats any stored login) with
-/// the file credential backend, so the macOS Keychain is not consulted;
-/// telemetry is off; and `--base-url` sends the catalog and inference requests
-/// to the harness.
+/// Isolate a `muse` command in the synthetic `home` (none of it optional — a
+/// test must never reach `api.meta.ai` or the operator's own Muse login): the
+/// environment is cleared except for `PATH`; `HOME`, the XDG roots, `TMPDIR`,
+/// `CODEX_HOME` and `CLAUDE_CONFIG_DIR` all point inside the synthetic HOME;
+/// the credential is an invented `META_API_KEY` (which beats any stored login)
+/// with the file credential backend, so the macOS Keychain is not consulted;
+/// telemetry is off; and loopback is never proxied.
+fn apply_muse_isolation(command: &mut std::process::Command, home: &std::path::Path) {
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TMPDIR", home.join("tmp"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("TBH_CREDENTIAL_BACKEND", "file")
+        .env("TBH_DISABLE_TELEMETRY", "1")
+        .env("META_API_KEY", "test-invalid-key")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("TERM", "dumb");
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+        command.env("SYSTEMROOT", system_root);
+    }
+}
+
+/// Run a non-interactive `muse` command (stdin closed) to completion, with
+/// its stdout and stderr in files under `home`, and return its exit status,
+/// stdout and stderr. A run against a local server finishes in seconds; the
+/// 180 s bound only turns a hang into a failure with a log.
+fn run_muse_to_completion(
+    mut command: std::process::Command,
+    home: &std::path::Path,
+    log: &MuseCaptureLog,
+) -> (std::process::ExitStatus, String, String) {
+    let stdout_path = home.join("muse-stdout.jsonl");
+    let stderr_path = home.join("muse-stderr.txt");
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|e| log.fail(&format!("cannot start {:?}: {e}", command.get_program())));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                log.record(
+                    "muse stderr",
+                    &std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+                );
+                log.fail("muse did not finish within 180 s");
+            }
+            Err(e) => log.fail(&format!("waiting for muse: {e}")),
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, stdout, stderr)
+}
+
+/// Run one isolated `muse exec` ([`apply_muse_isolation`]) against the
+/// harness, whose `--base-url` receives the catalog and inference requests,
+/// and return its exit status, stdout and stderr.
 fn run_muse_exec_against_harness(
     muse: &std::path::Path,
     home: &std::path::Path,
@@ -3761,10 +3832,9 @@ fn run_muse_exec_against_harness(
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).expect("create the synthetic workspace");
     std::fs::create_dir_all(home.join("tmp")).expect("create the synthetic TMPDIR");
-    let stdout_path = home.join("muse-stdout.jsonl");
-    let stderr_path = home.join("muse-stderr.txt");
 
     let mut command = std::process::Command::new(muse);
+    apply_muse_isolation(&mut command, home);
     command
         .args(["exec", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}/v1"))
@@ -3781,55 +3851,8 @@ fn run_muse_exec_against_harness(
             "1",
             "Reply with the single word OK",
         ])
-        .current_dir(&workspace)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("TMPDIR", home.join("tmp"))
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("TBH_CREDENTIAL_BACKEND", "file")
-        .env("TBH_DISABLE_TELEMETRY", "1")
-        .env("META_API_KEY", "test-invalid-key")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("TERM", "dumb")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
-        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
-    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
-        command.env("SYSTEMROOT", system_root);
-    }
-    let mut child = command
-        .spawn()
-        .unwrap_or_else(|e| log.fail(&format!("cannot start {}: {e}", muse.display())));
-
-    // `muse exec` against a local server finishes in seconds; the bound only
-    // turns a hang into a failure with a log instead of a stuck test run.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                log.record(
-                    "muse stderr",
-                    &std::fs::read_to_string(&stderr_path).unwrap_or_default(),
-                );
-                log.fail("muse exec did not finish within 180 s");
-            }
-            Err(e) => log.fail(&format!("waiting for muse exec: {e}")),
-        }
-    };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-    (status, stdout, stderr)
+        .current_dir(&workspace);
+    run_muse_to_completion(command, home, log)
 }
 
 /// The Muse M1 verification test
@@ -3975,4 +3998,876 @@ fn test_muse_capture_harness_records_first_inference_request() {
             "skipped: installed muse is not the fixture version",
         );
     }
+}
+
+// ── Muse Code: the scenario LLM mock serves the real binary (Muse M2) ──────
+//
+// The stand-in is the scenario test server itself (`llm-api-proxy
+// test-server --agent-type muse`), the binary every scenario matrix runs; see
+// the file header. Each run also points every proxy variable at a local
+// tripwire listener (Muse honours them: verified in M2 with a non-loopback
+// `--base-url`, whose catalog request arrived at the proxy). A request that does
+// not go to the mock — telemetry, remote config, anything on `api.meta.ai` —
+// therefore connects to the tripwire and fails the test instead of leaving the
+// host or failing unseen.
+
+/// The scenario every Muse M2 test runs.
+const MUSE_SCENARIO: &str = "tests/scenarios/e2e/muse-simple-message.yaml";
+/// The model `MUSE_SCENARIO` declares (`acp.models[0]`) and its display name.
+const MUSE_SCENARIO_MODEL: (&str, &str) = ("muse-scenario-model", "Muse Scenario Model");
+/// The scenario's prompt.
+const MUSE_SCENARIO_PROMPT: &str = "Read notes.txt and tell me the code word it contains";
+/// The invented file the scripted `read_file` call reads, and its content.
+const MUSE_SCENARIO_FILE: (&str, &str) = ("notes.txt", "The code word is periwinkle.\n");
+/// The scenario's scripted final reply.
+const MUSE_SCENARIO_REPLY: &str = "The code word in notes.txt is periwinkle.";
+/// Bound on any one real-binary step, so a hang fails with a log.
+const MUSE_STEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The `muse` binary and its version, or a recorded skip when it is absent.
+macro_rules! muse_binary_or_skip {
+    () => {
+        match muse_binary() {
+            Some(muse) => muse,
+            None => ci_skip_tracker::skip_void!(
+                "`muse` (Muse Code) is not on PATH and AH_MUSE_BINARY is unset; this test runs \
+                 the real binary against the scenario LLM mock. Install it (llm-agents \
+                 `muse-code`); it joins the dev shell in \
+                 milestones/Muse-Build-Integration.milestones.org M12."
+            ),
+        }
+    };
+}
+
+/// `muse --version` (`Muse Code 1.4.8 (…)`) and the bare semver in it.
+fn muse_version(muse: &std::path::Path, log: &MuseCaptureLog) -> (String, String) {
+    let output = std::process::Command::new(muse)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| log.fail(&format!("`{} --version` failed: {e}", muse.display())));
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    log.record("muse --version", &line);
+    let semver = line
+        .strip_prefix("Muse Code ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| log.fail(&format!("unexpected `muse --version` output: {line:?}")))
+        .to_string();
+    (line, semver)
+}
+
+/// The scenario test server, started as `llm-api-proxy test-server --agent-type
+/// muse` on a free port, with its combined output in `log_path`.
+struct MuseScenarioMock {
+    _server: KillOnDrop,
+    port: u16,
+    log_path: std::path::PathBuf,
+}
+
+impl MuseScenarioMock {
+    fn start(dir: &std::path::Path, muse_semver: &str, log: &MuseCaptureLog) -> Self {
+        let log_path = dir.join("llm-api-proxy.log");
+        let output = std::fs::File::create(&log_path).expect("mock log file");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
+        // The mock must not see the ambient Agent Harbor or provider
+        // configuration of whoever runs the test.
+        for (name, _) in std::env::vars_os() {
+            if let Some(name) = name.to_str() {
+                if ["AH_", "ANTHROPIC_", "OPENAI_", "META_", "MUSE_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                {
+                    command.env_remove(name);
+                }
+            }
+        }
+        command
+            .args(["test-server", "--port", "0", "--agent-type", "muse"])
+            .arg("--agent-version")
+            .arg(muse_semver)
+            // An undeclared tool fails the request, so drift in Muse's tool
+            // list shows up here instead of as a silently unmapped call.
+            .arg("--strict-tools-validation")
+            .arg("--scenario-file")
+            .arg(muse_repo_root().join(MUSE_SCENARIO))
+            .env("RUST_LOG", "info")
+            .stdout(output.try_clone().expect("clone mock log handle"))
+            .stderr(output);
+        let child = command
+            .spawn()
+            .unwrap_or_else(|e| log.fail(&format!("cannot start llm-api-proxy test-server: {e}")));
+        let mut server = KillOnDrop(child);
+
+        let started = std::time::Instant::now();
+        let port = loop {
+            let announced = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if let Some(port) = announced.lines().find_map(|line| {
+                line.split("[llm-api-proxy] Server listening on port ")
+                    .nth(1)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            }) {
+                break port;
+            }
+            if let Ok(Some(status)) = server.0.try_wait() {
+                log.record("llm-api-proxy output", &announced);
+                log.fail(&format!("llm-api-proxy test-server exited early: {status}"));
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                log.record("llm-api-proxy output", &announced);
+                log.fail("llm-api-proxy test-server never announced its port");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        Self {
+            _server: server,
+            port,
+            log_path,
+        }
+    }
+
+    /// The base URL Muse is pointed at (`--base-url` / `endpoint_transport.base_url`).
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    /// Fail when the mock was sent a path it does not serve (its fallback
+    /// logs every one), so "every request reached the mock" also means "every
+    /// request was answered by a route meant for it".
+    fn assert_every_request_was_routed(&self, log: &MuseCaptureLog) -> String {
+        let output = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        log.record("llm-api-proxy output", &output);
+        if let Some(line) = output.lines().find(|line| line.contains("Unhandled request path")) {
+            log.fail(&format!(
+                "muse requested a path the mock does not serve: {line}"
+            ));
+        }
+        output
+    }
+}
+
+/// A local listener every proxy variable of a Muse run points at. Any
+/// connection to it is a request that tried to leave for somewhere other than
+/// the mock; its request line is kept for the failure message.
+struct EgressTripwire {
+    port: u16,
+    hits: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EgressTripwire {
+    fn start() -> Self {
+        use std::io::Read as _;
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the tripwire");
+        listener.set_nonblocking(true).expect("non-blocking tripwire");
+        let port = listener.local_addr().expect("tripwire address").port();
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let (hits, stop) = (hits.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut head = [0u8; 512];
+                            let read = stream.read(&mut head).unwrap_or(0);
+                            let text = String::from_utf8_lossy(&head[..read]);
+                            let request_line = text.lines().next().unwrap_or("").to_string();
+                            hits.lock().expect("tripwire hits").push(request_line);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(e) => {
+                            hits.lock().expect("tripwire hits").push(format!("accept error: {e}"));
+                        }
+                    }
+                }
+            })
+        };
+        Self {
+            port,
+            hits,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn assert_untouched(&self, log: &MuseCaptureLog) {
+        let hits = self.hits.lock().expect("tripwire hits").clone();
+        if !hits.is_empty() {
+            log.fail(&format!(
+                "muse sent requests somewhere other than the mock (through its proxy): {hits:?}"
+            ));
+        }
+    }
+}
+
+impl Drop for EgressTripwire {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The synthetic HOME of a Muse M2 run, with the scenario's file in its
+/// workspace (`<home>/ws`).
+fn muse_scenario_home(scratch: &std::path::Path) -> std::path::PathBuf {
+    let home = scratch.join("home");
+    let workspace = home.join("ws");
+    std::fs::create_dir_all(&workspace).expect("create the synthetic workspace");
+    std::fs::create_dir_all(home.join("tmp")).expect("create the synthetic TMPDIR");
+    std::fs::write(workspace.join(MUSE_SCENARIO_FILE.0), MUSE_SCENARIO_FILE.1)
+        .expect("write the scenario file");
+    home
+}
+
+/// A `muse` command in the synthetic HOME: the shared isolation
+/// ([`apply_muse_isolation`]) plus every proxy variable on the tripwire.
+/// Loopback stays direct (`NO_PROXY`), which is how the mock is reached.
+fn muse_command_against_mock(
+    muse: &std::path::Path,
+    home: &std::path::Path,
+    tripwire: &EgressTripwire,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(muse);
+    apply_muse_isolation(&mut command, home);
+    for name in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        command.env(name, tripwire.url());
+    }
+    command.current_dir(home.join("ws"));
+    command
+}
+
+/// Run the scenario's prompt through one `muse exec --json` against the mock.
+fn run_muse_exec_against_mock(
+    muse: &std::path::Path,
+    home: &std::path::Path,
+    mock: &MuseScenarioMock,
+    tripwire: &EgressTripwire,
+    log: &MuseCaptureLog,
+) -> (std::process::ExitStatus, Vec<serde_json::Value>, String) {
+    let mut command = muse_command_against_mock(muse, home, tripwire);
+    command.args(["exec", "--base-url"]).arg(mock.base_url()).args([
+        "--json",
+        "--approval-mode",
+        "never",
+        "--approval-judge",
+        "off",
+        "--disable-reminders",
+        "--no-foreign-personal-context",
+        MUSE_SCENARIO_PROMPT,
+    ]);
+    let (status, stdout, stderr) = run_muse_to_completion(command, home, log);
+    log.record("muse stdout", &stdout);
+    log.record("muse stderr", &stderr);
+    let records = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    (status, records, stderr)
+}
+
+/// The first `exec --json` record of `payload_type`, or a failure naming it.
+fn muse_record<'a>(
+    records: &'a [serde_json::Value],
+    payload_type: &str,
+    log: &MuseCaptureLog,
+) -> &'a serde_json::Value {
+    records
+        .iter()
+        .find(|record| record["payload_type"] == payload_type)
+        .unwrap_or_else(|| {
+            log.fail(&format!(
+                "muse exec --json emitted no {payload_type} record"
+            ))
+        })
+}
+
+/// The Muse M2 verification test `test_muse_model_catalog_route_serves_scenario_model`.
+///
+/// The test server answers `GET /muse-code/models` with a catalog built from
+/// the scenario's model (`acp.models`), and the real `muse exec` accepts it:
+/// with no `--model`, the run configures the scenario's model under the
+/// catalog's display name, and Muse's own normalized catalog cache holds it
+/// as the visible default row.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_model_catalog_route_serves_scenario_model() {
+    let muse = muse_binary_or_skip!();
+    let log = MuseCaptureLog::new("test_muse_model_catalog_route_serves_scenario_model");
+    let (_, semver) = muse_version(&muse, &log);
+    let scratch = tempfile::TempDir::new().expect("temp dir");
+    let home = muse_scenario_home(scratch.path());
+    let mock = MuseScenarioMock::start(scratch.path(), &semver, &log);
+    let tripwire = EgressTripwire::start();
+
+    let (status, records, stderr) =
+        run_muse_exec_against_mock(&muse, &home, &mock, &tripwire, &log);
+    if stderr.contains("model catalog") {
+        log.fail(&format!(
+            "muse rejected the catalog: {:?}",
+            stderr.lines().last()
+        ));
+    }
+    if !status.success() {
+        log.fail(&format!("muse exec exited with {status}"));
+    }
+
+    let configured = &muse_record(&records, "run.model.configured", &log)["payload"];
+    if configured["model_id"] != MUSE_SCENARIO_MODEL.0
+        || configured["display_label"] != MUSE_SCENARIO_MODEL.1
+    {
+        log.fail(&format!(
+            "muse configured an unexpected model: {configured}"
+        ));
+    }
+
+    // The binary's normalized view of what the mock served
+    // (`$XDG_DATA_HOME/muse/model-catalog/*.json`, spec "Provider wire shape").
+    let cache_dir = home.join(".local/share/muse/model-catalog");
+    let caches: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap_or_else(|e| log.fail(&format!("no catalog cache at {}: {e}", cache_dir.display())))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    let [cache_path] = caches.as_slice() else {
+        log.fail(&format!(
+            "expected one catalog cache file, found {caches:?}"
+        ));
+    };
+    let cache: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cache_path).expect("read catalog cache"))
+            .expect("catalog cache parses");
+    log.record("catalog cache", &cache.to_string());
+    let rows = cache["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let [row] = rows else {
+        log.fail(&format!(
+            "expected the one scenario model in the catalog, got {rows:?}"
+        ));
+    };
+    if cache["source"] != "provider_catalog"
+        || row["model_id"] != MUSE_SCENARIO_MODEL.0
+        || row["visibility"] != "visible"
+        || row["is_default"] != true
+    {
+        log.fail(&format!("unexpected catalog row: {row}"));
+    }
+
+    mock.assert_every_request_was_routed(&log);
+    tripwire.assert_untouched(&log);
+}
+
+/// The Muse M2 verification test `test_muse_exec_completes_scripted_turn_against_mock`.
+///
+/// Real `muse exec --json --disable-reminders` in a synthetic HOME completes
+/// the two-step scenario: the mock's first answer is a `read_file` call in the
+/// `muse` namespace, which Muse dispatches and runs for real on the invented
+/// file; its second is the scripted reply, which the final
+/// `run.terminal.completed` record carries. Nothing but the mock is contacted.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_exec_completes_scripted_turn_against_mock() {
+    let muse = muse_binary_or_skip!();
+    let log = MuseCaptureLog::new("test_muse_exec_completes_scripted_turn_against_mock");
+    let (_, semver) = muse_version(&muse, &log);
+    let scratch = tempfile::TempDir::new().expect("temp dir");
+    let home = muse_scenario_home(scratch.path());
+    let mock = MuseScenarioMock::start(scratch.path(), &semver, &log);
+    let tripwire = EgressTripwire::start();
+
+    let (status, records, _) = run_muse_exec_against_mock(&muse, &home, &mock, &tripwire, &log);
+    if !status.success() {
+        log.fail(&format!("muse exec exited with {status}"));
+    }
+
+    // Step one: the scripted call reached Muse's real `read_file`, which read
+    // the file this test wrote (not the scenario's `result`, which a real
+    // agent never sees).
+    let tool_result = &muse_record(&records, "tool.result", &log)["payload"];
+    if tool_result["call_id"] != "muse-read-notes-1"
+        || tool_result["correlation_facts"]["tool_name"] != "read_file"
+        || tool_result["correlation_facts"]["outcome"] != "success"
+        || !tool_result["text"].as_str().is_some_and(|text| text.contains("periwinkle"))
+    {
+        log.fail(&format!(
+            "the scripted read_file call did not run: {tool_result}"
+        ));
+    }
+
+    // Step two: the scripted reply ends the run.
+    let terminal = records
+        .iter()
+        .rev()
+        .find(|record| {
+            record["payload_type"].as_str().is_some_and(|t| t.starts_with("run.terminal."))
+        })
+        .unwrap_or_else(|| log.fail("muse exec --json emitted no run.terminal.* record"));
+    if terminal["payload_type"] != "run.terminal.completed"
+        || terminal["payload"]["text"] != MUSE_SCENARIO_REPLY
+    {
+        log.fail(&format!("unexpected terminal record: {terminal}"));
+    }
+
+    mock.assert_every_request_was_routed(&log);
+    tripwire.assert_untouched(&log);
+}
+
+/// A minimal MSP client for `muse serve`: newline-delimited JSON-RPC 2.0 on
+/// the child's stdin/stdout (spec "Muse Session Protocol (MSP) summary").
+/// Every line it reads is kept in the test log.
+struct MspClient<'a> {
+    child: KillOnDrop,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    log: &'a MuseCaptureLog,
+}
+
+impl<'a> MspClient<'a> {
+    fn spawn(mut command: std::process::Command, log: &'a MuseCaptureLog) -> Self {
+        use std::io::BufRead as _;
+
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| log.fail(&format!("cannot start muse serve: {e}")));
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child: KillOnDrop(child),
+            stdin,
+            lines,
+            log,
+        }
+    }
+
+    fn send(&mut self, message: serde_json::Value) {
+        use std::io::Write as _;
+        self.log.record("msp >>", &message.to_string());
+        let stdin = self.stdin.as_mut().expect("muse serve stdin is open");
+        writeln!(stdin, "{message}")
+            .and_then(|()| stdin.flush())
+            .unwrap_or_else(|e| self.log.fail(&format!("writing to muse serve: {e}")));
+    }
+
+    /// Read messages until `accept` returns `true` for one, and return it.
+    fn until(
+        &self,
+        what: &str,
+        mut accept: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + MUSE_STEP_DEADLINE;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = match self.lines.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.log.fail(&format!(
+                    "muse serve: no {what} within {MUSE_STEP_DEADLINE:?}"
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.log.fail(&format!("muse serve exited before {what}"))
+                }
+            };
+            self.log.record("msp <<", &line);
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let Some(error) = message.get("error") {
+                self.log.fail(&format!(
+                    "muse serve answered an error while waiting for {what}: {error}"
+                ));
+            }
+            if accept(&message) {
+                return message;
+            }
+        }
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        self.until(&format!("the {method} response"), |m| m["id"] == id)["result"].clone()
+    }
+
+    /// Close stdin (the host's end-of-session signal) and wait for the exit.
+    fn shut_down(mut self) {
+        drop(self.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.log.record(
+            "muse serve",
+            "did not exit within 30 s of stdin closing; killed",
+        );
+    }
+}
+
+/// The MSP items of one turn the serve test checks.
+#[derive(Default)]
+struct MuseTurnItems {
+    tool_calls: Vec<serde_json::Value>,
+    agent_messages: Vec<serde_json::Value>,
+    reminders_started: std::collections::BTreeSet<String>,
+    reminders_completed: std::collections::BTreeSet<String>,
+}
+
+impl MuseTurnItems {
+    fn observe(&mut self, message: &serde_json::Value) {
+        let item = &message["params"]["item"];
+        let id = item["itemId"].as_str().unwrap_or_default().to_string();
+        match (message["method"].as_str(), item["kind"].as_str()) {
+            (Some("item/started"), Some("reminderChild")) => {
+                self.reminders_started.insert(id);
+            }
+            (Some("item/completed"), Some("reminderChild")) => {
+                self.reminders_completed.insert(id);
+            }
+            (Some("item/completed"), Some("toolCall")) => self.tool_calls.push(item.clone()),
+            (Some("item/completed"), Some("agentMessage")) => {
+                self.agent_messages.push(item.clone())
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether every reminder child that started has completed.
+    fn reminders_settled(&self) -> bool {
+        self.reminders_started.is_subset(&self.reminders_completed)
+    }
+}
+
+/// The Muse M2 verification test `test_muse_serve_turn_completes_against_mock`.
+///
+/// Real `muse serve`, redirected with `-c endpoint_transport.base_url=…` (it
+/// has no `--base-url`), completes one scripted turn over MSP: the turn runs
+/// the scripted `read_file` call, ends with the scripted agent message and
+/// `turn/completed` reports `terminal: "completed"`. `serve` cannot disable
+/// its reminder children, so their own model calls reach the mock as well;
+/// each must be answered (every `reminderChild` item completes) without
+/// consuming a scripted step. Nothing but the mock is contacted.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_serve_turn_completes_against_mock() {
+    let muse = muse_binary_or_skip!();
+    let log = MuseCaptureLog::new("test_muse_serve_turn_completes_against_mock");
+    let (_, semver) = muse_version(&muse, &log);
+    let scratch = tempfile::TempDir::new().expect("temp dir");
+    let home = muse_scenario_home(scratch.path());
+    let mock = MuseScenarioMock::start(scratch.path(), &semver, &log);
+    let tripwire = EgressTripwire::start();
+    let stderr_path = home.join("muse-serve-stderr.txt");
+
+    let mut command = muse_command_against_mock(&muse, &home, &tripwire);
+    command
+        .args(["serve", "-c"])
+        .arg(format!(
+            "endpoint_transport.base_url=\"{}\"",
+            mock.base_url()
+        ))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
+    let mut msp = MspClient::spawn(command, &log);
+
+    let init = msp.request(
+        1,
+        "initialize",
+        serde_json::json!({
+            "clientInfo": {"name": "ah_m2_test", "version": "0.0.1"},
+            "capabilities": {"userInputDialogs": false},
+        }),
+    );
+    log.record("initialize result", &init.to_string());
+    msp.send(serde_json::json!({"jsonrpc": "2.0", "method": "initialized"}));
+    let workspace = home.join("ws");
+    let started = msp.request(
+        2,
+        "session/start",
+        serde_json::json!({
+            "commandId": uuid::Uuid::now_v7().to_string(),
+            "workspaceRoot": workspace.to_string_lossy(),
+            "approvalMode": "allowAll",
+        }),
+    );
+    let session_id = started["session"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| log.fail(&format!("session/start returned no session id: {started}")))
+        .to_string();
+    msp.request(
+        3,
+        "turn/start",
+        serde_json::json!({
+            "commandId": uuid::Uuid::now_v7().to_string(),
+            "sessionId": session_id,
+            "input": [{"type": "text", "text": MUSE_SCENARIO_PROMPT}],
+        }),
+    );
+
+    // Collect the items of the turn while waiting for its completion.
+    let mut items = MuseTurnItems::default();
+    let completed = msp.until("turn/completed", |message| {
+        items.observe(message);
+        message["method"] == "turn/completed"
+    });
+    if completed["params"]["terminal"] != "completed" {
+        log.fail(&format!("the turn did not complete: {completed}"));
+    }
+    // Reminder children observe the finished turn too; wait for every one
+    // that started to settle, which it does only once the mock answered it
+    // with a decision (an unanswered child retries until it gives up).
+    if !items.reminders_settled() {
+        msp.until("every reminderChild item to complete", |message| {
+            items.observe(message);
+            items.reminders_settled()
+        });
+    }
+    msp.shut_down();
+    log.record(
+        "muse serve stderr",
+        &std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    );
+
+    let [tool_call] = items.tool_calls.as_slice() else {
+        log.fail(&format!(
+            "expected exactly one tool call, got {:?}",
+            items.tool_calls
+        ));
+    };
+    if tool_call["tool"] != "read_file"
+        || tool_call["status"] != "completed"
+        || !tool_call["visibleOutput"]
+            .as_str()
+            .is_some_and(|out| out.contains("periwinkle"))
+    {
+        log.fail(&format!(
+            "the scripted read_file call did not run: {tool_call}"
+        ));
+    }
+    if !items.agent_messages.iter().any(|item| item["text"] == MUSE_SCENARIO_REPLY) {
+        log.fail(&format!(
+            "no agent message carried the scripted reply: {:?}",
+            items.agent_messages
+        ));
+    }
+    if items.reminders_started.is_empty() {
+        log.fail("muse serve started no reminder child; the reminder path was not exercised");
+    }
+
+    let mock_output = mock.assert_every_request_was_routed(&log);
+    if !mock_output.contains("answered a Muse reminder child") {
+        log.fail("the mock never answered a reminder child itself");
+    }
+    tripwire.assert_untouched(&log);
+}
+
+/// Muse's tool profile against the committed capture: every name in
+/// `valid_tools` for Muse is a child of the `muse` namespace in
+/// `agent-requests/muse/1.4.8/tools.json` (plus the reminder children's
+/// `submit_reminder_decision`), and every scenario tool event the profile maps
+/// lands on a declared child with all of that child's required arguments.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_tool_profile_matches_captured_tools() {
+    use serde_json::Value;
+
+    let path = muse_repo_root()
+        .join("agent-requests/muse")
+        .join(MUSE_FIXTURE_VERSION)
+        .join(AGENT_REQUEST_FIXTURE_FILE);
+    let tools: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("tools.json")).expect("parses");
+    let [namespace] = tools.as_array().expect("tools.json is an array").as_slice() else {
+        panic!("Muse declares exactly one top-level tool, the `muse` namespace");
+    };
+    assert_eq!(namespace["type"], "namespace");
+    assert_eq!(namespace["name"], "muse");
+    let children: HashMap<String, Value> = namespace["tools"]
+        .as_array()
+        .expect("namespace children")
+        .iter()
+        .map(|child| {
+            (
+                child["name"].as_str().expect("child name").to_string(),
+                child.clone(),
+            )
+        })
+        .collect();
+
+    let profiles = ToolProfiles::new();
+    let mut expected: std::collections::HashSet<String> = children.keys().cloned().collect();
+    expected.insert("submit_reminder_decision".to_string());
+    assert_eq!(
+        profiles.valid_tools_for_agent_type(AgentSoftware::Muse),
+        expected
+    );
+
+    let s = |v: &str| serde_yaml::Value::String(v.to_string());
+    let cases: Vec<(&str, HashMap<String, serde_yaml::Value>, &str)> = vec![
+        (
+            "readFile",
+            HashMap::from([("path".into(), s("notes.txt"))]),
+            "read_file",
+        ),
+        (
+            "writeFile",
+            HashMap::from([("path".into(), s("a.txt")), ("content".into(), s("x"))]),
+            "write_file",
+        ),
+        (
+            "editFile",
+            HashMap::from([
+                ("path".into(), s("a.txt")),
+                ("old_string".into(), s("x")),
+                ("new_string".into(), s("y")),
+            ]),
+            "edit_file",
+        ),
+        (
+            "runCmd",
+            HashMap::from([("command".into(), s("ls"))]),
+            "bash",
+        ),
+        (
+            "grep",
+            HashMap::from([
+                ("pattern".into(), s("word")),
+                ("path".into(), s("src")),
+                ("include".into(), s("*.rs")),
+            ]),
+            "search",
+        ),
+    ];
+    for (event, args, native) in cases {
+        let call = profiles
+            .map_tool_call_with_id(AgentSoftware::Muse, event, &args, Some("call-1"))
+            .unwrap_or_else(|| panic!("{event} must map onto a Muse tool"));
+        assert_eq!(call.name, native, "{event}");
+        assert_eq!(call.id, "call-1");
+        let schema = &children[native]["parameters"];
+        for required in schema["required"].as_array().expect("required list") {
+            let required = required.as_str().expect("required name");
+            assert!(
+                call.args.contains_key(required),
+                "{event} → {native} lacks `{required}`"
+            );
+        }
+        for (name, value) in &call.args {
+            let declared = &schema["properties"][name];
+            assert!(
+                !declared.is_null(),
+                "{event} → {native} sends undeclared `{name}`"
+            );
+            if declared["type"] == "array" {
+                assert!(value.is_sequence(), "{native}.{name} must be an array");
+            }
+        }
+    }
+}
+
+/// A Muse reminder child (its only declared tool `submit_reminder_decision`,
+/// inside the `muse` namespace) is answered with `decision: "none"`, a text
+/// `reason`, and `null` for every other required member; the main agent's
+/// request (the committed tool set) is not a reminder child.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_reminder_child_is_answered_with_none_decision() {
+    use llm_api_proxy::scenario::muse_reminder_decision_args;
+
+    let reminder = serde_json::json!({
+        "model": "muse-test",
+        "tools": [{
+            "type": "namespace",
+            "name": "muse",
+            "tools": [{
+                "type": "function",
+                "name": "submit_reminder_decision",
+                "parameters": {
+                    "type": "object",
+                    "required": ["decision", "next_step", "reason", "confidence"],
+                    "properties": {
+                        "decision": {"type": "string", "enum": ["remind", "none"]},
+                        "next_step": {"type": ["null", "string"]},
+                        "reason": {"type": "string"},
+                        "confidence": {"type": ["null", "string"], "enum": ["low", "high"]}
+                    }
+                }
+            }]
+        }]
+    });
+    let args = muse_reminder_decision_args(&reminder).expect("a reminder child");
+    assert_eq!(args["decision"], serde_yaml::Value::String("none".into()));
+    assert!(args["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+    assert!(args["next_step"].is_null());
+    assert!(args["confidence"].is_null());
+    assert_eq!(args.len(), 4);
+
+    let path = muse_repo_root()
+        .join("agent-requests/muse")
+        .join(MUSE_FIXTURE_VERSION)
+        .join(AGENT_REQUEST_FIXTURE_FILE);
+    let tools: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("tools.json")).expect("parses");
+    let main_request = serde_json::json!({ "model": "muse-test", "tools": tools });
+    assert!(muse_reminder_decision_args(&main_request).is_none());
+}
+
+/// The catalog body follows the shape Muse 1.4.8 accepts: an OpenAI-style
+/// list whose rows carry `metadata["muse-code"]`, with a `release_date` only on
+/// the first (default) row; with no scenario models it serves the M1 fixture's
+/// model id.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_model_catalog_body_shape() {
+    use llm_api_proxy::scenario::{MUSE_DEFAULT_SCENARIO_MODEL, muse_model_catalog};
+
+    let catalog = muse_model_catalog(&[
+        ("model-a".to_string(), Some("Model A".to_string())),
+        ("model-b".to_string(), None),
+    ]);
+    assert_eq!(catalog["object"], "list");
+    let rows = catalog["data"].as_array().expect("data");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "model-a");
+    assert_eq!(rows[0]["metadata"]["muse-code"]["name"], "Model A");
+    assert!(rows[0]["metadata"]["muse-code"]["release_date"].is_string());
+    assert_eq!(rows[1]["metadata"]["muse-code"]["name"], "model-b");
+    assert!(rows[1]["metadata"]["muse-code"].get("release_date").is_none());
+
+    let fallback = muse_model_catalog(&[]);
+    assert_eq!(fallback["data"][0]["id"], MUSE_DEFAULT_SCENARIO_MODEL);
+    assert_eq!(MUSE_DEFAULT_SCENARIO_MODEL, MUSE_CAPTURE_MODEL);
 }

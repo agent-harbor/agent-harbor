@@ -40,6 +40,7 @@
 //! | GitHub Copilot | `<COPILOT_HOME or ~/.copilot>/session-state/<session-id>/events.jsonl` |
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
+//! | Muse Code | `$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<session-uuid>/session.jsonl` (`XDG_DATA_HOME` defaults to `~/.local/share` on macOS too; child sessions under `<session-uuid>/subagent/<child-uuid>/session.jsonl`) |
 //! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
 //! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
 //! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
@@ -88,6 +89,7 @@ pub mod gemini;
 pub mod goose;
 pub mod grok;
 pub mod ignored;
+pub mod muse;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -115,7 +117,7 @@ use tracing::warn;
 
 // Re-exports for convenience
 pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
-pub use claude_code::ClaudeCodeSessionWatcher;
+pub use claude_code::{ClaudeCodeSessionWatcher, ClaudeRecordsSeen};
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
 pub use copilot_chat::CopilotChatSessionWatcher;
@@ -127,6 +129,7 @@ pub use gemini::{
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;
+pub use muse::{MuseRecordParser, MuseSessionWatcher};
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
 pub use opencode_index::{
@@ -545,6 +548,23 @@ impl EntryParseFailures {
     }
 }
 
+/// Where a watcher starts reading its session file
+/// ([`SessionFileWatcher::start_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStart {
+    /// From the first byte: the entries already written are processed too.
+    Beginning,
+    /// From the end of the file when the watch starts.
+    End,
+    /// From this byte offset, which must be the start of a record: every byte
+    /// before it is left unread. A recorder that resumes a native session
+    /// follows its transcript from the length it had when the launch was
+    /// prepared (`specs/AHR-Event-Fusion.md`, "Native Session Ownership
+    /// Invariant"); an exact offset, not the end at some later moment, is what
+    /// keeps the history out and every new turn in.
+    Offset(u64),
+}
+
 /// Trait for session file watchers.
 ///
 /// Each agent type has its own implementation that knows how to parse
@@ -571,6 +591,30 @@ pub trait SessionFileWatcher: Send + Sync {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>;
+
+    /// Start watching the session file from `start`.
+    ///
+    /// [`WatchStart::Beginning`] and [`WatchStart::End`] are [`Self::start`].
+    /// [`WatchStart::Offset`] is supported by the watchers of one append-only
+    /// JSONL file whose [`Self::current_offset`] is a byte offset (Claude
+    /// Code, Codex); the others refuse it with
+    /// [`std::io::ErrorKind::Unsupported`] rather than read from elsewhere.
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        match start {
+            WatchStart::Beginning => self.start(false).await,
+            WatchStart::End => self.start(true).await,
+            WatchStart::Offset(offset) => Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "the {:?} session watcher cannot start at byte offset {offset}",
+                    self.agent_type()
+                ),
+            ))),
+        }
+    }
 
     /// Stop watching the session file.
     ///
@@ -1198,6 +1242,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Grok;
     }
 
+    // Muse Code: $XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<uuid>/session.jsonl
+    // (and a child session's log below its parent's `subagent/<uuid>/`).
+    if muse::is_muse_session_log(&path_str) {
+        return AgentType::Muse;
+    }
+
     // Gemini CLI auto-session: ~/.gemini/tmp/<projId>/chats/session-<ts>-<id>.jsonl
     if path_str.contains(".gemini/tmp/")
         && path_str.contains("/chats/")
@@ -1304,6 +1354,7 @@ pub async fn create_watcher_for_path(
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+        AgentType::Muse => Box::new(MuseSessionWatcher::new(path.to_path_buf())),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),

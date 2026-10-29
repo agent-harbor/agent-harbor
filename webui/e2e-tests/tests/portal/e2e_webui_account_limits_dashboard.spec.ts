@@ -151,6 +151,17 @@ async function cardOrder(page: Page): Promise<string[]> {
     .evaluateAll(cards => cards.map(card => card.getAttribute('data-account-id') ?? ''));
 }
 
+/**
+ * Open an account's row detail (AL28: the dense table keeps the per-window
+ * meters, the credential and the Refresh button in a single-open accordion).
+ */
+async function openRow(page: Page, testId: string): Promise<void> {
+  const toggle = page.getByTestId(`account-limits-toggle-${testId}`);
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByTestId(`account-limits-detail-${testId}`)).toBeVisible();
+}
+
 test.describe('Account limits dashboard', () => {
   test.describe.configure({ mode: 'serial' });
   test.setTimeout(90_000);
@@ -169,16 +180,49 @@ test.describe('Account limits dashboard', () => {
     await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live');
     await expect(page.getByTestId('account-limits-sign-in-required')).toHaveCount(0);
 
+    // AL28: the page opens in the 5h underutilization order, one flat table:
+    // Claude A (40 % of a window almost over, the slowest pace), Codex (10 %
+    // one hour in), then the account with no 5-hour reading, then the one
+    // whose weekly window is depleted.
+    const sort = page.getByTestId('account-limits-sort');
+    await expect(sort).toHaveValue('underutilization');
+    await expect
+      .poll(() => cardOrder(page))
+      .toEqual(['claude:work-a', 'codex:work-a', 'opencode:work-a', 'claude:work-b']);
+    // The dense row: the 5-hour bar under its ideal-burn marker, the weekly
+    // bar, the compact reset times and the bankable column.
+    await expect(page.getByTestId('account-limits-5h-claude-work-a')).toHaveAttribute(
+      'data-pace',
+      'under',
+    );
+    await expect(page.getByTestId('account-limits-5h-claude-work-a-percent')).toHaveText('40%');
+    await expect(page.getByTestId('account-limits-5h-claude-work-a-marker')).toHaveCount(1);
+    await expect(page.getByTestId('account-limits-weekly-claude-work-b')).toHaveAttribute(
+      'data-pace',
+      'depleted',
+    );
+    await expect(page.getByTestId('account-limits-reset-claude-work-a-rolling_5h')).toContainText(
+      /5h \d+m/,
+    );
+    await expect(page.getByTestId('account-limits-bankable-claude-work-a')).toHaveAttribute(
+      'data-supported',
+      'false',
+    );
+
     // Grouped by limit provider.
+    await sort.selectOption('provider');
     const anthropic = page.getByTestId('account-limits-group-anthropic');
     await expect(anthropic.getByRole('heading', { name: 'Claude subscription' })).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-a')).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-b')).toBeVisible();
     const openai = page.getByTestId('account-limits-group-openai-chatgpt');
     await expect(openai.getByTestId('account-limits-card-codex-work-a')).toBeVisible();
+    await openRow(page, 'opencode-work-a');
     await expect(page.getByTestId('account-limits-no-source-opencode-work-a')).toBeVisible();
 
-    // 5-hour and weekly meters with a ticking countdown.
+    // 5-hour and weekly meters with a ticking countdown, in the row detail.
+    await openRow(page, 'claude-work-a');
+    await expect(page.getByTestId('account-limits-detail-opencode-work-a')).toBeHidden();
     const fiveHour = page.getByTestId('limit-window-claude-work-a-rolling_5h-');
     const weekly = page.getByTestId('limit-window-claude-work-a-weekly-');
     await expect(fiveHour.getByTestId('limit-window-claude-work-a-rolling_5h--percent')).toHaveText(
@@ -196,20 +240,6 @@ test.describe('Account limits dashboard', () => {
     const first = await countdown.textContent();
     await expect(countdown).not.toHaveText(first ?? '', { timeout: 5_000 });
 
-    // The held account: limited until its reset, available in about 30 minutes.
-    await expect(page.getByTestId('limit-window-claude-work-b-weekly-')).toHaveAttribute(
-      'data-freshness',
-      'held',
-    );
-    await expect(page.getByTestId('account-limits-availability-claude-work-b')).toContainText(
-      /Available in (29|30)m/,
-    );
-
-    // A credits window is a balance, not a meter.
-    await expect(page.getByTestId('limit-window-codex-work-a-credits--balance')).toHaveText(
-      '50.00 credits',
-    );
-
     // The credential expiry row, provenance and freshness.
     await expect(page.getByTestId('expiry-claude-work-a-access')).toContainText(/in [56]h/);
     // AL4b: the server's credential summary, in the CLI's words.
@@ -224,16 +254,41 @@ test.describe('Account limits dashboard', () => {
     );
     await expect(page.getByTestId('account-limits-freshness-claude-work-a')).toHaveText('fresh');
 
+    // The held account: limited until its reset, available in about 30
+    // minutes. Opening its row closes Claude A's (one detail at a time).
+    await openRow(page, 'claude-work-b');
+    await expect(page.getByTestId('account-limits-detail-claude-work-a')).toBeHidden();
+    await expect(page.getByTestId('limit-window-claude-work-b-weekly-')).toHaveAttribute(
+      'data-freshness',
+      'held',
+    );
+    await expect(page.getByTestId('account-limits-availability-claude-work-b')).toContainText(
+      /Available in (29|30)m/,
+    );
+
+    // A credits window is a balance, not a meter.
+    await openRow(page, 'codex-work-a');
+    await expect(page.getByTestId('limit-window-codex-work-a-credits--balance')).toHaveText(
+      '50.00 credits',
+    );
+
     // Re-sort by soonest availability: available now by peak usage (Codex
     // 20 %, Claude A 62 %), then the held account, then the unknown one.
-    await page.getByTestId('account-limits-sort-availability').click();
-    await expect(page.getByTestId('account-limits-sort-availability')).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    await sort.selectOption('availability');
+    await expect(sort).toHaveValue('availability');
     await expect
       .poll(() => cardOrder(page))
       .toEqual(['codex:work-a', 'claude:work-a', 'claude:work-b', 'opencode:work-a']);
+    // The choice is kept in the browser: a reload opens in the same order.
+    await page.reload();
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    await expect(sort).toHaveValue('availability');
+    await expect
+      .poll(() => cardOrder(page))
+      .toEqual(['codex:work-a', 'claude:work-a', 'claude:work-b', 'opencode:work-a']);
+    await openRow(page, 'claude-work-a');
 
     // An observation recorded while the page is open arrives over SSE as
     // `window_updated` and is applied in place, without a reload.
@@ -344,6 +399,15 @@ test.describe('Account limits dashboard', () => {
     // scrolls to it.
     await page.setViewportSize({ width: 900, height: 480 });
     await seedFixture();
+    // AL28: the dense table fits the four fixture rows on one screen, so
+    // accounts with nothing observed are added. They sort before the target
+    // (unknown pace, then by account id), which puts its row below the fold.
+    await seedAccountLimits({
+      registry: Array.from({ length: 16 }, (_, index) => ({
+        agent: 'claude',
+        name: `filler-${String(index).padStart(2, '0')}`,
+      })),
+    });
     await signInWebUi(page.context(), baseURL!);
 
     // Vacuity guard: opened without a fragment, the target card is drawn
@@ -386,6 +450,9 @@ test.describe('Account limits dashboard', () => {
     await expect(card).toHaveAttribute('data-focused', 'true', { timeout: 30_000 });
     await expect(card).toBeInViewport();
     await expect(page.locator('[data-focused="true"]')).toHaveCount(1);
+    // AL28: the linked row is opened, and only that one.
+    await expect(page.getByTestId('account-limits-detail-opencode-work-a')).toBeVisible();
+    await expect(page.locator('tbody[data-open="true"]')).toHaveCount(1);
 
     // Neither page shows a secret-looking value.
     const body = (await page.textContent('body')) ?? '';
@@ -444,6 +511,7 @@ test.describe('Account limits dashboard', () => {
       timeout: 30_000,
     });
     const workA = page.getByTestId('account-limits-card-claude-work-a');
+    await openRow(page, 'claude-work-a');
     await expect(page.getByTestId('account-limits-no-windows-claude-work-a')).toBeVisible();
     await workA.evaluate(card => {
       (card as unknown as { __al11bSame: boolean }).__al11bSame = true;
@@ -489,6 +557,9 @@ test.describe('Account limits dashboard', () => {
       response =>
         new URL(response.url()).pathname === '/api/v1/account-limits/claude%3Awork-b/refresh',
     );
+    // AL28: each Refresh button is in its row's detail; opening work-b's
+    // closes work-a's, whose outcome line keeps its text.
+    await openRow(page, 'claude-work-b');
     const workB = page.getByRole('button', { name: 'Refresh limits of work-b (claude)' });
     await workB.click();
     const answer = await refused;
@@ -516,6 +587,7 @@ test.describe('Account limits dashboard', () => {
     await workB.click({ force: true });
 
     // The Codex account has no stored credential: refused, in plain words.
+    await openRow(page, 'codex-work-a');
     await page.getByRole('button', { name: 'Refresh limits of work-a (codex)' }).click();
     await expect(page.getByTestId('account-limits-refresh-status-codex-work-a')).toHaveText(
       'No credential is stored for this account',

@@ -255,6 +255,15 @@ pub struct DecisionContext {
     pub spec_root: Option<String>,
     /// A short project/workspace summary (`{{PROJECT_SUMMARY}}`).
     pub project_summary: Option<String>,
+    /// The Manager Journal directory (`{{MANAGER_JOURNAL_DIR}}`), defaulting to
+    /// `.ah/manager-journal` when unset.
+    pub manager_journal_dir: Option<String>,
+    /// Rolling operator response latency summary (`{{OPERATOR_RESPONSE_LATENCY}}`),
+    /// defaulting to `(not measured)` when unset.
+    pub operator_response_latency: Option<String>,
+    /// Number of concurrent active sessions for the operator (`{{CONCURRENT_USER_SESSIONS}}`),
+    /// defaulting to `1` when unset.
+    pub concurrent_user_sessions: Option<usize>,
 }
 
 impl DecisionContext {

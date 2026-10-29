@@ -37,10 +37,27 @@
 //!
 //! The contract is specified under `ah agent start` in
 //! `specs/CLI/server.md` ("Signals and exit status").
+//!
+//! Off Unix no stop signal is handled (every stop-signal path is Unix-only),
+//! so the module's signal-handling items are compiled but unused there.
+
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::future::Future;
 use std::process::ExitStatus;
 use std::time::Duration;
+
+/// Off Unix, the `libc` names this module's portable parts are typed with
+/// (`libc` is a Unix-only dependency of this crate). No stop signal is
+/// received there ([`PendingStopSignals`] installs no handler), so only the
+/// types and `SIGINT`'s identity are needed.
+#[cfg(not(unix))]
+#[allow(non_camel_case_types)]
+mod libc {
+    pub(crate) use std::ffi::c_int;
+    pub(crate) type pid_t = i32;
+    pub(crate) const SIGINT: c_int = 2;
+}
 
 /// How long a launch that was told to stop waits for its agent before it
 /// settles the row, and before it kills the agent.
@@ -150,6 +167,7 @@ impl LaunchPosition {
 /// former reaches the agent twice. Where the origin is not reported (macOS),
 /// `SIGINT` is read as the keyboard interrupt it almost always is (the
 /// terminal's rule), and `SIGTERM` / `SIGHUP` as sent to the launch alone.
+#[cfg(unix)]
 pub(crate) fn agent_already_received(
     received: ReceivedSignal,
     agent_pgid: libc::pid_t,
@@ -196,7 +214,7 @@ fn forwarded_signal_reached_the_command(
 /// Off Linux the kernel's own signals carry no origin (they read as
 /// [`SignalOrigin::Unknown`]), so a reported origin is either the supervisor's
 /// tree-wide stop, which reached the agent too, or a `kill(2)`, which did not.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn forwarded_signal_reached_the_command(
     _signal: libc::c_int,
     origin: SignalOrigin,
@@ -215,6 +233,7 @@ fn forwarded_signal_reached_the_command(
 /// wakes up to handle the hangup; under `exec` that leader was the agent.
 /// Darwin sends the leader no `SIGCONT` with the hangup, and does not report
 /// a terminal signal's origin anyway.
+#[cfg(unix)]
 fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> bool {
     received.signal == libc::SIGHUP
         && received.origin == SignalOrigin::Kernel

@@ -7,6 +7,9 @@
 
 pub mod error;
 pub mod namespaces;
+/// Orphaned sandboxes (a setup helper whose launcher is gone): finding and
+/// ending them. See the module docs.
+pub mod orphans;
 pub mod process;
 pub mod session;
 
@@ -72,8 +75,12 @@ pub struct Sandbox {
     mount_namespace_scope: process::MountNamespaceScope,
     /// See [`Sandbox::with_launcher_lifecycle`].
     launcher_lifecycle: bool,
+    /// See [`Sandbox::dying_with_launcher`].
+    die_with_launcher: bool,
     /// See [`Sandbox::with_host_loopback_ports`].
     host_loopback_ports: Vec<u16>,
+    /// See [`Sandbox::with_egress_port_restrictions`].
+    egress_port_restrictions: Vec<std::net::SocketAddr>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
 }
@@ -136,7 +143,9 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            die_with_launcher: false,
             host_loopback_ports: Vec::new(),
+            egress_port_restrictions: Vec::new(),
             agent_harbor_daemon_dir: None,
         }
     }
@@ -172,7 +181,9 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            die_with_launcher: false,
             host_loopback_ports: Vec::new(),
+            egress_port_restrictions: Vec::new(),
             agent_harbor_daemon_dir: None,
         }
     }
@@ -305,10 +316,29 @@ impl Sandbox {
         self
     }
 
+    /// Kill the whole sandbox if this process dies, without taking over its
+    /// termination signals (see
+    /// [`process::ProcessManager::dying_with_parent`]). For a launcher that
+    /// handles its own signals (`ah agent start`) but must never leave the
+    /// sandbox running once it is gone: `SIGKILL` cannot be handled, so this
+    /// is the only thing that ends the sandbox then.
+    pub fn dying_with_launcher(mut self) -> Self {
+        self.die_with_launcher = true;
+        self
+    }
+
     /// Let the command reach these TCP ports of the host's loopback, and
     /// only these (see [`process::ProcessManager::with_host_loopback_ports`]).
     pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
         self.host_loopback_ports = ports;
+        self
+    }
+
+    /// Let the command reach each of these egress-allowlisted addresses at
+    /// its listed TCP ports only (see
+    /// [`process::ProcessManager::with_egress_port_restrictions`]).
+    pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
+        self.egress_port_restrictions = allowed;
         self
     }
 
@@ -525,9 +555,13 @@ impl Sandbox {
             .with_mount_namespace_scope(self.mount_namespace_scope);
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
+        } else if self.die_with_launcher {
+            process_manager = process_manager.dying_with_parent();
         }
         process_manager =
             process_manager.with_host_loopback_ports(self.host_loopback_ports.clone());
+        process_manager =
+            process_manager.with_egress_port_restrictions(self.egress_port_restrictions.clone());
         process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
 

@@ -196,6 +196,10 @@ impl TargetIdentityRules {
     ///   none).
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
+    /// - Muse: session ids are UUIDv7s (`sessions/<Y>/<M>/<D>/<id>/session.jsonl`,
+    ///   keyed by the directory, not the file stem); `muse resume --last` is
+    ///   scoped to the workspace, so the cwd is recorded. There is no Muse
+    ///   writer until the Muse campaign's M5.
     pub fn for_agent(agent: &AgentType) -> Self {
         let rules = |session_id_format, keyed_by_file_stem, cwd| Self {
             session_id_format,
@@ -211,6 +215,7 @@ impl TargetIdentityRules {
             AgentType::Grok => rules(SessionIdFormat::Any, false, CwdUse::Keyed),
             AgentType::OpenCode => rules(SessionIdFormat::OpenCode, false, CwdUse::Keyed),
             AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
+            AgentType::Muse => rules(SessionIdFormat::Uuid, false, CwdUse::Recorded),
             AgentType::Goose
             | AgentType::Copilot
             | AgentType::Cursor

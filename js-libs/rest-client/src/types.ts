@@ -374,6 +374,14 @@ export interface CreateTaskRequest {
    */
   executionProfile?: LaunchExecutionProfile;
   /**
+   * The per-task tool allow-list (`specs/REST-Service/API.md` § "Per-task
+   * tool allow-list"): the agent CLI runs with exactly these tools, in its own
+   * vocabulary, and its permission prompts are not bypassed. Omitted: the
+   * agent holds every tool of its CLI. `[]`: no tool. Accepted only for an
+   * agent whose launcher enforces it (today `claude`); otherwise `400`.
+   */
+  allowedTools?: string[];
+  /**
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras
@@ -8105,6 +8113,18 @@ export interface AccountLimitCollector {
    * (milestone AL24). Optional for servers that predate it.
    */
   last_variant?: string | null;
+  /**
+   * The outcome of the collector's last fallback exercise, `agree` or
+   * `disagree`; absent until an exercise read an answer (milestone AL23).
+   */
+  last_exercise_outcome?: string | null;
+  /** When the collector was last exercised (Unix milliseconds). */
+  last_exercise_at_ms?: number | null;
+  /**
+   * The primary collector this fallback disagreed with in its last three or
+   * more exercises in a row; absent otherwise (milestone AL23).
+   */
+  disagrees_with?: string | null;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */
@@ -8132,6 +8152,160 @@ export interface AccountLimits {
   no_limit_source: boolean;
   /** AL4b; absent from servers that predate it. */
   credential_summary?: AccountCredentialSummary;
+  /**
+   * A refresh of the account in flight (AL25): the stored reading is served
+   * at once and this says a newer one is being read. Absent when none runs.
+   */
+  refreshing?: AccountRefreshing;
+  /**
+   * The account's last refresh that called a path (AL26; spec § "The fallback
+   * chain of an active refresh"): which path served it and what the paths
+   * before it answered. Absent until one ran in this daemon, and on a server.
+   */
+  last_refresh?: AccountLastRefresh;
+  /** The account's most recent refresh that fell back (AL26), when one did. */
+  last_fallback?: AccountLastRefresh;
+  /**
+   * The rate-limit resets the provider holds banked for the account (AL27;
+   * spec § "Banked resets"): the `credits` / `reset_credits` row of
+   * `windows`. Absent for a provider or an account without the feature, and
+   * from a server that predates it; a count of 0 is served as 0.
+   */
+  reset_credits?: AccountResetCredits;
+  /**
+   * The account's pacing as of the list's `now_ms` (AL28; spec § "Pacing and
+   * the underutilization score"): the 5-hour underutilization score the
+   * dashboard sorts by default, its inputs and the nearest reset. Absent from
+   * a server that predates it; the view model evaluates the same rule over
+   * `windows` either way, so the order follows time and `window_updated`.
+   */
+  pacing?: AccountPacing;
+  /**
+   * When the account was added to the credential registry (Unix ms; AL28,
+   * the "account age" order). Absent for an account known only from stored
+   * observations, and from a server that predates it.
+   */
+  created_at_ms?: number;
+  /**
+   * The credentials minted in the account, as the vault records them
+   * (specs/Vault-Account-Credentials-Operations.md § CLI presentation, Q90).
+   * Absent when the server reads no registry or the account has none.
+   */
+  vault_credentials?: AccountVaultCredential[];
+}
+
+/**
+ * An account's 5-hour pacing (AL28; `ah_account_limits::pacing`): how its use
+ * of the rolling 5-hour limit compares with linear pacing. Order: `paced` by
+ * `score` ascending, then `unknown`, then `depleted`; ties by account id.
+ */
+export interface AccountPacing {
+  /** `paced`, `unknown` or `depleted` (the +infinity of the order). */
+  state: 'paced' | 'unknown' | 'depleted' | (string & {});
+  /** `used_fraction / expected_fraction`, 0 when nothing is used; null unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; null without one. */
+  used_fraction: number | null;
+  /** The elapsed share of the 5-hour window, floored at one minute, clamped to 1. */
+  expected_fraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account; null otherwise. */
+  depleted_window: string | null;
+  /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
+  nearest_reset_at_ms: number | null;
+}
+
+/**
+ * An account's bankable rate-limit resets (AL27), one form for every provider:
+ * Codex's banked count, Claude's usable-now count and next availability. A
+ * fact to show, never a claim.
+ */
+export interface AccountResetCredits {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s). 0 is a reading. */
+  available_count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  next_available_at_ms?: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window?: string | null;
+  /** When it was last observed (Unix ms): its as-of time. */
+  observed_at_ms: number;
+  /** `fresh`, `stale`, or `rolled_over` once a stated next availability has passed unobserved. */
+  freshness: string;
+  /** `proxy_body`, `provider_api` or `browser_page`. */
+  source: string;
+  /** The device that observed it. */
+  device_id: string;
+  /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
+  confirmed?: boolean;
+}
+
+/** One credential minted in an account (Q90). Never a secret. */
+export interface AccountVaultCredential {
+  id: string;
+  label: string;
+  kind: 'non-reusable' | 'reusable' | (string & {});
+  credential_kind?: string | null;
+  state: 'active' | 'retired' | 'removed' | (string & {});
+  minted_at?: string | null;
+  minted_by?: string | null;
+  holder?: {
+    device: string;
+    device_name?: string | null;
+    this_device: boolean;
+    serves: 'llm-proxy' | 'device' | (string & {});
+    custody: 'held' | 'handover-pending' | (string & {});
+    since: string;
+    handover_from?: string | null;
+  } | null;
+  holder_state?: { state: string; since: string; reported_at: string } | null;
+  secret_here: boolean;
+  active_here: boolean;
+  local_copy?: string | null;
+  in_vault: boolean;
+  /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
+  conflict?: string | null;
+}
+
+/** A refresh in flight (AL25; spec § "In-flight refreshes"). */
+export interface AccountRefreshing {
+  /** When it started (Unix ms). */
+  started_at_ms: number;
+  /** The collector it runs; absent while a manual refresh waits its turn. */
+  collector?: string;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+}
+
+/** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
+export interface AccountRefreshAttempt {
+  /** The collector (`anthropic.oauth_usage`, `browser_page`, …). */
+  collector: string;
+  /** `provider_api`, `browser_page`, `agent_output`, or `proxy_header` (the setup-token probe). */
+  source: string;
+  /** `ok`, `error`, `drift`, `throttled`, `unsupported`, `signed_out` or `invalid`. */
+  outcome: string;
+  /** The failure's fixed code (`status_5xx`, `timeout`, …); never a message. */
+  error_code?: string;
+  /** False for a path passed over because its last run failed and it is backing off or stopped. */
+  called: boolean;
+}
+
+/** The record of an account's refresh (AL26). */
+export interface AccountLastRefresh {
+  /** When it ended (Unix ms). */
+  finished_at_ms: number;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The path that served the account; absent when none did. */
+  served_by?: string;
+  /** The source the serving path's readings carry. */
+  source?: string;
+  /** `ok` when a path served, otherwise the last path's outcome. */
+  outcome: string;
+  windows: number;
+  /** A path ran after another path failed, could not serve, or was passed over. */
+  fell_back: boolean;
+  /** The paths passed over, then the paths called, in order. */
+  attempts: AccountRefreshAttempt[];
 }
 
 /**
@@ -8167,6 +8341,100 @@ export interface AccountLimitsList {
   /** The server time freshness and availability were computed at (Unix ms). */
   now_ms: number;
   accounts: AccountLimits[];
+  /** The device daemon's server synchronization (AL16); omitted by a server and by older daemons. */
+  sync_status?: AccountLimitsSyncStatus;
+}
+
+/** Where a device daemon's merged view comes from (AL16; SSE `sync_status`). */
+export interface AccountLimitsSyncStatus {
+  /** `local`, `connecting`, `connected` or `unreachable`. */
+  state: string;
+  /** The `[servers.<name>]` catalog name; omitted for `local`. */
+  server?: string;
+  /** The last successful exchange (Unix ms). */
+  last_sync_at_ms?: number;
+  /** Since when the server has failed (Unix ms); `unreachable` only. */
+  unreachable_since_ms?: number;
+  /** `unreachable`, `refused`, `device_identity_required`, `not_configured`, `local_store`. */
+  reason?: string;
+}
+
+/** One stored latest-window row for a pulling device (`GET /account-limits/sync/windows`, AL16). */
+export interface AccountLimitSyncWindow {
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope: string;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  observed_at_ms: number;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  local_seq: number | null;
+  updated_at_ms: number;
+}
+
+/** `GET /account-limits/sync/windows` (AL16). */
+export interface AccountLimitsSyncWindows {
+  now_ms: number;
+  windows: AccountLimitSyncWindow[];
+}
+
+/** Query of `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistoryQuery {
+  /** The window's period (`rolling_5h`, `weekly`, …). Required. */
+  window_kind: string;
+  /** The window's scope; the account-wide window (`''`) when omitted. */
+  scope?: string;
+  /** Only rows observed at or after this time (Unix ms). */
+  since_ms?: number;
+  /** Only rows observed before this time (Unix ms). */
+  until_ms?: number;
+  /** With `until_ms`: also the rows observed at `until_ms` whose `observation_id` sorts before this one (page with the first row's `observed_at_ms` and `observation_id`). */
+  before_observation_id?: string;
+  /** At most this many rows, the newest of the range, 1-5000 (default 1000). Larger is refused (`400`). */
+  limit?: number;
+}
+
+/** One stored history row of a window (AL18): a reading at its observation time. */
+export interface AccountLimitHistoryRow {
+  observed_at_ms: number;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  /** It lay in the future of the storing database and never became the latest row. */
+  future_skew: boolean;
+}
+
+/** `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistory {
+  now_ms: number;
+  account_id: string;
+  window_kind: string;
+  scope: string;
+  limit: number;
+  /** Older rows of the range were left out; read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`. */
+  truncated: boolean;
+  /** Oldest first. */
+  rows: AccountLimitHistoryRow[];
 }
 
 /** SSE `window_updated`. */
@@ -8231,6 +8499,10 @@ export interface AccountLimitsRefreshStarted {
   refresh_id: string;
   account_id: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
+  /** The collector an unattended run calls (AL26); absent on a manual refresh's events. */
+  collector?: string;
 }
 
 /** SSE `refresh_finished` (AL11). */
@@ -8244,6 +8516,16 @@ export interface AccountLimitsRefreshFinished {
   until_ms?: number;
   detail?: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
+}
+
+/** SSE `refresh_recorded` (AL26): an account's refresh record changed. */
+export interface AccountLimitsRefreshRecorded {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+  now_ms: number;
 }
 
 /** One event of `GET /api/v1/account-limits/events`. */
@@ -8252,7 +8534,9 @@ export type AccountLimitsEvent =
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
   | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
-  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished };
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
+  | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8285,10 +8569,26 @@ export interface AccountLimitObservationUpload {
 export interface AccountLimitObservationsBatch {
   sent_at_ms: number;
   observations: AccountLimitObservationUpload[];
+  /**
+   * A synchronizing device's own latest rows that a repeated reading
+   * refreshed without a history row, on the server's clock (AL16 review).
+   */
+  refreshed?: AccountLimitObservationUpload[];
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+}
+
+/**
+ * `409` answer to `POST /api/v1/account-limits/observations:batch`: another
+ * observation of the device is stored under one of the batch's `local_seq`
+ * numbers (the device lost or restored its database). The device renumbers
+ * its unacknowledged observations above `resume_after_seq` (AL16 review).
+ */
+export interface AccountLimitObservationsConflict {
+  reason: 'local_seq_conflict';
+  resume_after_seq: number;
 }

@@ -200,6 +200,8 @@ impl Fixture {
             .env("AH_DAEMON_DB_PATH", &self.database)
             .env_remove("AH_TENANT_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
             .env_remove("AH_DETACHED_SESSION_ID")
             .env_remove("AH_REMOTE_SERVER")

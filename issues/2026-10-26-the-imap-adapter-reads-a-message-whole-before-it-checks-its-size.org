@@ -1,0 +1,36 @@
+#+TITLE: The IMAP adapter reads a message whole before it checks its size
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, SDS9 review (code reading of =crates/ah-history-adapters/src/email/imap.rs=; not reproduced by a test)
+  :area: crates/ah-history-adapters/src/email/imap.rs (=RealImapApi::fetch=)
+  :END:
+
+* Observed
+
+  =RealImapApi::fetch= issues =UID FETCH <uids> (UID BODY.PEEK[])= for up to
+  =MESSAGES_PER_PAGE= messages and collects every literal into memory;
+  =parse_mail= refuses a message above =MAX_MESSAGE_BYTES= (25 MiB) only
+  afterwards. The HTTP adapters bound every response while it is read
+  (=http::read_bounded=, 32 MiB), but nothing bounds what an IMAP server
+  sends: a page of large messages, or a broken or hostile server announcing a
+  multi-gigabyte literal, is buffered whole in the daemon. (Since the SDS9
+  review an oversized message is skipped rather than failing the page, so it
+  no longer stops the sync; the memory is still spent.)
+
+* Expected
+
+  The SDS9 review's bound rule ("unbounded memory or time ... all need
+  explicit bounds"), and the HTTP edge's own rule that "responses are
+  bounded" (=specs/Sensitive-Data-Sources.md= § "History adapters as
+  implemented (SDS9)", "The HTTP edge").
+
+* Suggested direction
+
+  Fetch =RFC822.SIZE= first (RFC 9051 § 7.5.2) and request =BODY.PEEK[]= only
+  for messages within the bound (a partial fetch, =BODY.PEEK[]<0.N>=, for the
+  rest, so their headers still thread), and fetch one message per command
+  so a page's total is bounded as well. Test it against the scripted loopback
+  IMAP server with an announced literal above the bound.

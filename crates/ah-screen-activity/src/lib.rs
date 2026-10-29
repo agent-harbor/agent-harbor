@@ -1,12 +1,24 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Layer 1 of the **Screen Activity Archive**: deciding when a screen has
-//! changed enough to record a new state, and finding windows in a frame from
-//! its pixels alone.
+//! Layer 1 of the **Screen Activity Archive**: the capture building blocks.
+//!
+//! - [`snapshot`]: the accessibility snapshot of the focused window (text,
+//!   roles, bounds, application, title, browser URL), its OCR fallback for
+//!   windows without usable accessible text, and the redacted display frame;
+//! - [`exclusions`]: secure fields, private windows, capture-protected
+//!   surfaces, the application and URL deny lists, and pause, applied
+//!   **inside** the building block before anything leaves it (SAA-AREQ5);
+//! - deciding when a screen has changed enough to record a new state
+//!   ([`ChangeDetector`] over files, [`RedactedChangeDetector`] over
+//!   redacted frames), and finding windows in a frame from its pixels alone
+//!   ([`detect_windows`]);
+//! - [`frame`], [`staging`], [`accessibility`]: frames in memory, the
+//!   memory-backed staging GuiAssert's file contract needs, and the
+//!   accessibility record format the archive stores.
 //!
 //! Spec: `specs/Screen-Activity-Archive.md` § "Layer 1: capture building
-//! blocks" ("Change detection", "Vision fallback"), and
+//! blocks" and § "Capture building blocks as implemented (SDS15)", and
 //! `specs/Computer-Use/GuiAssert-Substrate.md` § "Verb mapping" (the row
 //! "screen-activity change detection and pixel window detection").
 //!
@@ -32,9 +44,21 @@
 //! and a recorded video ([`segment_states`]) split a session into the same
 //! states under one threshold.
 
-use ah_desktop_guiassert::contract::{ImageRef, VisionSegmentData};
+pub mod accessibility;
+pub mod exclusions;
+pub mod frame;
+pub mod guiassert_source;
+pub mod snapshot;
+pub mod staging;
+
+use std::sync::Arc;
+
+use ah_desktop_guiassert::contract::{ImageRef, ImageSource, ImageSourceKind, VisionSegmentData};
 use ah_desktop_guiassert::requests::{SegmentInput, VisionSegmentRequest};
 use ah_desktop_guiassert::{GuiAssert, GuiAssertError};
+
+use crate::snapshot::RedactedFrame;
+use crate::staging::{MemoryStaging, StagedPath};
 
 /// The tile grid change detection compares (`--tiles 4x4`): a small change,
 /// such as one new line of text, dominates its own cell, where a whole-frame
@@ -43,8 +67,10 @@ pub const CHANGE_GRID: (u32, u32) = (4, 4);
 
 /// The default change threshold on `1 - SSIM` of the most-changed tile.
 ///
-/// Provisional: the archive's capture cost has not been measured yet
-/// (`specs/Screen-Activity-Archive.md` § "Open Questions", milestone SDS14).
+/// Kept after SDS14 measured the capture cost over a scripted hour
+/// (`specs/Screen-Activity-Archive.md` § "Capture cost (SDS14)", "Default
+/// sampling parameters"): half of the samples above 0.05 fall below it, and
+/// raising it to 0.15 removes only 17 % of the states above it.
 /// It is set below GuiAssert's own segmentation default (0.35) because a
 /// single new line of text, such as a status label appearing under a form,
 /// scores about 0.18 in its tile, and the archive exists to record text.
@@ -70,6 +96,12 @@ pub enum ScreenActivityError {
     /// The GuiAssert verb itself failed (its error mapping is the binding's).
     #[error(transparent)]
     Vision(#[from] GuiAssertError),
+    /// A redacted frame could not be encoded.
+    #[error(transparent)]
+    Frame(#[from] frame::FrameError),
+    /// A redacted frame could not be staged for comparison.
+    #[error("staging a frame for comparison: {0}")]
+    Staging(#[from] std::io::Error),
 }
 
 fn checked_threshold(threshold: f64) -> Result<f64, ScreenActivityError> {
@@ -167,6 +199,88 @@ impl ChangeDetector {
         };
         if verdict.is_new_state() {
             self.keyframe = Some(frame.clone());
+        }
+        Ok(verdict)
+    }
+}
+
+/// Stage a redacted frame as a PNG in `staging` for a GuiAssert vision verb:
+/// the file (removed when the guard drops) and its `ImageRef`, placed where
+/// the frame is on the desktop.
+pub fn stage_redacted(
+    frame: &RedactedFrame,
+    staging: &MemoryStaging,
+) -> Result<(StagedPath, ImageRef), ScreenActivityError> {
+    let staged = staging.file("png");
+    staged.write(&frame.encode_png()?)?;
+    let placement = frame.placement();
+    let image = ImageRef {
+        path: staged.path().display().to_string(),
+        format: "png".into(),
+        width: i64::from(frame.frame().width),
+        height: i64::from(frame.frame().height),
+        scale: placement.scale,
+        origin: placement.origin,
+        // The vision verbs read the path and size; nothing checks these.
+        sha256: String::new(),
+        captured_at: String::new(),
+        source: ImageSource {
+            kind: ImageSourceKind::File,
+            id: None,
+            session: None,
+        },
+    };
+    Ok((staged, image))
+}
+
+/// [`detect_windows`] over a redacted frame (a live display capture, see
+/// [`snapshot::capture_display`]): windows found from its pixels alone,
+/// placed on the desktop, with OCR text when `ocr`.
+pub fn detect_windows_redacted(
+    vision: &GuiAssert,
+    frame: &RedactedFrame,
+    staging: &MemoryStaging,
+    ocr: bool,
+) -> Result<Vec<ScreenWindow>, ScreenActivityError> {
+    let (_staged, image) = stage_redacted(frame, staging)?;
+    detect_windows(vision, &image, ocr)
+}
+
+/// [`ChangeDetector`] over frames the capture building blocks redacted
+/// ([`RedactedFrame`]): the live capture path, where excluded content must
+/// be gone before SSIM sees a frame (SAA-AREQ5).
+///
+/// Each frame is staged as a PNG in a [`MemoryStaging`] directory for
+/// GuiAssert's `vision-compare`; the keyframe's file stays there while it is
+/// the keyframe and every other file is removed as soon as it is judged.
+#[derive(Debug)]
+pub struct RedactedChangeDetector {
+    detector: ChangeDetector,
+    staging: Arc<MemoryStaging>,
+    keyframe: Option<StagedPath>,
+}
+
+impl RedactedChangeDetector {
+    /// A detector over `vision` with `threshold`, staging in `staging`.
+    pub fn new(
+        vision: GuiAssert,
+        threshold: f64,
+        staging: Arc<MemoryStaging>,
+    ) -> Result<Self, ScreenActivityError> {
+        Ok(Self {
+            detector: ChangeDetector::new(vision, threshold)?,
+            staging,
+            keyframe: None,
+        })
+    }
+
+    /// Judge a redacted frame; a new state becomes the keyframe.
+    pub fn observe(&mut self, frame: &RedactedFrame) -> Result<ChangeVerdict, ScreenActivityError> {
+        let (staged, image) = stage_redacted(frame, &self.staging)?;
+        let verdict = self.detector.observe(&image)?;
+        if verdict.is_new_state() {
+            // The previous keyframe's file goes when its guard is replaced.
+            self.keyframe = Some(staged);
         }
         Ok(verdict)
     }

@@ -39,11 +39,13 @@ pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
 pub mod config;
+pub mod connected_servers;
 pub mod conversation_dispatch;
 pub mod conversation_export;
 pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
+pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;
@@ -72,6 +74,7 @@ pub mod gitlab_inbound;
 pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
+pub mod history_sync;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod hosted_task_state_sync;
@@ -125,6 +128,9 @@ pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_index;
+pub mod session_lifecycle;
+pub(crate) mod session_prompt;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
@@ -169,6 +175,10 @@ pub mod tray_metrics;
 pub mod vm_session_launcher;
 pub mod webui_assets;
 pub mod whatsapp_inbound;
+/// Graph-Workflows GW3 — the server's validation of workflow-graph
+/// definitions: the contract crate's validator with this server's JSON Schema
+/// compiler, contract and limits.
+pub mod workflow_graph;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

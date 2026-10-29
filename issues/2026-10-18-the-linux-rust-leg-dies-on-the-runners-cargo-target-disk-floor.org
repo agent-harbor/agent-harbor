@@ -2,9 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- a pre-job escalation landed; the periodic half is still unaddressed
   :recorded: 2026-10-18
-  :corrected: 2026-10-20
+  :corrected: 2026-10-20, 2026-10-26
   :observed_in: promotion PR #658, run 39015460706 (gpu-server-002)
   :area: self-hosted runner disk, scripts/check-test-resource-guard.sh
   :END:
@@ -69,3 +69,56 @@
 
   Failing that, the guard's message is good and should stay -- refusing early is much cheaper
   than the truncated-object-file failure it prevents.
+
+* What landed, and the second correction (2026-10-26)
+
+  The =Expected= section above asks for "a scheduled =sweep-cargo-target --free-floor-gb=N=
+  on the runner hosts, or a pre-job step in the workflow". *The pre-job step already
+  existed when that was written* -- =.github/workflows/ci.yml=, "Keep the Cargo target root
+  above the suite's disk floor", at =--free-floor-gb=40= -- and it was not enough. That is
+  the new information, and it would have been missed by implementing exactly what this file
+  recommended.
+
+  Measured on the darwin leg of run 39466852231 (=agent-harbor-001=):
+
+  | time     | event                                                      | free   |
+  |----------+------------------------------------------------------------+--------|
+  | 20:27:11 | sweep: "28GiB free < 40GiB floor -- escalating"            | 28 GiB |
+  | 20:27:15 | reclaimed 4 GiB over 239 paths; floor NEVER met             | 32 GiB |
+  | 20:28-44 | Extras, SQLCipher, plugin-host, compilation                 | -13 GiB |
+  | 20:44:57 | library-unit pre-flight: free=19GiB required=20GiB, exit 78 | 19 GiB |
+
+  Two defects, not one:
+
+  1. *The sweep cannot reach the pool the space is in.* =sweep-cargo-target.sh= prunes only
+     =incremental/=, deliberately -- staleness in =deps/= cannot be inferred from mtime. On
+     a CI runner =incremental/= is the small pool, so the sweep reclaimed 4 GiB against a
+     12 GiB shortfall. =deps/= holds the bulk (a measured 239 GB of a 289 GB root) and only
+     =scripts/sweep-cargo-deps.sh= can reach it, through cargo-sweep's fingerprint graph.
+     =sweep-cargo-deps= was wired into *no workflow at all*.
+
+  2. *Missing the floor was silent.* The step ended in =|| true=, so "floor never met" was
+     a log line nothing read. The leg then spent 33 minutes and produced no test verdict,
+     and the gate read as "the darwin tests failed" rather than "the runner is full" --
+     the same shape as the =lint= timeout, where a required gate never got to speak.
+
+  The step now escalates to =just sweep-cargo-deps --apply= when the incremental sweep
+  leaves the root under the floor, reports its postcondition either way, and emits a
+  =::warning::= naming exit 78 when the floor is still unmet. It never fails: between the
+  suite's floor (20) and the step's (40) a suite can still pass, so failing there would turn
+  a recoverable run red. When free space cannot be read at all it reports =unknown= and does
+  NOT escalate -- a sweep must not delete on a measurement it does not have.
+
+  Branch =agents= 799b5e3206, promotion branch 949580f218.
+
+** Still open
+
+   The periodic half. This is a pre-job step, so it only helps a runner that is already
+   picking up a job; the "~200 GiB within hours, twice" steady state recorded above is
+   still unmanaged between jobs. A timer on the runner hosts is a host-provisioning change,
+   outside this repository.
+
+   Also unverified: how much =sweep-cargo-deps --apply= actually reclaims on a CI runner.
+   Its header measures 93.01 GiB at =--days 14= on a 371 GiB root, but that figure is from a
+   developer workstation, and a runner whose checkout path is stable may hold far fewer dead
+   workspace ids. The first run to escalate will print the number.

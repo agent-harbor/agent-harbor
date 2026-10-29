@@ -104,7 +104,7 @@ pub fn refuse_direct_read_under_step_up(policy: &DataAccessPolicy, command: &str
 /// let a script that calls these commands in a loop exhaust the daemon's UI
 /// credentials. A step-up grant is bound to the token, so the step-up and the
 /// change it authorizes go through the same client.
-struct DaemonUiClient {
+pub(crate) struct DaemonUiClient {
     base: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
@@ -112,7 +112,7 @@ struct DaemonUiClient {
 }
 
 impl DaemonUiClient {
-    async fn connect() -> Result<Self> {
+    pub(crate) async fn connect() -> Result<Self> {
         let (base, token, control) =
             crate::webui::cli_ui_credential(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await?;
         let http = reqwest::Client::builder()
@@ -127,7 +127,7 @@ impl DaemonUiClient {
         })
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -329,6 +329,18 @@ pub fn render_audit(body: &Value) -> String {
                 if let Some(count) = detail.get(name).and_then(Value::as_u64) {
                     line.push_str(&format!("  {name}={count}"));
                 }
+            }
+        }
+        // SDS9: a sync record names the account, its adapter and what it
+        // wrote.
+        if field("verb") == "data-source.sync" {
+            for name in ["account", "platform", "status"] {
+                if let Some(value) = detail.get(name).and_then(Value::as_str) {
+                    line.push_str(&format!("  {name}={value}"));
+                }
+            }
+            if let Some(written) = detail.get("written").and_then(Value::as_u64) {
+                line.push_str(&format!("  written={written}"));
             }
         }
         text.push_str(&line);

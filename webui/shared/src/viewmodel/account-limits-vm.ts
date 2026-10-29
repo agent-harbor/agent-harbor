@@ -46,9 +46,12 @@ import type {
   AccountLimits,
   AccountLimitsList,
   AccountLimitsRefreshAccepted,
+  AccountLastRefresh,
   AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRecorded,
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
+  AccountLimitsSyncStatus,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -86,16 +89,90 @@ export interface AccountLimitsState {
   accounts: AccountLimits[];
   /** `server now_ms - local Date.now()` when the newest list or event arrived. */
   clockOffsetMs: number;
+  /** The device daemon's server synchronization (AL16), when it reports one. */
+  syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
 export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
-  return { accounts: list.accounts, clockOffsetMs: list.now_ms - receivedAtMs };
+  return {
+    accounts: list.accounts,
+    clockOffsetMs: list.now_ms - receivedAtMs,
+    ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+  };
 }
 
 /** The server's time now, from this browser's clock and the recorded offset. */
 export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
   return localNowMs + state.clockOffsetMs;
+}
+
+/** Apply an SSE `sync_status` (AL16): the daemon's synchronization state. */
+export function applySyncStatus(
+  state: AccountLimitsState,
+  status: AccountLimitsSyncStatus,
+): AccountLimitsState {
+  return { ...state, syncStatus: status };
+}
+
+/** The header line saying where the merged state comes from (AL16). */
+export interface SyncLineModel {
+  /** `ok` (merged from the server), `warning` (unreachable), `muted` (local or connecting). */
+  tone: 'ok' | 'warning' | 'muted';
+  text: string;
+}
+
+/**
+ * The dashboard's sync line (spec § WebUI dashboard, "Sync status"): "Merged
+ * from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+ * showing this device's data", or "This device's data only (no sync
+ * server)". `null` without a status (a server, an older daemon). The CLI
+ * prints the same sentences (`ah credentials status`).
+ */
+export function toSyncLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const server = status.server ?? '?';
+  switch (status.state) {
+    case 'local':
+      return { tone: 'muted', text: "This device's data only (no sync server)" };
+    case 'connected': {
+      const last =
+        status.last_sync_at_ms === undefined
+          ? ''
+          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
+      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+    }
+    case 'unreachable': {
+      const since =
+        status.unreachable_since_ms === undefined
+          ? ''
+          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+      const reason =
+        status.reason === 'device_identity_required'
+          ? " (it refused this device's credential)"
+          : status.reason === 'not_configured'
+            ? ' (not in the [servers] catalog)'
+            : '';
+      return {
+        tone: 'warning',
+        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
+      };
+    }
+    default:
+      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+  }
 }
 
 /** What applying an SSE update did. */
@@ -133,7 +210,7 @@ export function applyWindowUpdated(
   const accounts = state.accounts.slice();
   accounts[index] = { ...account, availability: update.availability, windows };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
 }
@@ -159,9 +236,125 @@ export function applyCredentialsUpdated(
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
   };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
+}
+
+// =============================================================================
+// Live refresh activity (AL26; spec § "The fallback chain of an active
+// refresh", "The WebUI refreshes live")
+// =============================================================================
+//
+// The daemon's stale turn is the page's auto-refresh: the page never asks
+// for a refresh on its own (a POST is an operator's refresh, outside AL25's
+// unattended bounds). It follows every refresh from the stream instead:
+// `refresh_started` marks the account as refreshing, `refresh_finished`
+// clears the mark, and `refresh_recorded` replaces its last refresh and last
+// fallback. Each returns a new state; the input is not modified.
+
+/** Replace one account of `state` by `change(account)`; unknown accounts are not applied. */
+function withAccount(
+  state: AccountLimitsState,
+  accountId: string,
+  change: (account: AccountLimits) => AccountLimits,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === accountId);
+  if (index < 0) return { state, applied: false };
+  const accounts = state.accounts.slice();
+  accounts[index] = change(state.accounts[index]!);
+  return { state: { ...state, accounts }, applied: true };
+}
+
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
+/**
+ * The stream's `refresh_started`, of any refresh (an operator's or the
+ * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
+ * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
+ */
+export function applyRefreshActivityStarted(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshStarted,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
+    return {
+      ...account,
+      refreshing: {
+        started_at_ms: event.now_ms,
+        ...(event.collector !== undefined ? { collector: event.collector } : {}),
+        trigger: event.trigger ?? 'manual',
+      },
+    };
+  });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
+}
+
+/**
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
+ */
+export function applyRefreshActivityFinished(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshFinished,
+): UpdateResult {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing === undefined) return account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
+    return rest;
+  });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
+}
+
+/** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
+export function applyRefreshRecorded(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshRecorded,
+  receivedAtMs: number,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    const { last_fallback: _previous, ...rest } = account;
+    return {
+      ...rest,
+      last_refresh: event.last_refresh,
+      ...(event.last_fallback ? { last_fallback: event.last_fallback } : {}),
+    };
+  });
+  return result.applied
+    ? {
+        state: { ...result.state, clockOffsetMs: event.now_ms - receivedAtMs },
+        applied: true,
+      }
+    : result;
 }
 
 // =============================================================================
@@ -218,6 +411,99 @@ export function isBalanceWindow(window: AccountLimitWindow): boolean {
 }
 
 /**
+ * The scope of an account's banked-reset row (AL27; spec § "Banked resets";
+ * `ah_rest_api_contract::RESET_CREDITS_SCOPE`): a `credits` window whose
+ * `limit_value` is the number of rate-limit resets the provider holds banked.
+ */
+export const RESET_CREDITS_SCOPE = 'reset_credits';
+
+/** Whether the window is the account's banked-reset row (AL27). */
+export function isResetCreditsWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits' && window.scope === RESET_CREDITS_SCOPE;
+}
+
+/**
+ * An account's bankable resets as the card and the dense table show them
+ * (AL27): one form for every provider (`AccountResetCredits`).
+ */
+export interface BankedResetsModel {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s); 0 is a reading. */
+  count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  nextAvailableAtMs: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window: string | null;
+  /** `3 banked` (Codex), `1 available` / `next: 18:00` / `0 available` (Claude). */
+  label: string;
+  /** The provider's field mapping is confirmed; `false` while it is U (Claude). */
+  confirmed: boolean;
+  /** It was not read within its freshness budget. */
+  stale: boolean;
+  /** How long ago it was read: `20m ago`. */
+  age: string;
+  /** Where it was read: `proxy`, `provider API`, `browser`. */
+  source: string;
+}
+
+/**
+ * The limit providers that have bankable resets (AL27; spec § "Banked
+ * resets"): Codex (`openai-chatgpt`, its banked count) and Claude
+ * (`anthropic`, its usable grant).
+ */
+const BANKABLE_RESET_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'openai-chatgpt']);
+
+/**
+ * Whether accounts of `limitProvider` have bankable resets, so that an
+ * account of it without a reading is "not observed yet" rather than "no such
+ * feature" (spec § WebUI dashboard, "Dense table", the Bankable column).
+ */
+export function providerHasBankableResets(limitProvider: string): boolean {
+  return BANKABLE_RESET_PROVIDERS.has(limitProvider);
+}
+
+/**
+ * The account's bankable resets at `nowMs` (AL27), by the contract's rule
+ * (`AccountResetCredits::of`): the banked-reset row of `windows`, whose
+ * count must be a whole number of at least 0. The row is read rather than
+ * `reset_credits`, so that a `window_updated` event (which updates only the
+ * windows) moves it; the served field stands in when the windows lack the
+ * row. `null` for an account with no such reading: one whose provider has no
+ * such feature, or (see {@link providerHasBankableResets}) one whose provider
+ * has it and whose count was not observed yet.
+ */
+export function bankedResetsOf(
+  account: AccountLimits,
+  nowMs: number,
+  clock: ClockFormat = {},
+): BankedResetsModel | null {
+  const row = account.windows.find(isResetCreditsWindow);
+  const served = account.reset_credits;
+  const count = row ? row.limit_value : (served?.available_count ?? null);
+  if (count === null || !Number.isInteger(count) || count < 0) return null;
+  const observedAt = row ? row.observed_at_ms : (served?.observed_at_ms ?? nowMs);
+  const freshness = row ? windowFreshnessAt(row, nowMs) : served?.freshness;
+  const source = row ? row.source : (served?.source ?? '');
+  const next = (row ? row.reset_at_ms : served?.next_available_at_ms) ?? null;
+  const window = (row ? row.label : served?.window) ?? null;
+  const codex = account.limit_provider === 'openai-chatgpt';
+  let label = `${count} ${codex ? 'banked' : 'available'}`;
+  if (count === 0 && next !== null) {
+    const at = formatClockTime(next, nowMs, clock);
+    label = next <= nowMs ? `next: ${at} (passed; not observed since)` : `next: ${at}`;
+  }
+  return {
+    count,
+    nextAvailableAtMs: count === 0 ? next : null,
+    window,
+    label,
+    confirmed: served?.confirmed ?? codex,
+    stale: freshness === 'stale',
+    age: formatAge(Math.max(0, nowMs - observedAt)),
+    source: sourceLabel(source),
+  };
+}
+
+/**
  * The account's availability at `nowMs`. As served, except that an account
  * the server reported held until a time that has now passed is available
  * (its held windows have rolled over; spec § Availability).
@@ -249,11 +535,289 @@ export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number
 }
 
 // =============================================================================
+// Pacing and the 5-hour underutilization score (AL28, AL-WEBUI-SORT)
+// =============================================================================
+//
+// The arithmetic of `ah_account_limits::pacing` (spec § "Pacing and the
+// underutilization score"), evaluated here over the windows at the render
+// time. The server serves the same figures as `pacing`, computed at the
+// list's `now_ms`; the page evaluates the rule itself so that the order
+// follows time (the expected share grows every second) and `window_updated`
+// events (which carry windows, not the pacing), and so that it works against a
+// server that predates the field. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/vectors.json`) are checked
+// against both implementations.
+
+/**
+ * The floor of the elapsed time the score divides by: one minute
+ * (`ah_account_limits::MIN_PACING_ELAPSED_MS`), so a request in the first
+ * seconds of a window does not score near +infinity.
+ */
+export const MIN_PACING_ELAPSED_MS = MINUTE_MS;
+
+/** How an account's 5-hour pace reads: a finite score, unknown, or depleted (+infinity). */
+export type PacingState = 'paced' | 'unknown' | 'depleted';
+
+/** An account's pacing at one moment (the served `AccountPacing`, evaluated here). */
+export interface PacingModel {
+  state: PacingState;
+  /** `usedFraction / expectedFraction`, 0 when nothing is used; `null` unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; `null` without one. */
+  usedFraction: number | null;
+  /** The elapsed share of the 5-hour window the score divides by (floored, clamped to 1). */
+  expectedFraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account. */
+  depletedWindow: 'rolling_5h' | 'weekly' | null;
+  /** The earliest reset still ahead (banked-reset row excluded), Unix ms. */
+  nearestResetAtMs: number | null;
+}
+
+const FIVE_HOURS_SECONDS = 18_000;
+const SEVEN_DAYS_SECONDS = 604_800;
+const ONE_DAY_SECONDS = 86_400;
+
+/**
+ * A window's length in ms: its stated `window_seconds` (when above 0), else
+ * the kind's period (`rolling_5h` 5 h, `weekly` 7 d, `daily` 1 d); `null` for a
+ * kind with no fixed period and no stated length.
+ */
+export function windowLengthMs(kind: string, windowSeconds: number | null): number | null {
+  let seconds: number | null = windowSeconds !== null && windowSeconds > 0 ? windowSeconds : null;
+  if (seconds === null) {
+    if (kind === 'rolling_5h') seconds = FIVE_HOURS_SECONDS;
+    else if (kind === 'weekly') seconds = SEVEN_DAYS_SECONDS;
+    else if (kind === 'daily') seconds = ONE_DAY_SECONDS;
+  }
+  return seconds === null ? null : seconds * SECOND_MS;
+}
+
+/** `now - (reset - length)`: how much of the window has elapsed, in ms. */
+function elapsedInWindowMs(resetAtMs: number, lengthMs: number, nowMs: number): number {
+  return nowMs - (resetAtMs - lengthMs);
+}
+
+/**
+ * Where the ideal-burn marker of `window` sits at `nowMs`, 0-1: the elapsed
+ * share of the window (`expected_pct = elapsed / length × 100`). Unfloored,
+ * unlike the score's divisor. `null` without a reset time or a known length,
+ * and once the window has rolled over (the next window's start is not known).
+ */
+export function expectedFractionAt(window: AccountLimitWindow, nowMs: number): number | null {
+  if (window.reset_at_ms === null || windowFreshnessAt(window, nowMs) === 'rolled_over') {
+    return null;
+  }
+  const lengthMs = windowLengthMs(window.window_kind, window.window_seconds);
+  if (lengthMs === null) return null;
+  const share = elapsedInWindowMs(window.reset_at_ms, lengthMs, nowMs) / lengthMs;
+  return Math.min(1, Math.max(0, share));
+}
+
+/** Whether `window` is depleted at `nowMs`: `limited`, or at least 100 % used. */
+export function isWindowDepletedAt(window: AccountLimitWindow, nowMs: number): boolean {
+  const used = windowUsedPercentAt(window, nowMs);
+  return (
+    windowStatusAt(window, nowMs) === 'limited' ||
+    (used !== null && Number.isFinite(used) && used >= 100)
+  );
+}
+
+/**
+ * The earliest reset after `nowMs` among `windows`, leaving out the
+ * banked-reset row (its time is a claimable reset's, not a limit's); `null`
+ * when none is ahead.
+ */
+export function nearestResetAtMs(windows: AccountLimitWindow[], nowMs: number): number | null {
+  let nearest: number | null = null;
+  for (const window of windows) {
+    if (isResetCreditsWindow(window)) continue;
+    const reset = window.reset_at_ms;
+    if (reset !== null && reset > nowMs && (nearest === null || reset < nearest)) nearest = reset;
+  }
+  return nearest;
+}
+
+/** The account-wide window of `kind` (scope `""`), if the account has one. */
+function accountWideWindow(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+): AccountLimitWindow | undefined {
+  return windows.find(window => window.window_kind === kind && window.scope === '');
+}
+
+/**
+ * The account's pacing at `nowMs` (spec § "Pacing and the underutilization
+ * score"): `u / e` over its account-wide 5-hour window, with `e` the elapsed
+ * share floored at one minute and clamped to 1; 0 when nothing is used;
+ * `depleted` when the 5-hour or weekly account-wide window is; `unknown`
+ * without a 5-hour reading. The arithmetic of `ah_account_limits::pacing`.
+ */
+export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingModel {
+  const nearestResetAt = nearestResetAtMs(windows, nowMs);
+  const fiveHour = accountWideWindow(windows, 'rolling_5h');
+  const weekly = accountWideWindow(windows, 'weekly');
+  const used = fiveHour ? windowUsedPercentAt(fiveHour, nowMs) : null;
+  const usedFraction = used !== null && Number.isFinite(used) ? Math.max(0, used) / 100 : null;
+
+  let depletedWindow: PacingModel['depletedWindow'] = null;
+  if (fiveHour && isWindowDepletedAt(fiveHour, nowMs)) depletedWindow = 'rolling_5h';
+  else if (weekly && isWindowDepletedAt(weekly, nowMs)) depletedWindow = 'weekly';
+
+  let expectedFraction: number | null = null;
+  if (fiveHour && fiveHour.reset_at_ms !== null) {
+    const lengthMs = windowLengthMs(fiveHour.window_kind, fiveHour.window_seconds);
+    if (lengthMs !== null) {
+      const elapsed = Math.max(
+        elapsedInWindowMs(fiveHour.reset_at_ms, lengthMs, nowMs),
+        MIN_PACING_ELAPSED_MS,
+      );
+      expectedFraction = Math.min(elapsed / lengthMs, 1);
+    }
+  }
+
+  let state: PacingState;
+  let score: number | null = null;
+  if (depletedWindow !== null) {
+    state = 'depleted';
+  } else if (usedFraction === 0) {
+    state = 'paced';
+    score = 0;
+  } else if (usedFraction !== null && expectedFraction !== null) {
+    state = 'paced';
+    score = usedFraction / expectedFraction;
+  } else {
+    state = 'unknown';
+  }
+  return {
+    state,
+    score,
+    usedFraction,
+    expectedFraction,
+    depletedWindow,
+    nearestResetAtMs: nearestResetAt,
+  };
+}
+
+const PACING_RANK: Record<PacingState, number> = { paced: 0, unknown: 1, depleted: 2 };
+
+/**
+ * The underutilization order (`ah_account_limits::pacing_order`): finite
+ * scores ascending, then unknown, then depleted. Equal elements compare
+ * equal; callers break ties by account id.
+ */
+export function comparePacing(a: PacingModel, b: PacingModel): number {
+  const rank = PACING_RANK[a.state] - PACING_RANK[b.state];
+  if (rank !== 0) return rank;
+  return a.score !== null && b.score !== null ? a.score - b.score : 0;
+}
+
+// =============================================================================
 // Sorting, filtering and grouping
 // =============================================================================
 
-/** How the page orders accounts. */
-export type AccountLimitsSortMode = 'provider' | 'availability';
+/**
+ * How the page orders accounts (AL28 adds the first four; the set is open:
+ * a new key needs a comparator in {@link compareAccounts}, an entry in
+ * {@link SORT_OPTIONS}, and nothing else):
+ * - `underutilization` (the default): the 5-hour underutilization score,
+ *   most underutilized first; unknown, then depleted, last;
+ * - `nearest_reset`: the soonest reset of any window first; none last;
+ * - `alphabetical`: by account id;
+ * - `account_age`: the oldest registry account first; unknown age last;
+ * - `availability`: soonest available (AL5);
+ * - `provider`: grouped by limit provider, accounts by id (AL5).
+ */
+export type AccountLimitsSortMode =
+  | 'underutilization'
+  | 'nearest_reset'
+  | 'alphabetical'
+  | 'account_age'
+  | 'availability'
+  | 'provider';
+
+/** The order the page opens in when no choice was saved. */
+export const DEFAULT_SORT: AccountLimitsSortMode = 'underutilization';
+
+/** The sort choices, in the order the control lists them. */
+export const SORT_OPTIONS: ReadonlyArray<{ value: AccountLimitsSortMode; label: string }> = [
+  { value: 'underutilization', label: '5h underutilization' },
+  { value: 'nearest_reset', label: 'Nearest reset' },
+  { value: 'alphabetical', label: 'Alphabetical' },
+  { value: 'account_age', label: 'Account age (oldest first)' },
+  { value: 'availability', label: 'Soonest available' },
+  { value: 'provider', label: 'By provider' },
+];
+
+/**
+ * The browser-storage key of the chosen sort: the WebUI keeps its
+ * preferences in `localStorage` (as the theme does, `ThemeContext.tsx`).
+ */
+export const SORT_STORAGE_KEY = 'agent-harbor.account-limits.sort';
+
+/**
+ * The sort a stored preference names; the default for nothing stored, or for
+ * a value this page does not know (a later page's key, or an edited one).
+ */
+export function parseSortPreference(stored: string | null | undefined): AccountLimitsSortMode {
+  const known = SORT_OPTIONS.find(option => option.value === stored);
+  return known ? known.value : DEFAULT_SORT;
+}
+
+/** A total order of account ids: code-unit order, as the server's `Ord` of strings. */
+function compareIds(a: AccountLimits, b: AccountLimits): number {
+  return a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0;
+}
+
+/** Ascending by a key, a missing key last. */
+function compareOptional(a: number | null | undefined, b: number | null | undefined): number {
+  const aKnown = a !== null && a !== undefined;
+  const bKnown = b !== null && b !== undefined;
+  if (aKnown && bKnown) return a - b;
+  return aKnown === bKnown ? 0 : aKnown ? -1 : 1;
+}
+
+/**
+ * Compare two accounts in `sort` at `nowMs`; ties fall to the account id, so
+ * every order is total and deterministic. `provider` compares as
+ * `alphabetical` here; the grouping is {@link toDashboardModel}'s.
+ */
+export function compareAccounts(
+  sort: AccountLimitsSortMode,
+  a: AccountLimits,
+  b: AccountLimits,
+  nowMs: number,
+): number {
+  let order = 0;
+  switch (sort) {
+    case 'underutilization':
+      order = comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs));
+      break;
+    case 'nearest_reset':
+      order = compareOptional(
+        nearestResetAtMs(a.windows, nowMs),
+        nearestResetAtMs(b.windows, nowMs),
+      );
+      break;
+    case 'account_age':
+      order = compareOptional(a.created_at_ms, b.created_at_ms);
+      break;
+    case 'availability':
+      return compareByAvailability(a, b, nowMs);
+    case 'alphabetical':
+    case 'provider':
+      break;
+  }
+  return order !== 0 ? order : compareIds(a, b);
+}
+
+/** `accounts` in `sort` at `nowMs`, as a new array. */
+export function sortAccounts(
+  accounts: AccountLimits[],
+  sort: AccountLimitsSortMode,
+  nowMs: number,
+): AccountLimits[] {
+  return accounts.slice().sort((a, b) => compareAccounts(sort, a, b, nowMs));
+}
 
 /**
  * The availability sort group (spec § Availability, "Sort by soonest
@@ -400,6 +964,23 @@ export function formatResetCountdown(ms: number): string {
     return `${days}d ${String(hours).padStart(2, '0')}h`;
   }
   return formatCountdown(whole / SECOND_MS);
+}
+
+/**
+ * A compact time to a reset for the dense table (AL28): `45s`, `12m`,
+ * `2h14m`, `3d6h`. The hours-and-minutes form pads the minutes (`2h05m`).
+ */
+export function formatCompactDuration(ms: number): string {
+  const whole = Math.max(0, ms);
+  if (whole < MINUTE_MS) return `${Math.floor(whole / SECOND_MS)}s`;
+  if (whole < HOUR_MS) return `${Math.floor(whole / MINUTE_MS)}m`;
+  if (whole < DAY_MS) {
+    const hours = Math.floor(whole / HOUR_MS);
+    const minutes = Math.floor((whole % HOUR_MS) / MINUTE_MS);
+    return `${hours}h${String(minutes).padStart(2, '0')}m`;
+  }
+  const days = Math.floor(whole / DAY_MS);
+  return `${days}d${Math.floor((whole % DAY_MS) / HOUR_MS)}h`;
 }
 
 /** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
@@ -608,7 +1189,32 @@ export interface AccountCardModel {
    * that predates it.
    */
   credentialSummary: CredentialSummaryModel | null;
+  /** Every window but the banked-reset row, which is a count, not a meter. */
   meters: WindowMeterModel[];
+  /**
+   * The account's bankable rate-limit resets (AL27), one form for Codex
+   * (its banked count) and Claude (usable now, or the next availability):
+   * the field the AL-WEBUI-DENSE "Bankable resets" column renders, as its
+   * `label` (`3 banked`, `1 available`, `next: 18:00`). 0 is a reading;
+   * `null` when there is no reading: `bankableSupported` says whether that
+   * is "no such feature" or "not observed yet".
+   */
+  bankableResets: BankedResetsModel | null;
+  /**
+   * Whether the account has bankable resets: it has a reading, or its
+   * provider has the feature ({@link providerHasBankableResets}). With
+   * `bankableResets` `null`, `true` means "no reset count observed yet" and
+   * `false` "this provider reports no bankable resets".
+   */
+  bankableSupported: boolean;
+  /** The dense row's 5-hour bar (AL28), from the account-wide window; `null` without one. */
+  fiveHour: LimitBarModel | null;
+  /** The dense row's weekly bar (AL28), from the account-wide window; `null` without one. */
+  weekly: LimitBarModel | null;
+  /** The 5-hour underutilization score and its inputs (AL28), at the render time. */
+  pacing: PacingModel;
+  /** {@link pacingLabel} of `pacing`. */
+  pacingLabel: string;
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
   credential: CredentialDeviceModel | null;
@@ -616,6 +1222,28 @@ export interface AccountCardModel {
   otherDevices: CredentialDeviceModel[];
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
+  /**
+   * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
+   * none runs. The stored reading stays on the card meanwhile.
+   */
+  refreshing: string | null;
+  /**
+   * The account's last refresh (AL26): which path served it and what the
+   * paths before it answered; `null` until a refresh ran in this daemon (and
+   * always from a server).
+   */
+  lastRefresh: RefreshRecordModel | null;
+  /**
+   * The account's most recent refresh that fell back (AL26), when it is not
+   * the last refresh itself; `null` otherwise.
+   */
+  lastFallback: RefreshRecordModel | null;
+  /**
+   * How a setup-token account is kept current (AL25): by a bounded one-token
+   * probe, where an OAuth login would be refreshed for free; `null` for any
+   * other credential.
+   */
+  refreshNote: string | null;
   /**
    * The Refresh button and its outcome (AL11b); `null` for an account with no
    * limit source, which no refresh can read.
@@ -632,12 +1260,14 @@ export interface ProviderGroupModel {
 
 /** The whole page. */
 export interface DashboardModel {
-  /** One group per provider in `provider` mode; one unnamed group in `availability` mode. */
+  /** One group per provider in `provider` mode; one unnamed group (`all`) in every other order. */
   groups: ProviderGroupModel[];
   /** Accounts before filtering, for the "N of M" line and the empty states. */
   totalAccounts: number;
   shownAccounts: number;
   providers: Array<{ provider: string; label: string }>;
+  /** Where the merged state comes from (AL16); `null` without a sync status. */
+  syncLine: SyncLineModel | null;
 }
 
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
@@ -645,6 +1275,8 @@ export interface RenderOptions {
   clock?: ClockFormat;
   /** Each account's manual refresh, as the page tracks it (AL11b). */
   refreshStates?: RefreshStates;
+  /** The daemon's server synchronization (AL16). */
+  syncStatus?: AccountLimitsSyncStatus;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -737,6 +1369,103 @@ export function toWindowMeterModel(
     resetLabel: balance ? null : resetLabel,
     resetClock: balance ? null : resetClock,
   };
+}
+
+/**
+ * How a window's use compares with its ideal burn (AL28): `under` when the
+ * used share is at or left of the marker, `over` right of it, `depleted` for
+ * a depleted window (drawn full), `unknown` without a share or a marker.
+ */
+export type PaceTone = 'under' | 'over' | 'depleted' | 'unknown';
+
+/**
+ * One limit bar of the dense table's row (AL28, AL-WEBUI-DENSE): the used
+ * share with the ideal-burn marker at the elapsed share of the window, and
+ * the compact time to its reset.
+ */
+export interface LimitBarModel {
+  /** `rolling_5h` or `weekly`. */
+  key: 'rolling_5h' | 'weekly';
+  /** `5h`, `Weekly`. */
+  label: string;
+  /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share. */
+  percent: number | null;
+  /** `42%`, `0% (presumed)`, `—`. */
+  percentLabel: string;
+  /** The ideal-burn marker's position, 0-100: `elapsed / length × 100`; `null` when unknown. */
+  expectedPercent: number | null;
+  pace: PaceTone;
+  /** The window's status tone, as the detail's meter shows it. */
+  tone: LimitTone;
+  /** Compact time to the reset (`2h14m`), when one is ahead. */
+  resetIn: string | null;
+  /** The reset as a clock time (`14:05`, `Oct 23, 09:00`), for the hover text. */
+  resetAt: string | null;
+  /** The bar in words, for assistive technology and the hover text. */
+  description: string;
+}
+
+const PACE_WORDS: Record<PaceTone, string> = {
+  under: 'under ideal burn',
+  over: 'over ideal burn',
+  depleted: 'depleted',
+  unknown: 'pace unknown',
+};
+
+/** Build the dense row's bar of the account-wide window of `kind` at `nowMs`, or `null`. */
+export function toLimitBarModel(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+  nowMs: number,
+  options: RenderOptions = {},
+): LimitBarModel | null {
+  const window = accountWideWindow(windows, kind);
+  if (!window) return null;
+  const label = kind === 'rolling_5h' ? '5h' : 'Weekly';
+  const rolledOver = windowFreshnessAt(window, nowMs) === 'rolled_over';
+  const used = windowUsedPercentAt(window, nowMs);
+  const depleted = isWindowDepletedAt(window, nowMs);
+  const expected = expectedFractionAt(window, nowMs);
+  const expectedPercent = expected === null ? null : expected * 100;
+  let pace: PaceTone = 'unknown';
+  if (depleted) pace = 'depleted';
+  else if (used !== null && expectedPercent !== null) {
+    pace = used <= expectedPercent ? 'under' : 'over';
+  }
+  const percent = depleted ? 100 : used === null ? null : Math.min(100, Math.max(0, used));
+  let percentLabel = '—';
+  if (rolledOver) percentLabel = '0% (presumed)';
+  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+  else if (depleted) percentLabel = 'limited';
+  const reset = window.reset_at_ms;
+  const resetAhead = reset !== null && reset > nowMs;
+  const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+  const ideal =
+    expectedPercent === null ? '' : `, ideal burn ${Math.round(expectedPercent)}% by now`;
+  return {
+    key: kind,
+    label,
+    percent,
+    percentLabel,
+    expectedPercent,
+    pace,
+    tone: statusTone(windowStatusAt(window, nowMs)),
+    resetIn: resetAhead ? formatCompactDuration(reset - nowMs) : null,
+    resetAt,
+    description: `${label} limit ${percentLabel} used${ideal} (${PACE_WORDS[pace]})`,
+  };
+}
+
+/** The pacing in words for the row's detail: `0.40× ideal pace`, `depleted (weekly)`. */
+export function pacingLabel(pacing: PacingModel): string {
+  switch (pacing.state) {
+    case 'paced':
+      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace`;
+    case 'depleted':
+      return `depleted (${pacing.depletedWindow === 'weekly' ? 'weekly' : '5h'})`;
+    default:
+      return 'unknown (no 5h reading)';
+  }
 }
 
 const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
@@ -989,7 +1718,100 @@ export function collectorNote(
   }
   if (outcome === 'drift') return 'Collector needs update (drift)';
   if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
   return null;
+}
+
+/** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
+export interface RefreshAttemptModel {
+  collector: string;
+  /** `provider API`, `browser`, `agent output`, `proxy` (the setup-token probe). */
+  sourceLabel: string;
+  /** The outcome in words (`ok`, `error`, `provider throttled`, …). */
+  outcomeLabel: string;
+  /** The failure's fixed code (`status_5xx`), never a message. */
+  errorCode: string | null;
+  /** False for a path passed over (backing off or stopped after a failure). */
+  called: boolean;
+}
+
+/**
+ * An account's last refresh or last fallback, as the card shows it (AL26;
+ * spec § "The fallback chain of an active refresh", "The record of a
+ * refresh"): which path served, and what the paths before it answered.
+ */
+export interface RefreshRecordModel {
+  /** `Last refresh 2m ago via browser, after provider API: error (status_5xx)`. */
+  text: string;
+  /** `ok` when a path served, `warning` when none did. */
+  tone: 'ok' | 'warning';
+  /** The serving path's source label, or `null` when none served. */
+  source: string | null;
+  /** The serving collector, or `null`. */
+  servedBy: string | null;
+  fellBack: boolean;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: string;
+  finishedAtMs: number;
+  attempts: RefreshAttemptModel[];
+}
+
+function attemptOutcomeLabel(outcome: string): string {
+  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+}
+
+/** What a path answered, in words: `provider API: error (status_5xx)`. */
+function attemptPhrase(attempt: RefreshAttemptModel): string {
+  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
+  const passed = attempt.called ? '' : ', passed over';
+  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+}
+
+/**
+ * The card's model of a refresh record (`label` is `Last refresh` or `Last
+ * fallback`). Only identifiers, outcomes, codes and times are copied.
+ */
+export function toRefreshRecordModel(
+  record: AccountLastRefresh,
+  label: string,
+  nowMs: number,
+): RefreshRecordModel {
+  const attempts: RefreshAttemptModel[] = record.attempts.map(attempt => ({
+    collector: attempt.collector,
+    sourceLabel: sourceLabel(attempt.source),
+    outcomeLabel: attemptOutcomeLabel(attempt.outcome),
+    errorCode: attempt.error_code ?? null,
+    called: attempt.called,
+  }));
+  const age = formatAge(Math.max(0, nowMs - record.finished_at_ms));
+  const served = record.served_by !== undefined && record.source !== undefined;
+  const source = served ? sourceLabel(record.source!) : null;
+  // The paths before the one that served: what the fallback was taken for.
+  const servedIndex = served
+    ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
+    : -1;
+  const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  let text: string;
+  if (served) {
+    text = `${label} ${age} via ${source}`;
+    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
+  } else {
+    text = `${label} ${age}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+  }
+  return {
+    text,
+    tone: served ? 'ok' : 'warning',
+    source,
+    servedBy: record.served_by ?? null,
+    fellBack: record.fell_back,
+    trigger: record.trigger,
+    finishedAtMs: record.finished_at_ms,
+    attempts,
+  };
 }
 
 /** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
@@ -998,7 +1820,10 @@ export function toAccountCardModel(
   nowMs: number,
   options: RenderOptions = {},
 ): AccountCardModel {
-  const windows = orderWindows(account.windows);
+  // The banked-reset row is shown as a count of its own (AL27).
+  const windows = orderWindows(account.windows.filter(window => !isResetCreditsWindow(window)));
+  const bankableResets = bankedResetsOf(account, nowMs, options.clock);
+  const pacing = pacingOf(account.windows, nowMs);
   const newest = account.windows.reduce<AccountLimitWindow | null>(
     (best, window) =>
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
@@ -1033,6 +1858,12 @@ export function toAccountCardModel(
     noObservations: !account.no_limit_source && account.windows.length === 0,
     credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
+    bankableResets,
+    bankableSupported: bankableResets !== null || providerHasBankableResets(account.limit_provider),
+    fiveHour: toLimitBarModel(account.windows, 'rolling_5h', nowMs, options),
+    weekly: toLimitBarModel(account.windows, 'weekly', nowMs, options),
+    pacing,
+    pacingLabel: pacingLabel(pacing),
     provenance:
       newest === null
         ? null
@@ -1046,6 +1877,22 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    refreshing:
+      account.refreshing === undefined
+        ? null
+        : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    lastRefresh: account.last_refresh
+      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      : null,
+    lastFallback:
+      account.last_fallback &&
+      !(
+        account.last_refresh?.fell_back &&
+        account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
+      )
+        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        : null,
+    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
     refresh: account.no_limit_source
       ? null
       : toRefreshButtonModel(
@@ -1060,7 +1907,7 @@ export function toAccountCardModel(
 /**
  * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
  * filter, then either group by provider (accounts by id within a group) or
- * list flat in the availability order.
+ * list flat in the chosen order ({@link compareAccounts}; AL28).
  */
 export function toDashboardModel(
   accounts: AccountLimits[],
@@ -1072,9 +1919,9 @@ export function toDashboardModel(
   const shown = filterAccounts(accounts, filters, nowMs);
   const card = (account: AccountLimits) => toAccountCardModel(account, nowMs, options);
   let groups: ProviderGroupModel[];
-  if (sort === 'availability') {
+  if (sort !== 'provider') {
     groups = [
-      { provider: 'all', label: 'All accounts', cards: sortByAvailability(shown, nowMs).map(card) },
+      { provider: 'all', label: 'All accounts', cards: sortAccounts(shown, sort, nowMs).map(card) },
     ];
   } else {
     const byProvider = new Map<string, AccountLimits[]>();
@@ -1099,6 +1946,7 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+    syncLine: toSyncLine(options.syncStatus, nowMs, options.clock),
   };
 }
 
@@ -1263,6 +2111,15 @@ export function applyRefreshStarted(
   states: RefreshStates,
   event: AccountLimitsRefreshStarted,
 ): RefreshStates {
+  // An unattended refresh (AL25) never takes over an operator's refresh
+  // that is being requested or running.
+  const current = states[event.account_id];
+  if (
+    event.trigger !== undefined &&
+    (current?.phase === 'requesting' || current?.phase === 'running')
+  ) {
+    return states;
+  }
   return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
 }
 
@@ -1271,6 +2128,16 @@ export function applyRefreshFinished(
   states: RefreshStates,
   event: AccountLimitsRefreshFinished,
 ): RefreshStates {
+  // An unattended refresh (AL25: `trigger` set) shows as running while it
+  // runs, and leaves no outcome behind: nobody pressed the button.
+  if (event.trigger !== undefined) {
+    const current = states[event.account_id];
+    if (current?.phase === 'running' && current.refreshId === event.refresh_id) {
+      const { [event.account_id]: _ended, ...rest } = states;
+      return rest;
+    }
+    return states;
+  }
   return withState(states, event.account_id, {
     phase: 'finished',
     refreshId: event.refresh_id,
@@ -1306,6 +2173,14 @@ export interface RefreshButtonModel {
   tone: RefreshTone | null;
 }
 
+/**
+ * The card note of a setup-token account (AL25; spec § "Staleness-triggered
+ * refresh and the setup-token probe").
+ */
+export const SETUP_TOKEN_REFRESH_NOTE =
+  'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+  'refreshed for free';
+
 /** Whether the account's agent credential is a Claude setup token. */
 function isSetupToken(account: AccountLimits): boolean {
   return account.credential_summary?.agent_credential.kind === 'setup_token';
@@ -1329,16 +2204,32 @@ export function refreshPhrase(
   const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
   switch (code) {
     case 'ok':
+      // A setup token's only active path is the probe (AL25).
+      if (isSetupToken(account)) {
+        return {
+          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          tone: 'ok',
+        };
+      }
       return {
         text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
         tone: 'ok',
       };
     case 'no_collector':
+      if (detail === 'probe_excluded') {
+        return {
+          text:
+            'Not refreshed: probes are turned off for this account ' +
+            '(credentials.account-limits.probe.exclude-accounts)',
+          tone: 'info',
+        };
+      }
       return isSetupToken(account)
         ? {
             text:
-              "No refresh source: a Claude setup token can't read the usage API. Its limits " +
-              "appear when the proxy carries the account's traffic.",
+              "No refresh source: a Claude setup token can't read the usage API, and this " +
+              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
+              "account's traffic.",
             tone: 'info',
           }
         : { text: 'No refresh source yet for this account', tone: 'info' };
@@ -1363,10 +2254,18 @@ export function refreshPhrase(
             ? "The stored credential is encrypted and the daemon can't open it"
             : detail === 'credential_missing'
               ? 'No credential is stored for this account'
-              : "The stored credential can't be used for a refresh",
+              : detail === 'credential_unhealthy'
+                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
+                : "The stored credential can't be used for a refresh",
         tone: 'info',
       };
     case 'backoff':
+      if (detail === 'probe_min_interval') {
+        return {
+          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          tone: 'warning',
+        };
+      }
       return { text: `Backing off${until}`, tone: 'warning' };
     case 'host_cap':
       return {

@@ -239,6 +239,7 @@ mod tests {
             }),
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);

@@ -178,7 +178,7 @@ impl Harness {
             _ => "2.1.272 (Claude Code)",
         };
         let path = self.bin.join(name);
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n\
@@ -191,7 +191,6 @@ impl Harness {
             ),
         )
         .expect("write the stand-in agent");
-        set_executable(&path);
         path
     }
 
@@ -228,8 +227,7 @@ for line in sys.stdin:
         let mut paths = Vec::new();
         for name in ["claude", "claude-code-acp", "claude-agent-acp"] {
             let path = self.bin.join(name);
-            std::fs::write(&path, &script).expect("write the ACP stand-in");
-            set_executable(&path);
+            ah_test_process_tree::write_executable(&path, &script).expect("write the ACP stand-in");
             paths.push(path);
         }
         paths.swap_remove(0)
@@ -257,6 +255,8 @@ for line in sys.stdin:
             .env("ANTHROPIC_API_KEY", "sk-ant-sub-session-reporting-fixture")
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("IN_AGENT_SHELL")
             .env_remove("AH_DETACHED_CHILD")
             .env_remove("AH_DETACH_AGENTS")
@@ -321,7 +321,7 @@ for line in sys.stdin:
                     })
                     .await;
             });
-            command.env("AH_SUPERVISOR_SESSION_ID", parent);
+            command.env("AH_NOTIFY_SESSION_ID", parent);
         }
         let output = command.output().expect("run the launcher");
         self.record("launch", &output);
@@ -650,7 +650,7 @@ fn a_sandboxed_sub_session_can_send_its_blocker_command() {
     });
     let own_namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
     harness.fake_agent("claude", &format!(
-        "set -e\n[ \"$(readlink /proc/self/ns/pid)\" != '{}' ]\n'{}' agent command message \"$AH_SUPERVISOR_SESSION_ID\" --message 'need identity'\nwrite_report 'outcome: blocked — need identity'",
+        "set -e\n[ \"$(readlink /proc/self/ns/pid)\" != '{}' ]\n'{}' agent command message \"$AH_PARENT_SESSION_ID\" --message 'need identity'\nwrite_report 'outcome: blocked — need identity'",
         own_namespace.display(), env!("CARGO_BIN_EXE_ah")
     ));
     let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
@@ -903,6 +903,7 @@ mod settlement {
                 ("AH_SESSION_ID", None),
                 ("AH_TENANT_ID", None),
                 ("AH_SUPERVISOR_SESSION_ID", parent.map(std::ffi::OsStr::new)),
+                ("AH_NOTIFY_SESSION_ID", None),
                 ("AH_SESSION_REPORT_FILE", None),
             ]);
             let sessions = ah_cli::run_sessions::RunSessions::with_database_path(&database, &id)
@@ -1079,6 +1080,7 @@ mod settlement {
                 "AH_SUPERVISOR_SESSION_ID",
                 Some(std::ffi::OsStr::new("waiting-parent")),
             ),
+            ("AH_NOTIFY_SESSION_ID", None),
             ("AH_LAUNCH_REPORTING_CONTEXT", None),
         ]);
         let path = ah_core::session_report_file::session_report_file(&session.id).unwrap();
@@ -1356,6 +1358,7 @@ mod settlement {
                 "AH_SUPERVISOR_SESSION_ID",
                 Some(std::ffi::OsStr::new("waiting-parent")),
             ),
+            ("AH_NOTIFY_SESSION_ID", None),
             ("AH_LAUNCH_REPORTING_CONTEXT", None),
         ]);
         let mut config = ah_agents::AgentLaunchConfig::new("unused")
@@ -1373,9 +1376,16 @@ mod settlement {
         .expect("configure the sub-session");
         let env: std::collections::BTreeMap<_, _> = config.env_vars.into_iter().collect();
         assert_eq!(
-            env.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str),
-            Some("waiting-parent")
+            env.get("AH_PARENT_SESSION_ID").map(String::as_str),
+            Some("waiting-parent"),
+            "the direct parent travels through the command env, so the sandbox keeps it"
         );
+        assert_eq!(
+            env.get("AH_SUPERVISOR_SESSION_ID"),
+            None,
+            "sub-session reporting never re-targets the notification recipient"
+        );
+        assert_eq!(env.get("AH_NOTIFY_SESSION_ID"), None);
         let report = PathBuf::from(&env[ah_core::session_report_file::SESSION_REPORT_FILE_ENV]);
         let artifacts =
             PathBuf::from(&env[ah_core::session_report_file::SESSION_ARTIFACTS_DIR_ENV]);

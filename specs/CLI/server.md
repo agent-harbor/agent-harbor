@@ -779,6 +779,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
+                                                          [--scope account-limits:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -809,8 +810,15 @@ DESCRIPTION
                   and issue none of their own while it is valid
                   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
-                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
-                  Fails when no proxy has registered.
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names,
+                  the store it serves and the logins it holds, and (the
+                  custodian's health, decisions Q75 and Q86 of
+                  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75))
+                  whether the custodian's unattended sync runs (`sync:` ok,
+                  stale, failing or never) and the state of the limit view
+                  the proxy reads (`limits:` fresh, or stale
+                  `limit_view_stale` or missing `limit_view_missing`, whose
+                  load is not counted). Fails when no proxy has registered.
   tokens list     The tokens visible to you, never their values (an owner or
                   operator sees every token of the organization).
   tokens revoke   Revoke a token by id.
@@ -823,6 +831,13 @@ DESCRIPTION
                   Mint the proxy's service token (`ahps_...`) for
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
+                  --scope (repeatable) grants more than introspection and
+                  registration; the one scope is `account-limits:write`, with
+                  which the proxy reports the limit windows of the responses
+                  it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
+                  without it the server refuses them (403) and the proxy
+                  logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -841,6 +856,10 @@ EXAMPLES
   # On an operator's machine: mint the proxy's service token, then copy the
   # file to the proxy host (it must stay mode 0600 there).
   ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
+
+  # The same, for a proxy that reports account limits to the server.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --output proxy-1.token
 
   # On a device: issue its proxy token into the store launches read.
   ah servers proxy --server home register
@@ -1783,6 +1802,19 @@ OPTIONS
   --allow-containers <yes|no>   Permit nested containers (default: yes)
   --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents
+  --allowed-tools <JSON>        Run the agent CLI with exactly these tools: a JSON array
+                                 of the CLI's own tool names and permission rules, e.g.
+                                 '["Read","Edit(./report/**)"]'. The agent's permission
+                                 prompts are then NOT bypassed and a call outside the
+                                 list is refused without asking; `[]` allows no tool.
+                                 Only an agent whose launcher enforces it accepts it
+                                 (today `claude`); any other agent refuses to start. The
+                                 REST server passes a task's `allowedTools` here
+                                 ([REST-Service/API.md](../REST-Service/API.md),
+                                 "Per-task tool allow-list").
+  --read-only-workspace         Bind the workspace read-only in the Linux sandbox
+                                 (needs --sandbox); --mount-rw paths outside it stay
+                                 writable. Refused without the Linux sandbox.
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)

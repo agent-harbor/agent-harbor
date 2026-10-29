@@ -21,6 +21,7 @@
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only",
   "dependencies": {
+    "@agent-harbor/sdk": "workspace:*",
     "commander": "^13.1.0",
     "zod": "^4.1.13"
   },

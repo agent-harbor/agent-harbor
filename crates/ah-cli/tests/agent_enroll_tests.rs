@@ -8,7 +8,7 @@
 //! - Required flags are validated
 //! - Parity with `ah-followerd` behavior given the same arguments
 
-use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::enroll::EnrollArgs};
+use ah_cli::{AgentCommands, Commands, agent::enroll::EnrollArgs};
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
@@ -36,7 +36,7 @@ fn test_cli_parsing_enroll_spiffe() {
         "spiffe://example.org/ah/serve",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { ref subcommand })
@@ -64,7 +64,7 @@ fn test_cli_parsing_enroll_files() {
         "/path/to/key.pem",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -98,7 +98,7 @@ fn test_cli_parsing_enroll_vault() {
         "executor",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -133,7 +133,7 @@ fn test_cli_parsing_enroll_exec() {
         "/usr/local/bin/get-creds.sh",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -173,7 +173,7 @@ fn test_cli_parsing_enroll_follower_settings() {
         "my-fleet",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -204,7 +204,7 @@ fn test_cli_parsing_enroll_execution_settings() {
         "--non-interactive",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -222,7 +222,7 @@ fn test_cli_parsing_enroll_execution_settings() {
 fn test_cli_enroll_requires_remote_server() {
     let args = vec!["ah", "agent", "enroll"];
 
-    let result = Cli::try_parse_from(args);
+    let result = ah_cli::try_parse_on_ah_main_stack(args);
     assert!(result.is_err());
     // Use expect_err instead of unwrap_err since Cli doesn't implement Debug
     match result {
@@ -253,7 +253,7 @@ fn test_enroll_files_requires_cert_file() {
         "/path/to/key.pem",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -282,7 +282,7 @@ fn test_enroll_files_requires_key_file() {
         "/path/to/cert.pem",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -311,7 +311,7 @@ fn test_enroll_vault_requires_vault_addr() {
         "executor",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -340,7 +340,7 @@ fn test_enroll_vault_requires_pki_role() {
         "https://vault.example.com:8200",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -367,7 +367,7 @@ fn test_enroll_exec_requires_command() {
         "exec",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -456,7 +456,7 @@ fn test_parity_default_values() {
         "https://ap.example.com",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -498,7 +498,7 @@ fn test_parity_execution_mode_determination() {
         "true",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -524,7 +524,7 @@ fn test_parity_execution_mode_determination() {
         "false",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
@@ -545,7 +545,7 @@ fn test_parity_execution_mode_determination() {
         "https://ap.example.com",
     ];
 
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {

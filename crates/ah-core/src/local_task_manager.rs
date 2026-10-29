@@ -2665,6 +2665,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::PriorityChanged(_) => {
                             "PriorityChanged".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::LlmTraffic(_) => {
+                            "LlmTraffic".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmTrafficCapReached(_) => {
+                            "LlmTrafficCapReached".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4180,7 +4186,10 @@ fn convert_api_session_event(
         | ApiSessionEvent::LinkSpans(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => None,
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
+        | ApiSessionEvent::LlmTraffic(_)
+        | ApiSessionEvent::LlmTrafficCapReached(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

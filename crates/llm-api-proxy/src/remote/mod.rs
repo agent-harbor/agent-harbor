@@ -14,6 +14,8 @@
 //!   held logins (placeholder refreshes, issuer discovery, refusals).
 //! - [`capture`]: capture sessions — their bound account, policy and the
 //!   per-session request logs.
+//! - [`health`]: account health, when `401`s mark an account unhealthy
+//!   (decision Q95).
 //! - [`selection`]: proxy-side account selection, the limit book and the
 //!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
 //! - [`path_policy`]: the requests of an injected host that may carry the
@@ -23,6 +25,9 @@
 //! - [`server`]: the TLS-first `serve-remote` listener.
 //! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
 //!   (`raw-tls-mitm-launch --remote-proxy`).
+//! - [`shim_link`]: the credential shim's link from the device relay to the
+//!   proxy's switch coordinator
+//!   (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
@@ -33,14 +38,19 @@ pub mod auth;
 pub mod auth_host;
 pub mod ca;
 pub mod capture;
+pub mod credential_pipe;
 pub mod custody;
+pub mod health;
 pub mod injection;
 pub mod path_policy;
 pub mod relay;
+pub mod relay_log;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;
+pub mod shim_link;
 pub mod state;
+pub(crate) mod switch_coordinator;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
@@ -52,10 +62,11 @@ pub use capture::{
     WELL_KNOWN_CAPTURE_SESSIONS,
 };
 pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
+pub use health::AccountHealthMonitor;
 pub use injection::{
-    AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
-    RegistryCredentialSource, SelectedCredential, SelectionRequest, UpstreamCredential,
-    UpstreamCredentialSource,
+    AccountSelection, CredentialAudience, HELD_CREDENTIAL_MISSING, InjectionError,
+    ROTATING_CREDENTIAL_UNSUPPORTED, RegistryCredentialSource, SelectedCredential,
+    SelectionRequest, UpstreamCredential, UpstreamCredentialSource,
 };
 pub use selection::{LimitBook, SelectionReason, SelectionSettings};
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
@@ -63,4 +74,7 @@ pub use server_verifier::{
     CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
     ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,
 };
-pub use state::{CaCustody, CaMetadata, CaStateDir, KeyLocation, ProxyCa};
+pub use state::{
+    CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
+    ProxyCa,
+};

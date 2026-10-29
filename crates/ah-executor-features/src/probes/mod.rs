@@ -13,6 +13,37 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long one tool command of a probe (`docker version`, `appium
+/// --version`, `nvidia-smi …`) may take: below the runner's default per-probe
+/// timeout, so a hung tool is reported by name and killed before the runner
+/// gives up on the whole probe.
+pub(crate) const TOOL_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Run one tool command of a probe, bounded by `timeout`.
+///
+/// The tool runs with stdin from `/dev/null` and, on Unix, in a process group
+/// of its own; one that does not answer in time — or whose probe is dropped by
+/// the runner's own timeout — is killed with its group, so no hung tool (or
+/// the payload its shim started) is left behind. A tool that is missing
+/// answers `None` quietly; one that hangs answers `None` with a warning naming
+/// the command line.
+pub(crate) async fn tool_output(
+    command: tokio::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    match ah_proc_contain::bounded_output::probe_output_async(command, timeout).await {
+        Ok(output) => Some(output),
+        Err(error) if error.is_not_found() => {
+            tracing::debug!(error = %error, "probed tool is not installed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "executor feature probe command failed");
+            None
+        }
+    }
+}
+
 /// One per-feature detection routine. Probes are platform-gated: a
 /// probe that doesn't apply to the host OS returns Ok(None).
 #[async_trait]

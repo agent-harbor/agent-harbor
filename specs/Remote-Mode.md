@@ -1,7 +1,7 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-09-23
+last_updated: 2026-10-28
 ---
 
 # Remote Mode Architecture
@@ -82,6 +82,16 @@ The **local resident daemon** (`ah-server`) owns all network transport between t
 - **No Per-Command Connection Storms**: Individual CLI commands (`ah session view`, `ah session stop`), local TUI dashboards, and background workers never open independent connections to remote servers. They connect strictly to the local daemon over the local IPC socket (`control_sock`).
 - **Resilience & Reconnection**: If an upstream connection drops, the local daemon manages exponential-backoff retries and diff-recovery replays. Local UI surfaces and CLI commands continue operating against cached state and receive seamless reconnection events.
 
+**As implemented (Federated-Remote-Daemon M1).** The pool is `ah_server::server_pool::ServerConnectionPool`, started by the daemon runtime (`crates/ah-cli/src/daemon/runtime.rs`, `crates/ah-cli/src/daemon/server_pool.rs`):
+
+- **Transport.** One `RestClient` per enabled entry, built for a single long-lived connection: HTTP/2 negotiated through ALPN over `https://`, HTTP/2 with prior knowledge (h2c, which every `ah server` accepts) over `http://`. A plaintext server that answers in HTTP/1.1 only gets HTTP/1.1 keep-alive for that connection attempt (the stream then holds one connection and requests share one more). Redirects are never followed, so the credential stays on the configured URL. Requests and the stream are multiplexed on the one HTTP/2 connection; callers take the pooled client per operation (`ServerConnectionPool::client`).
+- **Credential.** Resolved with the `--server <name>` resolution (`server_access::resolve_server_access`): the stored `ah login` session, renewed through the client's `CredentialRenewal` hook, else the catalog's API key; plus `user_id` attribution. Resolved again after the server refuses it.
+- **Stream and liveness.** The one long-lived stream is the server's tray feed (`GET /api/v1/metrics/tokens?scope=fleet`), read over the pooled connection; its frames feed the desktop tray's multi-server roll-up (§3.4 tray aggregation), which therefore no longer opens a subscription of its own. A server is offline when the stream ends or stays silent for 45 s, when the 15-second health probe (`GET /api/v1/healthz`) fails or takes over 10 s, or when an HTTP/2 PING goes unanswered. A server that does not serve the stream is kept online by the probe alone.
+- **Reconnect.** Exponential backoff from 1 s, doubling, jittered ±20 %, capped at 30 s. Connecting does not reset it: a connection resets the backoff only once it has proved stable, i.e. it delivered a stream frame or a successful health probe at least **10 s** after it came online (the _stability window_: five tray frames, and shorter than the probe interval, so a healthy server is recognized at its first frame after 10 s and a stream-less one at its first probe). A connection that drops sooner — a server that accepts and closes at once, or crashes on every connect — counts as one more failure, so the delay keeps doubling up to the cap instead of retrying about once a second forever. `consecutive_failures` in the status rows follows the same rule.
+- **Presence and status.** Online/offline changes are published to the pool's subscribers and observers (the tray marks the server offline). The control socket answers `GetServerConnections` with one row per server — state, negotiated protocol, whether the stream is up, last-seen and probe round-trip time, consecutive failures, pending retry delay, failure kind and a credential-free error — which `ah servers status` prints.
+- **Catalog changes.** The pool is reconciled at startup, by the `servers` config-reload subsystem (`ah servers add|remove`), and by a 5-second re-read of the catalog file, so adding, removing, enabling, disabling or editing an entry takes effect without a restart; an unchanged entry keeps its connection.
+- **Diff recovery (Federated-Remote-Daemon M2).** The coarse lifecycle feed (§3.2) carries a resume cursor; the daemon keeps the cursor of the last change it applied per server across reconnects, so after an outage the server replays exactly the changes it missed and the daemon's session index converges without listing anything. It lists the server's sessions only when the server cannot replay (first connection, a cursor older than the server's replay window, a server restart).
+
 ### 3.2 Adaptive Traffic Throttling (Smart Subscriptions)
 
 To prevent network saturation, cloud egress charges, and excessive local CPU load across large fleets, the daemon employs an **adaptive subscription model**:
@@ -99,6 +109,12 @@ To prevent network saturation, cloud egress charges, and excessive local CPU loa
 3. **Automatic Downgrade**:
    - When the user detaches, closes the tab, or scrolls away from the session in the dashboard, the local daemon detects that zero local subscribers remain.
    - It signals the upstream server to stop streaming fine-grained frames, returning to the coarse ambient subscription.
+
+**As implemented (Federated-Remote-Daemon M2).**
+
+- **Lifecycle feed (server).** `GET /api/v1/session-lifecycle/events` is an authenticated, tenant-scoped Server-Sent Events stream (scoped like `GET /api/v1/sessions`: the caller's organization, and within a team context org-level sessions plus the caller's team). Frames: `lifecycle` (a `SessionLifecycleEvent`: `kind` = `session_created`, `session_status_changed`, `session_completed` — any terminal status, the `status` field says which, so `SessionFailed` is `session_completed` with `status: failed` — or `session_removed`; plus session id, status, previous status, agent, credential-free repository URL and timestamps), `resync` and `caught_up`. Each `lifecycle` frame's SSE `id` is a cursor `<epoch>-<seq>`; `?after=<cursor>` (or `Last-Event-ID`) replays exactly the later changes and then sends `caught_up`. A missing, malformed, foreign-epoch or too-old cursor gets `resync` first: the client lists the sessions and continues on the same stream. The source is a per-process journal the session stores fill at every status change (creation, `update_session`, the recorder's terminal publication, a refresh that finds a newer durable status, deletion), keeping the last 4096 changes; a server restart starts a new epoch. Contract: `ah_rest_api_contract::session_lifecycle`.
+- **Coarse sync (daemon).** `ah_server::lifecycle_sync` follows each pooled server's feed through `ServerConnectionPool::client` (one more HTTP/2 stream on the server's one connection) into `ah_server::session_index::RemoteSessionIndex` (session id → server, status, agent, repo, timestamps; per-server sync state). Servers without the feed are refreshed from their session list every 60 s while online. The control socket answers `GetRemoteSessions` with the index.
+- **Elevation and downgrade (daemon).** `SubscribeSessionEvents(session_id[, server])` on the control socket elevates the session: the daemon opens `GET /api/v1/sessions/{id}/events` and `GET /api/v1/sessions/{id}/pty` through the pooled client and fans their frames out to every local subscriber as `SessionStreamFrame` pushes (a late subscriber starts from the frames already streamed). Each subscription holds a lease counted down on drop — `UnsubscribeSessionEvents`, the control connection closing, or the forwarding task ending — and at zero the elevation is aborted, which resets both upstream streams. After a reconnect the event stream resumes from its history cursor; the PTY stream restarts with the server's backlog (`connected { resumed: true }`). There is no separate "stop" call to the server: closing the stream is the signal.
 
 ### 3.3 Federated Multi-Server TUI Dashboard & Concurrency
 
@@ -130,6 +146,14 @@ All session inspection and control commands (`ah session list`, `ah session view
    - If `<id>` belongs to a local session, the daemon handles it directly against local storage and local processes.
    - If `<id>` belongs to a remote server (`Server A`), the daemon transparently proxies the command over its persistent connection to `Server A`.
 3. **Zero Locality Friction**: The user does not need to know which server or machine is running a session. Running `ah session attach session-xyz` or `ah session stop session-xyz` works immediately from any terminal on the workstation.
+
+**As implemented (Federated-Remote-Daemon M3).**
+
+- **Routing table (daemon).** `ah_server::session_router::SessionRoutingTable`, held by the `UpstreamBroker`, maps a session id to `Locality::Local` or `Locality::Remote(<server>)`, in this order: a session the daemon's own session store holds (the store behind its loopback REST API, which the CLI's local path reads) is local; otherwise the M2 index of remote sessions (`RemoteSessionIndex::server_of`) names its server; a session the index does not list yet is asked for on every online server (`GET /api/v1/sessions/{id}`, in parallel, 5 s per server) before the call fails, and a hit is added to the index. Local first means a session that both this daemon and a server know is handled here.
+- **Proxying.** A remote operation goes through the session's server's pooled client (`ServerConnectionPool::client`, taken per operation): one more HTTP/2 stream on the daemon's one connection to it, 60 s at most. A server that is not online is never dialled for it; the answer is its `GetServerConnections` row. The routing table does not run local operations: it answers `local` and the caller keeps its local path, so local sessions behave exactly as before.
+- **Control socket.** Five requests appended after M2's (`GetSession`, `StopSession`, `SendSessionPrompt` — `SendPrompt` remains the task manager's follow-up prompt —, `GetSessionDiff` with an optional file path and `SessionFileDiffQuery`, `GetSessionTimeline`), each with an optional server name, all answered with a JSON `Result<SessionRouteReply, String>`: `local`; `remote` with the server's JSON answer; `remote_failed` with its HTTP status and problem detail; `server_offline` with the status row; `not_found` with the servers asked and those that could not be (offline ones, with their state). `Err` is a daemon without a pool or a malformed session id. Replies never carry a credential.
+- **CLI.** `ah session view`, `stop`, `prompt`, `diff` and `timeline` with no explicit target first ask a running daemon. A remote session's answer is printed exactly as the local one is (same text, same `--json` document, same exit status). `view` stays local-first (an explicit `--session-socket` / `--remote-via-daemon`, or a session socket on this machine, is used with no daemon call); a remote session is viewed read-only through the daemon's M2 elevation of it (`SubscribeSessionEvents`, rendering its PTY frames; typed keys are dropped and the log says so; the Share popup points at `ah session share --server`), and leaving the viewer releases the elevation. A session on an offline server fails with that server's state, last error and next retry. A session nobody knows takes the local path, whose error then names the servers that were asked.
+- **Fallback.** The pre-M3 behaviour is kept, unchanged, when the command names a target (`--server`, `--remote-server`, `--api-base-url` or their environment variables, or a configured `remote-server`), when no daemon is running (brokering never starts one; the local path decides that as before), and when the running daemon cannot broker (no pool, or a daemon that predates these requests, which closes the connection on a request it cannot decode). Brokering takes full session ids; prefix expansion still lists the local target's sessions.
 
 ### 3.6 Federated Search Across Upstream Servers & Enrolled Executors
 
@@ -265,16 +289,16 @@ Implementation tracking and verification criteria for Remote Mode live in:
 - [`milestones/2026-09-24-Remote-Mode.milestones.org`](../milestones/2026-09-24-Remote-Mode.milestones.org) (Core CLI flags & tray rollup)
 - [`milestones/2026-09-25-Federated-Remote-Daemon.milestones.org`](../milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) (Persistent connection pool, adaptive throttling, federated dashboard, CLI brokering, federated search)
 
-| Feature / Component                             | Status | Description                                                                                                           |
-| :---------------------------------------------- | :----: | :-------------------------------------------------------------------------------------------------------------------- |
-| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                   |
-| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.               |
-| **Persistent Upstream Connection Pool**         |   ☐    | Local daemon maintains 1 persistent connection per server with auto-reconnect and diff recovery.                      |
-| **Adaptive Event Streaming**                    |   ☐    | Coarse lifecycle subscriptions by default; elevate to granular PTY/events only when local UI views session.           |
-| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.         |
-| **Transparent CLI Brokering**                   |   ☐    | Route `ah session view/attach/stop/prompt` through local daemon to correct remote server via session routing table.   |
-| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                   |
-| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots. |
+| Feature / Component                             | Status | Description                                                                                                                      |
+| :---------------------------------------------- | :----: | :------------------------------------------------------------------------------------------------------------------------------- |
+| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                              |
+| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.                          |
+| **Persistent Upstream Connection Pool**         |   🚧   | Done (FRD M1, M2): 1 persistent connection per server, probes, jittered backoff reconnect, status RPC, diff recovery.            |
+| **Adaptive Event Streaming**                    |   ✅   | Done (FRD M2): lifecycle feed with resume cursor, daemon session index, on-demand elevation and downgrade over the pool.         |
+| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.                    |
+| **Transparent CLI Brokering**                   |   🚧   | Done (FRD M3): `ah session view/stop/prompt/diff/timeline` routed through the daemon's session routing table; `attach` in M5/M7. |
+| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                              |
+| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots.            |
 
 ---
 

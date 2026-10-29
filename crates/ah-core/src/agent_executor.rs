@@ -2100,6 +2100,52 @@ else:
         );
     }
 
+    /// Muse campaign M4: with `ah muse` in place, `has_direct_launcher()` is
+    /// true for Muse, so a daemon/TUI launch runs `ah muse …` rather than the
+    /// generic `ah agent start --agent muse`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn muse_launcher_command_uses_direct_launcher_shape() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "muse",
+                "muse-invented-model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                Some("/tmp/task-manager.sock"),
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert_eq!(args.get(1).map(String::as_str), Some("muse"), "{args:?}");
+        assert!(
+            !args.windows(4).any(|w| w == ["agent", "start", "--agent", "muse"]),
+            "muse must use the direct launcher path, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "muse-invented-model"]),
+            "the muse launcher should receive the selected model, got args={args:?}"
+        );
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn grok_launcher_command_uses_direct_launcher_shape() {
@@ -2932,6 +2978,7 @@ else:
             mmap_exec_allowlist: Vec::new(),
             allow_escape: None,
             sudo: None,
+            read_only_workspace: None,
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
 

@@ -26,6 +26,18 @@ unable to address task files. The task-scoped Gemini settings also set
 `toolPermission` to `always-proceed`, because `agy --print` has no interactive
 reader for an approval prompt.
 
+These seed files (`.gemini/antigravity-cli/settings.json` and
+`cache/onboarding.json`) are written only into a home Agent Harbor owns. A
+`--home-isolation host` launch runs `agy` in the caller's own home, or with
+`--account` in a projection home whose entries are links into it, so the
+files there are the caller's own agy settings: the launch leaves them
+unchanged, and the command line alone carries its permission posture
+(`--dangerously-skip-permissions`, `--sandbox=false`, `--add-dir`). In an
+owned home each file is replaced atomically, never written through a link,
+and nothing is seeded below a directory on the way that is a link. (Earlier
+releases replaced the caller's `~/.gemini/antigravity-cli/settings.json` on
+every host-home launch.)
+
 AntiGravity rejects active workspace paths containing dot-prefixed components.
 REST-provisioned worktrees therefore use the visible
 `~/AgentHarborWorkspaces` cache by default. Deployments can override this with
@@ -50,6 +62,11 @@ Antigravity operates as a single-instance Electron application. Multiple workspa
 - A per-branch JSON configuration is registered under `~/.gemini/config/projects/<project-uuid>.json`.
 - The workspace directory is mapped inside `~/.gemini/projects.json`.
 - Prompt delivery is routed specifically to the isolated project ID.
+
+In remote LLM proxy mode an `antigravity` launch is refused (decision Q56,
+[Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)):
+the launch attaches to the running application, whose language server holds the
+login and makes the model calls outside the relay; `agy` is served instead.
 
 ### Session continuation (conversation resume)
 
@@ -115,7 +132,12 @@ Both store the login in the same places:
 2. **Token files** (fallback), written only when the keyring cannot be used:
    - CLI stack: `<GEMINI_DIR or ~/.gemini>/antigravity-cli/antigravity-oauth-token`.
      This is also the only place older `agy` releases kept the login, so it is
-     called the _legacy_ file below.
+     called the _legacy_ file below. `antigravity-cli` is the CLI stack's
+     default data root; `--app_data_dir=<name>` moves the whole root, the
+     token file included, to `<GEMINI_DIR or ~/.gemini>/<name>/` (measured on
+     1.3.5: with `--app_data_dir=antigravity` and the login only in
+     `antigravity-cli`, agy asks for a browser sign-in), so a projected login
+     is also placed in the `antigravity` and `antigravity-ide` roots.
    - Login stack: `$HOME/.gemini/jetski-standalone-oauth-token`. This stack
      ignores `GEMINI_DIR`.
 
@@ -159,6 +181,84 @@ saves, when either of these holds:
 `agy` has no setting or variable that disables the keyring. `GEMINI_DIR`
 relocates the CLI stack's state directory; it does not relocate the login
 stack's files, and the keyring is per login session, not per `HOME`.
+
+#### Where the app data directory is
+
+`agy` keeps its CLI-stack state — the login file `antigravity-oauth-token`,
+the keyring-unavailable marker `cache/antigravity-keyring-unavailable`,
+`settings.json`, conversations and logs — in one **app data directory**,
+`$HOME/.gemini/<name>`. The hidden option `--app_data_dir` names it; the
+default is `antigravity-cli`. ✓ Observed on 2026-10-25 with agy 1.2.3,
+1.3.5, 1.4.5 and 1.4.7 (Linux; the 1.4.x musl releases), each run with a
+temporary `HOME`, no network, `-p`, and its file accesses traced with
+`strace`; every release behaved the same:
+
+| Arguments / environment                                                                                                                                                        | Login file agy opened (under `$HOME`)                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| none                                                                                                                                                                           | `.gemini/antigravity-cli/antigravity-oauth-token`                                        |
+| `--app_data_dir=foo`, `--app_data_dir foo`, `-app_data_dir=foo`, `-app_data_dir foo`, before or after `-p`                                                                     | `.gemini/foo/antigravity-oauth-token`                                                    |
+| `--app_data_dir=first --app_data_dir second`                                                                                                                                   | `.gemini/second/…` (the last occurrence wins)                                            |
+| `--app_data_dir=sub/dir`, `=foo/`, `=./rel`, `=a/../b`                                                                                                                         | `.gemini/sub/dir/…`, `.gemini/foo/…`, `.gemini/rel/…`, `.gemini/b/…` (cleaned lexically) |
+| `--app_data_dir=../up`, `=..`, `=.`                                                                                                                                            | `up/…`, `$HOME` itself, `.gemini` itself                                                 |
+| `--app_data_dir=../../out`                                                                                                                                                     | outside `$HOME` (`<parent of HOME>/out/…`)                                               |
+| `--app_data_dir=~/tilde`                                                                                                                                                       | `.gemini/~/tilde/…` (no `~` expansion)                                                   |
+| `--app_data_dir=` (empty)                                                                                                                                                      | `.gemini/antigravity-oauth-token`                                                        |
+| `--app_data_dir=/abs/path`                                                                                                                                                     | none: agy exits with `Failed to start: must not be absolute`                             |
+| `--add-dir --app_data_dir=foo`, `--model --app_data_dir=foo`                                                                                                                   | the default (the option took it as its value)                                            |
+| `-- --app_data_dir=foo`, or a positional argument                                                                                                                              | none: agy refuses the argument and exits                                                 |
+| `GEMINI_DIR=<elsewhere>`, with or without the option                                                                                                                           | unchanged: `GEMINI_DIR` moves neither                                                    |
+| `ANTIGRAVITY_APP_DATA_DIR`, `ANTIGRAVITY_GEMINI_DIR`, `JETSKI_APP_DATA_DIR`, `ANTIGRAVITY_CONFIG_REL_DIR`, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` (names found in the 1.4.7 binary) | unchanged                                                                                |
+
+With a session bus address that cannot be reached, agy also opened the
+marker in the same directory (`.gemini/<name>/cache/antigravity-keyring-unavailable`);
+none of the traced runs opened `.gemini/jetski-standalone-oauth-token` or
+`.gemini/cache/antigravity-keyring-unavailable`. With no login in the
+directory agy printed `Authentication required. Please visit the URL to
+log in` and waited for a browser sign-in. These observations supersede the
+static reading above where they differ: `GEMINI_DIR` does not relocate the
+CLI stack's files in any traced release. The option-value rule follows Go's
+`flag` package, and agy 1.2.3 to 1.4.7 list the same options that take a
+value (`--add-dir`, `--agent`, `--conversation`, `--effort`,
+`-i`/`--prompt-interactive`, `--input-format`, `--json-schema`,
+`--log-file`, `--mode`, `--model`, `--output-format`, `-p`/`--print`/`--prompt`,
+`--print-timeout`, `--project`). macOS was not traced; the Go code paths
+are the same (`$HOME`-relative).
+
+Agent Harbor follows this in remote mode
+([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](../Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees),
+decision Q58) and in session discovery (`app_data_dir_from_args` takes the
+last occurrence; an absolute value names no data root).
+
+Open items, not yet aligned with these traces:
+
+- **Session discovery still honours `GEMINI_DIR`.** The Gemini home of the
+  caller (`gemini_dir_for_current_user`) and of a running agy
+  (`process_gemini_dir`) is `$GEMINI_DIR` when set, and the session writer,
+  the recorder ingest, `ah health` and the session-file audit resolve it the
+  same way, although no traced release reads it. With `GEMINI_DIR` unset or
+  `$HOME/.gemini` (as every Agent Harbor launch sets it) the result is the
+  same; with it pointing elsewhere discovery looks in a directory agy never
+  writes. _Fix direction:_ resolve the data roots from `HOME` alone in every
+  one of those modules, together.
+- **A stored account is projected into three app data directories only.**
+  Outside remote mode the account's login is written to `antigravity-cli`,
+  `antigravity` and `antigravity-ide` of the managed home and of the
+  host-home projection (whose rebuilt directories hold it and a fresh marker
+  each), and the re-import reads all three (HL13: `ai` passes
+  `--app_data_dir=antigravity`). Any other `--app_data_dir` finds no login: a
+  one-shot host-home launch is refused before agy starts with a message
+  naming `--app_data_dir`; an interactive or isolated launch reaches agy's
+  browser sign-in. _Fix direction:_ the shared resolver
+  (`app_data_dir_values`, `app_data_dir_under_home`) for the projection, the
+  re-import and the mirror's rebuilt directories, as decision Q58 does for
+  the placeholder.
+- **A host-home launch's native log goes into the caller's agy directory.**
+  The launch passes `--log-file <home>/.gemini/antigravity-cli/agy-<session>.log`
+  (`agy.log` without a session id), which for `--home-isolation host` is the
+  caller's own `~/.gemini/antigravity-cli`: the file is the launch's, but an
+  unrecorded launch shares `agy.log` with the caller's own runs. _Fix
+  direction:_ a log file under the Agent Harbor state root for a home the
+  launch does not own.
 
 #### `ah credentials import agy`
 
@@ -238,8 +338,9 @@ decision Q32). The design rests on these observations of the released agy
 an intercepting test proxy:
 
 - **Where the login is read.** agy 1.4.5 reads
-  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and ignores
-  `GEMINI_DIR` for it (with `GEMINI_DIR` pointing elsewhere, its login there
+  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (the default app
+  data directory; [§ Where the app data directory is](#where-the-app-data-directory-is))
+  and ignores `GEMINI_DIR` for it (with `GEMINI_DIR` pointing elsewhere, its login there
   was not found and agy started its interactive login, writing its state
   under `$HOME/.gemini/antigravity-cli`). The jetski file alone is not read
   either. So a placeholder needs its own `HOME`.
@@ -319,10 +420,39 @@ These gaps are tracked in
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../../crates/ah-cli/tests/vault_sync_e2e.rs):
   `e2e_imported_google_logins_push_without_include_rotating` (an agy and a
   Gemini import are sealed and uploaded by a plain push),
-  `e2e_imported_rotating_logins_stay_local_until_include_rotating` (Codex and
+  `e2e_imported_rotating_logins_never_fan_out_without_a_custodian` (Codex and
   `grok login` imports are held back) and
   `e2e_minted_long_lived_claude_token_syncs_without_include_rotating`.
 - [`crates/ah-cli/src/agent/start_tests.rs`](../../crates/ah-cli/src/agent/start_tests.rs):
   `agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring`,
   `agy_account_reimports_a_token_rotated_into_either_file` and
   `remote_agy_credential_files_cover_both_token_paths`.
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.gemini/antigravity-cli/antigravity-oauth-token`, read only because agy's own keyring-unavailable marker is fresh (the run also hides the session bus). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Cloud Code, Unleash and the token endpoint answered by the probe and `llm-api-proxy test-server`. **Sessions:** `agy -p` and the TUI (theme and terms screens answered).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/agy.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions      | native-file, 503   | native-file, 401       | native-file, next turn |
+| ------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.1.10        | kept A (1 retry)   | no retry (turn failed) | kept A                 |
+| 1.2.3 – 1.4.7 | kept A (4 retries) | no retry (turn failed) | kept A                 |
+
+| Versions      | ui-login, 503          | ui-login, 401          |
+| ------------- | ---------------------- | ---------------------- |
+| 1.2.3 – 1.4.7 | no retry (turn failed) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- agy retries `503` (not `529`, which it treats as final) with the old login (1.1.10 once, later releases four times); a `401` fails the turn; the next turn keeps the old login.
+- **UI login** (`/logout` while the turn is pending): it **deletes the login file** and the pending turn fails.
+- **Second-session login:** none (agy signs in at start only when it has no login). **Programmatic:** no documented interface.
+
+**Selected strategy:** Every measured version: **M6**.
+
+**Needs a real test account:** The Google sign-in at start.

@@ -98,6 +98,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -316,10 +317,11 @@ fn add_grok(
 }
 
 /// `ah credentials add grok` runs `grok login` and stores its OAuth login,
-/// which carries a refresh token. On a vault-enrolled device `add` seals it,
-/// which is the specified opt-in into sync, so it must record the account as
-/// `rotating-token` and print the concurrent-use warning
-/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+/// which carries a refresh token. It must record the account as
+/// `rotating-token` and print the concurrent-use warning, and on a
+/// vault-enrolled device it must not seal it: a rotating login is never sealed
+/// for every device (decision Q59 of `specs/Remote-LLM-Proxy.md`; before Q59
+/// `add` sealed it, the opt-in into sync).
 #[cfg(unix)]
 #[test]
 fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
@@ -339,14 +341,21 @@ fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
 
     assert_eq!(report["action"], "added");
     assert_eq!(report["credential_kind"], "rotating-token");
-    assert_eq!(
-        report["vault_object"],
-        ah_vault::object_id("grok-login", "grok").as_str(),
-        "add seals the login on a vault-enrolled device"
+    assert!(
+        report["vault_object"].is_null(),
+        "add never seals a rotating login, even on a vault-enrolled device: {report}"
     );
     assert!(
-        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}")),
-        "a sealed rotating add must print rotating_credential_warning"
+        ah_vault::Vault::open(home.path().join("credentials"))
+            .read_sealed_object(&ah_vault::object_id("grok-login", "grok"))
+            .expect("read")
+            .is_none(),
+        "nothing was sealed for the rotating login"
+    );
+    assert!(
+        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}"))
+            && stderr.contains("Stored on this device only"),
+        "a rotating add must print rotating_credential_warning and that it stays local"
     );
     assert_eq!(
         account.credential_kind,

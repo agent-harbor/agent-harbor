@@ -1,0 +1,56 @@
+{
+  "description": "An integer beyond +-(2^53 - 1) is refused at its field (I-JSON, RFC 7493): JavaScript would read 9007199254740993 as 9007199254740992, so the SDKs and the server would validate and digest different documents. Every double at or beyond 2^53 is an integer, so 1e21, 1e300 and 1.7976931348623157e308 are refused too. Those are the only diagnostics: the unknown field is not reported.",
+  "definitionText": "{\n  \"id\": \"w\",\n  \"schemaVersion\": 1,\n  \"unknownField\": true,\n  \"inputSchema\": {\"type\": \"integer\", \"maximum\": 9007199254740992},\n  \"body\": {\"kind\": \"sequence\", \"id\": \"main\", \"steps\": [\n    {\"kind\": \"extension\", \"id\": \"x\", \"extension\": \"acme.x\", \"version\": \"1\",\n     \"payload\": {\"a\": 1e21, \"b\": [12345678901234567890], \"c\": -9007199254740993, \"ok\": 9007199254740991, \"fine\": 1.5e300}},\n    {\"kind\": \"condition\", \"id\": \"c\",\n     \"test\": {\"op\": \"eq\", \"left\": {\"op\": \"literal\", \"value\": 1e300}, \"right\": {\"op\": \"literal\", \"value\": 1.7976931348623157e308}},\n     \"whenTrue\": {\"kind\": \"extension\", \"id\": \"y\", \"extension\": \"acme.x\", \"version\": \"1\", \"payload\": [9007199254740992.0]}},\n    {\"kind\": \"wait\", \"id\": \"w1\", \"until\": {\"on\": \"humanResponse\", \"question\": \"q\"}, \"timeoutSeconds\": 100000000000000000000}]},\n  \"output\": {\"op\": \"literal\", \"value\": -1e21}\n}",
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "inputSchema.maximum"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].payload.a",
+        "node": "x"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].payload.b[0]",
+        "node": "x"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].payload.c",
+        "node": "x"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[0].payload.fine",
+        "node": "x"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].test.left.value",
+        "node": "c"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].test.right.value",
+        "node": "c"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].whenTrue.payload[0]",
+        "node": "y"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[2].timeoutSeconds",
+        "node": "w1"
+      },
+      {
+        "code": "malformed",
+        "field": "output.value"
+      }
+    ]
+  }
+}

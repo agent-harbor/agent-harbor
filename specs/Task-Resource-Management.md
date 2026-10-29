@@ -218,9 +218,10 @@ Each row is a way an actor or substrate can fail, and how the model contains it.
 A control loop closes the gap between each intent row's **desired** terminal
 state and its **observed** state. It runs:
 
-- **on startup** — every server replica, and every local daemon, reconciles
-  before serving new work, so durable state is re-established after a crash,
-  upgrade, or reboot; and
+- **on startup** — every server replica, and every local daemon, reconciles as
+  it starts, so durable state is re-established after a crash, upgrade, or
+  reboot (a local daemon runs these passes in the background and does not hold
+  its readiness for them, see § 7); and
 - **periodically**, and on an explicit "state unknown, reconcile now" signal
   from an adapter.
 
@@ -257,7 +258,7 @@ query answers the same question in a fraction of the time.
 responsibility, not a readiness one.** A scoped pass still produces the correct
 `matched` and `unmatched` sets — it asked about precisely those rows — but it
 cannot produce the _unknown_ set. So the daemon runs one **full** pass in the
-background immediately after it becomes ready, and every periodic pass
+background immediately after the startup passes, and every periodic pass
 thereafter is full. This does not weaken the quarantine guard: an unknown
 resource is **never** destroyed on first sighting (see the next paragraph — it
 must persist across `≥ 2` scans and meet a minimum age), so moving the first
@@ -275,6 +276,148 @@ compare creation time to the restored horizon; reconstruct leases from tags;
 require operator approval for the remainder) is specified in
 [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) §3 and
 applies to every substrate.
+
+### Owner death and the leak GC
+
+The reconciler above can only reap what **its** ledger names, and only after the
+salvage window. Two classes escaped it on real hosts and filled ZFS pools: local
+resources whose ledger was a test daemon's deleted database, and retained
+(time-travel) snapshots, which the reconciler never reaps. Their processes
+escaped too: a killed launcher left its sandbox's setup helper reparented to
+init and its workload spinning a core for 8–15 hours, its mount namespace
+keeping branch clones busy (see
+[issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org](../issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org)
+and
+[issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org](../issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org)).
+The following guarantees close those gaps (Linux, ZFS).
+
+**Processes.** A sandbox never outlives its launcher, however the launcher
+ends:
+
+- _Normal exit and failure._ The workload's shell is the init of the sandbox's
+  PID namespace; when it exits the kernel kills every other process in the
+  namespace, including ones that left its session or process group.
+- _`SIGTERM`, `SIGINT`, `SIGHUP`._ `ah sandbox` requests the launcher lifecycle
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)): the
+  signals are forwarded to the sandbox, so `ah` survives them and still runs its
+  teardown. Its delegated-scope supervisor stops the scope with the same signal.
+- _`SIGKILL`_, which no handler sees. Every link of the chain carries
+  `PR_SET_PDEATHSIG(SIGKILL)`: the relaunched `ah` inside the delegated scope
+  dies with the supervisor that started it, the setup helper with that `ah`,
+  and the namespace init with the setup helper — and the init's death ends the
+  namespace. `ah agent start` arms the same death signals without taking over
+  its own signals (`Sandbox::dying_with_launcher`). A PID-namespace init's death
+  is the mechanism, not a cgroup or a subreaper, because it holds for every
+  launcher (with or without a delegated cgroup) and for processes that escaped
+  the session, the process group and the cgroup alike.
+- _Orphans from builds without these guarantees_ — a setup helper whose parent
+  is a process named `init` or `systemd` (the host's init, the user's service
+  manager; being pid 1 is not enough, since a container's pid 1 can be a live
+  launcher) — are ended by the leak GC below (each
+  namespace init first, then the helper; a pid is signalled only after its start
+  time is re-checked), and at the start of every `ah sandbox` run.
+
+**ZFS objects.** A session-owned workspace closure (a clone and its private
+origin snapshot) is destroyed by its owner's teardown on normal exit, on
+failure, and after a forwarded `SIGTERM`/`SIGINT`/`SIGHUP`. For `SIGKILL` the
+detached owner-liveness worker (`ah agent workspace heartbeat`) watches the
+owner's pid and start time and tears the closure down when it dies. The worker
+runs in a session of its own, so a terminal's or a process group's signal does
+not reach it, and — when its owner runs in a delegated `ah sandbox` scope — in a
+transient scope of its own, so stopping the owner's scope does not kill it.
+
+For when the worker is lost too (an OOM kill, a reboot), the owner records its
+ownership in the **owner registry**: one file per closure or retained snapshot
+in a per-user directory that does not depend on `HOME`, `AH_HOME` or any daemon
+database (`/var/tmp/agent-harbor-zfs-owners-<uid>`, mode 0700, verified before
+use), naming the objects, their `ah:branch`, and the owner's pid, start time,
+boot id and the PID and time namespaces the pid was read in. It is written
+**before allocation**: a session workspace's record names
+the planned clone and snapshot before either exists (its owner is the
+allocating process, or — for an `ah branch create` run by a launcher — that
+launcher), and is rewritten with the worker's owner when the worker starts; a
+retained snapshot's record is written before the snapshot is taken. A crash
+between allocation and the worker's start therefore still leaves a record. A
+**persistent** workspace (a user branch, or a session workspace promoted to
+outlive its owner) is recorded as persistent, before allocation or at
+promotion (the session record is removed before the ledger promotion, so a
+failure to write the persistent one leaves the workspace unattributed, never
+session-owned): the GC never collects it. A record is removed by the normal
+teardown, or pruned once none of its objects exists and its owner is dead.
+
+**Holders.** Before deciding, the GC finds which processes hold each object
+(from `/proc`): a process whose mount namespace — told apart by its
+`mountinfo` differing from the GC's own — has the dataset mounted privately
+(no `shared:`/`master:` propagation tag, so a host unmount does not reach it),
+or whose working directory or root is inside the dataset's mount point. A held
+object is never selected, whatever its tier. A process whose `mountinfo`
+cannot be read is not seen; the snapshots daemon's destroy then fails with
+`EBUSY` and the object is kept. Every busy failure names the holders visible to
+the GC (pid, `comm`, uid), or says that none is visible.
+
+The **leak GC** destroys an object of this deployment only in one of two tiers.
+Common to both: the object's `ah:owner` (this deployment), `ah:branch`,
+`ah:lease-id` and `ah:lifecycle` are all set **locally** (inherited values
+never count); no process holds it; no clone the GC is not also destroying
+depends on it (clones go first, a snapshot only with all its clones); no
+persistent record, and no persistent workspace intent of the local
+resource-intent ledger, names it or its branch; and the local ledger could be
+read at all (a pass that cannot read it destroys nothing).
+
+1. **Attributed** — a record in **this user's** registry names that exact
+   object, with the same `ah:branch` and a kind matching its lifecycle (exactly
+   one record per branch), and the recorded owner is **provably dead**: its
+   boot id differs from the running boot's, or — when the record was written in
+   the GC's own PID and time namespaces, without which a pid proves nothing —
+   its pid is gone, a zombie, another user's, or names a process with another
+   start time. An owner whose liveness cannot be read protects its objects
+   like a live one. Then:
+   - a session-workspace object once it is older than the **dead-owner grace**
+     (default 10 minutes, `AH_LEAK_GC_DEAD_OWNER_GRACE_SECS`), which leaves the
+     owner's own teardown and its worker time to finish;
+   - a retained snapshot older than the **maximum age** (default 72 hours,
+     `AH_LEAK_GC_RETAINED_MAX_AGE_HOURS`), or beyond the newest **maximum
+     count** of retained snapshots of its dataset (default 32,
+     `AH_LEAK_GC_RETAINED_MAX_PER_DATASET`) and older than one hour.
+2. **Unattributed retained snapshots** — no record exists for its branch, no
+   record anywhere names the object, the local ledger holds no non-terminal
+   intent naming it or its branch, and its `ah:lifecycle` is
+   `retained-snapshot` on a snapshot: destroyed once older than the retained
+   maximum age (`AH_LEAK_GC_UNATTRIBUTED_RETAINED_MAX_AGE_HOURS`, default 72
+   hours).
+
+An unattributed **workspace** clone or snapshot (`ah:lifecycle`
+`ephemeral-workspace`) is **never** destroyed by the GC, however old. Nothing on
+the object tells a leaked session workspace from a persistent branch: the
+daemon accepts no other lifecycle on a clone, both are named
+`<dataset>-ah_branch_<id>`, and both stop renewing their lease once their
+creator exits. A persistent branch whose ledger this host's GC cannot read (an
+older build's, another `AH_HOME`'s) would be indistinguishable from a leftover,
+and destroying it is data loss. `ah health` reports such objects instead, and
+`ah branch rm` or `ah gc zfs-snapshots` removes them on an operator's decision.
+A clone carrying the retained-snapshot lifecycle is never selected either.
+
+Destruction goes through the privileged snapshots daemon's exact operations
+(which re-check the AH properties under the daemon's mutation fence), so the
+GC works for an unprivileged user wherever `ah branch rm` does. A snapshot whose
+clone could not be destroyed is kept. Every destruction is logged with its
+tier and reason. A record none of whose objects exists any more is pruned once
+its owner is dead. Another deployment's objects, and objects with incomplete or
+inherited AH properties, are never destroyed.
+
+The leak GC runs in the local `ah` daemon every 10 minutes
+(`AH_LEAK_GC_INTERVAL_SECS`), the orphaned-sandbox half also at the start of
+every `ah sandbox` run; an orphaned sandbox is ended once it is a minute old
+(`AH_LEAK_GC_ORPHAN_MIN_AGE_SECS`). `AH_LEAK_GC_ENABLED=0` disables both.
+`ah health` runs the same selection without destroying anything and reports,
+under **Leaked resources**: session workspaces with a dead owner, retained
+snapshots past the bounds, and this deployment's objects older than a day that
+neither a record nor the ledger tracks (count, how many the next pass reclaims,
+oldest age, size, names), the
+objects in use with their holders, the orphaned sandboxes (helper and init
+pids, age, workload CPU), and the remediation for each. `ah gc zfs-snapshots`
+(§6) and `ah branch rm` remain the explicit surface for removing unattributed
+objects.
 
 ## 5. The resource-provider contract
 
@@ -374,15 +517,29 @@ Providers today: **Cloud VM adapters** (per
   the providers' `recover()` escalations (e.g. the gated FSKit reset). The same
   R1–R3 invariants and reaper semantics apply; only the substrate and the
   inventory command differ.
-- **The daemon publishes its PID file only after the startup passes complete**,
-  so those passes are on its readiness path and their cost is its startup
-  latency. They therefore run against the **ledger-scoped** inventory described
+- **The daemon does not hold its PID file for the startup passes.** They do
+  work per ledger row (an existence probe for every intent whose handle is
+  down, a lease renewal through the privileged daemon for every live ZFS
+  closure, re-establishment, reaps), each a substrate command whose latency on
+  a loaded pool is far above its idle cost. Awaited before the PID file, a busy
+  host with a large ledger kept its daemon unreachable for more than ten
+  minutes (issue
+  [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+  The daemon therefore starts them in a background task as it starts and
+  publishes its PID file without waiting; the order inside that task is
+  unchanged (startup re-establishment, startup reconcile, cleanup-candidate
+  publish, then the background full pass and the periodic loop), so the passes
+  never overlap one another. Serving meanwhile is safe for the same reason the
+  periodic pass may run while the daemon serves: a new launch commits its own
+  intent first, a resumed session re-mounts its branch on demand, and nothing
+  is reaped without the ledger and inventory evidence the pass collects. The
+  startup passes still run against the **ledger-scoped** inventory described
   in §4: for ZFS, one `zfs list` naming the active intents' datasets and
   snapshots instead of a whole-pool enumeration. A named target that does not
   exist is the normal answer (`zfs list` exits non-zero and still prints the
   rows that do exist); only a real control-plane diagnostic fails the query.
-  The first **full** enumeration runs in the background immediately after
-  readiness.
+  The first **full** enumeration follows the startup passes in the same
+  background task.
 
 ### Hosted ledger ownership
 

@@ -1065,6 +1065,7 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
     }
 

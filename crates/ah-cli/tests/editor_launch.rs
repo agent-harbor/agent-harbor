@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 
 use ah_cli::editor::{EditorLaunchArgs, SupportedEditor, build_launch_plan};
-use clap::Parser;
 
 #[test]
 fn editor_launch_builds_sandboxed_neovim_environment() {
@@ -68,7 +67,7 @@ fn editor_launch_accepts_emacs_and_vim_aliases() {
 
 #[test]
 fn editor_launch_cli_parses_trailing_editor_args() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "launch",
@@ -78,7 +77,8 @@ fn editor_launch_cli_parses_trailing_editor_args() {
         "--",
         "--quick",
         "README.md",
-    ]);
+    ])
+    .expect("ah parses the editor launch command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");

@@ -228,6 +228,7 @@ async fn spawn_m2_server_with_recordings_dir(
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -255,6 +256,7 @@ async fn spawn_m2_server_with_recordings_dir(
         ahr_event_writers: None,
         tray_metrics: None,
         multi_server_tray: None,
+        servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         onboarding: None,
@@ -416,6 +418,7 @@ async fn spawn_m2_server_with_recordings_dir(
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
     };
 
     let server = Server::with_state(config, state).await?;
@@ -508,6 +511,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 

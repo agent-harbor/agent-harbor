@@ -1,11 +1,13 @@
 # Graph Workflows and `--loop=custom`
 
-<!-- cspell:words fixpoint -->
+<!-- cspell:words fixpoint preorder -->
 
 > **Status:** ◐ Versioned contracts and the shared durable operation API are
 > implemented (GW1, `session` operations), and so are `script`, `workflow`,
 > `integration` and `wait` operations with their receipts, reconciliation and
-> wait-event buffer (GW2); graph authoring, execution, and the WebUI are
+> wait-event buffer (GW2), and the typed graph builders of both SDKs with the
+> server-authoritative graph validator and canonical serialization (GW3);
+> graph execution, authoring workspaces, the registry and the WebUI are
 > proposed.
 
 ## Overview
@@ -48,13 +50,13 @@ Code anchors: [program driver](../ah-lib/loops/program/implement.ts),
 
 ### Loop modes and shipped graphs
 
-| Mode      | Control flow and visualization                                                                                                 |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                          |
-| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes at the existing decision points.                                  |
-| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                             |
-| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes. |
-| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.          |
+| Mode      | Control flow and visualization                                                                                                    |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                             |
+| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes that **fork the canonical Manager session to decide** (`FM-AREQ25`). |
+| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                                |
+| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.    |
+| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.             |
 
 Represent existing rigid/smart phase order, default review strategy, consent,
 completion gates, and isolation behavior as versioned shipped graph templates.
@@ -437,9 +439,11 @@ the same containment, lease and ambiguity rules as a server's own executor.
 
 ### Graph definition and builder
 
-Add typed graph constructors to `@agent-harbor/workflow-sdk`, backed by the
-shared SDK. Preserve the existing `Workflow` CLI class. Constructors produce
-`WorkflowGraph` data; they do not execute tasks during graph construction.
+[status:implemented] Typed graph constructors live in `@agent-harbor/workflow-sdk`
+(`graph.ts`), backed by the shared SDK, and in the Python `agent_harbor.graph`
+module with the same constructors. The existing `Workflow` CLI class is
+unchanged. Constructors produce `WorkflowDefinition` data; they do not execute
+tasks during graph construction.
 
 A versioned definition contains `id`, `schemaVersion`, `inputSchema`,
 `outputSchema`, `body`, `assets`, and completion/resource policies. Nodes have
@@ -470,29 +474,218 @@ runtime authority. Arbitrary closures are not serializable graph expressions.
 | Wait          | Suspend on a durable deadline, event, operation result, or human response without holding an agent process.        |
 | Repeat-until  | Execute a scoped body and test its completion predicate after each round; checkpoint iteration and carried values. |
 
-An illustrative builder shape:
+A builder program (TypeScript; the Python program is the same with
+`snake_case` names, options as keyword arguments, `define_graph(id, body, ...)`,
+`and_`/`or_`/`not_`, and `for_each(..., binding=...)`):
 
 ```typescript
-export default defineGraph({
+import {
+  defineGraph,
+  eq,
+  inputRef,
+  observe,
+  repeatUntil,
+  sequence,
+  stateRef,
+  workflow,
+  writeGraph,
+} from '@agent-harbor/workflow-sdk';
+
+const divergence = observe('divergence', 'repository.branch-divergence', {
+  input: { repository: inputRef('repository') },
+  outputSchema: { type: 'object', properties: { commitsAhead: { type: 'integer' } } },
+});
+const graph = await defineGraph({
   id: 'agents-promotion',
   inputSchema: RepositoryInput,
-  body: repeatUntil({
-    id: 'promote',
-    body: sequence([
-      workflow('campaign', 'agents-to-dev', { input: ref('input.repository') }),
-      observe('divergence', 'repository.branch-divergence'),
+  body: repeatUntil('promote', {
+    maxIterations: 5,
+    carried: [{ name: 'rounds', initial: 0, next: stateRef('rounds') }],
+    body: sequence('round', [
+      workflow('campaign', 'agents-to-dev@rev-1', {
+        input: { repository: inputRef('repository') },
+      }),
+      divergence,
     ]),
-    until: eq(ref('divergence.commitsAhead'), 0),
+    until: eq(divergence.out('commitsAhead'), 0),
   }),
 });
+await writeGraph(graph, '.ah/graph-authoring', await sdk.negotiateWorkflowGraph());
 ```
+
+- Every node has a caller-chosen stable `id`; constructors take it first.
+  Operation constructors (`session`, `script`, `workflow`, `action`,
+  `observe`) take typed `input` bindings and an `outputSchema`; control
+  constructors (`sequence`, `condition`, `parallel` with an `all`/`any`/`quorum`
+  join, `forEach`, `repeatUntil` with `carried` state) take named bodies;
+  `waitForDeadline`/`waitForEvent`/`waitForNode`/`waitForHuman` build waits;
+  `extension` preserves an unknown kind. A node's `position` (and a
+  container's `collapsed`) go to the layout, never the definition.
+- **Typed ports.** A node declared with an `outputSchema` carries the
+  TypeScript type that schema describes, so `node.out('commitsAhead')` is
+  checked at compile time against the schema; `waitForNode` returns the
+  waited node's type and a `forEach` body builder receives a typed loop
+  variable. The validator checks the same paths against the same schemas.
+- **Closures are refused.** Expression slots take expressions built by `ref`,
+  `eq`, `and`, … or JSON values (literals). A closure — or anything else JSON
+  cannot carry: a symbol, a bigint, a set, bytes, a class instance, a
+  non-finite number, a cycle — is an `unserializable` diagnostic naming its
+  node and field, and `defineGraph`/`define_graph` refuses to emit a graph
+  that would silently drop it. The one callback accepted, a `forEach` body
+  builder, runs once at construction.
+- **Assets.** `script(id, path)` assets are pinned when the graph is defined
+  (so `defineGraph` is asynchronous in TypeScript): read from the graph's
+  `assetRoot` by the SDK's `readScriptAsset`/`read_script_asset` — the reader
+  `pinScriptAsset`/`pin_script_asset` use — which resolves symlinks and
+  refuses any path that leads outside the root, digested, and listed in
+  `assets` with an explicit `interpreter` only when it differs from the one the
+  extension implies. The pinned bytes are the asset bundle the graph is
+  validated against.
+- **Serialization.** `compileGraph`/`WorkflowGraph.compile` validate and then
+  serialize the canonical semantic graph — byte for byte what the server's
+  `WorkflowDefinition::canonical_json` produces ([Graph validation](#graph-validation)),
+  so the SDK's `sha256:` digest is the definition's execution identity — and
+  the layout as a separate
+  canonical document; `writeGraph`/`write` put them in `workflow.graph.json`
+  and `workflow.layout.json`. `negotiateWorkflowGraph()` (Python
+  `negotiate_workflow_graph()`) refuses a server that does not read the
+  builder's `schemaVersion` and returns the server's validation context: the
+  node kinds and operators it reads and its `graphNodes`/`graphDepth` limits.
+
+Scripts with arbitrary internal control flow remain explicit opaque nodes; the
+UI does not imply that their internals have been statically understood.
+Condition evaluators declare observation-only capabilities and bounded
+execution (GW9, with custom observation workflows).
+
+### Graph validation
+
+[status:implemented] One validator decides whether a document is a definition
+the server will run: `ah_rest_api_contract::workflow_graph`, used by the
+server through `ah_rest_server::workflow_graph` with the server's JSON Schema
+compiler and advertised contract and limits. Both SDKs carry ports of it
+(`js-libs/sdk/src/workflow-graph.ts`, `agent_harbor/workflow_graph.py`) so an
+author sees the same diagnostics before sending anything; shared golden
+fixtures (`crates/ah-rest-api-contract/tests/fixtures/workflow-graphs/`) hold
+all three to one answer — diagnostics, canonical bytes and digest — per
+document. The one deliberate asymmetry: the SDKs check that a declared schema
+is an object or a boolean, and only the server compiles it, because the server
+owns the dialect. The TypeScript port imports no Node built-in (it digests with
+the SDK's own synchronous SHA-256), so a browser bundle such as the WebUI's can
+load it; only `readScriptAsset`/`pinScriptAsset` reach the filesystem, through
+dynamic imports.
 
 Validate unique IDs, reachable nodes, typed references, scoped loop variables,
 asset availability, recursion/depth/concurrency limits, and resource policies.
-Unknown condition results wait/block; they never select the false branch.
-Condition evaluators declare observation-only capabilities and bounded execution.
-Scripts with arbitrary internal control flow remain explicit opaque nodes; the
-UI does not imply that their internals have been statically understood.
+Everything a definition alone decides is checked at definition time, by all
+three validators, with the diagnostics below; what depends on the registry or
+on a running execution is checked there, by the milestone named:
+
+| Requirement           | At definition time (GW3: server and both SDKs)                                                                                                                               | With the registry or at run time                                                                                                                                                                                                                                                                                                                                 |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unique IDs            | `duplicate_id`; `invalid_identifier` for the alphabet, reserved roots and shadowing loop variables or carried names.                                                         | —                                                                                                                                                                                                                                                                                                                                                                |
+| Reachable nodes       | The definition is a tree from `body`, so every node is reachable unless a constant closes the way: a literal test or a for-each over a literal empty list (`constant_test`). | —                                                                                                                                                                                                                                                                                                                                                                |
+| Typed references      | `unknown_reference`, `reference_out_of_scope`, `dependency_cycle`, `unknown_port`, `type_mismatch`, `unknown_coerced` (phase 2).                                             | —                                                                                                                                                                                                                                                                                                                                                                |
+| Scoped loop variables | A loop variable or carried value is visible only inside its loop (`reference_out_of_scope`) and may not shadow a node or an enclosing one (`invalid_identifier`).            | —                                                                                                                                                                                                                                                                                                                                                                |
+| Asset availability    | `asset_invalid`/`asset_unavailable`: every `script` names a listed asset with a runnable interpreter, and — given the bundle — the bytes match the pinned digest.            | Placement on an executor that runs the pinned interpreter and has the asset's `requiredCapabilities` (GW4).                                                                                                                                                                                                                                                      |
+| Recursion limits      | Nodes nest at most `graphDepth` deep (narrowed by `maxDepth`), expressions at most 32 (`limit_exceeded`).                                                                    | A `workflow` node names a registry revision, so only the registry knows what it invokes: validate/publish resolves pinned references transitively and refuses an unknown revision, an invocation cycle, or a chain deeper than `graphDepth` (GW7); the runtime bounds a run's nested-workflow path, including graphs started through commands and routers (GW4). |
+| Depth limits          | As above, and at most `graphNodes` nodes (`limit_exceeded`).                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                                                |
+| Concurrency limits    | A parallel's branch count and a for-each's `maxConcurrency` at most the definition's `maxConcurrency` (`limit_exceeded`).                                                    | The run-wide number of concurrently running operations across nested fan-outs and items (GW4).                                                                                                                                                                                                                                                                   |
+| Resource policies     | Shape and ranges of `policies`; a repeat's `maxIterations` at most the definition's; `maxDepth` narrows nesting.                                                             | `maxDurationSeconds`, `maxCostTokens` and the run's iteration and concurrency budgets at admission and execution; exhaustion pauses or blocks and is never convergence (GW4).                                                                                                                                                                                    |
+
+Unknown condition results wait or block; they never select the false branch
+(statically, `unknown_coerced` below; at run time, GW4).
+
+A diagnostic is `{code, field, node, message}`: `field` is a path into the
+document (`body.steps[1].input.repository`, `""` for the document), `node` the
+innermost node it belongs to; lists are sorted by field, then code. A refusal
+travels as one `ContractError` whose `violations` list them all. The codes:
+`unsupported_schema_version`, `unsupported_node_kind`, `unsupported_operator`
+(outside schema version 1, or not in the negotiated contract),
+`malformed`, `invalid_identifier`, `duplicate_id`, `schema_invalid`,
+`asset_invalid`, `asset_unavailable`, `limit_exceeded`, `unknown_reference`,
+`reference_out_of_scope`, `dependency_cycle`, `unknown_port`,
+`type_mismatch`, `constant_test`, `unknown_coerced`, `unserializable`
+(builders only) and `layout_invalid`.
+
+Validation has three phases; each runs only when the one before it is clean.
+
+0. **Numbers.** A definition is an I-JSON document
+   ([RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2)):
+   every number is the IEEE-754 double it denotes, and an integer beyond
+   ±(2^53 − 1) — every double at or beyond 2^53 is one, so `1e21` too — is
+   `malformed` at its field, because JavaScript reads `9007199254740993` as
+   `9007199254740992` and the three implementations would otherwise validate
+   and digest different documents. Those are the only diagnostics (the rest
+   may not be what the author wrote). Every other number is taken as its
+   double: `12.0`, `1E2` and `-0` are the integers `12`, `100` and `0`, so
+   `5.0` is a count. The server parses JSON with serde_json's
+   `float_roundtrip`, so a decimal is the nearest double, as JavaScript and
+   Python read it. A literal that overflows a double (`1e400`) is not JSON
+   serde_json reads, so no request carrying one reaches the server's
+   validator; the SDK validators refuse the infinity their readers make of it
+   as `malformed`.
+1. **Structure.** A `schemaVersion` the validator cannot read is the only
+   diagnostic (the rest might mean something else). Then: node kinds and
+   operators against the negotiated contract; required and unknown fields;
+   types and ranges (counts are integers of at least 1, 64-bit counts at most
+   2^53 - 1 so every SDK reads them exactly, wait timeouts at most 366 days);
+   identifiers (node ids, loop variables and carried names are
+   `[A-Za-z][A-Za-z0-9_-]*`, at most 64, never `input` or `state`; ids unique,
+   the first in preorder wins); session roles; registered names; feature
+   requirements, whose `versionReq` is in the canonical form
+   `semver::VersionReq` prints so the digest is stable; schemas; assets (path,
+   digest, interpreter, no duplicates, every `script` naming a listed asset
+   with a runnable interpreter, and — given the bundle — each asset present,
+   UTF-8, at most 128 KiB, and hashing to its digest); and limits: at most
+   `graphNodes` nodes, nesting at most `graphDepth` (narrowed by the
+   definition's `maxDepth`) without reading below the limit, expressions at
+   most 32 deep, and the definition's own `maxIterations` and
+   `maxConcurrency` over each repeat, for-each and parallel fan-out.
+2. **Semantics.** A reference (`ref`, `exists`) names `input`, `state.<name>`
+   of an enclosing repeat, a loop variable in scope, or a node whose result is
+   GUARANTEED to exist where it is read: an earlier step of an enclosing
+   sequence, the branches of an `all`-join that fails on a failed branch, the
+   last round of a completed repeat body (from after the repeat, and from its
+   `until` and `next`). A conditional branch, a for-each body (from outside),
+   a concurrent branch or a partial join is `reference_out_of_scope`; a node
+   that can only run after the reading point — a later step, or a node inside
+   the node whose test or items read it — is a free `dependency_cycle`, as is a
+   wait on itself, on a later step, or a set of waits across branches that
+   closes a loop with the branches' own order. A wait on another node may
+   reach into a concurrent branch only for a node that runs exactly once
+   there. Control nodes have no result (`unknown_port`). **Typed ports:** a
+   path into a result follows the declared schema — the declared `properties`
+   of an object ARE its port unless `additionalProperties` admits more, an
+   array is indexed by number, a scalar has no fields — and a wait on a node
+   has that node's result type, a loop variable its items' type. **Types:** a
+   condition's test, a repeat's `until` and a completion predicate are
+   boolean, a for-each's items an array, a deadline a string, a correlation
+   key a string or number, ordered comparisons compare numbers or strings,
+   logical operands are boolean and `length` takes an array, string or
+   object. A literal test is a `constant_test` (an unreachable branch, or a
+   loop that never repeats or never converges), and so is a for-each over a
+   literal empty list (an unreachable body). **Unknown observations:** an
+   observation's result may be unknown, and an unknown condition waits or
+   blocks — it never selects the false branch — so `exists()` over an
+   observation, which would turn an unknown into a definite `false`, is
+   `unknown_coerced`.
+
+A layout (`{nodes: {<id>: {x, y}}, collapsed: [<id>]}`) is validated apart
+from its definition: it may name only the definition's nodes and collapse only
+nodes with a body. The canonical semantic serialization
+(`WorkflowDefinition::canonical_json`, `canonical_graph_json`) is the typed
+definition with serde's defaults applied, object keys in code-point order,
+strings escaped as serde_json escapes them, no whitespace, and every number in
+ECMAScript's `Number::toString` form
+([RFC 8785 §3.2.2.3](https://www.rfc-editor.org/rfc/rfc8785#section-3.2.2.3)):
+`12`, `0`, `0.5`, `0.000001`, `1e-7`, `5e-324`. That is the native form in
+TypeScript and the one the server (`ecmascript_number`) and Python
+(`format_number`) implement, and the fixtures pin it; together with phase 0 it
+makes the bytes depend only on the values, never on which language parsed
+them. Layout is never an input to it; a layout's own canonical form
+(`WorkflowLayout::canonical_json`) writes its `f64` coordinates the same way.
+(Operation input digests keep serde_json's number format; they are not graph
+documents.)
 
 ### Lowering and durable execution
 
@@ -759,7 +952,72 @@ GW2 hosted executions (operations on an organization's executor):
   [command_dispatch_worker.rs](../crates/ah-cli/src/agent/command_dispatch_worker.rs),
   [commands.rs](../crates/ah-local-db/src/commands.rs).
 
+GW3 (typed graph builders, validation and canonical serialization):
+
+- Validator, diagnostics, canonical serialization and preorder traversal —
+  `validate_workflow_definition`, `compile_workflow_definition`,
+  `validate_workflow_layout`, `diagnostics_error`,
+  `WorkflowDefinition::canonical_json`/`nodes`, `WorkflowNode::children`:
+  [workflow_graph.rs](../crates/ah-rest-api-contract/src/workflow_graph.rs);
+  the graph documents' number form and canonical bytes —
+  `canonical_graph_json`, `ecmascript_number`, `graph_content_digest`,
+  `WorkflowLayout::canonical_json` — in
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs);
+  the operation-boundary limits it shares (`MAX_QUESTION_CHARS`,
+  `MAX_WAIT_TIMEOUT_SECONDS`, `MAX_DESCRIPTION_CHARS`, `SUB_SESSION_ROLES`,
+  `is_registered_name`) moved into
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs).
+- The server's validation context (its schema compiler, contract and limits):
+  [workflow_graph.rs](../crates/ah-rest-server/src/workflow_graph.rs); one
+  advertised `graphNodes`/`graphDepth` for both graphs in
+  [task_graph.rs](../crates/ah-rest-server/src/task_graph.rs).
+- SDK ports of the validator and the canonical serializer, the SDK's
+  browser-safe SHA-256, the confined asset reader (`readScriptAsset` /
+  `read_script_asset`, shared with `pinScriptAsset`), and
+  `negotiateWorkflowGraph`:
+  [workflow-graph.ts](../js-libs/sdk/src/workflow-graph.ts),
+  [sha256.ts](../js-libs/sdk/src/sha256.ts),
+  [index.ts](../js-libs/sdk/src/index.ts),
+  [workflow_graph.py](../python-libs/agent-harbor-sdk/agent_harbor/workflow_graph.py),
+  [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
+- The typed constructors: [graph.ts](../packages/workflow-sdk/src/graph.ts)
+  and [graph.py](../python-libs/agent-harbor-sdk/agent_harbor/graph.py).
+
 ## Key Integration Tests
+
+- [`e2e_gw_builder_validation_and_roundtrip`](../crates/ah-rest-server/tests/gw_builder.rs)
+  (GW3) boots a real server and runs a TypeScript builder program
+  (`@agent-harbor/workflow-sdk`, from source) and a Python one
+  (`agent_harbor.graph`) as processes. Both negotiate the workflow-graph
+  contract with the server and build the same graphs: the promotion loop, the
+  same loop laid out differently, a graph of nested scopes (a script asset
+  pinned from disk, an all-join, a concurrent wait typed by the waited node, a
+  condition, a for-each typed by its input, deadline/event/human waits, an
+  extension whose payload holds `12.0`, `1e-7` and `0.000001`), a graph of
+  scope, cycle, typed-port, unknown-observation,
+  constant and type errors, a graph holding closures, a graph of an
+  unsupported schema version, and the nested graph against a contract
+  without `forEach`. The server's validator re-serializes every written
+  `workflow.graph.json` to the same bytes and digest (identical across the two
+  languages, numbers included: `12`, `1e-7`, `0.000001`), layouts round-trip through `WorkflowLayout` and moving nodes
+  leaves the digest unchanged, every invalid graph gets exactly the SDK's
+  diagnostics, closures never reach a document, and changed or missing asset
+  bytes are refused.
+- [`workflow_graph_fixtures_agree_with_the_canonical_validator`](../crates/ah-rest-api-contract/tests/workflow_graph_fixtures.rs),
+  the TypeScript [workflow-graph.test.ts](../js-libs/sdk/tests/workflow-graph.test.ts)
+  and the Python [test_workflow_graph.py](../python-libs/agent-harbor-sdk/tests/test_workflow_graph.py)
+  run the shared golden fixtures — documents given as JSON text where the
+  number tokens matter (`12.0`, `-0`, `1E2`, `8.1499e-21`, `5e-324`, integers
+  past 2^53 − 1, `1e21`, `1e300`), each parsed by that language's own reader;
+  the Rust run also requires the corpus to produce every diagnostic code a
+  document can carry. The TypeScript suite also checks the SDK's SHA-256
+  against FIPS 180-4 vectors and that no Node built-in is on the static
+  import graph of the SDK's entry point. The builders' own suites
+  ([graph.test.ts](../packages/workflow-sdk/tests/graph.test.ts), whose
+  `@ts-expect-error` compile-time claims `just test-workflow-sdk` type-checks,
+  and [test_graph.py](../python-libs/agent-harbor-sdk/tests/test_graph.py))
+  cover closures, cycles, asset pinning (including symlinks and `..` paths
+  leading out of the asset root) and layout separation.
 
 - [`e2e_gw_operation_contract_and_idempotency`](../crates/ah-rest-server/tests/gw_operations.rs)
   runs real servers over the real database with the TypeScript and Python
@@ -924,6 +1182,7 @@ GW2 hosted executions (operations on an organization's executor):
 ## Related Specifications
 
 - [Trigger Bindings](Trigger-Bindings.md)
+- [Scheduled Tasks](Scheduled-Tasks.md#planned-changes-visually-defined-graph-workflows-and-executive--ceo-trajectory-reviews) — executing visually defined graph workflows with arbitrary gates on a schedule (including the CEO / Executive trajectory review workflow)
 - [Task-Orchestration SDK](Task-Orchestration-SDK.md)
 - [Workflow commands](Workflows.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)

@@ -42,6 +42,13 @@ struct MockState {
     /// The LLM proxy registration `GET /api/v1/llm-proxy/registration`
     /// answers (`404` while unset).
     registration: Arc<Mutex<Option<Value>>>,
+    /// Object ids `GET /api/v1/vault/objects` leaves out of its listing,
+    /// while `GET` and `PUT` of them work as usual
+    /// ([`MockVaultRelay::hide_from_listing`]).
+    hidden_from_listing: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// How many more `PUT`s are stored before every further one is answered
+    /// `503` ([`MockVaultRelay::fail_puts_after`]); `None`: never.
+    puts_before_failure: Arc<Mutex<Option<usize>>>,
 }
 
 /// A running relay; [`MockVaultRelay::stop`] shuts it down.
@@ -110,6 +117,50 @@ impl MockVaultRelay {
         );
     }
 
+    /// Take `id` off the relay, returning `(version, ciphertext)` as it was
+    /// stored: a test hides one device's write from another this way, to
+    /// stage two writes neither device saw before making its own.
+    #[allow(dead_code)]
+    pub fn remove_object(&self, id: &str) -> Option<(i64, String)> {
+        self.state
+            .objects
+            .lock()
+            .expect("lock")
+            .remove(id)
+            .map(|object| (object.version, object.ciphertext))
+    }
+
+    /// Leave `id` out of the object listing (a device that lists the relay
+    /// before it writes does not see it), while a `PUT` of it still meets
+    /// the stored version and a `GET` still answers it: a test stages two
+    /// writes made from the same read this way, the second refused with
+    /// `409` (decision Q69's compare-and-set). [`Self::show_in_listing`]
+    /// ends it.
+    #[allow(dead_code)]
+    pub fn hide_from_listing(&self, id: &str) {
+        self.state.hidden_from_listing.lock().expect("lock").insert(id.to_string());
+    }
+
+    /// List `id` again ([`Self::hide_from_listing`]).
+    #[allow(dead_code)]
+    pub fn show_in_listing(&self, id: &str) {
+        self.state.hidden_from_listing.lock().expect("lock").remove(id);
+    }
+
+    /// Store the next `stored` `PUT`s, then answer every further `PUT` with
+    /// `503` until [`Self::stop_failing_puts`]: a command interrupted between
+    /// two of its uploads, as a crash or a lost connection leaves it.
+    #[allow(dead_code)]
+    pub fn fail_puts_after(&self, stored: usize) {
+        *self.state.puts_before_failure.lock().expect("lock") = Some(stored);
+    }
+
+    /// Store every `PUT` again ([`Self::fail_puts_after`]).
+    #[allow(dead_code)]
+    pub fn stop_failing_puts(&self) {
+        *self.state.puts_before_failure.lock().expect("lock") = None;
+    }
+
     /// Stop serving.
     #[allow(dead_code)]
     pub async fn stop(self) {
@@ -148,6 +199,17 @@ async fn put_object(
         return (StatusCode::BAD_REQUEST, "bad request").into_response();
     }
 
+    {
+        let mut budget = state.puts_before_failure.lock().expect("lock");
+        match budget.as_mut() {
+            Some(0) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "interrupted by the test")
+                    .into_response();
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+    }
     let mut objects = state.objects.lock().expect("lock");
     let stored = objects.get(&object_id).map(|o| o.version).unwrap_or(0);
     let expected_next = stored + 1;
@@ -213,8 +275,10 @@ async fn list_objects(State(state): State<MockState>, headers: HeaderMap) -> Res
         return resp;
     }
     let objects = state.objects.lock().expect("lock");
+    let hidden = state.hidden_from_listing.lock().expect("lock").clone();
     let list: Vec<Value> = objects
         .iter()
+        .filter(|(id, _)| !hidden.contains(*id))
         .map(|(id, o)| json!({ "objectId": id, "version": o.version }))
         .collect();
     (StatusCode::OK, Json(json!({ "objects": list }))).into_response()

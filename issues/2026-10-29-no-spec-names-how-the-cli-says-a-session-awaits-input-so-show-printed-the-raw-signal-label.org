@@ -1,0 +1,101 @@
+#+TITLE: No specification names how the CLI says that a session awaits input, so =ah session list= wrote =awaiting input (estimated)= while =ah session show= wrote =Awaiting input: true= and the raw label =Input signal: settle-heuristic:codex=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 647c32bc28a
+  :area: crates/ah-cli/src/session_cmd.rs, crates/ah-rest-api-contract/src/types.rs, webui/shared/src/components/task-feed/session/SessionCardView.tsx, specs/CLI/session.md, specs/Session-Analytics.md
+  :END:
+
+* Observed
+
+  One awaiting-input state, two renderings across the human-facing CLI at
+  =647c32bc28a=:
+
+  - =ah session list= appended a column in words: =awaiting input=, or
+    =awaiting input (estimated)= when the wait's source label began with
+    =settle-heuristic:= (=format_session_list_row= in =session_cmd.rs=).
+  - =ah session show= printed the boolean and then the wire label as the
+    state itself (=format_session_detail=):
+    #+begin_example
+    Awaiting input: true
+    Input signal: settle-heuristic:codex
+    #+end_example
+    A reader is handed =settle-heuristic:codex= — the recorder's internal
+    name for how it decided — with nothing that says "this is an estimate",
+    which is the one fact the label encodes and the fact =list= spells out.
+
+  The WebUI's session card renders the same field as =Awaiting input= /
+  =Awaiting input (estimated)= with the label in a tooltip
+  (=SessionCardView.tsx=), so the CLI's =show= was the odd one out.
+
+* Expected
+
+  Not specified. =specs/CLI/session.md= § "ah session list" and § "ah
+  session list/show/logs/prompt" do not mention the awaiting-input state at
+  all. =specs/Session-Analytics.md= § "Native CLI turn boundaries" names the
+  labels (=claude-stop-hook=, =codex-task-complete=) and says only that
+  "Session inspection projects these durable boundaries as =awaiting_input=
+  and =awaiting_input_source=" — the fields, not the words a human sees. The
+  contract's doc comment on =awaiting_input_source= ("explicit hook/request
+  identity or a clearly labelled heuristic", =types.rs=) is the only text
+  that says a label can mean "estimate", and no spec says a human rendering
+  must say so.
+
+  Proposed: add a clause to =specs/CLI/session.md= (beside the status-word
+  clause proposed in the related issue) stating that every human-facing
+  rendering of a session's awaiting-input state — =list=, =show=, the WebUI
+  card — prints one phrase, =awaiting input=, with =(estimated)= appended
+  when the wait is a recorder's estimate rather than a hook's or a native
+  turn-end event's evidence; that the source label (=awaiting_input_source=)
+  is a debugging detail that may be shown only as a secondary, labelled
+  line under the phrase, never as the state; and that =--json= carries the
+  label verbatim. The clause should also say which labels count as
+  estimates, since today that is a string-prefix convention
+  (=settle-heuristic:=) that =specs/Session-Analytics.md= no longer mentions
+  after Codex moved to =codex-task-complete= (commit =2013cea4d5f=): no
+  in-tree recorder emits the prefix any more, while =list= and the WebUI
+  still interpret it, so the spec should either name it as a reserved
+  prefix for future heuristics or retire it.
+
+* Evidence
+
+  Code read at =647c32bc28a=: =format_session_list_row= matched
+  =starts_with("settle-heuristic:")= and wrote the phrase; =format_session_detail=
+  wrote =Awaiting input: {bool}= and =Input signal: {source}=. The leaf-parity
+  test =format_session_detail_surfaces_every_rest_leaf_value= required the
+  raw label to appear in =show=, which is why it was printed at all. Found
+  by a CLI-surface audit on 2026-10-28; this file records the gap, not the
+  fix.
+
+  The fix for the =list= / =show= half is on =fix/ah-awaiting-input-rendering=
+  (commit "fix(cli): say a session awaits input in one phrase in =ah session
+  show= and =ah session list="): one helper, =format_awaiting_input=, now
+  yields the phrase for both; =show= prints it as =Input:= with the label on
+  a secondary =signal:= line; the unit test
+  =session_list_and_show_render_awaiting_input_with_one_phrase= pins that
+  the two agree for a hook label, a native turn-end label and a
+  =settle-heuristic:= label, that the raw label never leads, and that the
+  wire keeps it. What remains open is the spec clause and the decision on
+  the =settle-heuristic:= prefix.
+
+* Suggested direction
+
+  Write the clause in =specs/CLI/session.md= next to the status-word clause
+  so the two vocabularies are decided together, and update
+  =specs/Session-Analytics.md= § "Native CLI turn boundaries" to say which
+  labels are evidence and which are estimates. If the prefix is retired,
+  the =(estimated)= branch in =format_awaiting_input= and in the WebUI card
+  goes with it.
+
+* Related
+
+  - [[file:2026-10-28-no-spec-names-the-session-status-word-the-cli-prints-so-list-and-show-drifted.org]]
+    — the same two commands disagreeing on the /spelling/ of the lifecycle
+    status; this issue is the awaiting-input signal, a different field.
+  - [[file:2026-10-28-the-three-session-state-views-disagree-for-a-stopped-session.org]]
+    — the three state views disagreeing on the /state/ itself, not on how
+    one state is worded.
+  - =specs/CLI/session.md= § "ah session list"; =specs/Session-Analytics.md=
+    § "Native CLI turn boundaries".

@@ -101,17 +101,13 @@ async fn enroll_executor(
     std::fs::create_dir_all(&bin_dir)?;
     let marker = root.join(format!("{display_id}.ran"));
     let agent = bin_dir.join(AGENT);
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\necho \"{display_id}\" >> '{}'\nexit 0\n",
             marker.display()
         ),
     )?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
-    }
     let mut path = OsString::from(bin_dir.as_os_str());
     if let Some(inherited) = std::env::var_os("PATH") {
         path.push(":");
@@ -132,6 +128,11 @@ async fn enroll_executor(
                 "AH_EXECUTOR_FEATURES_MANIFEST",
                 manifest_path.into_os_string(),
             ),
+            // The operator's served roots (Executor-Enrollment.md §6.9): the
+            // placed session's working directory is under the test's root,
+            // not under the executor's home (its default served root), and
+            // an executor refuses a cwd it does not serve.
+            ("AH_EXECUTOR_WORKSPACE_ROOTS", root.as_os_str().to_owned()),
         ],
     )?;
     oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, log).await?;

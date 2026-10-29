@@ -544,6 +544,117 @@ async fn e2e_chatgpt_wham_usage_collector_produces_windows() {
     assert_eq!(fixture.calls_of(OPENAI_OAUTH_TOKEN_CALLS), 0);
 }
 
+/// AL27: the `wham/usage` collector reads the account's banked resets from
+/// the same one answer (no other call: the fixture counts one) as the
+/// banked-reset row, beside the limits, and **never sends Codex's Luna
+/// Reserve opt-in** (`x-openai-codex-luna-reserve`), not even when the
+/// credential's own headers carry it. A reshaped `rate_limit_reset_credits`
+/// drifts alone: the collection succeeds with the limits and names the
+/// member's drift for the breakage report.
+#[tokio::test]
+async fn e2e_al27_chatgpt_wham_usage_collector_reads_banked_resets_and_never_sends_the_reserve_header()
+ {
+    use ah_account_limits::api_collectors::CODEX_LUNA_RESERVE_HEADER;
+    use ah_account_limits::{RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT};
+    use ah_cred_test_server::usage::chatgpt_usage_body_with_reset_credits;
+
+    let fixture = Fixture::start().await;
+    let collector = ChatgptWhamUsageCollector::with_base_url(&fixture.url);
+    let login = chatgpt_account(Some(NOW_MS + 3_600_000));
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": 3}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(
+        fixture.calls_of("chatgpt"),
+        1,
+        "the count rides the one usage call"
+    );
+    assert_eq!(collected.windows.len(), 5, "{:?}", collected.windows);
+    let banked = collected
+        .windows
+        .iter()
+        .find(|window| {
+            window.values.window_kind == WindowKind::Credits
+                && window.values.scope == RESET_CREDITS_SCOPE
+        })
+        .expect("the banked-reset row");
+    assert_eq!(banked.values.limit_value, Some(3.0));
+    assert_eq!(banked.values.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+    assert_eq!(banked.values.status, WindowStatus::Ok);
+    assert_eq!(banked.values.source, LimitSource::ProviderApi);
+    assert!(collected.member_drifts.is_empty());
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "the passive reader never opts in to Luna Reserve: {headers:?}"
+    );
+    assert_sends_only(
+        &headers,
+        CHATGPT_WHAM_USAGE_CLIENT_HEADERS,
+        &["chatgpt-account-id"],
+    );
+
+    // Even a credential whose headers carry the opt-in does not send it.
+    let mut carrying = chatgpt_account(Some(NOW_MS + 3_600_000));
+    carrying.headers = AccountHeaders::new([
+        (
+            "authorization".to_string(),
+            format!("Bearer {CHATGPT_TOKEN}"),
+        ),
+        (
+            "chatgpt-account-id".to_string(),
+            CHATGPT_ACCOUNT_ID.to_string(),
+        ),
+        ("X-OpenAI-Codex-Luna-Reserve".to_string(), "1".to_string()),
+    ]);
+    collector.collect(&carrying, &ctx()).await.expect("a 200 collects");
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "{headers:?}"
+    );
+    // Negative control: the other account-bound header still goes out.
+    assert_eq!(
+        header_value(&headers, "chatgpt-account-id"),
+        Some(Some(CHATGPT_ACCOUNT_ID.to_string()))
+    );
+
+    // A reshaped member drifts alone.
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": "three"}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("the limits still collect");
+    assert_eq!(collected.windows.len(), 4, "the limits, no banked row");
+    assert!(
+        collected
+            .windows
+            .iter()
+            .all(|window| window.values.scope != RESET_CREDITS_SCOPE)
+    );
+    assert_eq!(collected.member_drifts.len(), 1);
+    match &collected.member_drifts[0] {
+        CollectError::Drift { surface, detail } => {
+            assert_eq!(*surface, "openai_chatgpt.wham_usage");
+            assert_eq!(detail.variant, "v1");
+            assert_eq!(
+                detail.changed_fields[0].path().as_string(),
+                "rate_limit_reset_credits.available_count"
+            );
+        }
+        other => panic!("a drift, not {other:?}"),
+    }
+    assert!(!format!("{:?}", collected.member_drifts).contains("three"));
+}
+
 /// Against the fixture, `loadCodeAssist` resolves the project and the tier,
 /// then one `retrieveUserQuota` POST names that project; each bucket
 /// becomes an `other` window scoped `<modelId>/<tokenType>` with
@@ -1216,6 +1327,673 @@ async fn test_copilot_and_openrouter_collectors_follow_no_redirect() {
         assert!(
             head.contains(&format!("Bearer {secret}")),
             "{which}: the origin itself got the credential"
+        );
+        let followed = tokio::time::timeout(Duration::from_millis(500), elsewhere_task).await;
+        assert!(
+            followed.is_err(),
+            "{which}: the redirect target was contacted: {followed:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// deepseek.balance, moonshot.balance and zai.quota_limit (milestone AL20)
+// ---------------------------------------------------------------------------
+
+/// Invented keys of the AL20 legs, searched for in every error's text.
+const DEEPSEEK_KEY: &str = "sk-AL20MARKER-deepseek-key-1f7a";
+const MOONSHOT_KEY: &str = "sk-AL20MARKER-moonshot-key-2e8b";
+const ZAI_KEY: &str = "AL20MARKER-zai-coding-plan-key-3d9c.f1";
+
+/// An OpenCode account holding a static key of `provider` (`auth.json`
+/// `deepseek`, `moonshotai` or `zai-coding-plan`), as `account_ref_for`
+/// presents it.
+fn keyed_account(name: &str, provider: LimitProvider, key: &str) -> AccountRef {
+    AccountRef {
+        account_id: format!("opencode:{name}"),
+        agent: AgentSoftware::Opencode,
+        account_name: name.into(),
+        limit_provider: provider,
+        credential_kind: Some(CredentialKindFact::StaticKey),
+        headers: AccountHeaders::new([("authorization".to_string(), format!("Bearer {key}"))]),
+        access_expires_at_ms: None,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    }
+}
+
+fn deepseek_account() -> AccountRef {
+    keyed_account("work-d", LimitProvider::DeepSeek, DEEPSEEK_KEY)
+}
+
+fn moonshot_account() -> AccountRef {
+    keyed_account("work-k", LimitProvider::Moonshot, MOONSHOT_KEY)
+}
+
+fn zai_account() -> AccountRef {
+    keyed_account("work-z", LimitProvider::Zai, ZAI_KEY)
+}
+
+/// No AL20 collection reached an inference endpoint of the fixture, nor any
+/// token endpoint: a collector reads balances and quotas only and never
+/// spends model quota (AL-AREQ11).
+fn assert_no_quota_spent(fixture: &Fixture) {
+    assert!(
+        fixture.state.inference_calls().values().all(|calls| *calls == 0),
+        "no inference call: {:?}",
+        fixture.state.inference_calls()
+    );
+    for key in [
+        ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS,
+        OPENAI_OAUTH_TOKEN_CALLS,
+        GOOGLE_OAUTH_TOKEN_CALLS,
+    ] {
+        assert_eq!(fixture.calls_of(key), 0, "no call under {key}");
+    }
+}
+
+/// Milestone AL20: against the fixture, DeepSeek's `/user/balance` yields
+/// one `credits` window per currency, each in its own unit (`cny` and
+/// `usd`, scoped by currency) with `total_balance` as the balance, and the
+/// Kimi platform's `/v1/users/me/balance` yields one account-wide `credits`
+/// window of `available_balance` in `usd`. Both are `ok` while funded; an
+/// exhausted balance (`is_available: false`, or at or below 0) is
+/// `limited`, since the provider then refuses inference. Each request
+/// carries the key as the bearer and the fixed headers only, one call per
+/// collection, and nothing else is called.
+#[tokio::test]
+async fn e2e_deepseek_and_kimi_balance_collectors_produce_credit_windows() {
+    use ah_account_limits::api_collectors::{
+        DEEPSEEK_BALANCE_CLIENT_HEADERS, MOONSHOT_BALANCE_CLIENT_HEADERS,
+    };
+    use ah_account_limits::{DeepSeekBalanceCollector, MoonshotBalanceCollector};
+
+    let fixture = Fixture::start().await;
+    let deepseek = DeepSeekBalanceCollector::with_base_url(&fixture.url);
+    let moonshot = MoonshotBalanceCollector::with_base_url(&fixture.url);
+    let (deepseek_key, moonshot_key) = (deepseek_account(), moonshot_account());
+    assert!(deepseek.supports(&deepseek_key) && !deepseek.supports(&moonshot_key));
+    assert!(moonshot.supports(&moonshot_key) && !moonshot.supports(&deepseek_key));
+    assert_eq!(deepseek.host(&deepseek_key), "127.0.0.1");
+    assert_eq!(deepseek.calls_per_collection(&deepseek_key), 1);
+    assert_eq!(moonshot.calls_per_collection(&moonshot_key), 1);
+    assert_eq!(deepseek.id().as_str(), "deepseek.balance");
+    assert_eq!(moonshot.id().as_str(), "moonshot.balance");
+
+    // DeepSeek: a CNY and a USD balance.
+    let collected = deepseek.collect(&deepseek_key, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("deepseek"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 2, "{:?}", collected.windows);
+    for (currency, balance) in [("cny", 110.0), ("usd", 4.5)] {
+        let window = collected
+            .windows
+            .iter()
+            .find(|window| window.values.scope == currency)
+            .unwrap_or_else(|| panic!("a {currency} window in {:?}", collected.windows));
+        let values = &window.values;
+        assert_eq!(values.window_kind, WindowKind::Credits, "{currency}");
+        assert_eq!(values.unit.as_deref(), Some(currency), "the stated unit");
+        assert_eq!(values.limit_value, Some(balance), "{currency}: the balance");
+        assert_eq!(values.label.as_deref(), Some("total_balance"));
+        assert_eq!(values.status, WindowStatus::Ok, "{currency}");
+        assert_eq!(
+            values.used_percent, None,
+            "{currency}: a balance has no share"
+        );
+        assert_eq!(values.reset_at_ms, None, "{currency}: nor a reset");
+        assert_eq!(values.source, LimitSource::ProviderApi);
+        assert_eq!(values.limit_provider, LimitProvider::DeepSeek);
+        assert_eq!(values.account_id, "opencode:work-d");
+        assert_eq!(values.device_id, "dev-al12-collector");
+        assert_eq!(values.source_detail.as_deref(), Some("/user/balance"));
+    }
+    assert!(collected.facts.is_none(), "a balance names no plan");
+    assert_eq!(collected.variant, Some("v1"));
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::DeepSeek),
+        DEEPSEEK_BALANCE_CLIENT_HEADERS,
+        &[],
+    );
+
+    // Kimi: one USD balance.
+    let collected = moonshot.collect(&moonshot_key, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("moonshot"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 1, "{:?}", collected.windows);
+    let values = &collected.windows[0].values;
+    assert_eq!(values.window_kind, WindowKind::Credits);
+    assert_eq!(values.scope, "");
+    assert_eq!(values.unit.as_deref(), Some("usd"), "the stated unit");
+    assert_eq!(values.limit_value, Some(49.58894), "available_balance");
+    assert_eq!(values.label.as_deref(), Some("available_balance"));
+    assert_eq!(values.status, WindowStatus::Ok);
+    assert_eq!(values.limit_provider, LimitProvider::Moonshot);
+    assert_eq!(values.account_id, "opencode:work-k");
+    assert_eq!(
+        values.source_detail.as_deref(),
+        Some("/v1/users/me/balance")
+    );
+    assert!(collected.facts.is_none());
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::Moonshot),
+        MOONSHOT_BALANCE_CLIENT_HEADERS,
+        &[],
+    );
+
+    // An exhausted balance refuses inference: `limited`.
+    fixture.state.set_usage_script(
+        UsageScript::default()
+            .with(
+                UsageFixture::DeepSeek,
+                UsageReply::json(serde_json::json!({"is_available": false, "balance_infos": [
+                    {"currency": "USD", "total_balance": "0.00", "granted_balance": "0.00",
+                     "topped_up_balance": "0.00"}]})),
+            )
+            .with(
+                UsageFixture::Moonshot,
+                UsageReply::json(
+                    serde_json::json!({"code": 0, "scode": "0x0", "status": true,
+                    "data": {"available_balance": -0.25, "voucher_balance": 0.0,
+                             "cash_balance": -0.25}}),
+                ),
+            ),
+    );
+    let exhausted = deepseek.collect(&deepseek_key, &ctx()).await.expect("collects");
+    assert_eq!(exhausted.windows.len(), 1);
+    assert_eq!(exhausted.windows[0].values.status, WindowStatus::Limited);
+    assert_eq!(exhausted.windows[0].values.limit_value, Some(0.0));
+    let owed = moonshot.collect(&moonshot_key, &ctx()).await.expect("collects");
+    assert_eq!(owed.windows[0].values.status, WindowStatus::Limited);
+    assert_eq!(owed.windows[0].values.limit_value, Some(-0.25));
+
+    // Another provider's account: no call.
+    assert_eq!(
+        deepseek.collect(&moonshot_key, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    assert_eq!(
+        moonshot.collect(&deepseek_key, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    assert_eq!(fixture.calls_of("deepseek"), 1, "no further call");
+    assert_eq!(fixture.calls_of("moonshot"), 1, "no further call");
+
+    // Review of AL20: each DeepSeek signal limits the account on its own.
+    // `is_available: false` with a balance left (the documented "balance
+    // sufficient for API calls" flag says no), and a spent balance while
+    // the flag still says yes.
+    for (what, available, total) in [
+        ("is_available false, balance left", false, "3.00"),
+        ("is_available true, balance spent", true, "0.00"),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::DeepSeek,
+            UsageReply::json(
+                serde_json::json!({"is_available": available, "balance_infos": [
+                {"currency": "CNY", "total_balance": total, "granted_balance": "0.00",
+                 "topped_up_balance": total}]}),
+            ),
+        ));
+        let read = deepseek.collect(&deepseek_key, &ctx()).await.expect("collects");
+        assert_eq!(read.windows.len(), 1, "{what}");
+        assert_eq!(
+            read.windows[0].values.status,
+            WindowStatus::Limited,
+            "{what}"
+        );
+        assert_eq!(read.windows[0].values.reset_at_ms, None, "{what}: no reset");
+    }
+
+    assert_no_quota_spent(&fixture);
+}
+
+/// Milestone AL20: against the fixture, the Z.ai body's `limits[]` map by
+/// `unit` × `number`: the five-hour `TOKENS_LIMIT` (`unit` 3, `number` 5)
+/// to `rolling_5h` and the one-week one (`unit` 6, `number` 1) to `weekly`,
+/// each with the used share of its counts (15 % and 25 %), the counts and
+/// `nextResetTime` as the reset; the MCP `TIME_LIMIT` to `other/mcp`. The
+/// plan `level` is the plan tier. The request carries the key as the bearer
+/// and the fixed headers only.
+#[tokio::test]
+async fn e2e_zai_quota_collector_produces_5h_and_weekly_windows() {
+    use ah_account_limits::ZaiQuotaLimitCollector;
+    use ah_account_limits::api_collectors::ZAI_QUOTA_LIMIT_CLIENT_HEADERS;
+    use ah_cred_test_server::usage::ZAI_RESETS_MS;
+
+    let fixture = Fixture::start().await;
+    let collector = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let key = zai_account();
+    assert!(collector.supports(&key));
+    assert!(!collector.supports(&deepseek_account()));
+    assert_eq!(collector.id().as_str(), "zai.quota_limit");
+    assert_eq!(collector.calls_per_collection(&key), 1);
+
+    let collected = collector.collect(&key, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("zai"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 3, "{:?}", collected.windows);
+    let window = |kind: WindowKind, scope: &str| {
+        collected
+            .windows
+            .iter()
+            .find(|window| window.values.window_kind == kind && window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {kind:?}/{scope} window in {:?}", collected.windows))
+    };
+    let [five_hour_reset, weekly_reset, mcp_reset] = ZAI_RESETS_MS;
+    for (kind, used_percent, used, limit, reset, seconds) in [
+        (
+            WindowKind::Rolling5h,
+            15.0,
+            120.0,
+            800.0,
+            five_hour_reset,
+            18_000,
+        ),
+        (
+            WindowKind::Weekly,
+            25.0,
+            1_000.0,
+            4_000.0,
+            weekly_reset,
+            604_800,
+        ),
+    ] {
+        let values = &window(kind, "").values;
+        assert_eq!(values.used_percent, Some(used_percent), "{kind:?}");
+        assert_eq!(values.used, Some(used), "{kind:?}");
+        assert_eq!(values.limit_value, Some(limit), "{kind:?}");
+        assert_eq!(values.unit.as_deref(), Some("tokens"), "{kind:?}");
+        assert_eq!(values.status, WindowStatus::Ok, "{kind:?}");
+        assert_eq!(values.reset_at_ms, Some(reset), "{kind:?}");
+        assert_eq!(values.window_seconds, Some(seconds), "{kind:?}");
+        assert_eq!(values.label.as_deref(), Some("tokens_limit"));
+    }
+    let mcp = &window(WindowKind::Other, "mcp").values;
+    assert_eq!(mcp.used, Some(42.0));
+    assert_eq!(mcp.limit_value, Some(1_000.0));
+    assert_eq!(mcp.unit.as_deref(), Some("requests"));
+    assert_eq!(mcp.reset_at_ms, Some(mcp_reset));
+    assert_eq!(mcp.window_seconds, None, "the MCP marker is no period");
+    for window in &collected.windows {
+        assert_eq!(window.values.source, LimitSource::ProviderApi);
+        assert_eq!(window.values.limit_provider, LimitProvider::Zai);
+        assert_eq!(window.values.account_id, "opencode:work-z");
+        assert_eq!(
+            window.values.source_detail.as_deref(),
+            Some("/api/monitor/usage/quota/limit")
+        );
+    }
+    let facts = collected.facts.expect("the plan lands in the credential facts");
+    assert_eq!(facts.plan_tier.as_deref(), Some("pro"));
+    assert_eq!(facts.signed_in, SignedInState::SignedIn);
+    assert_eq!(collected.variant, Some("v1"));
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::Zai),
+        ZAI_QUOTA_LIMIT_CLIENT_HEADERS,
+        &[],
+    );
+
+    // An exhausted five-hour window is `limited`, with its reset; the weekly
+    // reset days ahead is kept too. The share comes from `percentage` when
+    // the body gives no counts.
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Zai,
+        UsageReply::json(
+            serde_json::json!({"code": 200, "success": true, "data": {"limits": [
+                {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 100,
+                 "nextResetTime": NOW_MS + 3 * 3_600_000},
+                {"type": "TOKENS_LIMIT", "unit": 1, "number": 7, "percentage": 81,
+                 "nextResetTime": weekly_reset},
+                {"type": "FUTURE_LIMIT", "unit": 2, "number": 0}
+            ]}}),
+        ),
+    ));
+    let exhausted = collector.collect(&key, &ctx()).await.expect("collects");
+    assert_eq!(exhausted.windows.len(), 2, "an unknown type is skipped");
+    let five_hour = exhausted
+        .windows
+        .iter()
+        .find(|window| window.values.window_kind == WindowKind::Rolling5h)
+        .expect("the five-hour window");
+    assert_eq!(five_hour.values.status, WindowStatus::Limited);
+    assert_eq!(five_hour.values.used_percent, Some(100.0));
+    assert_eq!(five_hour.values.reset_at_ms, Some(NOW_MS + 3 * 3_600_000));
+    let weekly = exhausted
+        .windows
+        .iter()
+        .find(|window| window.values.window_kind == WindowKind::Weekly)
+        .expect("seven days are a week");
+    assert_eq!(weekly.values.status, WindowStatus::Warning);
+    assert_eq!(weekly.values.reset_at_ms, Some(weekly_reset));
+    assert!(exhausted.facts.is_none(), "this body names no plan");
+
+    assert_eq!(
+        fixture.calls_of("zai"),
+        1,
+        "one call since the script reset the count"
+    );
+    assert_no_quota_spent(&fixture);
+}
+
+/// Review of milestone AL20: a Z.ai reset further ahead of the observing
+/// clock than its window's length (and a minute of skew) cannot be that
+/// window's (a clock or zone error, or another layout), so the whole answer
+/// is drift of `data.limits[].nextResetTime` and records nothing. Dropping
+/// only the reset (CodexBar's choice) would hide the mismatch; keeping it
+/// would hold a spent window for far longer than the window lasts. A reset
+/// within the bound is kept (control).
+#[tokio::test]
+async fn test_zai_reset_beyond_its_window_is_drift() {
+    use ah_account_limits::ZaiQuotaLimitCollector;
+
+    const HOUR_MS: i64 = 3_600_000;
+    let fixture = Fixture::start().await;
+    let collector = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let key = zai_account();
+    let body = |unit: i64, number: i64, reset: i64| {
+        serde_json::json!({"code": 200, "success": true, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": unit, "number": number, "percentage": 100,
+             "nextResetTime": reset}
+        ]}})
+    };
+    for (what, unit, number, reset, kept) in [
+        ("five hours, 8 h ahead", 3, 5, NOW_MS + 8 * HOUR_MS, false),
+        (
+            "five hours, 5 h 2 min ahead",
+            3,
+            5,
+            NOW_MS + 5 * HOUR_MS + 120_000,
+            false,
+        ),
+        ("five hours, 5 h ahead", 3, 5, NOW_MS + 5 * HOUR_MS, true),
+        (
+            "a week, 9 days ahead",
+            6,
+            1,
+            NOW_MS + 9 * 24 * HOUR_MS,
+            false,
+        ),
+        (
+            "a week, 6 days ahead",
+            6,
+            1,
+            NOW_MS + 6 * 24 * HOUR_MS,
+            true,
+        ),
+        ("a day, 2 days ahead", 1, 1, NOW_MS + 48 * HOUR_MS, false),
+        ("a year ahead", 3, 5, NOW_MS + 365 * 24 * HOUR_MS, false),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::Zai,
+            UsageReply::json(body(unit, number, reset)),
+        ));
+        let collected = collector.collect(&key, &ctx()).await;
+        if kept {
+            let collected = collected.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(collected.windows.len(), 1, "{what}");
+            assert_eq!(
+                collected.windows[0].values.reset_at_ms,
+                Some(reset),
+                "{what}"
+            );
+            continue;
+        }
+        match collected {
+            Err(CollectError::Drift { surface, detail }) => {
+                assert_eq!(surface, "zai.quota_limit", "{what}");
+                assert_eq!(
+                    detail.error_class,
+                    ah_breakage_report::ErrorClass::ValueOutOfRange,
+                    "{what}"
+                );
+                let paths: Vec<String> =
+                    detail.changed_fields.iter().map(|field| field.path().to_string()).collect();
+                assert_eq!(paths, vec!["data.limits[].nextResetTime"], "{what}");
+            }
+            other => panic!("{what}: drift, nothing recorded: {other:?}"),
+        }
+    }
+    assert_no_quota_spent(&fixture);
+}
+
+/// Review of milestone AL20: a Z.ai answer that names no plan window (no
+/// entry at all, only limit types the parser does not know, or the MCP
+/// quota alone) is drift of `data.limits[]` and records nothing, so a
+/// renamed limit type is reported instead of reading as an account with no
+/// windows. A body with one known plan entry beside an unknown type still
+/// collects (control).
+#[tokio::test]
+async fn test_zai_body_without_a_plan_window_is_drift() {
+    use ah_account_limits::ZaiQuotaLimitCollector;
+
+    let fixture = Fixture::start().await;
+    let collector = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let key = zai_account();
+    let plan = serde_json::json!({"type": "TOKENS_LIMIT", "unit": 3, "number": 5,
+                                  "percentage": 10, "nextResetTime": NOW_MS + 3_600_000});
+    let renamed = serde_json::json!({"type": "PROMPTS_LIMIT", "unit": 3, "number": 5,
+                                     "percentage": 10, "nextResetTime": NOW_MS + 3_600_000});
+    let mcp = serde_json::json!({"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 4});
+    for (what, limits, collects) in [
+        ("no entry", serde_json::json!([]), false),
+        (
+            "a renamed type only",
+            serde_json::json!([renamed.clone()]),
+            false,
+        ),
+        (
+            "the MCP quota alone",
+            serde_json::json!([mcp.clone()]),
+            false,
+        ),
+        (
+            "a renamed type and the MCP quota",
+            serde_json::json!([renamed.clone(), mcp.clone()]),
+            false,
+        ),
+        (
+            "a plan entry beside a renamed type",
+            serde_json::json!([renamed, plan, mcp]),
+            true,
+        ),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::Zai,
+            UsageReply::json(
+                serde_json::json!({"code": 200, "success": true, "data": {"limits": limits}}),
+            ),
+        ));
+        let collected = collector.collect(&key, &ctx()).await;
+        if collects {
+            let collected = collected.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(collected.windows.len(), 2, "{what}");
+            continue;
+        }
+        match collected {
+            Err(CollectError::Drift { surface, detail }) => {
+                assert_eq!(surface, "zai.quota_limit", "{what}");
+                assert_eq!(
+                    detail.error_class,
+                    ah_breakage_report::ErrorClass::MissingField,
+                    "{what}"
+                );
+                let paths: Vec<String> =
+                    detail.changed_fields.iter().map(|field| field.path().to_string()).collect();
+                assert_eq!(paths, vec!["data.limits[]"], "{what}");
+            }
+            other => panic!("{what}: drift, nothing recorded: {other:?}"),
+        }
+    }
+    assert_no_quota_spent(&fixture);
+}
+
+/// No error of the AL20 legs carries a key or body text.
+fn assert_no_al20_leak(error: &CollectError) {
+    let text = format!("{error} {error:?}");
+    assert!(
+        !text.contains("AL20MARKER"),
+        "no credential in an error: {text}"
+    );
+    assert!(
+        !text.contains("Fixture") && !text.contains("usage_v2"),
+        "no body text in an error: {text}"
+    );
+}
+
+/// Milestone AL20, the DeepSeek, Kimi and Z.ai legs of the mapping test:
+/// the scripted 401, 403, 429 and 503 with `Retry-After`, and drifted
+/// bodies map to `Invalid`, `NoUsageScope`, `Throttled`, `Throttled` and
+/// `Drift` (an unknown shape is drift, nothing recorded), one call each; an
+/// error envelope answered with HTTP 200 (Kimi's non-zero `code`, Z.ai's
+/// `success: false`) is drift too. No error carries the key or body text,
+/// and a header-less reference makes no call.
+#[tokio::test]
+async fn test_api_collectors_map_401_429_and_drift_deepseek_kimi_and_zai() {
+    use ah_account_limits::{
+        DeepSeekBalanceCollector, MoonshotBalanceCollector, ZaiQuotaLimitCollector,
+    };
+
+    let fixture = Fixture::start().await;
+    let deepseek = DeepSeekBalanceCollector::with_base_url(&fixture.url);
+    let moonshot = MoonshotBalanceCollector::with_base_url(&fixture.url);
+    let zai = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let legs: [(
+        &dyn AccountLimitCollector,
+        AccountRef,
+        UsageFixture,
+        &'static str,
+        serde_json::Value,
+    ); 3] = [
+        (
+            &deepseek,
+            deepseek_account(),
+            UsageFixture::DeepSeek,
+            "deepseek.balance",
+            serde_json::json!({"balance_infos": [{"currency": "CNY", "total_balance": "many"}]}),
+        ),
+        (
+            &moonshot,
+            moonshot_account(),
+            UsageFixture::Moonshot,
+            "moonshot.balance",
+            serde_json::json!({"code": 401, "data": {"available_balance": 0},
+                               "scode": "0x5", "status": false}),
+        ),
+        (
+            &zai,
+            zai_account(),
+            UsageFixture::Zai,
+            "zai.quota_limit",
+            serde_json::json!({"code": 1001, "msg": "Fixture token expired", "success": false,
+                               "data": {"limits": []}}),
+        ),
+    ];
+    for (collector, account, endpoint, surface, envelope) in &legs {
+        let mut failures = scripted_failures(surface);
+        failures.push((
+            UsageReply {
+                status: 503,
+                ..UsageReply::throttled(30)
+            },
+            CollectError::Throttled {
+                retry_after: Some(Duration::from_secs(30)),
+            },
+        ));
+        for (reply, expected) in failures {
+            fixture.state.set_usage_script(UsageScript::default().with(*endpoint, reply));
+            let error = collector.collect(account, &ctx()).await.expect_err("scripted");
+            assert_eq!(error, expected, "{surface}");
+            assert_no_al20_leak(&error);
+            assert_eq!(
+                fixture.calls_of(endpoint.as_str()),
+                1,
+                "{surface}: one call per collection"
+            );
+        }
+        // An error envelope with HTTP 200 is a recognised body that does not
+        // parse: drift of the `v1` variant, no window.
+        fixture.state.set_usage_script(
+            UsageScript::default().with(*endpoint, UsageReply::json(envelope.clone())),
+        );
+        let error = collector.collect(account, &ctx()).await.expect_err("an error envelope");
+        assert!(
+            matches!(&error, CollectError::Drift { surface: drifted, .. } if drifted == surface),
+            "{surface}: {error:?}"
+        );
+        assert_no_al20_leak(&error);
+
+        // A header-less reference is refused with no call.
+        fixture.state.set_usage_script(UsageScript::default());
+        let mut header_less = account.clone();
+        header_less.headers = AccountHeaders::default();
+        assert!(!collector.supports(&header_less), "{surface}");
+        assert_eq!(
+            collector.collect(&header_less, &ctx()).await,
+            Err(CollectError::Unsupported),
+            "{surface}"
+        );
+        assert!(
+            fixture.state.usage_calls().is_empty(),
+            "{surface}: no call at all: {:?}",
+            fixture.state.usage_calls()
+        );
+    }
+    assert_no_quota_spent(&fixture);
+}
+
+/// Milestone AL20: like Copilot's and OpenRouter's, the DeepSeek, Kimi and
+/// Z.ai collectors follow no redirect, so a key is presented to the
+/// provider's origin alone: the origin answers `302` to a second loopback
+/// listener, the collection is `Drift`, and the second listener is never
+/// contacted.
+#[tokio::test]
+async fn test_deepseek_kimi_and_zai_collectors_follow_no_redirect() {
+    use ah_account_limits::{
+        DeepSeekBalanceCollector, MoonshotBalanceCollector, ZaiQuotaLimitCollector,
+    };
+
+    for which in ["deepseek", "moonshot", "zai"] {
+        let (elsewhere, elsewhere_task) = one_shot_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string(),
+        )
+        .await;
+        let (origin, origin_task) = one_shot_server(format!(
+            "HTTP/1.1 302 Found\r\nlocation: {elsewhere}/collect\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        ))
+        .await;
+        let (collected, secret) = match which {
+            "deepseek" => (
+                DeepSeekBalanceCollector::with_base_url(&origin)
+                    .collect(&deepseek_account(), &ctx())
+                    .await,
+                DEEPSEEK_KEY,
+            ),
+            "moonshot" => (
+                MoonshotBalanceCollector::with_base_url(&origin)
+                    .collect(&moonshot_account(), &ctx())
+                    .await,
+                MOONSHOT_KEY,
+            ),
+            _ => (
+                ZaiQuotaLimitCollector::with_base_url(&origin)
+                    .collect(&zai_account(), &ctx())
+                    .await,
+                ZAI_KEY,
+            ),
+        };
+        let error = collected.expect_err("a redirect is not a usage answer");
+        assert!(
+            matches!(error, CollectError::Drift { .. }),
+            "{which}: {error:?}"
+        );
+        assert_no_al20_leak(&error);
+        let head = origin_task
+            .await
+            .expect("the origin task")
+            .expect("the origin served the request");
+        assert!(
+            head.contains(&format!("Bearer {secret}")),
+            "{which}: the origin itself got the key"
         );
         let followed = tokio::time::timeout(Duration::from_millis(500), elsewhere_task).await;
         assert!(

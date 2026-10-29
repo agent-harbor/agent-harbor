@@ -226,7 +226,7 @@ fn toml_escape(value: &str) -> String {
 fn write_fake_tmux(bin_dir: &Path) -> PathBuf {
     let tmux = bin_dir.join("tmux");
     std::fs::create_dir_all(bin_dir).expect("create fake tmux bin dir");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &tmux,
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -372,11 +372,6 @@ esac
 "#,
     )
     .expect("write fake tmux");
-
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(&tmux).expect("fake tmux metadata").permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&tmux, permissions).expect("chmod fake tmux");
     tmux
 }
 

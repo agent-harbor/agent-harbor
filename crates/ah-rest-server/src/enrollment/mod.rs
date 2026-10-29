@@ -23,6 +23,7 @@
 //! key from the hosted JWT secret; local/test deployments use ephemeral
 //! identity. See the per-module docs for each verification contract.
 
+pub mod account_limits;
 pub mod iid;
 pub mod persistent;
 pub mod pickup;
@@ -240,6 +241,7 @@ mod hosted_tests {
                 project_id: None,
                 feature_set_hint: Vec::new(),
                 expires_at: None,
+                session: None,
             })
             .expect("mint token on replica a");
         let claims = replica_b

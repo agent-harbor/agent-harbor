@@ -1154,6 +1154,19 @@ async fn admit_sub_session(
     };
 
     let template = existing.first();
+    // A task bounded by a tool allow-list spawns only sub-sessions that run
+    // under it (the session below inherits it), so a sub-session agent whose
+    // launcher cannot enforce the list is refused here rather than at launch.
+    if request.execution_role.is_none()
+        && template.is_some_and(|session| session.allowed_tools.is_some())
+        && !agent.agent.software.supports_tool_allow_list()
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {task_id} runs under a tool allow-list (allowedTools), which a '{}' \
+             sub-session cannot enforce",
+            agent.agent.software.cli_arg()
+        )));
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let workspace_path = match inherited.as_ref() {
@@ -1540,6 +1553,10 @@ async fn admit_sub_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority,
+        // A sub-session runs under its task's tool allow-list, as it runs under its
+        // sandbox: a bounded task must not be able to spawn an unbounded agent. An
+        // agent whose launcher cannot enforce the list refuses to start with it.
+        allowed_tools: template.and_then(|session| session.allowed_tools.clone()),
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3069,6 +3086,21 @@ pub async fn ask(
             "ask prompt cannot be empty".to_string(),
         ));
     }
+    // An ask fans out to agent CLIs the task's tool allow-list does not bound,
+    // so a task that runs under one may not ask (`allowedTools`).
+    let tenant_for_check =
+        tenant_ctx.as_ref().map(|Extension(ctx)| ctx.clone()).unwrap_or_default();
+    if task_sessions(&state, &tenant_for_check, &sdk.task_id)
+        .await?
+        .iter()
+        .any(|session| session.allowed_tools.is_some())
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {} runs under a tool allow-list (allowedTools); an ask would run agents it \
+             does not bound",
+            sdk.task_id
+        )));
+    }
 
     // Two ceilings, and they bound different things. `AskAccounting` bounds the
     // NUMBER of asks, which is what catches a loop that is looping; the spend
@@ -3467,6 +3499,7 @@ async fn record_ask_session(
         },
         // An ask is work done for the task: it sorts with the task's sessions.
         priority: template.map(|session| session.priority).unwrap_or_default(),
+        allowed_tools: None,
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3980,12 +4013,12 @@ fn default_runtime() -> RuntimeConfig {
 }
 
 pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
-    match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
-        | "synthesizer" => Ok(()),
-        _ => Err(ServerError::BadRequest(format!(
+    if ah_rest_api_contract::workflow::SUB_SESSION_ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
-        ))),
+        )))
     }
 }
 

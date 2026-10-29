@@ -579,12 +579,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write script");
-        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(&path, body).expect("write script");
         path
     }
 
@@ -657,21 +653,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
-        std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write stub");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(path, "#!/bin/sh\nexit 0\n").expect("write stub");
     }
 
     #[cfg(unix)]
     fn write_codex_executable(path: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
@@ -680,10 +669,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli {}\"\n  exit 0\nfi\nexit 0\n",
             version
         );
-        std::fs::write(path, script).expect("write codex stub");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(path, script).expect("write codex stub");
     }
 
     #[test]
@@ -1138,8 +1124,6 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// it. Any other invocation exits at once.
     #[cfg(unix)]
     fn write_hung_version_executable(path: &Path, pid_file: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
@@ -1147,10 +1131,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 600 &\n  echo $! > '{}'\n  wait\nfi\nexit 0\n",
             pid_file.display()
         );
-        std::fs::write(path, script).expect("write hung stub");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(path, script).expect("write hung stub");
         // Run it once, so the first-exec cost of a new file (macOS scans it
         // before it runs, which can outlast a short probe limit) is not
         // charged to the probe under test.
@@ -1241,20 +1222,34 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     #[test]
     #[serial_test::parallel(env)]
     fn a_hung_version_probe_is_unknown_at_its_limit() {
-        let dir = TempDir::new().expect("tempdir");
-        let pid_file = dir.path().join("payload.pid");
-        let hung = dir.path().join("codex");
-        write_hung_version_executable(&hung, &pid_file);
+        // The 500 ms limit can kill the stand-in's shell on a loaded host
+        // before it has started its payload, and the pid file is then never
+        // written. Such an attempt says nothing about the payload, so another
+        // stand-in is tried; every attempt makes the probe's own assertions.
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let dir = TempDir::new().expect("tempdir");
+            let pid_file = dir.path().join("payload.pid");
+            let hung = dir.path().join("codex");
+            write_hung_version_executable(&hung, &pid_file);
 
-        let started = std::time::Instant::now();
-        let version = read_semver_triplet_within(&hung, std::time::Duration::from_millis(500));
-        let elapsed = started.elapsed();
+            let started = std::time::Instant::now();
+            let version = read_semver_triplet_within(&hung, std::time::Duration::from_millis(500));
+            let elapsed = started.elapsed();
 
-        assert_eq!(version, None);
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "the probe took {elapsed:?}"
-        );
-        assert_process_gone(wait_for_pid_file(&pid_file));
+            assert_eq!(version, None);
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "the probe took {elapsed:?}"
+            );
+            let recorded = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if let Some(pid) = recorded {
+                assert_process_gone(pid);
+                return;
+            }
+        }
+        panic!("in {ATTEMPTS} attempts the probe never let the stand-in start its payload");
     }
 }

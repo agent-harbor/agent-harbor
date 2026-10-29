@@ -563,3 +563,67 @@ mod tests {
         );
     }
 }
+
+/// A [`ah_core::task_manager::TaskManager`] that does nothing, for tests of
+/// control-socket requests the connection loop or the upstream broker
+/// answers without a task manager (credential minting, server connections,
+/// elevated remote-session subscriptions).
+pub struct NullTaskManager;
+
+#[async_trait::async_trait]
+impl ah_core::task_manager::TaskManager for NullTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+    fn description(&self) -> &str {
+        "none (test)"
+    }
+    async fn launch_task(
+        &self,
+        _params: ah_core::task_manager::TaskLaunchParams,
+    ) -> ah_core::task_manager::TaskLaunchResult {
+        ah_core::task_manager::TaskLaunchResult::Failure {
+            error: "none".to_string(),
+        }
+    }
+    async fn save_draft_task(
+        &self,
+        _draft_id: &str,
+        _description: &str,
+        _repository: &str,
+        _branch: &str,
+        _models: &[ah_domain_types::AgentChoice],
+    ) -> ah_core::task_manager::SaveDraftResult {
+        ah_core::task_manager::SaveDraftResult::Failure {
+            error: "none".to_string(),
+        }
+    }
+    async fn stop_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "none".to_string(),
+        }
+    }
+    async fn clear_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "none".to_string(),
+        }
+    }
+    async fn get_initial_tasks(
+        &self,
+    ) -> (
+        Vec<ah_domain_types::TaskInfo>,
+        Vec<ah_domain_types::TaskExecution>,
+    ) {
+        (Vec::new(), Vec::new())
+    }
+    fn task_events_receiver(
+        &self,
+        _task_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+        tokio::sync::broadcast::channel(1).1
+    }
+    fn launch_commands(
+        &self,
+        _params: &ah_core::task_manager::TaskLaunchParams,
+    ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
+        Vec::new()
+    }
+}

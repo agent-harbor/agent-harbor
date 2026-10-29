@@ -444,6 +444,7 @@ async fn slack_conversations_history_rate_limit_fallback() {
     let resp = recent_history(
         State(state.clone()),
         Extension(tenant.clone()),
+        None,
         Json(req.clone()),
     )
     .await
@@ -487,6 +488,7 @@ async fn slack_conversations_history_rate_limit_fallback() {
     let resp_warm = recent_history(
         State(state.clone()),
         Extension(tenant.clone()),
+        None,
         Json(req.clone()),
     )
     .await
@@ -514,9 +516,14 @@ async fn slack_conversations_history_rate_limit_fallback() {
             error: "rate_limited".to_string(),
         }),
     );
-    let resp_after = recent_history(State(state.clone()), Extension(tenant.clone()), Json(req))
-        .await
-        .expect("recent_history must not error on 429 after warm path");
+    let resp_after = recent_history(
+        State(state.clone()),
+        Extension(tenant.clone()),
+        None,
+        Json(req),
+    )
+    .await
+    .expect("recent_history must not error on 429 after warm path");
     // The mock doesn't have a built-in cache, but the contract the
     // tool enforces is "no error" — empty result is acceptable.
     assert!(

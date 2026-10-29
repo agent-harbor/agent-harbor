@@ -1,3 +1,5 @@
+<!-- cspell:ignore credstatus -->
+
 # AH CLI: Credential Management
 
 [← Back to CLI Overview](README.md)
@@ -38,7 +40,10 @@ ah credentials mint [OPTIONS]
 DESCRIPTION
   Mint a provider soft credential through the provider's own login or an already-minted
   token file/stdin, store it in the local credential registry, and — when a local vault
-  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`.
+  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`. A
+  rotating credential (a `codex login` ChatGPT login) is never sealed for every device (Q59):
+  it stays on this device, and stderr says so; on the LLM proxy's own credential store it is
+  taken into custody, as `add` and `import` take it there.
   `claude` runs `claude setup-token` (`LongLivedIssuedToken`); `codex` runs `codex login`
   and `gemini` runs the Gemini CLI OAuth flow, each in an isolated temporary HOME.
   The only encrypted copy is the vault object; a mint never writes the legacy `.enc` envelope. With no
@@ -58,6 +63,22 @@ OPTIONS
                                 object (committing XChaCha20-Poly1305, UMK + 2SKD), never the legacy
                                 passphrase-only `.enc` file. The flag stays so the error can name the remedy.
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
+  --device-code                 codex only: sign in with Codex's device-code flow (a verification URL
+                                and a one-time code to confirm on any device with a browser); refused
+                                for another provider or a server without it (`device_code_unavailable`).
+                                AH_CODEX_AUTH_ISSUER (env) replaces the issuer with a loopback
+                                server in a debug (test) build only; a release build refuses it
+                                (the issuer receives the sign-in, so a redirect would phish it).
+  --same-account                Into an existing account whose identity, or the new login's, is not
+                                read from claims: assert, without a terminal, that they are one account.
+
+  An `--account` the vault already lists as an active account gets a new credential of this
+  device (decision Q85): the new login's identity must be the account's
+  (`account_identity_mismatch`), its refresh token must not be one the account records
+  (`refresh_token_shared`), and `--from-file` / `--from-stdin` (a login Agent Harbor did not
+  see signed in) need the confirmation on a terminal that it was signed in on this device
+  (`import_into_existing_account` without one). An account whose credential this device holds
+  is re-minted in place, with the same checks.
 
 CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
   --browser-profile <NAME>      Attach to this managed Agent Browser Profile (e.g. one created by
@@ -152,8 +173,8 @@ STORED OBJECTS (vault objects; kinds follow the credential taxonomy)
   gemini   long-lived-issued-token, shared (oauth_creds.json shape) and browser-session,
            executor-scoped (the vendor's cookies only; a device-bound cookie is recorded)
   copilot  long-lived-issued-token, shared; the token holds only the Copilot Requests permission.
-           Vault-object only: the credential registry does not support Copilot accounts, so
-           `list` and `agent start --account` cannot select it and the command says so.
+           Vault-object only: `login copilot` writes no registry account, so `list` and `agent
+           start --account` cannot select it and the command says so; `add copilot` stores one.
   cursor   api-key flow: long-lived-issued-token, shared; native flow: rotating-token, executor-scoped
 
 SECOND FACTORS AND THE OPERATOR
@@ -342,18 +363,20 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy|amp> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
   writes a registry entry, and marks status active/expired based on extraction metadata.
-  On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
-  adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
-  refresh token anywhere, from a provider whose refresh tokens rotate (Codex, Claude, `grok
-  login`), is recorded with `credential_kind` `rotating-token`, as `import` records it, and
-  when it is sealed `add` prints the concurrent-use warning, because the next plain `push`
-  uploads it without one. Other payloads (an API key such as `XAI_API_KEY`, or a Google
+  On a device with a vault it then seals a shareable entry for `push`/`sync`. A login whose
+  payload carries a refresh token anywhere, from a provider whose refresh tokens rotate (Codex,
+  Claude, `grok login`), is recorded with `credential_kind` `rotating-token`, as `import`
+  records it, and is **never sealed for every device** (Q59): it is stored on this device
+  only, `--json` reports `vault_object: null`, and `add` prints a note saying so plus the
+  concurrent-use warning. `push --include-rotating` hands it over to the LLM proxy host; on the
+  proxy's own store `add` takes custody of it instead. `ah credentials mint` follows the same
+  rule for a rotating credential (`--provider codex`). Other payloads (an API key such as `XAI_API_KEY`, or a Google
   login from `agy` or `gemini`, whose refresh token does not rotate) keep an unrecorded kind
   and print no warning.
 
@@ -367,7 +390,8 @@ DESCRIPTION
   refresh tokens rotate (a `grok login`, Codex or Claude OAuth login), is recorded with
   `credential_kind` `rotating-token`, is not sealed into the vault, and prints the
   concurrent-use warning plus a note that only `ah credentials push --include-rotating`
-  uploads it. Other imported payloads are sealed on a device with a vault, as `add` does.
+  moves it, by handing it over to the LLM proxy host (it is never sealed for every device,
+  Q50). Other imported payloads are sealed on a device with a vault, as `add` does.
   That includes an `agy` or `gemini` Google login: Google refresh tokens are not replaced on
   refresh and stay valid until revoked or unused for six months
   ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
@@ -395,16 +419,18 @@ DESCRIPTION
   Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
   API key or setup token is stored as before.
 
-  On that store, `add` and `import` of an `agy` `consumer` login or a `gemini` "Sign in with
-  Google" login (served without custody: Google refresh tokens do not rotate) record the
-  agent's Google OAuth client in the account (`google_oauth_client`), read from the agent
-  installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` / `gemini` on
-  `PATH`), so the proxy can refresh the login; the secret is never part of Agent Harbor
-  itself. When none is found a note says so and the login is stored anyway (the proxy
-  then reports `remote_proxy_google_login_needs_login`, `oauth_client_unavailable`, until
-  the command is run where the agent is installed)
-  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32
-  and Q48).
+  On every store (not only that one), `add` and `import` of an `agy` `consumer` login or a
+  `gemini` "Sign in with Google" login (served without custody: Google refresh tokens do not
+  rotate) record the agent's Google OAuth client in the account (`google_oauth_client`), read
+  from the agent installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` /
+  `gemini` on `PATH`), so the proxy can refresh the login; the client travels with the login
+  when it is pushed, and the secret is never part of Agent Harbor itself. When none is found a
+  note says so and the login is stored anyway; on the proxy's store `pull` records a missing
+  client from the agent installed there. Until then the proxy reports
+  `remote_proxy_google_login_needs_login` (`oauth_client_unavailable`), with a message saying
+  that no client is recorded and no refresh was attempted
+  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32,
+  Q48 and Q51).
 
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
@@ -479,9 +505,61 @@ DESCRIPTION
   subscriptions are linked to the Amp account on Amp's servers, so they need no import
   ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
 
+  `add goose` stores one key of one of Goose's API-key providers, read from the environment:
+  `GOOSE_PROVIDER` names the provider (`openai`, `anthropic`, `google`, `xai`, `openrouter`),
+  else exactly one of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`,
+  `OPENROUTER_API_KEY` must be set; `GOOSE_MODEL` is recorded when set. The payload is
+  `{"GOOSE_PROVIDER", "<PROVIDER>_API_KEY", "GOOSE_MODEL"?}`. `import goose` reads Goose's own
+  configuration: the provider and model of `config.yaml` (`$GOOSE_PATH_ROOT/config`, else
+  `$XDG_CONFIG_HOME/goose`) or the environment, and the key from the environment, then
+  `secrets.yaml`, then Goose's OS keyring entry (service `goose`, user `secrets`; not read when
+  `GOOSE_DISABLE_KEYRING` or `AH_DISABLE_KEYCHAIN_FALLBACK` is set). Goose's `chatgpt_codex` and
+  `xai_oauth` logins (its `tokens.json`) rotate: like OpenCode's ChatGPT and SuperGrok logins
+  they are imported only on the remote LLM proxy's credential store, as a held `codex` or `grok`
+  login that serves Goose sessions too, and custody retires Goose's `tokens.json` after the
+  per-file confirmation; elsewhere they are refused, changing nothing (decision Q57). Another
+  provider (`gemini_oauth`, `github_copilot`, Databricks, Vertex AI, a self-hosted endpoint) is
+  refused, naming it. A Goose account named like a held `codex` or `grok` login is refused: both
+  would serve Goose sessions.
+
+  `add qwen` stores `OPENAI_API_KEY` with its endpoint `OPENAI_BASE_URL` (default
+  `https://dashscope.aliyuncs.com/compatible-mode/v1`) and, when set, `OPENAI_MODEL`. The
+  endpoint must be one the remote LLM proxy serves: DashScope's `dashscope`, `dashscope-intl`
+  and `dashscope-us` hosts at `/compatible-mode/v1`, the Coding Plan's
+  `coding[-intl].dashscope.aliyuncs.com/v1`, or `https://api.openai.com/v1`. `import qwen` reads
+  `security.auth.apiKey` / `.baseUrl` and `model.name` of `$QWEN_HOME/settings.json` (default
+  `~/.qwen`). A Qwen OAuth login (`oauth_creds.json`) is refused: Qwen discontinued it on
+  2026-04-15.
+
+  `add copilot` stores the GitHub token of `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`
+  (`{"COPILOT_GITHUB_TOKEN", "token_kind": "issued-token"}`); `import copilot` reads the
+  `github.com` login of Copilot CLI's plaintext `$COPILOT_HOME/config.json` (default
+  `~/.copilot`). Only `gho_` and fine-grained `github_pat_` tokens are stored: a classic `ghp_`
+  token (which Copilot refuses), an expiring `ghu_` token and the remote proxy's placeholder
+  are refused, and a login in the OS keychain is stored with `add`. Goose, Qwen Code and
+  Copilot accounts are static and sealed for sync like any static key; the remote LLM proxy
+  presents each on its provider's or endpoint's host only
+  ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md),
+  decisions Q53-Q55).
+
+  **NAME is an account the vault already lists** (decision Q85): `add` runs the agent's own
+  sign-in and `import` reads the agent's login, and either records it as a new credential of
+  that account held by this device (`minted_by` `sign-in` or `import`), never a second
+  account. Its identity, read from its claims, must be the account's
+  (`account_identity_mismatch` otherwise; an unknown identity on either side needs the
+  operator's assertion: a terminal prompt, or `add --same-account`), and its refresh token must
+  not be one the account records (`refresh_token_shared`). `import` into an account that
+  already has a credential asks on a terminal whether the login was signed in on this device
+  and is refused without one (`import_into_existing_account`, naming `add`); it then retires
+  the agent's own copy (a native file after its per-file confirmation). A login of the
+  identity of another active account under a new NAME is refused
+  (`account_exists_under_other_name`, naming it). A shareable credential (an API key, a
+  setup token, a Google login) is not minted into an existing account in this release.
+
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
   --passphrase <P>              Passphrase to use when `--encrypted` is set (prompts if omitted).
+  --same-account                `add` into an existing account: assert the identity without a terminal.
 
 EXAMPLES
   ah credentials add codex "work-codex"
@@ -504,6 +582,21 @@ DESCRIPTION
   Display accounts grouped by agent with status indicators; secret values are masked
   and never printed to stdout. JSON output includes `name`, `agent`, `aliases`,
   `encrypted`, `status`, `created`, `last_used`.
+
+  Every account the vault lists is shown, with one indented line per credential: label,
+  kind, holder (`held here`, `held by <device>`; `, served by the LLM proxy`, or `, not
+  served` for a credential the custodian holds without serving it), state, whether its
+  secret is here, and `conflict: <code>` when the operator must act
+  (`account_identity_mismatch`, or `concurrent_creation` for a credential recorded under a
+  creation of the name made on another device before it saw the vault's entry: listed under
+  the account, never dropped). JSON adds per account `state`, `identity` (`claims`,
+  `asserted` or `unknown`; never the hash), `plan`, `limits`, `in_vault`,
+  `identity_shared_with` and `credentials[]` (`id`, `label`, `kind`, `credential_kind`,
+  `state`, `minted_at`, `minted_by`, `holder`, `holder_state`, `secret_here`,
+  `active_here`, `local_copy`, `in_vault`, `conflict`)
+  ([Vault-Account-Credentials-Operations.md § CLI presentation](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
+  A login this device stores that the vault has not recorded is listed as a credential
+  `not yet in the vault`.
 
 OPTIONS
   --scope <SCOPE>               Filter by scope (system, user, repo, session)
@@ -561,21 +654,55 @@ OPTIONS
                                 refresh went: "refreshed from the provider API
                                 (N windows)", or why it was not refreshed: "no
                                 refresh source yet" (no collector supports the
-                                account: Codex and Gemini until AL12b, API keys),
-                                "no refresh source: a Claude setup token cannot
-                                read the usage API ..." (Claude Code itself never
-                                calls it with one), "backing off until HH:MM", "the
+                                account: API keys), "backing off until HH:MM", "the
                                 access token has expired; it is renewed the next
                                 time the agent runs", "the stored credential is
                                 encrypted ...". An account that cannot be
                                 refreshed is not an error. With no daemon
                                 reachable, the stored state is printed and the
                                 command exits non-zero ("no refresh was made").
+                                A Claude setup-token account, which has no
+                                quota-free usage API, is refreshed by one
+                                bounded probe of the Messages API (max_tokens 1)
+                                whose limit headers are recorded (milestone
+                                AL25): "refreshed by a one-token probe of the
+                                Messages API (N windows)". It is allowed even
+                                with credentials.account-limits.probe.enabled
+                                off (an explicit refresh is the operator's), but
+                                at most once per account per probe.min-interval
+                                ("not refreshed: probed recently; next probe
+                                allowed at HH:MM") and never for an account in
+                                probe.exclude-accounts ("not refreshed: probes
+                                are turned off for this account ...").
   --timeout-seconds <N>         The longest wait for --refresh (default 120,
                                 1-3600). Accounts still running then are
                                 reported as such and the stored state is shown.
 
-  NOT IMPLEMENTED yet: `--history` (AL18), see Account-Limits-Dashboard.md § CLI.
+  --history <WINDOW>            Print the stored history of one window of the one
+                                account ACCOUNT names, instead of the view
+                                (milestone AL18; requires ACCOUNT, conflicts
+                                with --watch and --refresh). WINDOW is a window
+                                kind: 5h (or rolling_5h), weekly, daily,
+                                monthly, per_minute, credits, overage, other. A
+                                name several agents share is refused (name it
+                                as <agent>:<name>). Reads
+                                GET /api/v1/account-limits/{account_id}/history,
+                                or the database read-only when no daemon can be
+                                reached (with the offline note). With --json,
+                                prints the route's answer ({now_ms, account_id,
+                                window_kind, scope, limit, truncated, rows}).
+  --since <DURATION|RFC3339>    With --history: only rows observed since then,
+                                a duration back from now (90m, 36h, 7d, 2w) or
+                                an RFC 3339 time. All stored rows when omitted
+                                (history keeps 48 h in full, then one row per
+                                hour to 30 days and one per day to 180 days).
+  --scope <SCOPE>               With --history: the window's scope (opus,
+                                sonnet, ...); the account-wide window when
+                                omitted.
+  --limit <N>                   With --history: at most N rows, the newest
+                                (1-5000, default 1000). When older rows were
+                                left out, a footer says so ("truncated" in
+                                --json).
 
 OUTPUT
   The table (no ACCOUNT argument) has one row per account. Invented example:
@@ -607,6 +734,18 @@ OUTPUT
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".
 
+  An account whose provider reported bankable rate-limit resets (milestone
+  AL27) ends OTHER with a note in the provider's words: "resets: 3 banked"
+  (Codex), "resets: 1 available" or "resets: next: 18:00" (Claude), with
+  "(stale)" for a stale reading and "(passed; not observed since)" once a
+  stated next availability has gone by. 0 is shown ("resets: 0 banked"); an
+  account without the feature has no note. The single-account view lists
+  the reading as "banked resets" with its source and age, and "unconfirmed"
+  for a Claude account (its mapping is not yet confirmed on the wire).
+  --json carries the served reset_credits object. Reading it sends nothing:
+  the count rides the usage answer the agent or the collector already gets,
+  and no reset is ever claimed.
+
   No data yet is not unknown. An account whose limit provider has a readable
   source but that has no observation yet prints "—" under 5H, WEEKLY, OTHER
   and AGE and "no data yet" under AVAILABLE, and the table ends with the
@@ -620,6 +759,16 @@ OUTPUT
   "limited" (limited with no reset time), "no data yet" or "unknown". An
   overage window is never a limit: one the provider rejected reads "extra
   usage: not available" under OTHER and leaves AVAILABLE as it is.
+
+  Account health (decision Q95, Remote-LLM-Proxy-Account-Selection.md
+  § Account health): on a host that runs the remote LLM proxy, the proxy's
+  health file in this store (account-health.json) is read too. An account
+  the proxy marked unhealthy (provider 401s persisted past the window, or a
+  second channel confirmed them) reads "unhealthy (401)" under AVAILABLE,
+  whatever its windows say: no session is given it. A suspect one (a 401
+  whose episode has neither persisted nor lapsed) keeps its value with
+  "· 401 suspect" appended ("now · 401 suspect"). A lapsed or recovered
+  episode changes nothing in the table.
 
   CREDENTIAL is the coding agent's credential on the newest device: its kind,
   then the expiry that decides whether it still works, rounded down to one
@@ -661,7 +810,17 @@ OUTPUT
   account has a session or a factor.
 
   AGE is the newest observation's age and source ("3m proxy"), with
-  "(stale)" when it is older than its freshness budget.
+  "(stale)" when it is older than its freshness budget. A stale reading is
+  not only marked: the daemon refreshes it in the background through the
+  account's active path (milestone AL25; Account-Limits-Dashboard.md
+  § "Staleness-triggered refresh and the setup-token probe"), and the command
+  never waits for that. While a refresh of the account is in flight, AGE
+  ends with " · refreshing…" ("3h proxy (stale) · refreshing…", "— ·
+  refreshing…" before the first reading), and the single-account view adds
+  "Refreshing  since 12s (stale, anthropic.oauth_usage)". An account with an
+  OAuth login is refreshed for free through its usage API; a setup-token
+  account only by the bounded probe, so prefer an OAuth login for accounts
+  checked often.
 
   Width: with PLAN hidden, no inline provider and no stale reading, a table
   like the one above, with one extra window under OTHER, fits 120 columns. On a terminal the table is fitted to
@@ -691,6 +850,26 @@ OUTPUT
         5h               72% ↺1h12m  (proxy, 3m ago)
         weekly           41% ↺3d4h  (proxy, 3m ago)
 
+  An account with a health record of the proxy (decision Q95) has a
+  "Health" block after "Available". Invented example:
+
+      Available          unhealthy (401)
+      Health             unhealthy since 2026-10-27 12:04 UTC
+        why              3 × 401 (authentication_error) over 3m10s, persisting past the 3m window
+        401s             3 from 2026-10-27 12:01 UTC to 2026-10-27 12:04 UTC (window 3m, at least 2)
+        second channel   unavailable via none at 2026-10-27 12:01 UTC: no account-page check is available on this proxy host
+
+  "since" is when it was marked (unhealthy), when its first 401 came
+  (suspect) or when it recovered (healthy). "why" names the rule that
+  decided: the 401s persisting past the window, "confirmed by the second
+  channel (account_page)", "marked unhealthy if 401s persist for 3m (at
+  least 2 of them)" while suspect, "recovered by a successful response" or
+  "by a successful verification", or "did not recur within 3m" for a
+  lapsed episode. The class in parentheses is the provider's error code,
+  never its message. "second channel" is the check's outcome (confirmed,
+  denied, unavailable), its method, its time and its detail, or "not
+  checked yet".
+
   The agent credential's expiries are the newest device's ("refresh token
   not stated" for OAuth with no stated refresh expiry); the soft session is
   the newest device's that holds one; the hard credentials are every factor
@@ -705,7 +884,31 @@ OUTPUT
   ({agent_credential {kind, label, device_id}, soft {present,
   expires_at_ms, device_id}, hard {factor_kinds, factor_count},
   plan_tier_source}), which is what the two badges render
-  (Account-Limits-Dashboard.md § REST API).
+  (Account-Limits-Dashboard.md § REST API). An account with a health record
+  of the proxy (decision Q95) also carries health: the record as the proxy
+  stored it ({account_id, state, first_failure_at_ms, last_failure_at_ms,
+  failures, failure_class, window_ms, min_failures, unhealthy_at_ms?,
+  cause? (persisted | second_channel_confirmed), second_channel? {outcome,
+  at_ms, method, detail?}, recovered? {cause, at_ms}}) with state as of now
+  and why, the human view's explanation. It is added by the command from
+  this host's store, not served by the daemon; --watch --json does not
+  carry it yet.
+
+  --history prints one line per stored reading of the window, oldest first.
+  Invented example:
+
+    claude:work-a · weekly · 3 rows
+    OBSERVED          USED  STATUS   RESET             SOURCE  DEVICE
+    2026-10-19 09:12  22%   ok       2026-10-23 08:00  proxy   dev-laptop
+    2026-10-22 17:40  64%   ok       2026-10-23 08:00  api     dev-laptop
+    2026-10-25 11:05  100%  limited  2026-10-30 08:00  proxy   dev-desk
+
+  Times are local. USED is the share, or the count or balance in its unit
+  ("12/50 messages", "12.5 usd") when the provider reports no share. A row
+  is the reading as observed: no presumed reset is applied. A reading that
+  lay in the storing database's future reads "(future)" after its status.
+  An empty range prints "no stored history of weekly for claude:work-a in
+  this range".
 
 EXAMPLES
   ah credentials status
@@ -713,6 +916,8 @@ EXAMPLES
   ah credentials status claude:work-a --json
   ah credentials status --agent codex --sort availability --watch
   ah credentials status --refresh --provider anthropic
+  ah credentials status claude:work-a --history weekly --since 7d
+  ah credentials status claude:work-a --history 5h --since 2026-10-24T00:00:00Z --json
 ```
 
 ### ah credentials refresh-usage
@@ -727,7 +932,8 @@ DESCRIPTION
   with credentials.account-limits.refresh-enabled (and its alias
   credentials.usage-refresh.enabled) off; those keys govern unattended
   refresh only. It returns after the one pass: the foreground loop it used
-  to run is gone.
+  to run is gone. Like `status --refresh` it covers every account type: a
+  Claude setup-token account is read by the bounded probe (milestone AL25).
 
 OPTIONS
   --once                        Accepted and ignored (every run is one pass)
@@ -784,10 +990,63 @@ DESCRIPTION
   `pending` (the vault could not be unlocked without a prompt; the removal is sealed by
   the next unlocked push) or `holder-kept` (the proxy host's custody record stands).
 
+  **An account of the vault, or one credential of it** (decision Q89, `<agent>:<name>`,
+  `<name>`, or `<agent>:<name>/<credential>` with the credential's label or id) is removed
+  from any device: deletion tombstones over the account entry and every credential entry and
+  status object of it, or over the one credential (the account stays); each holder deletes its
+  secret at its next sync. Destroying a login another device holds asks on a terminal, naming
+  each holder, and without one is refused unless `--force`. On a device keeping a retired copy
+  of it, the copy is deleted first and nothing else is removed in that run; a retired copy is
+  not removed while a handover of it from this device is under way (its journal exists, or the
+  vault records the handover pending). Removing a credential flagged `concurrent_creation` or
+  `account_identity_mismatch` is how such a flag is settled.
+
 OPTIONS
   --service <NAME>              Remove the named service credential from the vault instead
-  --force                       Remove the account even when its login mailbox cannot be revoked
+  --force                       Remove the account even when its login mailbox cannot be revoked,
+                                and a login another device holds without a terminal confirmation
   --json                        Output JSON confirmation
+```
+
+### ah credentials retire
+
+```text
+ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+
+DESCRIPTION
+  Retire an account of the vault, or one credential of it, from any device (decisions Q73,
+  Q89). A retired account stays listed with no secret anywhere: every holder deletes its key
+  file and refresh journal at its next sync, and the LLM proxy stops serving it. A retired
+  credential leaves its account active; a reusable one's secret is dropped (the oldest other
+  reusable credential becomes primary). The entries are sealed here and uploaded by the next
+  push or background sync. Destroying a login another device holds asks on a terminal,
+  naming each holder, and without one is refused unless `--force`. Nothing is revoked at the
+  provider. A retired account comes back only through a new login under its name.
+
+OPTIONS
+  --force                       Retire a login another device holds without a terminal confirmation
+  --json                        Output JSON
+```
+
+### ah credentials merge
+
+```text
+ah credentials merge <ACCOUNT> --into <ACCOUNT> [--same-account] [--json]
+
+DESCRIPTION
+  Merge two accounts the operator confirms are one provider account (decision Q82 rule 5;
+  never done automatically: `list` and `status` name the accounts that share an identity).
+  Each credential of the first is re-recorded under the second with its id, label (suffixed
+  on a collision) and holder, the first name becomes an alias of the second, and the first
+  entry becomes a deletion tombstone naming the second. Key files are not moved. Refused
+  (`account_identity_mismatch`) when both identities are read from claims and differ; when
+  either is not, the operator asserts it on a terminal or with `--same-account`. Every write
+  is idempotent: an interrupted merge is completed by running it again.
+
+OPTIONS
+  --into <ACCOUNT>              The account the first is merged into
+  --same-account                Assert, without a terminal, that the two are one account
+  --json                        Output JSON
 ```
 
 ### ah credentials verify
@@ -874,8 +1133,14 @@ DESCRIPTION
   waits up to `--wait` seconds (default 900) for an approval, then joins, protects the
   vault with a passphrase of this device's own (`--passphrase`, `AH_VAULT_PASSPHRASE` or a
   prompt), unlocks it and pulls (`--no-pull` skips the pull). It needs `ah login` (or a
-  catalog server) and no vault on the host; a host that already has one is told to use
-  `ah credentials unlock`. `--vault-fingerprint` pins the vault the grant must come from
+  catalog server) and no vault on the host; a host that already is a device of one is told
+  to use `ah credentials unlock`. A host that holds only a copy of a vault (`vault/umk.json`
+  without `vault/this-device.json`, e.g. copied by hand from another device) enrolls into
+  **that** vault the same way: a grant of any other vault is refused before anything is
+  written, and the join replaces the copied `umk.json` with this device's own wrapping under
+  the passphrase given now, keeping the sealed objects, the sync ledger and the registry
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](../Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device),
+  Q49). `--vault-fingerprint` pins the vault the grant must come from
   (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
   before anything is written.
 
@@ -981,14 +1246,20 @@ ah credentials share <ACCOUNT> --team <TEAM> [--refresher <MEMBER>] [--server <S
 ah credentials unshare <ACCOUNT> --team <TEAM>
 
 DESCRIPTION
-  Share credentials with teams under authorized-refresher provenance.
+  Share credentials with teams under authorized-refresher provenance. A single-holder
+  (rotating) login (a Codex ChatGPT, `grok login`, Claude Code claude.ai or Amp OAuth
+  login, an OpenCode OAuth entry, any login recorded `rotating-token`) is refused with
+  `single_holder_login_not_distributed` and a non-zero exit, before anything is sealed:
+  every member would hold the same refresh token, and the agent each member runs refreshes
+  it (Remote-LLM-Proxy Q61). A team-shared copy of one shared before Q61 is never uploaded
+  by `push` or `sync` (it is listed under `withheld`).
 ```
 
 ### ah credentials sync / push / pull
 
 ```text
-ah credentials sync [OPTIONS]
-ah credentials push [OPTIONS]
+ah credentials sync [--account <ACCOUNT>]... [OPTIONS]
+ah credentials push [--account <ACCOUNT>]... [OPTIONS]
 ah credentials pull [OPTIONS]
 
 DESCRIPTION
@@ -1026,21 +1297,32 @@ DESCRIPTION
   `--include-rotating`. Enrolled hard factors (`ah credentials 2fa`) travel as
   `acct/<account>/2fa-<label>` objects; they need the passphrase (`--passphrase`,
   `AH_VAULT_PASSPHRASE`) because the factor store is encrypted under it, and a `local_only` factor is
-  never exported. Rotating OAuth tokens
-  (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
-  vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
-  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a rotating
-  refresh token is kept out of the vault until `push --include-rotating` (see
-  `ah credentials add / import`). A Google login (`agy`, `gemini`) carries a refresh token
-  that does not rotate, so it syncs by default.
+  never exported. Rotating OAuth tokens (`RotatingToken`, and every single-holder login: a
+  held login shape, an OpenCode OAuth entry other than Copilot's) are **never sealed for
+  every device** by `mint`, `add`, `import`, `push` or `sync`, on any store, the LLM proxy's
+  own included (Q59); `push` skips one ("kept on this device"), and `mint`, `add` and
+  `import` on the proxy's store take custody of a holdable one. A copy sealed for every device
+  before Q59 is never uploaded again (it is listed under `withheld` in the JSON report; with
+  a locked vault every object that may be an agent login is withheld, since its kind is known
+  only once opened, while browser profiles and factors still travel)
+  and never materialized by `pull` (`refused`, `single_holder_login_not_distributed`, Q60);
+  a plain `push` hands it over to the LLM proxy host when there is one. `--include-rotating` never seals
+  one for every device: it hands it over to the LLM proxy host (below), and where there is
+  no such host of this vault, or the proxy cannot hold the login, it refuses it (`refused`,
+  `rotating_login_has_no_custodian`; nothing is sealed or uploaded; the exit status is that
+  of the rest of the push), because two holders of one rotating refresh token invalidate
+  each other (Q50). A Google login (`agy`, `gemini`) carries a refresh token that does not
+  rotate, so it syncs by default, with the OAuth client `import`/`add` recorded in it
+  (Q51); on the proxy's credential store `pull` records the client of a pulled Google
+  login that has none, from the agent installed there.
 
   Logins held by the remote LLM proxy
   ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)):
 
   - `push` never uploads a held or retired account. When the server's proxy registration
     (`GET /api/v1/llm-proxy/registration`) names a proxy store of this device's vault, `push`
-    hands each Codex ChatGPT and Grok OIDC login it would seal (`--include-rotating`, or an
-    account already opted into sync) over to that store instead: it refuses while an Agent
+    hands each Codex ChatGPT and Grok OIDC login over to that store (`--include-rotating`, or
+    an account with a copy sealed for every device before Q59): it refuses while an Agent
     Harbor session uses the account, retires the local copies (a native file only after a
     per-file terminal confirmation; otherwise nothing is changed or uploaded and the command
     exits non-zero), and uploads a handover object `handover_<DEVICE_ID>_<object id>` that
@@ -1054,6 +1336,51 @@ DESCRIPTION
     reported, never moved) and never materializes a held login. On the proxy host it takes
     custody of a handover object addressed to this device and uploads the tombstones that
     replace it at once.
+  - On the LLM proxy's own store, `push --include-rotating` **adopts** each single-holder login
+    the proxy can hold that is stored there without a holder record (stored before the store
+    was marked, or before Q59): it refuses, changing nothing, when another copy is known
+    (`account_in_use`, `encrypted_account`, `credential_held_elsewhere`, `handover_pending`,
+    `vault_not_pulled`, `team_shared_copy`, `removed_on_another_device`,
+    `proxy_registration_unreadable`, `vault_object_unreadable`); when the vault holds a copy
+    sealed for every device it asks on a terminal and without one refuses
+    (`adoption_not_confirmed`; declined: `adoption_declined`); then it retires the copies on this
+    host, writes the holder record (never the key file), replaces the sealed copy with the holder
+    tombstone, uploads it and refreshes the login once. An account already held here (a holder
+    record written by hand included) is reported `already-held` and its record is never
+    rewritten; problems of the record are reported, and with one the vault object is left as it
+    is. `--json` adds `adoption[]` (`{label, outcome: adopted|already-held|refused, reason?,
+    message, problems?[], notes?[], tombstone?, verification_failure?}`)
+    ([Remote-LLM-Proxy-Held-Login-Custody.md § Adopting a login already in the proxy's store](../Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store),
+    Q80).
+
+  **The vault as the account registry** (VAR-AREQ1, ✓ phase 1 implemented 2026-10-27;
+  [Vault-Account-Credentials.md](../Vault-Account-Credentials.md)): `push` and `sync` also
+  record every credential whose secret this device holds as a credential entry
+  (`cred/<name>/<agent>/<id>`), its status object (`credstatus/…`, non-reusable credentials
+  only; refresh-token hashes, never a token) and the account entry `acct/<name>/<agent>`; a
+  single-holder login's account entry keeps the holder-tombstone shape with no secret, so it
+  is uploaded even where the login itself never is (`registry.published[]` in the JSON,
+  `recorded in the vault` in text). A login the vault cannot record yet is reported with
+  why (`account_name_taken`, `identity_assertion_required`, `refresh_token_shared`) and stays
+  on this device, used as before. After every pull and push the device's `accounts.toml` is
+  recomputed as a view of the vault: accounts whose credentials are all on other devices
+  are listed there as metadata entries (no key file; refused for a local launch with
+  `credential_held_elsewhere` or `credential_held_by_llm_proxy`), and each account gets
+  `[[accounts.credentials]]` and `[accounts.vault]` tables. **`accounts.toml` is rewritten
+  when that view changes**, as every other command that changes the registry rewrites it:
+  comments and hand-made layout in it are not preserved (the values are), so hand-written
+  settings (a holder record, `models`, policy weights) belong in keys, not comments. A pulled
+  account entry retires this device's login of the same name only as a copy: a login whose
+  refresh token the account records, or, when the identity of either side is unknown, one
+  this device's sync ledger traces to a copy sealed for every device before Q59; any other
+  is kept and reported (`account_name_taken`, `identity_assertion_required`).
+
+  `--account <ACCOUNT>` (`<agent>:<name>`, or `<name>` for that name under every agent;
+  repeatable) limits the push direction to those registry accounts: only they are sealed,
+  handed over or adopted, only their objects (and their handover objects) are uploaded, and
+  browser profiles and factors are left alone. A value that names no account fails the command
+  before anything changes. `--dry-run` and `--status` apply the same limit to what they show
+  as pushed or withheld (they do not preview adoption); the pull direction is unchanged.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -1062,7 +1389,8 @@ OPTIONS
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
   --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
-  --include-rotating           Also seal rotating OAuth credentials that were never opted into sync (`sync`, `push`)
+  --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one; on the proxy's own store, adopt them in place (`sync`, `push`)
+  --account <ACCOUNT>          Limit the push direction to this account (`<agent>:<name>` or `<name>`); repeatable (`sync`, `push`)
 ```
 
 ### ah credentials 2fa
@@ -1373,10 +1701,61 @@ DESCRIPTION
   Custody is taken by `add`, `import` and `pull` on the proxy's credential store and a
   login is moved there by `push` from a device of the same vault, as described under
   [add / import](#ah-credentials-add--import), [remove](#ah-credentials-remove--delete) and
-  [sync / push / pull](#ah-credentials-sync--push--pull); `list` shows `held` (with the state
+  [sync / push / pull](#ah-credentials-sync--push--pull), where `push --include-rotating` on the
+  proxy's store also adopts a login stored there without custody (Q80); `list` shows `held` (with the state
   of its last refresh) and `retired` accounts and `status` a held login's state in the
   CREDENTIAL column
   ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)).
+- ☐ **Vault account registry (approved 2026-10-26, not yet implemented, VAR-AREQ1, decisions Q67-Q79):**
+
+  ```text
+  ah credentials retire <ACCOUNT> [--force] [--json]
+  ```
+
+  `list` and `status` show every account of the vault on every enrolled device,
+  held logins included, with the holder device, whether the proxy serves it,
+  the state (`active`, `retired`), the plan, a limit summary and whether the
+  secret is on this device; their JSON gains `state`, `distribution`, `holder`,
+  `secret_here`, `local_copy`, `holder_state`, `plan`, `limits` and `in_vault`
+  (`status`: a `custody` object). `retire` keeps an account listed with no
+  secret anywhere; `retire` and `remove` work from any device and ask for
+  confirmation on a terminal for a single-holder login held elsewhere
+  (`--force` skips it). `--account` on `push` and `sync`, and `push --include-rotating`
+  adopting on the LLM proxy's own store, are implemented with today's holder record
+  (Q80, [sync / push / pull](#ah-credentials-sync--push--pull)); this design changes what
+  adoption writes
+  ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
+
+- ◐ **Accounts and their credentials (revision approved 2026-10-27, VAR-AREQ2, decisions Q81-Q92; phase 2 implemented 2026-10-27: `retire`, `remove` and `merge` at both levels, `--same-account`, `--device-code`, `[credentials.minting] on-demand-accounts` (the configuration and the decision; the daemon does not start an unattended mint yet), the credential selector of `push`/`sync --account`; phase 3 implemented 2026-10-27: the credential selector of `reauth` and `verify` (both act on a credential on its holder; another device's credential is refused naming its holder), a re-authentication recording the credential's new token family, and `retire` (or `remove` of one credential) while the vault is locked, recorded on the device and applied by its next unlocked `push`, `sync` or background sync (the confirmation is asked when it is recorded, from the device's view of the vault); `login` into an existing account is not yet implemented: `login` stores its capture as vault objects, not as a registry account, so it creates no credential yet and refuses an existing account's name, naming `add` and `mint --device-code`):**
+
+  ```text
+  ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+  ah credentials remove <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+  ah credentials add <AGENT> <EXISTING-ACCOUNT> [--same-account]
+  ah credentials mint --provider <P> --account <EXISTING-ACCOUNT> [--same-account]
+  ah credentials mint --provider codex --account <NAME> --device-code
+  ah credentials login --provider <P> --account <EXISTING-ACCOUNT> [--same-account] ...
+  ah credentials import <AGENT> <EXISTING-ACCOUNT>
+  ah credentials merge <ACCOUNT> --into <ACCOUNT> [--same-account] [--json]
+  ```
+
+  An account can have several credentials, one per device that uses it, and `list` and
+  `status` show each account with its credentials (label, kind, holder, whether the proxy
+  serves it, state, whether the secret is here); their JSON gains a `credentials` array and
+  `identity_shared_with` per account in place of Q79's account-level `holder`,
+  `holder_state`, `secret_here` and `distribution`. A **credential selector**
+  `<agent>:<name>/<credential>` (label or id) names one credential for `retire`, `remove`,
+  `reauth`, `verify` and `--account` of `push` and `sync`; an account selector retires or
+  removes the account with all its credentials. `add`, `mint` and `login` naming an existing
+  account mint a new credential in it after checking the account identity in the new token's
+  claims (`account_identity_mismatch`); `--same-account` asserts the identity without a
+  terminal when the provider gives none. `import` of a rotating login into an existing account
+  asks on a terminal whether it was signed in on this device and is refused without one
+  (`import_into_existing_account`). `--device-code` signs in on a device without a browser.
+  `merge` joins two accounts the operator confirms are one (never done automatically).
+  `[credentials.minting] on-demand-accounts` lets the daemon mint a credential unattended
+  where the account's autonomy level allows it
+  ([Vault-Account-Credentials-Operations.md](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
 
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

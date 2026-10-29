@@ -30,6 +30,7 @@ ah-domain-types = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
+ah-proc-contain = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = { workspace = true, features = ["serde"] }
@@ -65,6 +66,8 @@ path = "../ah-fs-snapshots-traits"
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
 async-trait = "0.1"
+# The real-ZFS leak GC test records a tracked skip where no test dataset exists.
+ci-skip-tracker = { workspace = true }
 libc = "0.2"
 regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }
@@ -114,6 +117,12 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Threading",
 ] }
+# Only for `winfsp_sys::FSP_FSCTL_TRANSACT_REQ_SIZEMAX` / `_RSP_SIZEMAX` and
+# the `FSP_FSCTL_TRANSACT_REQ`/`_RSP` struct layouts: the real hard ceiling
+# on one WinFsp `Control` exchange (see `control_frame_buffer_size` in
+# `src/agentharborfs.rs`). Same crate `agentharborfs-winfsp-host` already
+# depends on, pinned via the workspace `winfsp-sys` entry.
+winfsp-sys = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true }

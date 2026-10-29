@@ -60,6 +60,10 @@ path = "src/bin/passthrough_controlled.rs"
 name = "https_origin_client"
 path = "src/bin/https_origin_client.rs"
 
+[[bin]]
+name = "http_canned_backend"
+path = "src/bin/http_canned_backend.rs"
+
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }

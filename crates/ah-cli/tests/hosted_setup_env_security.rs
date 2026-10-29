@@ -12,8 +12,6 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
@@ -128,31 +126,23 @@ fn repo_root() -> PathBuf {
 
 #[cfg(unix)]
 fn copy_executable(src: &Path, dst: &Path) {
-    fs::copy(src, dst).unwrap_or_else(|err| {
+    // Read and rewrite rather than `fs::copy`, so the copy is written by
+    // `write_executable` without holding a write descriptor in this process.
+    let content = fs::read(src)
+        .unwrap_or_else(|err| panic!("read executable {} failed: {err}", src.display()));
+    ah_test_process_tree::write_executable(dst, content).unwrap_or_else(|err| {
         panic!(
             "copy executable {} to {} failed: {err}",
             src.display(),
             dst.display()
         )
     });
-    make_executable(dst);
 }
 
 #[cfg(unix)]
 fn write_executable(path: &Path, content: &str) {
-    fs::write(path, content)
+    ah_test_process_tree::write_executable(path, content)
         .unwrap_or_else(|err| panic!("write executable {} failed: {err}", path.display()));
-    make_executable(path);
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) {
-    let mut perms = fs::metadata(path)
-        .unwrap_or_else(|err| panic!("metadata {} failed: {err}", path.display()))
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms)
-        .unwrap_or_else(|err| panic!("chmod {} failed: {err}", path.display()));
 }
 
 #[cfg(unix)]

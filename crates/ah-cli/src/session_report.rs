@@ -1247,9 +1247,16 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
                 out.push(format!("  {line}"));
             }
             if report.conclusion_truncated {
+                // A report file keeps its first lines (the `outcome:` line
+                // leads); the final-message fallback keeps its last, and the
+                // whole of it is in the detached log.
+                let (end, whole) = match report.conclusion_source {
+                    Some(crate::session_settle::ConclusionSource::ReportFile) => ("first", "file"),
+                    _ => ("last", "detached log"),
+                };
                 out.push(format!(
-                    "  (cut to its first {} lines / {} KiB; ah session report {} --artifacts \
-                     has the whole file)",
+                    "  (cut to its {end} {} lines / {} KiB; ah session report {} --artifacts \
+                     has the whole {whole})",
                     crate::session_settle::REPORT_LINES,
                     crate::session_settle::REPORT_BYTES / 1024,
                     report.subject_id,

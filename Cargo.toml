@@ -154,6 +154,8 @@ members = [
   "crates/ah-hang-diag-fixtures",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
+  # History adapters for communication tools (Sensitive Data Sources SDS9)
+  "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -164,6 +166,10 @@ members = [
   # distribution, and the downgrade-resistance chain that must complete before
   # any DEK or credential material is released.
   "crates/ah-iwa-executor",
+  # SDS13 proof of concept: per-OS app binding of sensitive-store read keys
+  # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
+  # broker and the Secret Service negative control.
+  "crates/ah-key-custody",
   "crates/ah-lib-loader",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
@@ -232,12 +238,19 @@ members = [
   # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
   # compositing/relay helpers (behind experimental.plugins).
   "crates/ah-plugin-protocol",
+  # SDS15: private headless desktops for capture code and its tests
+  # (isolation re-exec, private GuiAssert sessions, the fake operator desktop).
+  "crates/ah-private-desktop",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
+  # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
+  # spawn paths share.
+  "crates/ah-prompt-assembly",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
@@ -280,6 +293,9 @@ members = [
   # Screen Activity Archive layer 1: change detection and pixel-only window
   # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
+  # SDS14: capture-cost benchmark of the three screen-activity pipelines
+  # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-capture-bench",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",
@@ -525,6 +541,7 @@ ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
+ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
@@ -551,9 +568,11 @@ ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }
 ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
+ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
@@ -581,6 +600,7 @@ ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
+ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
@@ -728,6 +748,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+# The ECDSA primitive behind rcgen's and rustls's default provider; used
+# directly for executor SVID renewal's proof of possession.
+ring = "0.17"
 rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
@@ -826,9 +849,6 @@ wait-timeout = "0.2"
 
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
-
-# Cross-platform file identity (device+inode, volume serial+file index)
-same-file = "1.0"
 
 # Handle-relative, no-follow filesystem access for untrusted Extra payloads.
 cap-fs-ext = "4.0.3"

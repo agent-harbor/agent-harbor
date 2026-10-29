@@ -12,8 +12,10 @@
 //! once per live plugin generation, and the reaper would share the owner's
 //! out-of-memory score. Instead the owner starts a fresh program with
 //! `posix_spawn` (no Rust code runs between the fork and the `exec`), and that
-//! program becomes the reaper: its memory is a few hundred KiB, independent of
-//! the owner's heap.
+//! program becomes the reaper: its memory is what loading that program costs
+//! (a few hundred KiB for a small executable; about 14.5 MiB private for a
+//! debug build of the large `ah` binary, mostly relocated read-only pages),
+//! independent of the owner's heap.
 //!
 //! # The contract
 //!

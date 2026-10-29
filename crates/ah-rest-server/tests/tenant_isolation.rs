@@ -462,6 +462,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -741,6 +742,7 @@ async fn insert_poisoned_task_session_with_branch(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     state
         .session_store
@@ -5418,6 +5420,7 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record active executor SVID");
@@ -5471,6 +5474,118 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
     assert_eq!(summary["available"], 1);
     assert_eq!(summary["byOs"]["unknown"]["total"], 1);
     assert_eq!(summary["byOs"]["unknown"]["available"], 1);
+
+    handle.abort();
+}
+
+/// K2a (Executor-Enrollment §3.1.1): the executor listing says whether each
+/// executor's session account can become root, from what the executor
+/// reported in its Hello's feature inventory, and an executor that reports
+/// nothing (one that predates the label) is listed as `unknown`.
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_reports_the_session_root_label() {
+    use ah_domain_types::executor_features::session_root::{SessionRootAccess, SessionRootReport};
+
+    let mut log = TestLog::new("session-root-label-inventory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let org = "11111111-1111-1111-1111-111111111111";
+    let now = chrono::Utc::now().timestamp();
+    let nodes = ServerNodeStore::new(state.db.pool());
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    let svids = IssuedSvidStore::new(state.db.pool());
+    let features = ah_local_db::ExecutorFeaturesStore::new(state.db.pool());
+    nodes
+        .register("gateway-root", "test", "internal-gateway-root")
+        .await
+        .expect("register gateway node");
+
+    let reported = SessionRootReport {
+        access: SessionRootAccess::Yes,
+        account: Some("agent".to_string()),
+        via: Some("sudo".to_string()),
+        detail: Some("sudo: (ALL) NOPASSWD: ALL".to_string()),
+    };
+    for (executor_id, serial, advertised) in [
+        ("root-reporting", "c1", vec![reported.to_feature()]),
+        ("predates-label", "c2", Vec::new()),
+    ] {
+        svids
+            .record_issued(&IssuedSvidRow {
+                serial_hex: serial.to_string(),
+                tenant: org.to_string(),
+                team_id: None,
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.to_string(),
+                spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+                session: None,
+            })
+            .await
+            .expect("record active executor SVID");
+        gateways
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                executor_id,
+                org,
+                "gateway-root",
+                300,
+                serial,
+            )
+            .await
+            .expect("claim authorized executor gateway");
+        features
+            .replace_features_for_org(executor_id, org, &advertised)
+            .await
+            .expect("record the Hello's feature inventory");
+    }
+
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .bearer_auth(create_jwt_token(Some(org)))
+        .send()
+        .await
+        .expect("list executors");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("executor inventory json");
+    log.record(serde_json::to_string_pretty(&body).expect("serialize inventory log"));
+    let items = body["items"].as_array().expect("executor items");
+    let find = |id: &str| {
+        items
+            .iter()
+            .find(|executor| executor["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from the inventory: {body}"))
+            .clone()
+    };
+
+    let root = find("root-reporting");
+    assert_eq!(root["sessionRoot"]["access"], "yes", "{root}");
+    assert_eq!(root["sessionRoot"]["via"], "sudo", "{root}");
+    assert_eq!(root["sessionRoot"]["account"], "agent", "{root}");
+    let silent = find("predates-label");
+    assert_eq!(
+        silent["sessionRoot"]["access"], "unknown",
+        "an executor that reports nothing is listed as unknown: {silent}"
+    );
+    // The label is informational: both executors are listed and usable.
+    assert_eq!(root["capabilities"]["entitled"], true, "{root}");
+    assert_eq!(silent["capabilities"]["entitled"], true, "{silent}");
 
     handle.abort();
 }
@@ -7710,5 +7825,108 @@ async fn gitlab_webhook_rescue_cannot_rotate_another_tenants_install() {
         Some(victim),
         "the legitimate rescue must only touch its own tenant's row"
     );
+    handle.abort();
+}
+
+/// Federated-Remote-Daemon M2: the session lifecycle feed is scoped like the
+/// session list. Each tenant's feed carries its own sessions' changes and
+/// never another tenant's, whether live or replayed after a cursor.
+#[tokio::test]
+async fn test_session_lifecycle_feed_is_scoped_to_authenticated_tenant() {
+    use ah_rest_client::event_stream::SseItem;
+    use futures::StreamExt;
+
+    let mut log = TestLog::new("session-lifecycle-feed");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let feed_for = |tenant: &str| {
+        ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_bearer(create_jwt_token(Some(tenant))),
+        )
+        .expect("client")
+    };
+    async fn next_lifecycle(
+        stream: &mut ah_rest_client::event_stream::EventStream,
+    ) -> (String, Option<String>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(SseItem::Event(event)))
+                        if event.event.as_deref() == Some("lifecycle") =>
+                    {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&event.data).expect("json");
+                        return (
+                            parsed["sessionId"].as_str().unwrap_or_default().to_string(),
+                            event.id,
+                        );
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("feed ended: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a lifecycle frame")
+    }
+
+    let mut feed_a = feed_for(tenant_a)
+        .open_event_stream("/api/v1/session-lifecycle/events")
+        .await
+        .expect("tenant A feed");
+    let mut feed_b = feed_for(tenant_b)
+        .open_event_stream("/api/v1/session-lifecycle/events")
+        .await
+        .expect("tenant B feed");
+
+    let (_task_a, session_a) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A lifecycle").await;
+    let (_task_b, session_b) =
+        create_tenant_session(&client, &base_url, tenant_b, "tenant B lifecycle").await;
+    log.record(format!("session_a={session_a} session_b={session_b}"));
+
+    // B created its session after A: B's first visible change is its own.
+    let (first_b, cursor_b) = next_lifecycle(&mut feed_b).await;
+    assert_eq!(
+        first_b, session_b,
+        "tenant B must not see tenant A's session"
+    );
+    let (first_a, _) = next_lifecycle(&mut feed_a).await;
+    assert_eq!(first_a, session_a);
+    drop(feed_b);
+
+    // A replay from B's cursor carries none of A's later changes either.
+    let (_task_a2, session_a2) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A while B is away").await;
+    let (_task_b2, session_b2) =
+        create_tenant_session(&client, &base_url, tenant_b, "tenant B while away").await;
+    let cursor_b = cursor_b.expect("a cursor");
+    let mut replay_b = feed_for(tenant_b)
+        .open_event_stream(&format!(
+            "/api/v1/session-lifecycle/events?after={cursor_b}"
+        ))
+        .await
+        .expect("tenant B replay");
+    let (replayed, _) = next_lifecycle(&mut replay_b).await;
+    assert_ne!(replayed, session_a2, "a replay is scoped too");
+    assert_ne!(replayed, session_a);
+    let mut seen_b2 = replayed == session_b2;
+    while !seen_b2 {
+        let (next, _) = next_lifecycle(&mut replay_b).await;
+        assert!(
+            next != session_a && next != session_a2,
+            "tenant A leaked into B's replay"
+        );
+        seen_b2 = next == session_b2;
+    }
     handle.abort();
 }

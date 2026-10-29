@@ -157,6 +157,7 @@ fn log_refusal(log: &UnitLog, what: &str, result: Result<(), Refusal>) {
 // `/proc` directory names exist only on Linux.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn pid_names_parse_only_decimal_process_entries() {
     logged("pid_names_parse_only_decimal_process_entries", |log| {
         for (name, expected) in [
@@ -182,6 +183,7 @@ fn pid_names_parse_only_decimal_process_entries() {
 // `/proc/<pid>/stat` lines exist only on Linux.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn stat_lines_parse_after_the_last_parenthesis() {
     logged("stat_lines_parse_after_the_last_parenthesis", |log| {
         let fields = |comm: &str, state: char| {
@@ -248,6 +250,7 @@ fn stat_lines_parse_after_the_last_parenthesis() {
 /// field 22, and a PID that cannot exist has none.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn start_time_matches_an_independent_parse_of_proc_stat() {
     logged(
         "start_time_matches_an_independent_parse_of_proc_stat",
@@ -275,6 +278,7 @@ fn start_time_matches_an_independent_parse_of_proc_stat() {
 }
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn descendants_are_marked_through_parent_chains_only() {
     logged("descendants_are_marked_through_parent_chains_only", |log| {
         let entry = |pid, ppid| Entry {
@@ -308,6 +312,7 @@ fn descendants_are_marked_through_parent_chains_only() {
 /// passes), and never signals the anchor itself: the shell exits on its own
 /// once its sleepers are gone, not by a signal.
 #[test]
+#[serial_test::parallel(process_state)]
 fn kill_tree_kills_each_descendant_once_and_spares_the_anchor() {
     logged(
         "kill_tree_kills_each_descendant_once_and_spares_the_anchor",
@@ -349,6 +354,7 @@ fn kill_tree_kills_each_descendant_once_and_spares_the_anchor() {
 /// and each of its ancestors are refused by `send` and `signal_group` when
 /// named explicitly. Probed with signal 0, so a regression delivers nothing.
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_guard_refuses_reserved_targets_the_caller_and_its_ancestors() {
     logged(
         "the_guard_refuses_reserved_targets_the_caller_and_its_ancestors",
@@ -438,6 +444,7 @@ fn the_guard_refuses_reserved_targets_the_caller_and_its_ancestors() {
 /// named the same way is killed. An unrelated group this test leads is refused
 /// as a group target too.
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_guard_refuses_an_unrelated_process_named_explicitly() {
     logged(
         "the_guard_refuses_an_unrelated_process_named_explicitly",
@@ -483,6 +490,7 @@ fn the_guard_refuses_an_unrelated_process_named_explicitly() {
 /// exactly the tree's members through the guard — not the caller, its
 /// ancestors, PID 1 or an unrelated process. Probed with signal 0.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_listing_that_marks_everything_reaches_only_the_tree() {
     logged(
         "a_listing_that_marks_everything_reaches_only_the_tree",
@@ -546,6 +554,7 @@ fn a_listing_that_marks_everything_reaches_only_the_tree() {
 /// R1: a forked caller that names itself — directly and through a listing —
 /// is refused, with a real `SIGKILL` (the child survives to report it).
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_caller_can_never_signal_itself_through_the_guard() {
     logged(
         "a_caller_can_never_signal_itself_through_the_guard",
@@ -600,6 +609,7 @@ fn a_caller_can_never_signal_itself_through_the_guard() {
 /// so nothing can be signalled; an armed guard whose anchor died signals none
 /// of the anchor's former descendants (it can no longer prove them).
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_guard_for_a_recycled_or_dead_anchor_signals_nothing() {
     logged(
         "a_guard_for_a_recycled_or_dead_anchor_signals_nothing",
@@ -678,6 +688,7 @@ fn a_guard_for_a_recycled_or_dead_anchor_signals_nothing() {
 /// the group kill can reach — and is refused for a group this process does
 /// not lead as an unreaped parent.
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_group_signal_reaches_every_member_of_an_owned_group_only() {
     logged(
         "the_group_signal_reaches_every_member_of_an_owned_group_only",
@@ -739,6 +750,7 @@ fn the_group_signal_reaches_every_member_of_an_owned_group_only() {
 /// exits (what a graceful shutdown leaves behind), and the remembered set is
 /// signalled as a whole.
 #[test]
+#[serial_test::parallel(process_state)]
 fn remembered_members_stay_killable_after_their_parent_exits() {
     logged(
         "remembered_members_stay_killable_after_their_parent_exits",
@@ -794,6 +806,7 @@ fn remembered_members_stay_killable_after_their_parent_exits() {
 /// from a forked child, whose grandparent (this test's parent) is an ancestor
 /// that `getppid()` alone would not name.
 #[test]
+#[serial_test::parallel(process_state)]
 fn every_recorded_ancestor_and_its_group_is_refused() {
     logged("every_recorded_ancestor_and_its_group_is_refused", |log| {
         // SAFETY: plain syscall.
@@ -854,6 +867,7 @@ fn every_recorded_ancestor_and_its_group_is_refused() {
 /// once the tree is dead; with room, the killed tree is proven dead. A guard
 /// that cannot remember every member it proved cannot prove it either.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
     logged(
         "a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead",
@@ -958,6 +972,7 @@ fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
 /// managed to fork before it stopped is found and killed too — nothing of the
 /// tree's process group is left running.
 #[test]
+#[serial_test::parallel(process_state)]
 fn kill_tree_catches_processes_forked_while_it_walks() {
     logged("kill_tree_catches_processes_forked_while_it_walks", |log| {
         // `survivors` below answers `vec![-1]` when `walker.list()` is not
@@ -1033,6 +1048,7 @@ fn kill_tree_catches_processes_forked_while_it_walks() {
 /// PID namespaces (`proc_is_own` is always true there).
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn proc_is_this_namespace_s_only_with_one_matching_namespace_pid() {
     logged(
         "proc_is_this_namespace_s_only_with_one_matching_namespace_pid",
@@ -1083,6 +1099,7 @@ fn proc_is_this_namespace_s_only_with_one_matching_namespace_pid() {
 /// subreaper). No walk can see it below the anchor, yet the tree is not
 /// proven dead while it lives; once it is gone, it is.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_tree_is_not_proven_dead_while_a_remembered_orphan_lives() {
     logged(
         "a_tree_is_not_proven_dead_while_a_remembered_orphan_lives",
@@ -1161,6 +1178,7 @@ fn a_tree_is_not_proven_dead_while_a_remembered_orphan_lives() {
 // (`proc_restricted` / `mount_restricts` are Linux code).
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn only_a_hidepid_or_unreadable_proc_mount_is_restricted() {
     logged(
         "only_a_hidepid_or_unreadable_proc_mount_is_restricted",
@@ -1279,6 +1297,7 @@ fn only_a_hidepid_or_unreadable_proc_mount_is_restricted() {
 // no subreaper and no `pidfd`).
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn signal_child_reaches_only_the_anchors_own_live_children() {
     logged(
         "signal_child_reaches_only_the_anchors_own_live_children",
@@ -1379,6 +1398,7 @@ const SWEEP_ROLE: &str = "AHPH_SWEEP_ROLE";
 // Linux only: the sweep is the Linux child subreaper's fallback.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_children_sweep_kills_own_children_only_and_wraps() {
     let name = "the_children_sweep_kills_own_children_only_and_wraps";
     logged(name, |log| {
@@ -1396,6 +1416,12 @@ fn the_children_sweep_kills_own_children_only_and_wraps() {
             log,
             status.is_some_and(|status| status.success()),
             "the sweeper failed: {status:?}"
+        );
+        let judged = crate::test_log::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
         );
         Ok(())
     });
@@ -1519,6 +1545,7 @@ fn sweeper(log: &UnitLog) -> Result<(), String> {
 /// complete listing. (Platform-neutral: `push_listed` is the same code on
 /// Linux and macOS.)
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere() {
     logged(
         "a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere",
@@ -1578,6 +1605,7 @@ fn a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere() {
 /// platform-neutral code, compiled into every unix test build; the `sysctl`
 /// read is made only when needed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_macos_probe_reads_another_users_process_and_hides_only_what_both_reads_refuse() {
     logged(
         "the_macos_probe_reads_another_users_process_and_hides_only_what_both_reads_refuse",
@@ -1713,6 +1741,7 @@ fn the_macos_probe_reads_another_users_process_and_hides_only_what_both_reads_re
 /// same microsecond start time `PROC_PIDTBSDINFO` gives, so a process's
 /// identity does not depend on which read described it.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_kinfo_proc_decodes_at_the_kernel_s_offsets() {
     logged("a_kinfo_proc_decodes_at_the_kernel_s_offsets", |log| {
         let record = |seconds: i64, micros: i32, state: i8, ppid: i32| {
@@ -1772,6 +1801,7 @@ fn a_kinfo_proc_decodes_at_the_kernel_s_offsets() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_forwarding_launcher_skips_only_what_its_command_received() {
     logged(
         "a_forwarding_launcher_skips_only_what_its_command_received",
@@ -1880,6 +1910,7 @@ fn a_forwarding_launcher_skips_only_what_its_command_received() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_tree_signal_sender_is_a_pid_above_init() {
     logged("a_tree_signal_sender_is_a_pid_above_init", |log| {
         for (value, expected) in [

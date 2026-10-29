@@ -67,6 +67,11 @@ pub enum CollectorRank {
     AgentScreen,
     /// Rank 4: a headless browser session on the account's profile.
     BrowserPage,
+    /// Rank 5: the setup-token probe (milestone AL25), one minimal inference
+    /// request whose limit headers are read. The only rank that spends model
+    /// quota: it is never in `collectors` and is scheduled only within the
+    /// bounds of `[credentials.account-limits.probe]`.
+    QuotaProbe,
 }
 
 impl CollectorRank {
@@ -78,7 +83,8 @@ impl CollectorRank {
             CollectorRank::ProviderApi => Some("provider_api"),
             CollectorRank::AgentScreen => Some("agent_screen"),
             CollectorRank::BrowserPage => Some("browser_page"),
-            CollectorRank::Passive | CollectorRank::AgentOutput => None,
+            // The probe has its own table (`[credentials.account-limits.probe]`).
+            CollectorRank::Passive | CollectorRank::AgentOutput | CollectorRank::QuotaProbe => None,
         }
     }
 
@@ -89,6 +95,7 @@ impl CollectorRank {
             CollectorRank::ProviderApi => 2,
             CollectorRank::AgentOutput | CollectorRank::AgentScreen => 3,
             CollectorRank::BrowserPage => 4,
+            CollectorRank::QuotaProbe => 5,
         }
     }
 
@@ -99,6 +106,9 @@ impl CollectorRank {
             CollectorRank::ProviderApi => LimitSource::ProviderApi,
             CollectorRank::AgentOutput | CollectorRank::AgentScreen => LimitSource::AgentOutput,
             CollectorRank::BrowserPage => LimitSource::BrowserPage,
+            // The probe's windows are read from response headers through the
+            // proxy capture's own parser.
+            CollectorRank::QuotaProbe => LimitSource::ProxyHeader,
         }
     }
 }
@@ -240,6 +250,14 @@ pub struct CollectedLimits {
     /// collector's `last_variant`; `None` when nothing was parsed (a page
     /// with no limit source).
     pub variant: Option<&'static str>,
+    /// The drift of each optional member the answer carried in an unknown
+    /// shape, each a [`CollectError::Drift`] naming that member alone (the
+    /// usage bodies' "Optional members", milestone AL27: a reshaped
+    /// `rate_limit_reset_credits`). The collection still succeeded and its
+    /// windows are recorded; the scheduler hands each to the breakage
+    /// reporting as it hands a failed collection's drift. Empty for every
+    /// other answer.
+    pub member_drifts: Vec<CollectError>,
 }
 
 /// The class of an HTTP status a provider answered instead of a usage body
@@ -436,6 +454,18 @@ pub trait AccountLimitCollector: Send + Sync {
     /// active, "Paced"); the scheduler applies it with its injected clock.
     fn min_spacing(&self) -> Option<Duration> {
         None
+    }
+
+    /// How precisely a reading of `variant` (the id the answer was read
+    /// through, `None` when it named none) states a reset time: a screen
+    /// that prints "in 3 hr" has hour precision. The fallback exercise
+    /// (milestone AL23, [`crate::exercise::compare`]) lets two readings'
+    /// resets differ by this much, and never by less than
+    /// [`crate::exercise::MIN_RESET_PRECISION`], the default. Every variant
+    /// known today prints at least minutes.
+    fn reset_precision(&self, variant: Option<&'static str>) -> Duration {
+        let _ = variant;
+        crate::exercise::MIN_RESET_PRECISION
     }
 
     /// The requests the last collection of `account` had refused locally

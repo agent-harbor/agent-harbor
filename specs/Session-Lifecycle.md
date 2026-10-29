@@ -143,6 +143,14 @@ anywhere in the product surface. A recorder or raw terminal connection is still 
 structured-prompt consumer, and it never acknowledges a structured frame on a consumer's
 behalf; it is a second, weaker transport, not a substitute acknowledgement.
 
+**A structured-prompt consumer that stops still answers for what it took.** When its
+launcher ends (a headless turn that fails at once ends the session right after the
+prompt that started it), the consumer stops reading new frames but first acknowledges
+every frame it already read: `delivered` for one it dispatched to the agent, and an
+ambiguous outcome for one it queued and never dispatched. It never closes the connection
+on a frame it took without answering it, because the sender can then only report
+`delivery_uncertain` for a prompt the agent in fact received.
+
 This makes delivery **liveness-agnostic to the caller**. The caller does not need to know
 whether an agent process is alive, or which kind of launcher started it; the `Session`
 decides whether to push -- over the structured consumer or the terminal -- or to resume.

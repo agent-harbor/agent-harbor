@@ -226,6 +226,7 @@ fn run_escapee_role() -> ! {
 
 /// Fixture entry point. A no-op during a normal suite run.
 #[test]
+#[serial_test::parallel(process_state)]
 fn macos_container_fixture_process() {
     let Some(role) = std::env::var_os(FIXTURE_ROLE_ENV) else {
         return;
@@ -356,6 +357,7 @@ impl Drop for Fixture {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_macos_container_reports_process_group_only() {
     let container = ProcessTreeContainer::new();
     assert_eq!(container.tier(), ContainmentTier::ProcessGroupOnly);
@@ -366,6 +368,7 @@ fn the_macos_container_reports_process_group_only() {
 /// rather than adding a fourth. If any of these ever stops matching reality,
 /// the tier choice has to be revisited rather than the assertion relaxed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_reported_tier_describes_this_containers_real_capabilities() {
     let tier = ProcessTreeContainer::new().tier();
     assert!(
@@ -383,6 +386,7 @@ fn the_reported_tier_describes_this_containers_real_capabilities() {
 }
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn freeze_and_thaw_refuse_rather_than_pretending() {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg("sleep 30");
@@ -405,6 +409,7 @@ fn freeze_and_thaw_refuse_rather_than_pretending() {
 }
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn attaching_to_an_illegal_or_dead_root_is_refused() {
     // PID 1 is launchd; PID 0 is the kernel task; self must never be a root.
     assert!(matches!(
@@ -422,6 +427,7 @@ fn attaching_to_an_illegal_or_dead_root_is_refused() {
 }
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn wait_empty_with_a_zero_timeout_performs_exactly_one_check() {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg("sleep 30");
@@ -448,6 +454,7 @@ fn wait_empty_with_a_zero_timeout_performs_exactly_one_check() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::parallel(process_state)]
 fn the_spawned_tree_is_enumerated_and_killed() {
     let mut log = TestLog::new("the_spawned_tree_is_enumerated_and_killed");
 
@@ -548,6 +555,7 @@ fn the_spawned_tree_is_enumerated_and_killed() {
 /// explicitly (different session, different process group) so that it cannot
 /// quietly degrade into a check a `killpg` implementation would also pass.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_setsid_escapee_that_ignores_graceful_signals_is_still_terminated() {
     let mut log =
         TestLog::new("a_setsid_escapee_that_ignores_graceful_signals_is_still_terminated");
@@ -632,6 +640,7 @@ fn a_setsid_escapee_that_ignores_graceful_signals_is_still_terminated() {
 /// is reparented to `launchd` and no PPID link connects it to the container any
 /// more — only the remembered identity does.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_reparented_helper_observed_before_the_root_died_is_still_terminated() {
     let mut log =
         TestLog::new("a_reparented_helper_observed_before_the_root_died_is_still_terminated");
@@ -699,6 +708,7 @@ fn a_reparented_helper_observed_before_the_root_died_is_still_terminated() {
 /// The container must never signal a PID that has been recycled onto a
 /// different process.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_recycled_pid_is_not_signalled_in_place_of_the_process_that_left() {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg("sleep 60");

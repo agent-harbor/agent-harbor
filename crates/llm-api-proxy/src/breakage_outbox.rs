@@ -54,6 +54,52 @@ pub const BREAKAGE_OUTBOX_URL_ENV: &str = "AH_BREAKAGE_OUTBOX_URL";
 /// Credential material: it never reaches argv, a log or the agent.
 pub const BREAKAGE_OUTBOX_TOKEN_ENV: &str = "AH_BREAKAGE_OUTBOX_TOKEN";
 
+/// The daemon outbox coordinates a launcher hands a **prepared session** of
+/// the long-running proxy (`/prepare-session`'s `session_account_binding`,
+/// milestone AL26; spec § Collector health, "Breakage telemetry", "How it
+/// is wired"): the daemon's REST base URL and the connection-bound GUI token
+/// the launch holds, the same pair a capture wrapper on the host receives
+/// in its environment ([`BREAKAGE_OUTBOX_URL_ENV`],
+/// [`BREAKAGE_OUTBOX_TOKEN_ENV`]). Sent only while the consent gate is on.
+///
+/// The token is credential material: `Debug` never prints it, and the
+/// proxy keeps it only inside the session's [`DaemonOutboxHttp`].
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct BreakageOutboxCoordinates {
+    /// The daemon's REST base URL (`http://127.0.0.1:<port>`).
+    pub base_url: String,
+    /// The GUI token the outbox route admits.
+    pub token: String,
+}
+
+impl fmt::Debug for BreakageOutboxCoordinates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BreakageOutboxCoordinates")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BreakageOutboxCoordinates {
+    /// The reporter of these coordinates, spawned on the current runtime;
+    /// `None` (and a debug line, never the token) when they are unusable
+    /// (not loopback `http://`, an empty token) or no runtime runs.
+    pub fn reporter(&self) -> Option<Arc<dyn BreakageSubmitter>> {
+        match DaemonOutboxHttp::new(&self.base_url, self.token.clone()) {
+            Ok(client) => DaemonOutboxReporter::spawn(Arc::new(client))
+                .map(|reporter| reporter as Arc<dyn BreakageSubmitter>),
+            Err(error) => {
+                debug!(
+                    error = %format!("{error:#}"),
+                    "breakage reports: the outbox coordinates are unusable; reporting nothing"
+                );
+                None
+            }
+        }
+    }
+}
+
 /// How many events wait for the poster at most; more are dropped.
 pub const QUEUE_CAPACITY: usize = 16;
 
@@ -116,23 +162,36 @@ impl fmt::Debug for DaemonOutboxHttp {
     }
 }
 
+/// Whether `url` is plain `http://` to a loopback address (`localhost`,
+/// `127.0.0.0/8`, `::1`) with no query: the only kind of URL the outbox's
+/// GUI token may travel to. Used for the daemon's URL here, and by the
+/// launcher for the long-running proxy's URL before it hands that proxy the
+/// token in `/prepare-session` (milestone AL26): the request is plain HTTP,
+/// so a proxy elsewhere on the network would receive the token in clear.
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    url.scheme() == "http" && loopback && url.query().is_none()
+}
+
 impl DaemonOutboxHttp {
     /// A client of the daemon at `base_url` (its REST root) presenting
     /// `token`. Refuses anything but `http://` to a loopback address: the
     /// token is a GUI token and goes to the local daemon only.
     pub fn new(base_url: &str, token: String) -> anyhow::Result<Self> {
-        let url = reqwest::Url::parse(base_url.trim())?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        });
-        if url.scheme() != "http" || !loopback || url.query().is_some() {
+        if !is_loopback_http_url(base_url) {
             anyhow::bail!("the breakage outbox URL must be http:// to a loopback address");
         }
+        let url = reqwest::Url::parse(base_url.trim())?;
         if token.trim().is_empty() {
             anyhow::bail!("the breakage outbox token is empty");
         }

@@ -173,6 +173,11 @@ as the account:
   separate-uid broker of
   [Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)
   is the way to close that gap.
+- **A headless Linux proxy host** (Q62): the remote proxy's key is an
+  encrypted **systemd credential** of a `serve-remote` system unit that runs
+  under a dedicated user, and the proxy reads it from the unit's credentials
+  directory; see [§ A headless Linux proxy host](#a-headless-linux-proxy-host).
+  The credential takes precedence over the OS store and `ca-key.pem`.
 - **A key still in a file** (`ca-key.pem` of an earlier installation, on any
   platform where the store is available): `serve-remote` keeps using it and
   logs a warning naming `ah health fix-proxy-trust`. Nothing moves or deletes
@@ -210,7 +215,8 @@ as the account:
 the local device CA; the remote CA of the configured `[llm-proxy]` server;
 and, with `--proxy-state-dir`, the CA of a `serve-remote` state directory on
 this host. Each entry reports whether the CA is name-constrained, where its
-key is (OS store, file, missing; devices hold no remote key), and on macOS
+key is (OS store, systemd credential, file, missing; devices hold no remote
+key), and on macOS
 whether it is trusted for SSL, plus any stale CA Agent Harbor trusted. A
 failing entry makes the section a warning and names
 `ah health fix-proxy-trust`.
@@ -223,11 +229,24 @@ and only then changes it:
 1. creates a missing device CA, with its key straight into the OS store;
 2. moves a key stored in a file into the OS store, reads it back and
    compares it, and then asks separately before deleting the file. A
-   declined deletion keeps the file and is reported as still failing;
+   declined deletion keeps the file and is reported as still failing. On a
+   headless Linux host, which has no OS store, it explains how to keep the
+   serve-remote key as a systemd credential instead, and deletes the file
+   only when it reads the credential itself and it holds the key
+   ([§ A headless Linux proxy host](#a-headless-linux-proxy-host));
 3. on macOS, trusts each current CA and removes the trust of the stale ones
-   Agent Harbor added. These changes need administrator rights, obtained
-   through the macOS authorization prompt in a graphical session and through
-   `sudo` on a terminal without one.
+   Agent Harbor added. These changes need administrator rights and an
+   interactive authorization that macOS shows on the Mac's own screen, even
+   for root. The repair obtains administrator rights through the macOS
+   authorization prompt in a graphical session that is not an SSH session,
+   and through `sudo` otherwise (🚧 this mechanism is being replaced; see
+   [§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)).
+   A session that cannot answer the authorization gets no change and a
+   message naming the Mac's screen and Screen Sharing.
+
+A run that leaves a check failing, or in which a change failed or was
+declined, exits `1`: a repair that did not repair never reports success to
+a script or a rollout.
 
 It never trusts a CA that lacks the name constraints or whose fingerprint
 differs from the server's report, and it never turns off certificate
@@ -269,14 +288,351 @@ verification.
   for the test, and the trust and repair logic against fakes. A test that
   runs the `serve-remote` binary sets `AH_TEST_PROXY_CA_KEY_IN_FILE=1`, which
   keeps the key in `ca-key.pem`; only a debug build reads that variable, so
-  a release build cannot be told to keep a CA key in a file.
-- **Linux builds.** The Secret Service is reached only by a build that links
-  it (`ah`'s `vault-os-keychain` feature, as for the chat-history key); a
-  build without it behaves as a host without a Secret Service.
+  a release build cannot be told to keep a CA key in a file. No test starts
+  or changes a systemd unit: the credentials directory is a temporary
+  directory laid out as the service manager lays it out, and the test that
+  uses the real `systemd-creds` encrypts in its unprivileged user-scoped mode
+  with the host key only (`--user --with-key=host`). That changes nothing
+  on the host only while the host key `/var/lib/systemd/credential.secret`
+  exists (the credential service creates a missing one, and the TPM2 path
+  may provision a key in the TPM), so the test runs only where the host key
+  exists or when `AH_TEST_REQUIRE_SYSTEMD_CREDS=1` asks for it; otherwise it
+  is a recorded skip, and with that variable a missing or failing
+  `systemd-creds` is a failure.
+- **Linux builds** (Q52). The promised Linux secret store is the **Secret
+  Service** (the freedesktop.org D-Bus API, as provided by GNOME Keyring or
+  KWallet), reached only by a build that links it (`ah`'s
+  `vault-os-keychain` feature, `ah-vault`'s `os-keychain-native`, as for the
+  chat-history key and the vault's `os-keychain` unlock). The Nix packages
+  for Linux (`ah-binary`, `ah-binary-unwrapped` in `nix/packages.nix`) build
+  `ah` and `llm-api-proxy` with it; the static musl builds (`ah-musl`,
+  `llm-api-proxy-musl`) and a plain `cargo build` do not. A build without it
+  behaves as a host without a Secret Service.
+- **The fallback, as it stands.** Where the Secret Service cannot be used
+  (a build without it, no session bus, no Secret Service on the bus, as on a
+  headless proxy host without a keyring daemon), `serve-remote` keeps the
+  CA key in `ca-key.pem` in its state directory (mode `0600`, owner-only),
+  warns at every start, and `ah health --proxy-state-dir <DIR>` reports the
+  entry with `key_storage: file` and the cause in its problem text (the
+  store's own reason: "this build does not link a native OS keystore …" or
+  the D-Bus connection error), so a build without the store is told apart
+  from a host without one. With the file, RLP-AREQ3 does not hold (any
+  process of the user can read it); the problem text names the systemd
+  credential, the way a headless Linux proxy host meets RLP-AREQ3 (Q62,
+  [§ A headless Linux proxy host](#a-headless-linux-proxy-host)). The file
+  stays the documented fallback: a host may keep it, and `ah health` keeps
+  reporting it.
 - **Launch check.** A remote-mode launch of `agy` on macOS reads the system
   trust of the verified remote CA (admin, then user trust domain) after the
   CA is verified and before the agent starts, and fails naming
   `ah health fix-proxy-trust` unless it is trusted for SSL.
+
+### A session that cannot answer the authorization prompt
+
+_Decision Q102 (2026-10-29)._ 🚧 Implemented, unverified on a Mac. The
+mechanism that obtains administrator rights is being replaced (see "The
+mechanism" below).
+
+Fleet hosts are usually reached over SSH. An operator once ran
+`ah health fix-proxy-trust` on a fleet Mac from a terminal attached over
+SSH, with nobody at the Mac's screen. Neither CA became trusted, yet the
+operator saw exit status `0` beside a `Proxy trust: WARNING` summary.
+
+**macOS requires an interactive authorization.** Since macOS 11 a change
+of the admin trust settings (`SecTrustSettingsSetTrustSettings`, which
+`security add-trusted-cert -d` and `remove-trusted-cert -d` call) needs an
+interactive authorization even when it runs as root. Where it cannot be
+shown, the call fails with "The authorization was denied since no user
+interaction was possible" (`errAuthorizationInteractionNotAllowed`,
+`-60007`). See
+[Apple Developer Forums 686068](https://developer.apple.com/forums/thread/686068)
+and [671582](https://developer.apple.com/forums/thread/671582). `sudo`
+over SSH with nobody at the Mac's screen therefore cannot make the change.
+The repair names no non-interactive alternative. The workarounds reported
+elsewhere are a configuration profile pushed by MDM, which this spec does
+not cover, and loosening the `com.apple.trust-settings.admin`
+authorization right, which weakens the host and is reported not to work on
+recent releases.
+
+**The mechanism (🚧 being replaced).** The repair keeps its earlier
+selection: in a graphical (Aqua) session that is not an SSH session it runs
+`security` as root through the macOS authorization prompt (`osascript`,
+`do shell script … with administrator privileges`). Otherwise it runs
+`security` through `sudo`, which asks for the password on the terminal.
+Fleet evidence shows that the `osascript` path is not a working path. On
+one fleet Mac it failed on every attempt with the operator at the Mac's
+screen:
+`execution error: SecTrustSettingsSetTrustSettings: The authorization was
+denied since no user interaction was possible. (1)`, the `-60007` failure.
+The root context of `do shell script` evidently cannot present the second
+authorization that macOS requires for the admin trust settings. On another
+Mac the same path succeeded. On the failing Mac, `sudo security
+add-trusted-cert -d -r trustRoot -p ssl -k
+/Library/Keychains/System.keychain` from a terminal in the graphical
+session at the screen (iTerm2) did trust the CAs. The replacement will
+authorize interactively in the user's graphical session, running
+`security` from the user's own terminal so that macOS shows its own
+trust-settings dialog.
+
+**What the repair reads before a trust change.** These are signals, not
+proof, and one that cannot be read never blocks a change. A probe that runs
+a command (`launchctl`, `tmux`) gets three seconds and is otherwise killed
+and treated as unread. The `tmux` client reaches only the server `$TMUX`
+names:
+
+| Signal                                             | Source                                                                                                                                                                                                                             |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The process is in a graphical (Aqua) login session | `launchctl managername` answers `Aqua` (`man launchctl`)                                                                                                                                                                           |
+| The user at the Mac's screen                       | the owner of `/dev/console`, which `SCDynamicStoreCopyConsoleUser` also reports ([docs](https://developer.apple.com/documentation/systemconfiguration/1517123-scdynamicstorecopyconsoleuser)); `root` while the login window shows |
+| The user the command acts for                      | the real uid, or `SUDO_UID` under `sudo`                                                                                                                                                                                           |
+| An SSH terminal                                    | `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY`                                                                                                                                                                                        |
+| A tmux session last attached over SSH              | `tmux show-environment SSH_CONNECTION` (tmux's `update-environment`)                                                                                                                                                               |
+
+- **Refused up front:** when the process is outside every graphical login
+  session, the login window is on the screen, or another user is at it.
+  Then no trust change is asked about or attempted, and the remote CA is
+  not fetched. Each change is `failed` with `reason: needs-console-user`.
+  The message is printed before the changes and again as the last line.
+  It says that the trust settings change only after an administrator
+  authorization is approved on the Mac's own screen, and gives the reason.
+  It says to run `ah health fix-proxy-trust` again from a terminal on the
+  Mac itself, at its screen or over Screen Sharing, as this user. It also
+  says that `sudo` over SSH while nobody is at the screen does not help.
+- **Attempted, with a notice:** when the session looks remote (an SSH
+  terminal or a tmux session attached over SSH) but stays in this user's
+  graphical session while this user is at the screen. Someone may be
+  there. Before the first change the notice says that the authorization
+  appears on the Mac's own screen and that the changes fail if nobody can
+  answer it.
+- **After a failed change** the error code of the call decides the cause.
+  The session only chooses the wording. The code is the one at the end of
+  `osascript`'s error. When `security`'s message carries no code (the
+  `(1)` that ends the fleet report is the shell's exit status), the message
+  decides:
+
+| Code                                                                                                                         | Cause                                    | `reason`                                                                                |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------- |
+| `-60007` `errAuthorizationInteractionNotAllowed`, `-25308` `errSecInteractionNotAllowed`, "no user interaction was possible" | the authorization could not be presented | `interaction-not-possible` (see below)                                                  |
+| `-60006` `errAuthorizationCanceled`, `-128` AppleScript `userCanceledErr`                                                    | cancelled                                | `authorization-canceled` (and when the session looks remote, where the prompt appeared) |
+| `-60005` `errAuthorizationDenied`, `-25293` `errSecAuthFailed`                                                               | not an administrator                     | `authorization-denied`                                                                  |
+| other                                                                                                                        | `security`'s own output                  | none                                                                                    |
+
+`interaction-not-possible` does not say that nobody was at the screen,
+because the fleet Mac above produced it with the operator there. The
+message says that the privileged `security` call could not present the
+macOS trust-settings authorization, and that nothing was changed. When
+the session is in the graphical session of the user at the screen, with
+no SSH or tmux-over-SSH signal, the message also says that an absent user
+is not the cause, since the mechanism could not show the authorization
+from there. It then says to run `ah health fix-proxy-trust` from a
+terminal on the Mac itself. Otherwise it says that the failure happens
+when nobody is at the screen, giving the session's reason when there is
+one, and that it has also been seen with the user at the screen. It then
+says to run the command from a terminal on the Mac itself, at its screen
+or over Screen Sharing.
+
+**Exit status.** A run exits `1` when a check still fails, and also when a
+change failed or was declined, even if the checks read afterwards pass.
+`Proxy trust: WARNING` and exit `1` always go together. The scheme needs
+no new exit code: the JSON `reason` tells a Mac that needs someone at its
+screen, or whose authorization could not be presented, from one that
+failed otherwise.
+
+Which code path produced the reported exit `0` is not established. The
+command's code derives the exit status and the summary from the same
+checks, at the release pin and now. `std::process::exit` carries that
+status out of every branch, `--json` and `--yes` included. The macOS
+app's `ah-launcher` `exec`s `ah`, so it passes the status through. One
+path does report success over a failed step: the Homebrew cask's
+`postflight` runs `fix-proxy-trust --yes` with `must_succeed: false`, so
+`brew install` or `brew upgrade` exits `0` after printing the summary. That
+is by design ([§ Installation hooks](#installation-hooks)), and it is not
+known to be what the operator ran. The fix is that every outcome
+described here exits `1`, together with tests of the exit status through
+the real binary.
+
+**Tests.** The session assessment, the diagnosis and the exit status are
+pure functions, tested on every host. The repair is tested against a fake
+trust store and a scripted session. The real `ah` is tested through a
+debug-build-only seam, `AH_TEST_PROXY_TRUST_FAKE_MACOS`, which names a
+script of the session and of the trust call's error. It replaces the
+host's context with a macOS-shaped one made of an in-memory key store and
+scripted trust settings. A release build does not contain the seam. The
+probe of a real Mac's session runs only on macOS.
+
+### A headless Linux proxy host
+
+_Decision Q62 (2026-10-26)._ A proxy host that runs `serve-remote` without
+anyone logged in (a server, a VM) has no unlocked Secret Service after a
+reboot, so the OS-store-first policy leaves its CA key in `ca-key.pem`. The
+store such a host needs must meet two requirements at once:
+
+- **R1, no other application reads the key:** no process outside the proxy
+  service, of this user or another, obtains the key.
+- **R2, unattended start:** the service starts after a reboot with nobody
+  present to type a password or approve a prompt.
+
+**The candidates.**
+
+| Store                                                        | R1 (others cannot read)                                                                                                                                            | R2 (unattended start)                                                                                                                                                                                                                   | Verdict                                                                               |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Secret Service (GNOME Keyring), auto-unlocked by PAM, linger | No: an unlocked collection gives every item to any client on the user's session bus, with no binding to an application (KC-AREQ1)                                  | No: PAM unlocks the login keyring with the login password at an interactive login; `loginctl enable-linger` starts the user manager without it, so the keyring stays locked, and a keyring with an empty password is stored unencrypted | Rejected                                                                              |
+| Kernel keyrings (`keyctl`: user, session, persistent)        | Partly: possession or user permissions, but every process of the user can search the user keyring                                                                  | No: memory only, gone at a reboot, so the key needs another store to come back from                                                                                                                                                     | Rejected                                                                              |
+| TPM2 sealing done by Agent Harbor (`tpm2-tss`)               | As systemd credentials, but only if we also build the PCR policy and keep `/dev/tpmrm0` from other users (it is group `tss`)                                       | Yes                                                                                                                                                                                                                                     | Rejected: reimplements systemd's credential encryption, and only on hosts with a TPM2 |
+| A dedicated system user owning `ca-key.pem` (`0600`)         | Yes against other users; root reads it                                                                                                                             | Yes                                                                                                                                                                                                                                     | Fallback (below)                                                                      |
+| **systemd encrypted credential** under a dedicated user      | Yes against other users: the ciphertext needs root's host key (and the TPM2); the plaintext exists only in the unit's private credentials directory; root reads it | Yes: the service manager decrypts it at every start                                                                                                                                                                                     | **Chosen**                                                                            |
+
+**What is chosen.** `serve-remote` runs as a **system** unit under a user
+that runs nothing else: a dedicated system user (for example
+`ah-llm-proxy`), or `DynamicUser=yes`. Its CA key is a systemd credential
+named `agent-harbor.llm-proxy-ca-key`, encrypted with `systemd-creds
+encrypt` against the host key and, where the host has a TPM2, the TPM2
+(`--with-key=host+tpm2`; `--with-key=host` without one; never `tpm2` alone,
+which whoever obtains the ciphertext and the TPM device can decrypt without
+being root), and loaded with
+`LoadCredentialEncrypted=`. At every start the service manager decrypts it,
+unattended, into the unit's credentials directory
+(`/run/credentials/<unit>/`, a private, read-only mount in non-swappable
+memory where the kernel permits, readable only by the unit's user and
+root) and exports it as
+`$CREDENTIALS_DIRECTORY`
+([systemd.exec(5) § Credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Credentials),
+[systemd-creds(1)](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html),
+[systemd.io/CREDENTIALS](https://systemd.io/CREDENTIALS/)). A credential
+encrypted with `systemd-creds --user` for a user unit does not qualify: it is
+readable by every application of that user.
+
+**What other applications can and cannot read under it.**
+
+- **Cannot:** any process of another user that is not root and holds no
+  capability over files or processes (`CAP_DAC_OVERRIDE`,
+  `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`). It cannot
+  decrypt the encrypted file (the host key `/var/lib/systemd/credential.secret`
+  is readable by root only, and an unprivileged `systemd-creds decrypt` of a
+  system credential needs administrator authorization), cannot open the
+  unit's credentials directory, and cannot read the proxy's memory. This
+  includes the operator's own applications when they run as the operator's
+  user, other services, and the agents on the host.
+- **Cannot, at rest:** a copy of the disk or a backup, when the credential is
+  bound to the TPM2: decrypting it needs that host's TPM2 as well as the host
+  key. Bound to the host key only, a copy that includes
+  `/var/lib/systemd/credential.secret` decrypts it, unless the disk is
+  encrypted.
+- **Can:** root and any process with the capabilities above; anyone who can
+  start or change units (they can load the credential into a unit of their
+  own); every process running as the unit's user (with a dedicated system
+  user, also a shell an administrator opens with `sudo -u`; with
+  `DynamicUser=yes`, only the unit's processes); and, when the credential is
+  not bound to PCRs, whoever holds the whole machine and can boot it into
+  another system (binding with `--tpm2-pcrs=7` ties it to the Secure Boot
+  state, at the cost of encrypting it again after a firmware or key change).
+- The boundary is the user id, not the binary: unlike the macOS Keychain's
+  access list, nothing ties the key to `llm-api-proxy`'s code. Run as the
+  operator's own user, the credential still keeps the key off the disk in
+  clear, but any application of that user can read the credentials
+  directory, and R1 does not hold.
+
+**How the proxy uses it.**
+
+- `serve-remote` reads `$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`
+  when the variable is set and the file exists, **before** the OS store and
+  `ca-key.pem`, and uses it when it is the key of `ca.pem`. It never writes,
+  copies or moves it. A credential that is a symlink, is not a regular file,
+  is readable by others, is writable by group or others, or belongs to
+  another user than root or the proxy's own is refused, and the start fails.
+  Group read is accepted on a root-owned credential only, because that is
+  how the service manager shares a credential through an ACL entry (the group
+  bits then show the ACL mask).
+- A credential holding another CA's key (one encrypted before a `rotate-ca`)
+  is skipped with a warning, and the key comes from the OS store or the file
+  as before; a state directory holding no CA while the credential exists is
+  refused rather than given a new CA.
+- At every start and CA reload the proxy logs where the key came from and
+  writes `ca-key-source.json` in its state directory (fields `sha256`,
+  `source`, `credential`, `loaded_at`; `source` one of `systemd-credential`, `os-store`,
+  `file`; no secret). `ah health --proxy-state-dir` runs outside the unit and
+  cannot see the credential, so it reports the key as being in the
+  credential (`key_storage: systemd-credential`) when that record names the
+  credential and the fingerprint of the current `ca.pem`, or when it runs
+  with the unit's `$CREDENTIALS_DIRECTORY` and reads the key itself. A
+  `ca-key.pem` that remains beside the credential is a failing check.
+- The record is a report, not proof. It shows that one start found the key
+  in the credential, not that the encrypted credential the unit loads now
+  still decrypts to it (it may since have been replaced, bound to other
+  PCRs, or dropped from the unit), and anyone who can write the state
+  directory can write it. So it only changes what `ah health` reports:
+  `ah health fix-proxy-trust` deletes `ca-key.pem` beside a credential only
+  when it reads the credential itself, through `$CREDENTIALS_DIRECTORY`,
+  and the credential holds `ca.pem`'s key. On the record alone it keeps the
+  file and names the command below. Writing the record grants nothing: who
+  can write it can already delete `ca-key.pem`.
+
+**The unit.** The repository ships no unit or module for `serve-remote`.
+This is the supported shape, with the proxy's other options as the
+deployment needs them (its `--credentials-dir` and `--credentials-config`
+inside the state directory, since `ProtectHome=` hides `/home`; a listener
+below port 1024 also needs `AmbientCapabilities=CAP_NET_BIND_SERVICE` and
+that capability in the bounding set):
+
+```ini
+[Service]
+User=ah-llm-proxy
+ExecStart=/usr/bin/llm-api-proxy serve-remote --state-dir /var/lib/ah-llm-proxy ...
+LoadCredentialEncrypted=agent-harbor.llm-proxy-ca-key:/etc/credstore.encrypted/agent-harbor.llm-proxy-ca-key
+StateDirectory=ah-llm-proxy
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+```
+
+**Migrating from `ca-key.pem`.** Nothing is lost at any step: the file stays
+until the proxy has loaded the credential, and deleting it is the operator's
+confirmation.
+
+1. As root, encrypt the existing key under the credential's name (the name
+   must match the id in `LoadCredentialEncrypted=`):
+   `systemd-creds encrypt --with-key=host+tpm2 --name=agent-harbor.llm-proxy-ca-key <state-dir>/ca-key.pem /etc/credstore.encrypted/agent-harbor.llm-proxy-ca-key`
+   (`--with-key=host` without a TPM2).
+2. Add `LoadCredentialEncrypted=` to the unit and restart it. The start log
+   says the key was loaded from the systemd credential and that a key file
+   remains.
+3. As root, run `ah health fix-proxy-trust` in the unit's credential
+   context, a transient unit with the same user and the same
+   `LoadCredentialEncrypted=` line, so that the service manager decrypts the
+   credential exactly as the unit's next start will:
+   `systemd-run --pty --wait --collect -p User=<the unit's User=> -p LoadCredentialEncrypted=agent-harbor.llm-proxy-ca-key:/etc/credstore.encrypted/agent-harbor.llm-proxy-ca-key ah health fix-proxy-trust --proxy-state-dir <state-dir>`.
+   It checks the file and the credential against `ca.pem`, explains that
+   the credential holds the identical key and asks before deleting
+   `ca-key.pem` (`--yes` never deletes it, and without a terminal nothing
+   is changed); `ah health` then reports `systemd-credential`. Run outside
+   that context, it keeps the file and names this command. Keep the
+   encrypted file: it is the only copy of the key from then on (back it up
+   as such; it is useless without the host key and the TPM2).
+
+On a host without a Secret Service, `ah health` and `ah health
+fix-proxy-trust` name these steps when they find the key in the file.
+
+**Rotation.** `serve-remote rotate-ca`, run as the unit's user, keeps the
+new key in `ca-key.pem` on such a host (no store, so the fallback). The
+running proxy reloads the new CA from the file and warns that the credential
+is stale; the operator then repeats steps 1 to 3 for the new key.
+
+**The fallback.** A host that does not adopt the credential keeps the
+`0600` `ca-key.pem`, ideally owned by a dedicated system user, which keeps
+it from other non-root users but stores it in clear text (on disk, in
+backups). `ah health` reports it as failing, with the cause, and names the
+credential.
 
 ### Installation hooks
 
@@ -415,3 +771,58 @@ Resolved open questions of this part. The index of every decision
   ([§ Certificate distribution](#certificate-distribution), with the
   rationale). The auth hosts and LLM hosts stay permitted as intercepted
   hosts.
+
+- **The Linux secret store of the proxy CA key.** The Nix build did not link
+  the Secret Service on Linux, so `serve-remote` always kept its CA key in a
+  `0600` file, and `ah health` blamed the host ("this host has no OS secret
+  store") even where a Secret Service was running.
+
+  _Resolved (Q52, 2026-10-25):_ the promised Linux store is the Secret
+  Service, and the Nix packages for Linux link it (`ah-cli`'s
+  `vault-os-keychain` feature, in the same cargo invocation that builds
+  `llm-api-proxy`, so both binaries get it; its libdbus is vendored, so no
+  system library is added). The owner-only file stays the fallback where
+  the store cannot be used, and `ah health` names the store's own reason,
+  telling a build without the store from a host without one
+  ([§ CA trust and key custody](#-ca-trust-and-key-custody), "Linux builds"
+  and "The fallback, as it stands"). This decision records the current
+  state only: whether RLP-AREQ3 must also hold on a headless Linux proxy
+  host was left open for the operator, and is answered by Q62 below.
+
+  _Rationale._ The dependency was already in the lock file and behind a
+  feature for exactly this purpose; enabling it in the packaged build is the
+  smallest change that makes the specified store reachable. The static musl
+  builds are left without it because the vendored libdbus has not been
+  verified against static musl linking.
+
+- **A secret store for the proxy CA key on a headless Linux host.** Q52 left
+  a headless Linux proxy host with its CA key in an owner-only `ca-key.pem`,
+  which any process of the user can read, because no Secret Service is
+  unlocked there after a reboot. The operator asked for a store that other
+  applications on the host cannot read and that still lets the proxy start
+  after a reboot (RLP-AREQ3); meanwhile the host keeps the file.
+
+  _Resolved (Q62, 2026-10-26):_ on such a host the key is an encrypted
+  systemd credential, `agent-harbor.llm-proxy-ca-key`, of a `serve-remote`
+  system unit running under a dedicated user, encrypted against the host key
+  and the TPM2 where there is one, and loaded with
+  `LoadCredentialEncrypted=`. `serve-remote` reads it from
+  `$CREDENTIALS_DIRECTORY` before the OS store and the file and never writes
+  it; it records where it found the key so that `ah health` can report it;
+  `ah health fix-proxy-trust` names the migration steps and deletes the key
+  file only when, run in the unit's credential context, it reads the
+  credential itself and finds `ca.pem`'s key there, and the operator
+  confirms.
+  The owner-only file stays the documented fallback, still reported as
+  failing ([§ A headless Linux proxy host](#a-headless-linux-proxy-host),
+  which also states exactly who can and cannot read the key under it). No
+  `ah` flag is added.
+
+  _Rationale._ It is the only candidate that meets both requirements: the
+  Secret Service fails both (no unlock without a person, no binding to an
+  application), kernel keyrings do not survive a reboot, sealing with the
+  TPM2 ourselves would rebuild what the service manager already does, and a
+  file owned by a dedicated user meets the first requirement against other
+  users only while leaving the key in clear text on disk. The boundary it
+  draws is the user id, which is why the unit must run under a user of its
+  own.

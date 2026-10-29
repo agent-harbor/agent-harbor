@@ -1,7 +1,7 @@
 ---
 title: Local State Store Identity, Classes and Unavailable Stores
 status: Draft
-last_updated: 2026-10-25
+last_updated: 2026-10-26
 ---
 
 # Local State Store Identity, Classes and Unavailable Stores
@@ -60,7 +60,8 @@ anything:
 
 The class, the evidence (the retired genesis, or each offending version tagged
 `missing`, `modified`, `back-dated` or `newer genesis`, with its `applied_by`
-and `applied_at` when known) are one value (`StoreClassification`) that the
+and `applied_at` when known, and for `modified` the recorded row's
+description and the embedded migration's) are one value (`StoreClassification`) that the
 messages, the daemon's state report and `ah health` all print from.
 
 ### Behaviour by class

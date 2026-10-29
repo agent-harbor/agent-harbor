@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_health;
 pub mod account_limits;
 pub mod amp_login;
 pub mod cdp_enrollment;
@@ -18,16 +19,19 @@ pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
 pub mod config;
+pub mod copilot_login;
 pub mod crypto;
 pub mod cursor_login;
 pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
+pub mod endpoint_keys;
 pub mod enrollment;
 pub mod enrollment_progress;
 pub mod error;
 pub mod forwarding_setup;
 pub mod google_login;
+pub mod goose_login;
 pub mod health;
 pub mod held;
 pub mod held_placeholder;
@@ -57,9 +61,13 @@ pub mod routing;
 pub mod secret_patterns;
 pub mod selection;
 pub mod storage;
+pub mod switch_shim;
+pub mod switch_strategy;
+pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
 pub mod validation;
+pub mod vault_account;
 pub mod vault_payload;
 
 /// Re-export key types for convenience

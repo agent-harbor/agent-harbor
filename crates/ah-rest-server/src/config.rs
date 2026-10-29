@@ -514,6 +514,12 @@ pub struct ServerConfig {
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
 
+    /// SDS9: the helper process that reads the Apple Messages store for its
+    /// history adapter (`ah history read-apple-messages`; the daemon never
+    /// opens that foreign database itself). `None` refuses an Apple Messages
+    /// account; the `ah` daemon names its own binary.
+    pub history_store_reader: Option<ah_history_adapters::apple_messages::HelperCommand>,
+
     /// SDS10: how long an endpoint's dynamic operation waits for a human on
     /// the Approval Bus before it is refused.
     pub endpoint_approval_timeout: std::time::Duration,
@@ -531,6 +537,18 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// Index recordings into the session index as they are uploaded
+    /// (`specs/Fleet-Session-Archive.md` §4): each append of a live session
+    /// adds its events, and each finalize rebuilds the session's entry. The
+    /// index is sealed under the chat history master key, so this is on only
+    /// where the server's key storage is configured: the daemon (`ah server
+    /// start`) and the standalone `ah-rest-server` turn it on, and a server
+    /// built from [`ServerConfig::default`] (tests, embeds) does not, so an
+    /// upload never provisions a key in an OS credential store as a side
+    /// effect. Without it the index still covers every recorded session: a
+    /// search first indexes the sessions whose entry is missing or stale.
+    pub index_recordings_on_upload: bool,
 
     /// The credential registry whose accounts `/api/v1/account-limits` lists
     /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
@@ -555,6 +573,13 @@ pub struct ServerConfig {
     /// one the REST state carries. Empty by default: a server runs no
     /// scheduler, and its refresh routes answer `503`.
     pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
+
+    /// The device daemon's server synchronization state (milestone AL16):
+    /// the sync worker publishes it, and `GET /api/v1/account-limits` and
+    /// its SSE stream serve it as `sync_status`. A shared handle, like
+    /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
+    /// synchronizes with no one and serves no `sync_status`.
+    pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1153,13 +1178,16 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            index_recordings_on_upload: false,
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
+            account_limits_sync: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

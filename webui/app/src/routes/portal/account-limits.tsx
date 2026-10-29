@@ -34,6 +34,15 @@
  *   `refresh_finished` drive each card's button and outcome line
  *   (`RefreshStates` in the view model); the refreshed windows arrive as
  *   `window_updated` and update the meters in place.
+ * - Live refresh (AL26): the daemon's staleness trigger (AL25) is the page's
+ *   auto-refresh. Every `refresh_started` (the daemon's own too) marks its
+ *   card "Refreshing…", `refresh_finished` clears the mark, and
+ *   `refresh_recorded` updates the card's last refresh and last fallback. The
+ *   page never POSTs a refresh on its own: a POST is an operator's refresh,
+ *   outside the trigger's bounds.
+ * - Order (AL28): the page opens in the saved sort, or the 5h
+ *   underutilization order when none is saved, and saves a new choice in
+ *   `localStorage` (`SORT_STORAGE_KEY`), as the theme is kept.
  */
 
 import { Title } from '@solidjs/meta';
@@ -48,10 +57,16 @@ import {
   COUNTDOWN_TICK_MS,
   DEFAULT_FILTERS,
   POLL_FALLBACK_INTERVAL_MS,
+  SORT_STORAGE_KEY,
   accountIdFromHash,
   applyCredentialsUpdated,
+  applyRefreshActivityFinished,
+  applyRefreshActivityStarted,
   applyRefreshFinished,
+  applyRefreshRecorded,
   applyRefreshStarted,
+  applySyncStatus,
+  parseSortPreference,
   applyWindowUpdated,
   refreshAccepted,
   refreshFailed,
@@ -71,12 +86,35 @@ import {
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
 
+/** The saved sort, or the default when none is saved or storage cannot be read. */
+function readSortPreference(): AccountLimitsSortMode {
+  try {
+    return parseSortPreference(
+      typeof window === 'undefined' ? null : window.localStorage.getItem(SORT_STORAGE_KEY),
+    );
+  } catch {
+    return parseSortPreference(null);
+  }
+}
+
 export default function PortalAccountLimitsPage() {
   const [data, setData] = createSignal<AccountLimitsState | null>(null);
   const [status, setStatus] = createSignal<LoadStatus>('loading');
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [live, setLive] = createSignal<LiveMode>('connecting');
-  const [sort, setSort] = createSignal<AccountLimitsSortMode>('provider');
+  // The chosen order is a per-browser preference (AL28), kept in
+  // `localStorage` as the theme is; the default is the 5-hour
+  // underutilization order. Storage may be unavailable (a private window, a
+  // policy), which leaves the default and is never an error.
+  const [sort, setSortSignal] = createSignal<AccountLimitsSortMode>(readSortPreference());
+  const setSort = (next: AccountLimitsSortMode) => {
+    setSortSignal(next);
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // Not saved; the choice still applies to this page.
+    }
+  };
   const [filters, setFilters] = createSignal<AccountLimitsFilters>(DEFAULT_FILTERS);
   const [localNow, setLocalNow] = createSignal(Date.now());
   const [refreshStates, setRefreshStates] = createSignal<RefreshStates>({});
@@ -160,12 +198,36 @@ export default function PortalAccountLimitsPage() {
     // Manual-refresh progress (AL11b), of this page's refreshes and anyone
     // else's: the button and outcome line. The refreshed windows arrive as
     // `window_updated`.
+    // AL26: every refresh, the daemon's own included, also marks its card
+    // "Refreshing…" live and clears the mark when it ends; the page never
+    // asks for a refresh on its own (spec § "The WebUI refreshes live").
     if (event.type === 'refresh_started') {
       setRefreshStates(states => applyRefreshStarted(states, event.data));
+      if (current !== null) {
+        const result = applyRefreshActivityStarted(current, event.data);
+        if (result.applied) setData(result.state);
+      }
       return;
     }
     if (event.type === 'refresh_finished') {
       setRefreshStates(states => applyRefreshFinished(states, event.data));
+      if (current !== null) {
+        const result = applyRefreshActivityFinished(current, event.data);
+        if (result.applied) setData(result.state);
+      }
+      return;
+    }
+    // AL26: the account's last refresh and last fallback.
+    if (event.type === 'refresh_recorded') {
+      if (current !== null) {
+        const result = applyRefreshRecorded(current, event.data, receivedAt);
+        if (result.applied) setData(result.state);
+      }
+      return;
+    }
+    // The daemon's server synchronization (AL16): the header line.
+    if (event.type === 'sync_status') {
+      if (current !== null) setData(applySyncStatus(current, event.data));
       return;
     }
     if (current === null) {
@@ -270,6 +332,7 @@ export default function PortalAccountLimitsPage() {
     if (state === null) return null;
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
+      ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
     });
   });
 

@@ -383,13 +383,22 @@ fn detect_btrfs_capabilities(path: &Path) -> ProviderDetectionResult {
 /// Detect Git capabilities for the given path.
 fn detect_git_capabilities(path: &Path) -> ProviderDetectionResult {
     // Check if git command is available
-    let git_available = std::process::Command::new("git")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Bounded: a `git` wrapper that never answers is killed (with its process
+    // group) and treated as unavailable rather than hanging the detection.
+    let mut git_probe = std::process::Command::new("git");
+    git_probe.arg("--version");
+    let git_available = match ah_proc_contain::bounded_output::probe_output(
+        git_probe,
+        ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+    ) {
+        Ok(output) => output.status.success(),
+        Err(error) => {
+            if !error.is_not_found() {
+                tracing::warn!(error = %error, "git version probe failed");
+            }
+            false
+        }
+    };
 
     if !git_available {
         return ProviderDetectionResult {

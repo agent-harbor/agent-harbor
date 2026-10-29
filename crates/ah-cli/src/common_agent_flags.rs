@@ -182,6 +182,10 @@ pub struct CommonAgentFlags {
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
 
+    /// Model to use specifically for Muse Code agent (overrides --model)
+    #[arg(long = "muse-model")]
+    pub muse_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -314,9 +318,15 @@ pub struct CommonAgentFlags {
     ///
     /// An unknown role is refused, naming every role this host knows; a role
     /// that resolved to nothing would be indistinguishable from a working one
-    /// until its output was wrong. See [`crate::role_prompt`].
+    /// until its output was wrong. See [`ah_prompt_assembly::role`].
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
+
+    /// A prompt snapshot the launching server already assembled for this
+    /// session, delivered verbatim (`specs/Enabled-Practices.md` § "Prompt
+    /// assembly"). Internal surface of the REST server's task executor.
+    #[arg(long = "prompt-snapshot", value_name = "PATH", hide = true)]
+    pub prompt_snapshot: Option<PathBuf>,
 
     /// Working directory for agent execution
     #[arg(long)]
@@ -339,6 +349,36 @@ pub struct CommonAgentFlags {
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
+
+    /// Run the agent CLI with exactly these tools (a JSON array in the CLI's
+    /// own vocabulary); its permission prompts are then not bypassed. See
+    /// `ah agent start --allowed-tools`. Hidden: it is the REST server's
+    /// launch surface for a task's `allowedTools`.
+    #[arg(
+        long = "allowed-tools",
+        value_name = "JSON",
+        value_parser = crate::agent::start::parse_allowed_tools,
+        hide = true
+    )]
+    pub allowed_tools: Option<crate::agent::start::AllowedToolsArg>,
+
+    /// The sandbox posture (`ah agent start --sandbox-mode`). Hidden: the
+    /// REST server's launch surface for a task's `sandbox.mode`, which a
+    /// launcher otherwise always ran in the dynamic posture.
+    #[arg(long = "sandbox-mode", value_enum, hide = true)]
+    pub sandbox_mode: Option<crate::sandbox::SandboxModeArg>,
+
+    /// Additional writable paths bound into the sandbox (`ah agent start
+    /// --mount-rw`). Hidden: the REST server's launch surface for a task's
+    /// `sandbox.rw-paths`.
+    #[arg(long = "mount-rw", value_name = "PATH", hide = true)]
+    pub mount_rw: Vec<std::path::PathBuf>,
+
+    /// Mount the workspace read-only in the sandbox (`ah agent start
+    /// --read-only-workspace`). Hidden: the REST server's launch surface for
+    /// a task's `sandbox.read-only-workspace`.
+    #[arg(long = "read-only-workspace", hide = true)]
+    pub read_only_workspace: bool,
 
     /// Enable desktop automation session.
     /// Use without a value for auto-allocation, or specify a session name.
@@ -827,7 +867,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
-            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
@@ -841,6 +881,8 @@ impl CommonAgentFlags {
             attach: false,
             attach_split: None,
             role: self.role,
+            prompt_snapshot: self.prompt_snapshot,
+            resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
             llm_api: self.llm_api,
@@ -868,13 +910,15 @@ impl CommonAgentFlags {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: self.web,
+            allowed_tools: self.allowed_tools,
             model: self.model,
             codex_model: None,
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
             grok_model: self.grok_model,
-            mount_rw: Vec::new(),
+            muse_model: self.muse_model,
+            mount_rw: self.mount_rw,
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
@@ -921,6 +965,7 @@ impl CommonAgentFlags {
             sudo_run_as: self.sudo_run_as,
             no_sudo_daemon: self.no_sudo_daemon,
             allow_dynamic_domains: self.allow_dynamic_domains,
+            read_only_workspace: self.read_only_workspace,
         })
     }
 }
@@ -2270,6 +2315,7 @@ mod tests {
         CommonAgentFlags {
             model: None,
             grok_model: None,
+            muse_model: None,
             executor: None,
             requires: Vec::new(),
             cloud: false,
@@ -2288,6 +2334,7 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
@@ -2329,6 +2376,10 @@ mod tests {
             mcp: McpConvenienceFlags::default(),
             priority: None,
             native_bypass: NativeSandboxBypassFlags::default(),
+            allowed_tools: None,
+            sandbox_mode: None,
+            mount_rw: Vec::new(),
+            read_only_workspace: false,
         }
     }
 
@@ -2551,6 +2602,49 @@ mod tests {
         flags.grok_model = Some("grok-composer-2.5-fast".to_string());
         let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
         assert_eq!(args.grok_model.as_deref(), Some("grok-composer-2.5-fast"));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn muse_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.muse_model = Some("muse-invented-model".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert_eq!(args.agent, AgentSoftware::Muse);
+        assert_eq!(args.muse_model.as_deref(), Some("muse-invented-model"));
+        assert_eq!(args.model.as_deref(), Some("generic-model"));
+    }
+
+    /// Muse has no ACP endpoint (MSP instead), so `ah muse --acp` is refused
+    /// with the list of agents that have one rather than launching something
+    /// else.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_mode_muse_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let error = flags
+            .into_agent_start_args(AgentSoftware::Muse)
+            .err()
+            .expect("ah muse --acp must be refused")
+            .to_string();
+        assert!(
+            error.contains("--acp is not supported for Muse Code"),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launcher_muse_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert!(
+            args.sandbox,
+            "ah muse inherits launcher semantics: sandbox on by default"
+        );
+        assert_eq!(args.sandbox_type, "local");
     }
 
     #[test]

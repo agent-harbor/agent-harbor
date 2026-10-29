@@ -367,7 +367,7 @@ fn fake_codex(bin: &Path) -> PathBuf {
         .find(|candidate| candidate.is_file())
         .expect("python3 on PATH (the dev shell provides it)");
     let path = bin.join("codex");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &path,
         format!(
             r#"#!{python}
@@ -393,9 +393,6 @@ open(out + ".status", "w").write(str(run.returncode))
         ),
     )
     .expect("write the stand-in Codex");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("make the stand-in executable");
     path
 }
 
@@ -470,6 +467,8 @@ fn run_agent_in_static_sandbox(
         .env("STACKABLE_HOOKS_LOG", "0")
         .env_remove("AH_SESSION_ID")
         .env_remove("AH_SUPERVISOR_SESSION_ID")
+        .env_remove("AH_NOTIFY_SESSION_ID")
+        .env_remove("AH_PARENT_SESSION_ID")
         .env_remove("AH_TENANT_ID")
         .env_remove("AH_DAEMON_DB_PATH")
         .env_remove("AH_SOCKET_DIR")

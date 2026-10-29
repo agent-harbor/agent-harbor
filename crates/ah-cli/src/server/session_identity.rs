@@ -739,7 +739,7 @@ pub(crate) fn service_daemon_for_test() -> impl Drop {
 /// Which machine service account this daemon runs as
 /// ([`service_account_kind`]). In tests, [`service_daemon_for_test`] can turn
 /// "not a service" into a service, never the reverse.
-fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
+pub(crate) fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
     let probed = service_account_kind();
     #[cfg(test)]
     if !probed.is_service() && TEST_SERVICE_DAEMON.with(std::cell::Cell::get) {
@@ -1422,29 +1422,44 @@ mod tests {
         // the usual temporary directory is often private to this user
         // (macOS's per-user `$TMPDIR`, `nix develop`'s `/tmp/nix-shell.*`,
         // both `0700`). So the fixture lives under the first candidate base
-        // that every account can traverse.
-        let searchable_by_others = |path: &std::path::Path| {
-            path.ancestors().all(|dir| {
-                std::fs::metadata(dir)
-                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o001 != 0)
+        // that every account can traverse. When a path is not traversable,
+        // `blocking_ancestor` names the first ancestor in the way and its
+        // mode, so a broken precondition says which directory to look at
+        // instead of surfacing later as an opaque "is refused: ()".
+        let blocking_ancestor = |path: &std::path::Path| -> Option<String> {
+            path.ancestors().find_map(|dir| match std::fs::metadata(dir) {
+                Ok(metadata) if metadata.permissions().mode() & 0o001 != 0 => None,
+                Ok(metadata) => Some(format!(
+                    "{} is {:o}",
+                    dir.display(),
+                    metadata.permissions().mode() & 0o7777
+                )),
+                Err(error) => Some(format!("{}: {error}", dir.display())),
             })
         };
-        let base = [
+        let candidates = [
             std::env::temp_dir(),
             PathBuf::from("/tmp"),
             PathBuf::from("/var/tmp"),
-        ]
-        .into_iter()
-        .find(|base| searchable_by_others(base))
-        .expect("a temporary directory every account can traverse (/tmp)");
-        let dir = tempfile::tempdir_in(&base).expect("temp dir");
+        ];
+        let Some(base) = candidates.iter().find(|base| blocking_ancestor(base).is_none()) else {
+            let blockers: Vec<String> =
+                candidates.iter().filter_map(|base| blocking_ancestor(base)).collect();
+            panic!(
+                "no temporary directory every account can traverse: {}",
+                blockers.join("; ")
+            );
+        };
+        let dir = tempfile::tempdir_in(base).expect("temp dir");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
             .expect("chmod dir");
-        assert!(
-            searchable_by_others(dir.path()),
-            "precondition: {} is reachable by every account",
-            dir.path().display()
-        );
+        if let Some(blocker) = blocking_ancestor(dir.path()) {
+            panic!(
+                "precondition: every ancestor of {} must be searchable by another account \
+                 for this test to mean anything; {blocker}",
+                dir.path().display()
+            );
+        }
         let key = dir.path().join("identity.key");
         std::fs::write(&key, b"e1-svid-private-key").expect("key");
         let secrets = [DaemonSecret {

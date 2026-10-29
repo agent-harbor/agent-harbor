@@ -322,6 +322,75 @@ pub fn recording_upload_route<'a>(method: &Method, path: &'a str) -> Option<&'a 
     (valid_id && matches!(action, "append" | "finalize")).then_some(session_id)
 }
 
+/// The session id of an AHR download (`GET /api/v1/sessions/{id}/recording`
+/// whose query is exactly `format=ahr`), the one route besides a session's
+/// recording upload routes that a `recording_upload` token is accepted on: an
+/// executor resuming an archived session downloads the recording of the
+/// session its continuation continues (Fleet-Session-Archive.md §5,
+/// "Executor targeting"). The download handler then admits it only for that
+/// one source ([`authorize_continuation_source_download`]).
+pub fn continuation_source_download_route<'a>(
+    method: &Method,
+    path: &'a str,
+    query: Option<&str>,
+) -> Option<&'a str> {
+    if method != Method::GET || query != Some("format=ahr") {
+        return None;
+    }
+    let session_id = path.strip_prefix("/api/v1/sessions/")?.strip_suffix("/recording")?;
+    (!session_id.is_empty() && !session_id.contains('/')).then_some(session_id)
+}
+
+/// Admit an executor's `recording_upload` token on the AHR download of
+/// `source_session_id` only when the session the token names (`sid`, a
+/// continuation the hub placed on that executor) continues it
+/// (`continues_from`), is still placed on the executor the token was issued
+/// to, and has not ended (its placement is `assigned` or `running`).
+/// Everything else is refused, as `403`, before any byte of the source is
+/// read, and audited.
+pub async fn authorize_continuation_source_download(
+    db: &Database,
+    tenant: &TenantContext,
+    authorization: &RecordingUploadAuthorization,
+    source_session_id: &str,
+) -> Result<(), ServerError> {
+    let claims = &authorization.0;
+    let refuse = |reason: &str| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "continuation_source_download_refused",
+            executor_id = %claims.executor_id,
+            continuation = %claims.sid,
+            source = %source_session_id,
+            reason,
+            "an executor's recording credential asked for a recording it may not read"
+        );
+        Err(ServerError::Forbidden(
+            "an executor's recording credential downloads only the recording of the session its \
+             continuation continues"
+                .to_string(),
+        ))
+    };
+    if claims.scope_kind() != Some(RecordingUploadScope::RecordingUpload) || claims.sid.is_empty() {
+        return refuse("not a recording_upload token");
+    }
+    let continuation = ah_local_db::SessionStore::for_database(db, tenant).get(&claims.sid).await?;
+    if continuation.and_then(|row| row.continues_from).as_deref() != Some(source_session_id) {
+        return refuse("the token's session does not continue the requested one");
+    }
+    match live_placement_on(db, &claims.org_id, &claims.sid, &claims.executor_id).await? {
+        LivePlacement::Live => {}
+        LivePlacement::Elsewhere => {
+            return refuse("the token's continuation is not placed on its executor");
+        }
+        // The executor reads the source before its run; a continuation that
+        // has ended (or was cancelled) needs it no more, so a leaked or
+        // replayed credential of a finished run reads nothing.
+        LivePlacement::Ended => return refuse("the token's continuation has ended"),
+    }
+    Ok(())
+}
+
 /// Whether `method` + `path` is the import registration route
 /// (`POST /api/v1/sessions/import`), the one route besides the recording
 /// routes that a `session_import` token is accepted on.
@@ -352,6 +421,46 @@ async fn placed_on(
         row.executor_id == executor_id
             && (row.session_id == session_id || row.executor_session_id == session_id)
     }))
+}
+
+/// Where a session's placement stands for the executor a token was issued to
+/// ([`live_placement_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePlacement {
+    /// Placed on that executor and not ended (`assigned`, `running`).
+    Live,
+    /// Placed on that executor, and ended (`succeeded`, `failed`,
+    /// `cancelled`, or anything else that is not live).
+    Ended,
+    /// Not placed, or placed on another executor.
+    Elsewhere,
+}
+
+/// [`placed_on`], telling a live placement apart from one that has ended.
+async fn live_placement_on(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+    executor_id: &str,
+) -> Result<LivePlacement, ServerError> {
+    let org = TenantId::new(org_id.to_string())
+        .map_err(|_| ServerError::Forbidden("the token's organization is invalid".to_string()))?;
+    let tenant = TenantContext::new(org);
+    let assignment =
+        HostedExecutorAssignmentStore::for_database(db, &tenant).get(session_id).await?;
+    Ok(match assignment {
+        Some(row)
+            if row.executor_id == executor_id
+                && (row.session_id == session_id || row.executor_session_id == session_id) =>
+        {
+            if matches!(row.status.as_str(), "assigned" | "running") {
+                LivePlacement::Live
+            } else {
+                LivePlacement::Ended
+            }
+        }
+        _ => LivePlacement::Elsewhere,
+    })
 }
 
 /// Re-check, when a recording route is called with a recording-upload token,
@@ -454,6 +563,12 @@ pub enum RecordingUploadRefusal {
 /// Issue a recording-upload token for `session_id` to the executor of a fleet
 /// connection. `executor_id` and `org_id` MUST be the connection's
 /// SVID-proven identity. Returns the token and its lifetime in seconds.
+///
+/// The session must be placed on that executor. On hosted PostgreSQL the
+/// placement must also be live (`assigned` or `running`): the gateway's
+/// login reads it only through the session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which answers
+/// that question alone.
 pub async fn issue_recording_upload_token(
     database: Option<&Database>,
     tokens: Option<&RecordingUploadTokens>,
@@ -470,9 +585,24 @@ pub async fn issue_recording_upload_token(
     if !valid_id {
         return Err(RecordingUploadRefusal::InvalidSession);
     }
-    let placed = placed_on(database, org_id, session_id, executor_id)
+    // On hosted PostgreSQL the gateway runs on its own login, which holds no
+    // grant on the placement rows; it asks the session-placement predicate,
+    // which also requires the placement to be live. A SQLite gateway reads
+    // the placement row directly.
+    let placed = if database.backend() == ah_local_db::connection::DatabaseBackend::Postgres {
+        ah_local_db::hosted_gateway_session_placement_is_live(
+            database.pool(),
+            org_id,
+            executor_id,
+            session_id,
+        )
         .await
-        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?;
+        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?
+    } else {
+        placed_on(database, org_id, session_id, executor_id)
+            .await
+            .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?
+    };
     if !placed {
         return Err(RecordingUploadRefusal::NotPlacedHere);
     }
@@ -970,6 +1100,7 @@ mod tests {
                 issued_at: 1,
                 expires_at: i64::MAX / 2,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("svid");

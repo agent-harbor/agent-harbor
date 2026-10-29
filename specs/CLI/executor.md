@@ -90,6 +90,15 @@ accompanied by `entitlementReason`, one of `no-fleet-entitlement`,
 before this command's filters and `count` after them, so "nothing matched my
 filter" is distinguishable from "nothing is there".
 
+Each executor also carries `sessionRoot`, beside `capabilities` rather than in
+it because it is not something to match on: whether the account the executor
+runs agent sessions as can become root (`access` is `yes`, `no` or `unknown`,
+with `account`, `via` and `detail` when known). The human listing shows it as
+the last column, `session-root=<access>` with `(<via>)` when known. It is an
+informational label the executor reports about itself, and no placement reads
+it ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains),
+"The session-root label").
+
 When the caller may not enumerate, `entitlement` is
 `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "..."}`
 and `total` is `0` — a count is exactly what the refusal withholds.

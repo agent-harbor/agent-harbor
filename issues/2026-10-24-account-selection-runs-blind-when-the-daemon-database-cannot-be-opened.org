@@ -96,6 +96,17 @@
   - Fixing the database lockout itself (the 2026-10-12 issue) removes this
     trigger but not the blind spot.
 
+* Progress
+
+  Proposal 2 is specified and implemented by FC10 (decision Q98,
+  specs/Credentials-Management.md § "Accounts known to be at a limit" and
+  § "A limit met at start"): with the store readable, no strategy, default,
+  hint or affinity chooses an account whose plan window is at its limit with
+  the reset ahead while another is free, and a one-shot launch whose agent
+  meets a limit on its first request is made again on the next account. The
+  blind case this issue records (the store cannot be opened) is unchanged:
+  proposal 1 and the read-only fallback remain open, so the issue stays open.
+
 * Related
 
   - issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org

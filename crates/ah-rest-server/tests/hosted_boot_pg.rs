@@ -3,6 +3,9 @@
 
 // Direct DDL matches the access_point_rls_runtime_pg / m0b test convention.
 #![allow(clippy::disallowed_methods)]
+// The hosted-operation scenarios (and the executor and gateway fixtures only
+// they use) are Unix-only, so off Unix those fixtures are compiled but unused.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 //! The REAL `ah-rest-server` hosted surface serves the DB-backed
 //! `ah_platform_api::platform_router` over a forced-RLS PostgreSQL request pool,
@@ -352,6 +355,7 @@ async fn seed_live_byo_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -2446,6 +2450,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -6610,6 +6615,7 @@ async fn seed_executor_identity(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .unwrap_or_else(|error| panic!("seed executor identity {executor_id}: {error}"));
@@ -7981,6 +7987,7 @@ async fn seed_live_team_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -8296,6 +8303,7 @@ async fn seed_instance_svid(seed: &AnyPool, serial: &str, org_id: &str, instance
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -10544,6 +10552,7 @@ impl ByoCell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record the executor's issued SVID");
@@ -14982,6 +14991,7 @@ async fn record_executor_svid(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -16499,4 +16509,280 @@ async fn hosted_operation_gateway_keeps_a_long_runs_claim_alive_scenario() {
         "the program outlived its original claim ({first}), so only the keep-alive kept it: \
          completed {completed_at:?}"
     );
+}
+
+// ============================================================================
+// Fleet-Session-Archive FSA7: the continuation of a team's session is the
+// team's.
+// ============================================================================
+
+/// A member of a team who is not an organization operator reaches a
+/// team-owned session only through its team. They may continue it
+/// (`POST /api/v1/sessions/{id}/continuations`), and the continuation takes
+/// the source's team, so the same member then uploads its recording and reads
+/// it back through the same team. Before the continuation took its source's
+/// team it was an organization-level session, which the session team-scope
+/// gate answers `404` to such a member, so its recording could not be
+/// uploaded. A member of another team reaches neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_team_member_continues_its_teams_session_and_records_the_continuation() {
+    let mut log = TestLog::new("fsa7-team-continuation");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL the test recipes provide; \
+         refusing a vacuous pass",
+    );
+    let dbname = format!("hostedboot_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("full-current one-shot must create product schema + prepare platform");
+    let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+
+    const TEAM: &str = "71717171-7171-4717-8717-717171717171";
+    const OTHER_TEAM: &str = "72727272-7272-4727-8727-727272727272";
+    let seed = schema_pool(&url, &names).await;
+    let owner = create_user(&seed, &format!("fsa7-owner-{}@example.test", uniq())).await;
+    let org = create_org(&seed, &format!("fsa7-org-{}", uniq()), &owner).await;
+    let member = create_user(&seed, &format!("fsa7-member-{}@example.test", uniq())).await;
+    add_org_member(&seed, &org, &member, "member").await;
+    create_team(&seed, &org, &member, TEAM, "FSA7", "fsa7", "active").await;
+    let outsider = create_user(&seed, &format!("fsa7-outsider-{}@example.test", uniq())).await;
+    add_org_member(&seed, &org, &outsider, "member").await;
+    create_team(
+        &seed,
+        &org,
+        &outsider,
+        OTHER_TEAM,
+        "FSA7 other",
+        "fsa7-other",
+        "active",
+    )
+    .await;
+    let cookie = |user: &str, team: &str| {
+        let raw = format!("fsa7-cookie-{}", uniq());
+        let csrf = format!("fsa7-csrf-{}", uniq());
+        (raw, csrf, user.to_string(), team.to_string())
+    };
+    let member_session = cookie(&member, TEAM);
+    let outsider_session = cookie(&outsider, OTHER_TEAM);
+    for (raw, csrf, user, team) in [&member_session, &outsider_session] {
+        sqlx::query(
+            "INSERT INTO auth_sessions \
+             (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+             VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
+        )
+        .bind(ah_auth::hash_session_id(raw))
+        .bind(user)
+        .bind(csrf)
+        .bind(&org)
+        .bind(team)
+        .execute(&seed)
+        .await
+        .expect("seed hosted cookie session");
+    }
+    seed.close().await;
+    let source = format!("fsa7-source-{}", uniq());
+    seed_team_session_with_id(&admin, &org, TEAM, &source, "fsa7").await;
+
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: serving_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(serving_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config).await.expect("the hosted server boots");
+    let bound = server.bind().await.expect("bind the hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let request = |method: reqwest::Method,
+                   path: &str,
+                   (raw, csrf, _, team): &(String, String, String, String)| {
+        client
+            .request(method, format!("{base}{path}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", team.as_str())
+            .header("X-CSRF-Token", csrf.as_str())
+    };
+
+    // The member continues the team's session.
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{source}/continuations"),
+        &member_session,
+    )
+    .json(&serde_json::json!({"agent": "claude-code", "cwd": "/w"}))
+    .send()
+    .await
+    .expect("register the continuation");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    log.record(format!("register: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}; log={}", log.path.display());
+    let continuation = body["session_id"].as_str().expect("continuation id").to_string();
+    let team: Option<String> = sqlx::query_scalar("SELECT team_id FROM sessions WHERE id = $1")
+        .bind(&continuation)
+        .fetch_one(&admin)
+        .await
+        .expect("the continuation's row");
+    assert_eq!(
+        team.as_deref(),
+        Some(TEAM),
+        "the continuation is the team's"
+    );
+
+    // The member uploads its recording and reads it back.
+    let mut frames = Vec::new();
+    for seq in 1..=3u32 {
+        let payload = serde_json::json!({"type": "log", "level": "info",
+            "message": format!("frame {seq}"), "timestamp": seq});
+        let record =
+            ah_recorder::format::Record::AgentEvent(ah_recorder::format::RecAgentEvent::new(
+                u64::from(seq),
+                seq,
+                0,
+                serde_json::to_vec(&payload).unwrap(),
+            ));
+        let mut bytes = Vec::new();
+        record.write_to(&mut bytes).expect("encode");
+        frames.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frames.extend_from_slice(&bytes);
+    }
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{continuation}/recording/append"),
+        &member_session,
+    )
+    .header("Content-Type", "application/vnd.ah.ahr-frames")
+    .header("X-AH-Last-Event-Seq", "3")
+    .header("X-AH-Frame-Count", "3")
+    .body(frames)
+    .send()
+    .await
+    .expect("append");
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    log.record(format!("append: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}; log={}", log.path.display());
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{continuation}/recording/finalize"),
+        &member_session,
+    )
+    .json(&serde_json::json!({"final_event_seq": 3}))
+    .send()
+    .await
+    .expect("finalize");
+    assert_eq!(response.status(), StatusCode::OK, "finalize");
+    let response = request(
+        reqwest::Method::GET,
+        &format!("/api/v1/sessions/{continuation}/recording?format=ahr"),
+        &member_session,
+    )
+    .send()
+    .await
+    .expect("download");
+    assert_eq!(response.status(), StatusCode::OK, "download");
+    let downloaded = recordings.path().join("downloaded.ahr");
+    std::fs::write(&downloaded, response.bytes().await.unwrap()).unwrap();
+    let records = ah_recorder::AhrReader::new(&downloaded)
+        .expect("a readable AHR")
+        .read_all_records()
+        .expect("records");
+    assert_eq!(records.len(), 3, "every uploaded frame reads back");
+    let detail: serde_json::Value = request(
+        reqwest::Method::GET,
+        &format!("/api/v1/sessions/{continuation}"),
+        &member_session,
+    )
+    .send()
+    .await
+    .expect("detail")
+    .json()
+    .await
+    .expect("detail JSON");
+    assert_eq!(detail["continuesFrom"], source.as_str(), "{detail}");
+
+    // A member of another team reaches neither session.
+    for path in [
+        format!("/api/v1/sessions/{continuation}"),
+        format!("/api/v1/sessions/{source}"),
+        format!("/api/v1/sessions/{continuation}/recording?format=ahr"),
+    ] {
+        let response = request(reqwest::Method::GET, &path, &outsider_session)
+            .send()
+            .await
+            .expect("outsider request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{source}/continuations"),
+        &outsider_session,
+    )
+    .json(&serde_json::json!({"agent": "claude-code"}))
+    .send()
+    .await
+    .expect("outsider continuation");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    shutdown_tx.send(()).expect("signal shutdown");
+    handle.await.expect("server task").expect("structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
 }

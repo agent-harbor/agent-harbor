@@ -860,7 +860,7 @@ fn tee_serve_requests(env: &mut Env) -> PathBuf {
     let requests = env.root().join("serve-requests.ndjson");
     let shim = env.root().join("guiassert-tee");
     let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
-    fs::write(
+    ah_test_process_tree::write_executable(
         &shim,
         format!(
             "#!/bin/sh\ncase \" $* \" in\n  *' serve '*) tee -a {log} | {fixture} \"$@\" ;;\n  *) exec {fixture} \"$@\" ;;\nesac\n",
@@ -869,7 +869,6 @@ fn tee_serve_requests(env: &mut Env) -> PathBuf {
         ),
     )
     .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     env.guiassert = shim;
     requests
 }
@@ -1648,7 +1647,7 @@ fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
     let agent_args = root.join("agent.args");
     let release = root.join("release");
     let agent = bin.join("claude");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -1664,7 +1663,6 @@ fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
         ),
     )
     .expect("write the stand-in agent");
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("chmod agent");
 
     // Every variable a GuiAssert session may name in envUnset, set in the
     // launching process to invented host values.

@@ -53,13 +53,14 @@ use std::time::Duration;
 
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
+use ah_credentials::account_health::{AccountHealthRecord, HealthState};
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
     ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
     AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
-    AccountLimitsRefreshRefused, AccountLimitsSort,
+    AccountLimitsRefreshRefused, AccountLimitsSort, AccountResetCredits,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -119,6 +120,97 @@ pub struct StatusOptions {
     pub refresh: bool,
     /// The longest wait for a `refresh`.
     pub refresh_timeout: Duration,
+    /// `--history`: print one window's stored history of the one account
+    /// `account` names instead of the view (milestone AL18).
+    pub history: Option<HistoryRequest>,
+}
+
+/// `--history <WINDOW>` with `--since`, `--scope` and `--limit` (milestone
+/// AL18): which rows of which window to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRequest {
+    /// The window kind's stored spelling (`rolling_5h`, `weekly`, …).
+    pub window_kind: String,
+    /// The window's scope; the account-wide window when `None`.
+    pub scope: Option<String>,
+    /// Only rows observed at or after this time (Unix milliseconds).
+    pub since_ms: Option<i64>,
+    /// At most this many rows (the newest), 1-5000.
+    pub limit: i64,
+}
+
+impl HistoryRequest {
+    /// Parse the flags at `now_ms`. `window` is a window kind, or `5h` for
+    /// `rolling_5h` (the table's column name); `since` a duration back from
+    /// now (`90m`, `36h`, `7d`, `2w`, `30s`) or an RFC 3339 time.
+    pub fn parse(
+        window: &str,
+        scope: Option<String>,
+        since: Option<&str>,
+        limit: i64,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let spelling = match window.trim().to_ascii_lowercase().as_str() {
+            "5h" => "rolling_5h".to_string(),
+            other => other.to_string(),
+        };
+        let kind = ah_account_limits::WindowKind::parse(&spelling).map_err(|_| {
+            anyhow!(
+                "--history takes a window kind: 5h, {}",
+                ah_account_limits::WindowKind::ALL
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        let since_ms = since.map(|since| parse_since(since, now_ms)).transpose()?;
+        Ok(Self {
+            window_kind: kind.as_str().to_string(),
+            scope,
+            since_ms,
+            limit,
+        })
+    }
+
+    fn query(&self) -> ah_rest_api_contract::AccountLimitHistoryQuery {
+        ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some(self.window_kind.clone()),
+            scope: self.scope.clone(),
+            since_ms: self.since_ms,
+            until_ms: None,
+            before_observation_id: None,
+            limit: Some(self.limit),
+        }
+    }
+}
+
+/// `--since`: a duration back from `now_ms` (a positive whole number and one
+/// of `s`, `m`, `h`, `d`, `w`) or an RFC 3339 time
+/// (<https://www.rfc-editor.org/rfc/rfc3339>).
+fn parse_since(since: &str, now_ms: i64) -> Result<i64> {
+    let since = since.trim();
+    let invalid =
+        || anyhow!("--since takes a duration back from now (90m, 36h, 7d, 2w) or an RFC 3339 time");
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(since) {
+        return Ok(at.timestamp_millis());
+    }
+    let split = since.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (count, unit) = since.split_at(split);
+    let count: i64 = count.parse().map_err(|_| invalid())?;
+    let unit_ms: i64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 7 * 86_400_000,
+        _ => return Err(invalid()),
+    };
+    if count <= 0 {
+        return Err(invalid());
+    }
+    let back = count.checked_mul(unit_ms).ok_or_else(invalid)?;
+    Ok(now_ms.saturating_sub(back))
 }
 
 impl StatusOptions {
@@ -138,6 +230,9 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
         Some(account) => Some(AccountSelection::resolve(credentials, account).await?),
         None => None,
     };
+    if let Some(history) = &options.history {
+        return run_history(credentials, &options, history).await;
+    }
     let query = options.query();
     // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
@@ -408,6 +503,49 @@ impl DaemonConnection {
         response.json().await.context("decoding the account limits list")
     }
 
+    /// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18).
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        let mut url = self.url(
+            &format!("/{}/history", percent_encode_segment(account_id)),
+            &AccountLimitsQuery::default(),
+        )?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(kind) = &query.window_kind {
+                pairs.append_pair("window_kind", kind);
+            }
+            if let Some(scope) = &query.scope {
+                pairs.append_pair("scope", scope);
+            }
+            if let Some(since) = query.since_ms {
+                pairs.append_pair("since_ms", &since.to_string());
+            }
+            if let Some(until) = query.until_ms {
+                pairs.append_pair("until_ms", &until.to_string());
+            }
+            if let Some(before) = &query.before_observation_id {
+                pairs.append_pair("before_observation_id", before);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("reading account limit history from the daemon")?;
+        let response = ensure_success(response).await?;
+        response.json().await.context("decoding the account limit history")
+    }
+
     /// `GET /api/v1/account-limits/events`, as an open response.
     async fn events(&self, query: &AccountLimitsQuery) -> Result<reqwest::Response> {
         let response = self
@@ -488,6 +626,178 @@ impl<'a> OfflineStore<'a> {
     }
 }
 
+impl OfflineStore<'_> {
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        ah_rest_server::handlers::account_limits::read_account_limit_history(
+            &self.pool,
+            Some(self.credentials),
+            ah_local_db::DEFAULT_TENANT_ID,
+            account_id,
+            query,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(|error| anyhow!("reading the stored account limit history: {error}"))
+    }
+}
+
+/// `segment` percent-encoded as one URL path segment (`claude:work-a` as
+/// `claude%3Awork-a`, the spelling the routes document).
+fn percent_encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+// ---------------------------------------------------------------------------
+// History (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// `ah credentials status ACCOUNT --history WINDOW`: the stored history of
+/// one window of the one account ACCOUNT names, from the daemon, or from the
+/// database read-only when no daemon can be reached (with the same note as
+/// the view).
+async fn run_history(
+    credentials: &CredentialsConfig,
+    options: &StatusOptions,
+    history: &HistoryRequest,
+) -> Result<()> {
+    let argument = options
+        .account
+        .as_deref()
+        .ok_or_else(|| anyhow!("--history needs an ACCOUNT"))?;
+    let selection = AccountSelection::resolve(credentials, argument).await?;
+    let account_id = match selection.ids.iter().collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        [] => bail!(
+            "no account matches {argument:?} (name it as <agent>:<name>, a registry name or an \
+             alias)"
+        ),
+        several => bail!(
+            "{argument:?} names {} accounts ({}); name one as <agent>:<name> for --history",
+            several.len(),
+            several.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let query = history.query();
+    let mut interrupt = Interrupt::install()?;
+    let connection = tokio::select! {
+        connection = DaemonConnection::connect() => connection,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let answer = match connection {
+        Ok(connection) => connection.history(&account_id, &query).await?,
+        Err(ConnectError::Unreachable(reason)) => {
+            tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
+            eprintln!("{OFFLINE_NOTE}");
+            OfflineStore::open(credentials).await?.history(&account_id, &query).await?
+        }
+        Err(ConnectError::Refused(error)) => return Err(error),
+    };
+    let mut out = std::io::stdout();
+    if options.json {
+        let text = serde_json::to_string_pretty(&answer).context("encoding the history")?;
+        writeln!(out, "{text}").context("writing to stdout")?;
+    } else {
+        write!(
+            out,
+            "{}",
+            render_history(&answer, std::io::stdout().is_terminal())
+        )
+        .context("writing to stdout")?;
+    }
+    Ok(())
+}
+
+/// The history as a table, oldest first: when each reading was observed (local
+/// time), the share (or the amount, for a count or a balance), the status, the
+/// reset, the source and the device. Only stored values: a row is a reading
+/// at its time, so no presumed reset is applied.
+pub fn render_history(
+    history: &ah_rest_api_contract::AccountLimitHistory,
+    terminal: bool,
+) -> String {
+    let window = if history.scope.is_empty() {
+        history.window_kind.clone()
+    } else {
+        format!("{} {}", history.window_kind, history.scope)
+    };
+    let mut text = String::new();
+    if history.rows.is_empty() {
+        text.push_str(&format!(
+            "no stored history of {window} for {} in this range\n",
+            history.account_id
+        ));
+        return text;
+    }
+    text.push_str(&format!(
+        "{} · {window} · {} rows\n",
+        history.account_id,
+        history.rows.len()
+    ));
+    let mut table = GridTable::new()
+        .compact(true)
+        .fit_to_terminal(terminal)
+        .headers(["OBSERVED", "USED", "STATUS", "RESET", "SOURCE", "DEVICE"]);
+    if !terminal {
+        table = table.header_style(ratatui::style::Style::default());
+    }
+    for row in &history.rows {
+        table = table.row(vec![
+            history_clock(row.observed_at_ms),
+            history_amount(row),
+            if row.future_skew {
+                format!("{} (future)", row.status)
+            } else {
+                row.status.clone()
+            },
+            row.reset_at_ms.map_or_else(|| "-".to_string(), history_clock),
+            source_name(&row.source).to_string(),
+            row.device_id.clone(),
+        ]);
+    }
+    // As in the view: no trailing blanks.
+    text.extend(table.render().lines().map(|line| format!("{}\n", line.trim_end())));
+    if history.truncated {
+        text.push_str(&format!(
+            "— older rows left out (at most {} rows; raise --limit or narrow --since)\n",
+            history.limit
+        ));
+    }
+    text
+}
+
+/// `at_ms` as local `2026-10-22 18:00`.
+fn history_clock(at_ms: i64) -> String {
+    use chrono::TimeZone as _;
+    chrono::Local.timestamp_millis_opt(at_ms).single().map_or_else(
+        || "?".to_string(),
+        |at| at.format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+/// `41%`, `12/50 messages`, `12.50 usd`, or `-`.
+fn history_amount(row: &ah_rest_api_contract::AccountLimitHistoryRow) -> String {
+    let unit = row.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default();
+    match (row.used_percent, row.used, row.limit_value) {
+        (Some(percent), _, _) => format!("{percent:.0}%"),
+        (None, Some(used), Some(limit)) => format!("{used}/{limit}{unit}"),
+        (None, Some(used), None) => format!("{used}{unit}"),
+        (None, None, Some(limit)) => format!("{limit}{unit} left"),
+        (None, None, None) => "-".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Watching
 // ---------------------------------------------------------------------------
@@ -564,6 +874,9 @@ impl WatchOutput {
             writeln!(out).context("writing to stdout")?;
         }
         if let Some(note) = note {
+            writeln!(out, "{note}").context("writing to stdout")?;
+        }
+        if let Some(note) = sync_note(list) {
             writeln!(out, "{note}").context("writing to stdout")?;
         }
         write!(
@@ -745,7 +1058,22 @@ async fn handle_frame(
             let known = state.as_mut().is_some_and(|list| apply_credentials_update(list, &update));
             redraw_after_update(connection, query, output, state, known).await?;
         }
-        // Events later milestones add (refresh_started, sync_status, …):
+        ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT => {
+            let status: ah_rest_api_contract::AccountLimitsSyncStatus =
+                serde_json::from_str(&frame.data).context("decoding a sync_status event")?;
+            if output.json {
+                return output.emit(
+                    ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
+                    &status,
+                );
+            }
+            // The note above the table (AL16) follows the state.
+            if let Some(list) = state.as_mut() {
+                list.sync_status = Some(status);
+                output.redraw(list, None)?;
+            }
+        }
+        // Events later milestones add (refresh_started, …):
         // passed through as they are in JSON, and ignored by the table.
         other => {
             if output.json && !other.is_empty() {
@@ -789,6 +1117,8 @@ fn apply_window_update(list: &mut AccountLimitsList, update: &AccountLimitWindow
         Some(window) => *window = update.window.clone(),
         None => account.windows.push(update.window.clone()),
     }
+    // The banked resets follow their row (milestone AL27).
+    account.reset_credits = AccountResetCredits::of(&account.limit_provider, &account.windows);
     list.now_ms = update.now_ms;
     true
 }
@@ -1070,10 +1400,12 @@ fn is_setup_token(account: Option<&AccountLimits>) -> bool {
 /// collectors' conditions are in `ah_account_limits::api_collectors`).
 fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
     if is_setup_token(account) {
-        return "no refresh source: a Claude setup token cannot read the usage API (Claude Code \
-                itself never calls it with one), and Claude Code's own /usage reads through the \
-                same scope, so the agent-screen collector does not start it either; its limits \
-                appear when the proxy carries the account's traffic";
+        // Milestone AL25: a setup-token account is refreshed by the bounded
+        // probe, so a daemon that answers `no_collector` for one has none.
+        return "no refresh source: a Claude setup token has no usage API (Claude Code itself \
+                never calls it with one) and this daemon runs no setup-token probe (update Agent \
+                Harbor); its limits appear when the proxy carries the account's traffic, and a \
+                Claude Code /login (OAuth) credential is refreshed for free";
     }
     let Some(account) = account else {
         return "no refresh source yet for this account";
@@ -1113,6 +1445,16 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
         ("openrouter", _) => {
             "no refresh source: this account's stored credential presents no OpenRouter key"
         }
+        // Milestone AL20: the same for the DeepSeek, Kimi and Z.ai
+        // collectors (OpenCode's provider keys).
+        ("deepseek", _) => {
+            "no refresh source: this account's stored credential presents no DeepSeek key"
+        }
+        ("moonshot", _) => {
+            "no refresh source: this account's stored credential presents no Kimi (Moonshot) \
+             key"
+        }
+        ("zai", _) => "no refresh source: this account's stored credential presents no Z.ai key",
         _ => "no refresh source yet for this account",
     }
 }
@@ -1158,7 +1500,19 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
                 "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
             )
         }
+        // Milestone AL25: the setup-token probe, one minimal inference
+        // request whose limit headers were recorded.
+        reason::OK if collector == Some("anthropic.unified_probe") => {
+            format!("refreshed by a one-token probe of the Messages API ({windows} windows)")
+        }
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        reason::NO_COLLECTOR if detail == Some("probe_excluded") => "not refreshed: probes are \
+             turned off for this account (credentials.account-limits.probe.exclude-accounts)"
+            .to_string(),
+        reason::BACKOFF if detail == Some("probe_min_interval") => format!(
+            "not refreshed: probed recently; next probe allowed{}",
+            until_ms.map_or_else(String::new, |at| format!(" at {}", local_clock(at, now_ms)))
+        ),
         // A collector would serve the account, but this device's
         // configuration leaves its class out: the credential is not why.
         reason::NO_COLLECTOR if detail == Some("collectors_disabled") => "not refreshed: this \
@@ -1174,6 +1528,12 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
                  cannot open it"
                 .to_string(),
             Some("credential_missing") => "no credential is stored for this account".to_string(),
+            // Milestone AL25: a probe is never sent for a credential the
+            // registry reports in trouble.
+            Some("credential_unhealthy") => "not probed: the registry reports this account's \
+                 credential unhealthy (its status is not active, or verification is backing off); \
+                 run `ah credentials verify`"
+                .to_string(),
             _ => "the stored credential cannot be used for a refresh".to_string(),
         },
         reason::BACKOFF => format!("not refreshed: backing off{}", until()),
@@ -1284,9 +1644,18 @@ fn print_list(
     single_account: bool,
 ) -> Result<()> {
     if json {
-        let text = serde_json::to_string_pretty(list).context("encoding the list")?;
+        // The REST list shape, each account with the proxy's health record
+        // when this host's store has one (decision Q95).
+        let mut value = serde_json::to_value(list).context("encoding the list")?;
+        held.add_health_json(&mut value, list.now_ms);
+        let text = serde_json::to_string_pretty(&value).context("encoding the list")?;
         writeln!(out, "{text}").context("writing to stdout")?;
     } else {
+        // Where the merged state comes from (AL16), on stderr like the
+        // offline note, so the table on stdout stays the table.
+        if let Some(note) = sync_note(list) {
+            eprintln!("{note}");
+        }
         write!(
             out,
             "{}",
@@ -1303,9 +1672,15 @@ fn print_list(
 /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces"). Read from this host's registry, which the daemon's account
 /// limits list does not carry.
+///
+/// It also carries the remote LLM proxy's account health records of this
+/// host's store (`account-health.json`; decision Q95 of
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Account health), which
+/// AVAILABLE, the single-account view's "Health" block and `--json` show.
 #[derive(Debug, Clone, Default)]
 pub struct HeldCells {
     cells: std::collections::BTreeMap<String, HeldCell>,
+    health: std::collections::BTreeMap<String, AccountHealthRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -1321,11 +1696,44 @@ impl HeldCells {
     /// registry that cannot be read yields no cells: the column then shows
     /// what the daemon reports.
     pub async fn load(credentials: &CredentialsConfig) -> Self {
+        // The proxy's health file, when this host runs `serve-remote` on
+        // this store: never a secret, and unreadable is simply absent.
+        let health = credentials
+            .storage_dir()
+            .ok()
+            .and_then(|dir| ah_credentials::account_health::read_account_health(&dir))
+            .map(|file| {
+                file.accounts
+                    .into_iter()
+                    .map(|record| (record.account_id.clone(), record))
+                    .collect()
+            })
+            .unwrap_or_default();
         let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
-            return Self::default();
+            return Self {
+                health,
+                ..Self::default()
+            };
         };
         let mut cells = std::collections::BTreeMap::new();
+        let this_device = ah_credentials::held::this_host_device_id(credentials);
         for account in &registry.accounts {
+            // An account listed from the vault, or one with several
+            // credentials, is summarized over its credentials (decision Q90).
+            if account.is_metadata_entry() || account.credentials.len() > 1 {
+                let entries = ah_credentials::vault_account::credential_list_entries(
+                    account,
+                    this_device.as_deref(),
+                    false,
+                );
+                if let Some(summary) = credentials_summary(&entries) {
+                    cells.insert(
+                        format!("{}:{}", account.agent.cli_arg(), account.name),
+                        HeldCell::Label(summary),
+                    );
+                    continue;
+                }
+            }
             let Some(label) = ah_credentials::held::custody_label(account) else {
                 continue;
             };
@@ -1347,7 +1755,39 @@ impl HeldCells {
                 cell,
             );
         }
-        Self { cells }
+        Self { cells, health }
+    }
+
+    /// The proxy's health record of `account_id`, if this host's store has
+    /// one (decision Q95).
+    fn health(&self, account_id: &str) -> Option<&AccountHealthRecord> {
+        self.health.get(account_id)
+    }
+
+    /// Add to each account of the `--json` list `value` the `health` object
+    /// of its record: the record as the proxy stored it, with `state` as it
+    /// is at `now_ms` (a lapsed suspect episode reads `healthy`) and `why`,
+    /// the one-line explanation the human view prints.
+    fn add_health_json(&self, value: &mut serde_json::Value, now_ms: i64) {
+        let Some(accounts) = value.get_mut("accounts").and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        for account in accounts {
+            let Some(record) = account
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| self.health(id))
+            else {
+                continue;
+            };
+            let Ok(mut health) = serde_json::to_value(record) else {
+                continue;
+            };
+            health["state"] = serde_json::Value::from(record.state_at(now_ms).as_str());
+            health["why"] = serde_json::Value::from(record.explanation(now_ms));
+            account["health"] = health;
+        }
     }
 
     /// The cell of `account_id` at `now_ms`, if it is held or retired.
@@ -1361,6 +1801,53 @@ impl HeldCells {
             HeldCell::Access(None) => "held".to_string(),
         })
     }
+}
+
+/// The CREDENTIAL cell of an account summarized over its credentials
+/// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation): the
+/// worst state first (`desk: needs login`), else `2 credentials · 1 here ·
+/// ok`. `None` for an account with no credential listed.
+pub fn credentials_summary(
+    entries: &[ah_credentials::vault_account::CredentialListEntry],
+) -> Option<String> {
+    use ah_credentials::vault_account::EntryState;
+    let active: Vec<_> = entries.iter().filter(|entry| entry.state == EntryState::Active).collect();
+    if active.is_empty() {
+        return entries.first().map(|entry| entry.state.as_str().to_string());
+    }
+    let failing = active.iter().find(|entry| {
+        entry.holder_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.state.as_str(),
+                "needs_login"
+                    | "reuse_detected"
+                    | "refresh_unavailable"
+                    | "secret_missing"
+                    | "expired"
+                    | "error"
+            )
+        })
+    });
+    if let Some(entry) = failing {
+        let state = entry
+            .holder_state
+            .as_ref()
+            .map(|state| state.state.replace('_', " "))
+            .unwrap_or_default();
+        let label = if entry.label.is_empty() {
+            "-"
+        } else {
+            entry.label.as_str()
+        };
+        return Some(format!("{label}: {state}"));
+    }
+    let here = active.iter().filter(|entry| entry.secret_here).count();
+    let noun = if active.len() == 1 {
+        "credential"
+    } else {
+        "credentials"
+    };
+    Some(format!("{} {noun} · {here} here · ok", active.len()))
 }
 
 /// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
@@ -1393,6 +1880,47 @@ pub fn render_view(
     }
 }
 
+/// The line above the view that says where the merged state comes from
+/// (spec § CLI and § WebUI dashboard, "Sync status"; milestone AL16): "Merged
+/// from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+/// showing this device's data", or "This device's data only (no sync
+/// server)". `None` when the list carries no `sync_status` (a server, the
+/// offline reading, a daemon that predates AL16).
+pub fn sync_note(list: &AccountLimitsList) -> Option<String> {
+    let status = list.sync_status.as_ref()?;
+    let server = status.server.as_deref().unwrap_or("?");
+    let ago = |at_ms: i64| {
+        let elapsed = list.now_ms.saturating_sub(at_ms).max(0);
+        if elapsed < 60_000 {
+            format!("{}s ago", elapsed / 1000)
+        } else {
+            format!("{} ago", short_duration(elapsed))
+        }
+    };
+    Some(match status.state.as_str() {
+        "local" => "This device's data only (no sync server)".to_string(),
+        "connected" => match status.last_sync_at_ms {
+            Some(at) => format!("Merged from server {server}, last sync {}", ago(at)),
+            None => format!("Merged from server {server}"),
+        },
+        "unreachable" => {
+            let since = status
+                .unreachable_since_ms
+                .map(|at| format!(" since {}", local_clock(at, list.now_ms)))
+                .unwrap_or_default();
+            let reason = match status.reason.as_deref() {
+                Some("device_identity_required") => " (it refused this device's credential)",
+                Some("not_configured") => " (not in the [servers] catalog)",
+                _ => "",
+            };
+            format!(
+                "Server {server} unreachable{since}{reason} \u{2014} showing this device's data"
+            )
+        }
+        _ => format!("Connecting to server {server} \u{2014} showing this device's data"),
+    })
+}
+
 /// The table of spec § CLI. `terminal` fits it to the terminal and bolds the
 /// header; otherwise every cell is printed whole and unstyled.
 pub fn render_table(list: &AccountLimitsList, terminal: bool) -> String {
@@ -1418,6 +1946,11 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
             if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
                 cells.credential = cell;
             }
+            cells.available = available_with_health(
+                cells.available,
+                held.health(&account.account_id),
+                list.now_ms,
+            );
             cells
         })
         .collect();
@@ -1590,6 +2123,9 @@ fn account_cell(account: &AccountLimits) -> String {
 /// A window as `72% ↺1h12m`, or `reset 14:05 (not observed since)` when it
 /// rolled over.
 fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
+    if is_reset_credits_row(window) {
+        return banked_count_cell(window);
+    }
     if window.freshness == "rolled_over" {
         return match window.reset_at_ms {
             Some(reset) => format!("reset {} (not observed since)", local_clock(reset, now_ms)),
@@ -1613,7 +2149,9 @@ fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
     cell
 }
 
-/// The windows other than the account-wide 5-hour and weekly ones.
+/// The windows other than the account-wide 5-hour and weekly ones, then the
+/// banked resets (`resets: 3 banked`, milestone AL27) when the provider
+/// reported any.
 fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if account.no_limit_source {
         return "no limit source".to_string();
@@ -1621,9 +2159,12 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if awaits_first_observation(account) {
         return NO_DATA_CELL.to_string();
     }
-    let others: Vec<&AccountLimitWindow> =
-        account.windows.iter().filter(|window| !is_common_window(window)).collect();
-    match others.as_slice() {
+    let others: Vec<&AccountLimitWindow> = account
+        .windows
+        .iter()
+        .filter(|window| !is_common_window(window) && !is_reset_credits_row(window))
+        .collect();
+    let base = match others.as_slice() {
         [] => "-".to_string(),
         [window] => {
             if window.window_kind == "credits" || extra_usage_unavailable(window) {
@@ -1648,6 +2189,12 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
                 None => format!("{} windows", several.len()),
             }
         }
+    };
+    // Milestone AL27: the banked resets beside the other windows.
+    match (banked_resets_cell(account, now_ms), base.as_str()) {
+        (Some(banked), "-") => banked,
+        (Some(banked), _) => format!("{base} · {banked}"),
+        (None, _) => base,
     }
 }
 
@@ -1697,6 +2244,76 @@ fn credits_cell(window: &AccountLimitWindow) -> String {
         None if window.label.as_deref() == Some("unlimited") => "credits unlimited".to_string(),
         None => "credits ?".to_string(),
     }
+}
+
+/// Whether `window` is the account's banked-reset row (milestone AL27,
+/// `ah_rest_api_contract::RESET_CREDITS_SCOPE`): a count of resets, shown as
+/// such and never as a credits balance or among the OTHER windows.
+fn is_reset_credits_row(window: &AccountLimitWindow) -> bool {
+    window.window_kind == "credits" && window.scope == ah_rest_api_contract::RESET_CREDITS_SCOPE
+}
+
+/// The banked-reset row alone, when no account is at hand: `3 resets`.
+fn banked_count_cell(window: &AccountLimitWindow) -> String {
+    match AccountResetCredits::of("", std::slice::from_ref(window)) {
+        Some(banked) => format!("{} resets", banked.available_count),
+        None => "? resets".to_string(),
+    }
+}
+
+/// The account's bankable resets (milestone AL27): the server's, or (from a
+/// server that predates the field, and after a `window_updated` event) the
+/// same rule applied to the windows here.
+fn banked_resets(account: &AccountLimits) -> Option<AccountResetCredits> {
+    account
+        .reset_credits
+        .clone()
+        .or_else(|| AccountResetCredits::of(&account.limit_provider, &account.windows))
+}
+
+/// The bankable resets in words, by the provider's model (spec § "Banked
+/// resets"): Codex banks a count (`3 banked`, `0 banked`); Claude has a
+/// reset usable now (`1 available`) or the time the next one becomes
+/// available (`next: 18:00`, or `next: 18:00 (passed; not observed since)`
+/// once that time has gone by unobserved); `0 available` when it names none.
+fn reset_phrase(banked: &AccountResetCredits, limit_provider: &str, now_ms: i64) -> String {
+    let noun = if limit_provider == "openai-chatgpt" {
+        "banked"
+    } else {
+        "available"
+    };
+    match banked.next_available_at_ms {
+        Some(next) if banked.available_count == 0 => {
+            if banked.freshness == "rolled_over" || next <= now_ms {
+                format!(
+                    "next: {} (passed; not observed since)",
+                    local_clock(next, now_ms)
+                )
+            } else {
+                format!("next: {}", local_clock(next, now_ms))
+            }
+        }
+        _ => format!("{} {noun}", banked.available_count),
+    }
+}
+
+/// The OTHER column's note of the bankable resets: `resets: 3 banked`,
+/// `resets: 1 available`, `resets: next: 18:00`, with `(stale)` when it was
+/// not read within its freshness budget; `None` for an account without the
+/// feature (no banked-reset row), so the note appears only for accounts whose
+/// provider reported one. 0 is shown.
+fn banked_resets_cell(account: &AccountLimits, now_ms: i64) -> Option<String> {
+    banked_resets(account).map(|banked| {
+        let stale = if banked.freshness == "stale" {
+            " (stale)"
+        } else {
+            ""
+        };
+        format!(
+            "resets: {}{stale}",
+            reset_phrase(&banked, &account.limit_provider, now_ms)
+        )
+    })
 }
 
 fn availability_cell(account: &AccountLimits, now_ms: i64) -> String {
@@ -1853,8 +2470,38 @@ fn factor_kind_name(kind: &str) -> &str {
 }
 
 /// The age and source of the newest observation, `3m proxy`, with `(stale)`
-/// when it is older than its freshness budget.
+/// when it is older than its freshness budget, and ` · refreshing…` while a
+/// refresh of the account is in flight (milestone AL25): the table never
+/// waits for it.
 fn age_cell(account: &AccountLimits, now_ms: i64) -> String {
+    let stored = stored_age_cell(account, now_ms);
+    match &account.refreshing {
+        Some(_) => format!("{stored} · {REFRESHING}"),
+        None => stored,
+    }
+}
+
+/// The mark of an account whose refresh is in flight.
+const REFRESHING: &str = "refreshing…";
+
+/// The single-account view's `Refreshing` line (milestone AL25): how long
+/// the refresh has run, its trigger and its collector.
+fn refreshing_line(refreshing: &ah_rest_api_contract::AccountRefreshing, now_ms: i64) -> String {
+    // A refresh lasts seconds, so seconds are shown under a minute.
+    let elapsed_ms = now_ms.saturating_sub(refreshing.started_at_ms).max(0);
+    let since = if elapsed_ms < 60_000 {
+        format!("{}s", elapsed_ms / 1000)
+    } else {
+        short_duration(elapsed_ms)
+    };
+    match refreshing.collector.as_deref() {
+        Some(collector) => format!("since {since} ({}, {collector})", refreshing.trigger),
+        None => format!("since {since} ({})", refreshing.trigger),
+    }
+}
+
+/// [`age_cell`] without the in-flight mark.
+fn stored_age_cell(account: &AccountLimits, now_ms: i64) -> String {
     let Some(newest) = account.windows.iter().max_by_key(|window| window.observed_at_ms) else {
         return if awaits_first_observation(account) {
             NO_DATA_CELL.to_string()
@@ -1930,6 +2577,68 @@ fn expiry_phrase(role: &str, at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// The AVAILABLE cell with the proxy's account health (decision Q95): an
+/// unhealthy account is not selected whatever its windows say, so
+/// `unhealthy (401)` replaces the cell; a suspect one is still selected, so
+/// the cell keeps its value and adds `· 401 suspect`.
+fn available_with_health(
+    available: String,
+    record: Option<&AccountHealthRecord>,
+    now_ms: i64,
+) -> String {
+    match record.map(|record| record.state_at(now_ms)) {
+        Some(HealthState::Unhealthy) => "unhealthy (401)".to_string(),
+        Some(HealthState::Suspect) => format!("{available} · 401 suspect"),
+        Some(HealthState::Healthy) | None => available,
+    }
+}
+
+/// The single-account view's "Health" block (decision Q95): the state and
+/// since when, why (the rule and the evidence), the episode's first and last
+/// `401`, and the second channel's result. Times are UTC, like the rest of
+/// the view. No secret: the record holds none.
+fn render_health(text: &mut String, record: &AccountHealthRecord, now_ms: i64) {
+    let state = record.state_at(now_ms);
+    let since = match state {
+        HealthState::Unhealthy => record.unhealthy_at_ms.unwrap_or(record.last_failure_at_ms),
+        HealthState::Suspect => record.first_failure_at_ms,
+        HealthState::Healthy => {
+            record.recovered.map_or(record.last_failure_at_ms, |recovery| recovery.at_ms)
+        }
+    };
+    detail_line(
+        text,
+        2,
+        "Health",
+        &format!("{} since {}", state.as_str(), utc_clock(since)),
+    );
+    detail_line(text, 4, "why", &record.explanation(now_ms));
+    detail_line(
+        text,
+        4,
+        "401s",
+        &format!(
+            "{} from {} to {} (window {}, at least {})",
+            record.failures,
+            utc_clock(record.first_failure_at_ms),
+            utc_clock(record.last_failure_at_ms),
+            ah_credentials::account_health::short_duration(record.window_ms),
+            record.min_failures
+        ),
+    );
+    let second = match &record.second_channel {
+        Some(check) => format!(
+            "{} via {} at {}{}",
+            check.outcome.as_str(),
+            check.method,
+            utc_clock(check.at_ms),
+            check.detail.as_deref().map_or_else(String::new, |detail| format!(": {detail}"))
+        ),
+        None => "not checked yet".to_string(),
+    };
+    detail_line(text, 4, "second channel", &second);
+}
+
 /// `at_ms` as `2026-10-22 18:00 UTC`: absolute and the same on every host.
 fn utc_clock(at_ms: i64) -> String {
     use chrono::TimeZone as _;
@@ -1980,7 +2689,22 @@ fn render_account_details(
     };
     detail_line(text, 2, "Plan", &plan);
     detail_line(text, 2, "Signed in", signed_in_name(&account.signed_in));
-    detail_line(text, 2, "Available", &availability_cell(account, now_ms));
+    detail_line(
+        text,
+        2,
+        "Available",
+        &available_with_health(
+            availability_cell(account, now_ms),
+            held.health(&account.account_id),
+            now_ms,
+        ),
+    );
+    if let Some(record) = held.health(&account.account_id) {
+        render_health(text, record, now_ms);
+    }
+    if let Some(refreshing) = &account.refreshing {
+        detail_line(text, 2, "Refreshing", &refreshing_line(refreshing, now_ms));
+    }
 
     // The coding agent's credential.
     let badge = held
@@ -2114,19 +2838,31 @@ fn render_account_details(
                 "rolling_5h" => "5h",
                 other => other,
             };
-            let name = if window.scope.is_empty() {
+            // The bankable resets in the provider's words (AL27), noting an
+            // unconfirmed (U) field mapping.
+            let banked = is_reset_credits_row(window).then(|| banked_resets(account)).flatten();
+            let cell = match &banked {
+                Some(banked) => reset_phrase(banked, &account.limit_provider, now_ms),
+                None => window_cell(window, now_ms),
+            };
+            let name = if is_reset_credits_row(window) {
+                "banked resets".to_string()
+            } else if window.scope.is_empty() {
                 window.label.clone().unwrap_or_else(|| kind.to_string())
             } else {
                 format!("{kind} {}", window.scope)
             };
             let mut value = format!(
                 "{}  ({}, {} ago",
-                window_cell(window, now_ms),
+                cell,
                 source_name(&window.source),
                 short_duration(now_ms.saturating_sub(window.observed_at_ms))
             );
             if window.freshness == "stale" {
                 value.push_str(", stale");
+            }
+            if banked.as_ref().is_some_and(|banked| !banked.confirmed) {
+                value.push_str(", unconfirmed");
             }
             value.push(')');
             detail_line(text, 4, &name, &value);
@@ -2147,6 +2883,21 @@ fn render_account_details(
             &format!("Collector {}", collector.collector),
             &value,
         );
+        // The fallback exercise (milestone AL23): the last outcome, and the
+        // primary collector after three disagreements in a row.
+        if let Some(outcome) = collector.last_exercise_outcome.as_deref() {
+            let value = match collector.last_exercise_at_ms {
+                Some(at_ms) => format!(
+                    "{outcome} ({} ago)",
+                    short_duration(now_ms.saturating_sub(at_ms))
+                ),
+                None => outcome.to_string(),
+            };
+            detail_line(text, 4, "last exercise", &value);
+        }
+        if let Some(primary) = collector.disagrees_with.as_deref() {
+            detail_line(text, 4, "disagrees with", primary);
+        }
         if !collector.refused_requests.is_empty() {
             detail_line(text, 4, "refused requests", "");
             for refused in &collector.refused_requests {
@@ -2294,6 +3045,13 @@ mod tests {
             collectors: Vec::new(),
             no_limit_source: false,
             credential_summary: None,
+            refreshing: None,
+            last_refresh: None,
+            last_fallback: None,
+            reset_credits: None,
+            pacing: None,
+            created_at_ms: None,
+            vault_credentials: Vec::new(),
         }
     }
 
@@ -2340,6 +3098,9 @@ mod tests {
         assert!(phrase("claude", "anthropic").contains("user:profile"));
         assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
         assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
+        assert!(phrase("opencode", "deepseek").contains("presents no DeepSeek key"));
+        assert!(phrase("opencode", "moonshot").contains("presents no Kimi (Moonshot) key"));
+        assert!(phrase("opencode", "zai").contains("presents no Z.ai key"));
         assert_eq!(
             phrase("cursor", "cursor"),
             "no refresh source yet for this account"
@@ -2398,6 +3159,103 @@ mod tests {
         assert_eq!(
             phrase,
             "refreshed from the provider's usage page in the account's browser profile (3 windows)"
+        );
+    }
+
+    /// Milestone AL25: a probe's refresh, and each of its refusals, in plain
+    /// words; a setup token answered `no_collector` names the missing probe
+    /// and the OAuth alternative.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_probe_refresh_and_its_refusals_are_named() {
+        let account = bare("claude", "setup-a", "anthropic");
+        let ended = |outcome: &str, detail: Option<&str>, until_ms, collector: Option<&str>| {
+            RefreshResult::Ended {
+                outcome: outcome.into(),
+                until_ms,
+                detail: detail.map(str::to_string),
+                windows: 2,
+                collector: collector.map(str::to_string),
+            }
+        };
+        assert_eq!(
+            refresh_phrase(
+                Some(&account),
+                &ended("ok", None, None, Some("anthropic.unified_probe")),
+                0
+            ),
+            "refreshed by a one-token probe of the Messages API (2 windows)"
+        );
+        let excluded = refresh_phrase(
+            Some(&account),
+            &ended("no_collector", Some("probe_excluded"), None, None),
+            0,
+        );
+        assert!(
+            excluded.contains("probes are turned off for this account")
+                && excluded.contains("probe.exclude-accounts"),
+            "{excluded}"
+        );
+        let throttled = refresh_phrase(
+            Some(&account),
+            &ended(
+                "backoff",
+                Some("probe_min_interval"),
+                Some(NOW + 60_000),
+                None,
+            ),
+            NOW,
+        );
+        assert!(
+            throttled.starts_with("not refreshed: probed recently; next probe allowed at "),
+            "{throttled}"
+        );
+        let unhealthy = refresh_phrase(
+            Some(&account),
+            &ended(
+                "credential_unavailable",
+                Some("credential_unhealthy"),
+                None,
+                None,
+            ),
+            0,
+        );
+        assert!(unhealthy.contains("ah credentials verify"), "{unhealthy}");
+    }
+
+    /// Milestone AL25: an account whose refresh is in flight shows its stored
+    /// age and `· refreshing…` (also before its first reading), and the
+    /// single-account view a `Refreshing` line with the start, the trigger
+    /// and the collector; without a refresh nothing is added.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_refresh_in_flight_is_marked_after_the_age() {
+        let refreshing = ah_rest_api_contract::AccountRefreshing {
+            started_at_ms: NOW - 12_000,
+            collector: Some("anthropic.oauth_usage".into()),
+            trigger: "stale".into(),
+        };
+        let mut stale = account(vec![window("rolling_5h", "", "stale")]);
+        let plain = age_cell(&stale, NOW);
+        assert!(!plain.contains("refreshing"), "{plain}");
+        stale.refreshing = Some(refreshing.clone());
+        let marked = age_cell(&stale, NOW);
+        assert_eq!(marked, format!("{plain} · refreshing…"));
+        assert!(marked.contains("(stale)"), "{marked}");
+        let mut empty = bare("claude", "fresh-b", "anthropic");
+        empty.no_limit_source = false;
+        empty.refreshing = Some(refreshing.clone());
+        assert!(age_cell(&empty, NOW).ends_with(" · refreshing…"));
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![stale],
+            sync_status: None,
+        };
+        let view = render_details(&list, &HeldCells::default());
+        assert!(
+            view.contains("Refreshing")
+                && view.contains("since 12s (stale, anthropic.oauth_usage)"),
+            "{view}"
         );
     }
 
@@ -2628,6 +3486,145 @@ mod tests {
         assert_eq!(other_cell(&none, NOW), "no limit source");
     }
 
+    /// AL27: a Codex account's banked resets read `resets: 3 banked` in the
+    /// OTHER column, beside its credits balance and never counted as one of
+    /// its windows; 0 is shown, a stale count says so, and an account with
+    /// no banked-reset row has no note. The details name the row "banked
+    /// resets", the served `reset_credits` is kept in `--json`, and a
+    /// `window_updated` of the row moves the field with it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al27_banked_resets_show_in_other_and_the_details() {
+        let banked = |count: f64, freshness: &str| {
+            let mut row = window(
+                "credits",
+                ah_rest_api_contract::RESET_CREDITS_SCOPE,
+                freshness,
+            );
+            row.used_percent = None;
+            row.reset_at_ms = None;
+            row.limit_value = Some(count);
+            row.unit = Some("resets".into());
+            row.source = "proxy_body".into();
+            row
+        };
+        let mut credits = window("credits", "", "fresh");
+        credits.used_percent = None;
+        credits.reset_at_ms = None;
+        credits.limit_value = Some(12.5);
+        credits.unit = Some("credits".into());
+        let codex = |windows: Vec<AccountLimitWindow>| {
+            let mut account = account(windows);
+            account.account_id = "codex:work-b".into();
+            account.agent = "codex".into();
+            account.limit_provider = "openai-chatgpt".into();
+            account.reset_credits =
+                AccountResetCredits::of(&account.limit_provider, &account.windows);
+            account
+        };
+
+        let both = codex(vec![
+            window("rolling_5h", "", "fresh"),
+            credits.clone(),
+            banked(3.0, "fresh"),
+        ]);
+        assert_eq!(other_cell(&both, NOW), "credits 12.50 · resets: 3 banked");
+        assert_eq!(
+            other_cell(&codex(vec![banked(0.0, "fresh")]), NOW),
+            "resets: 0 banked"
+        );
+        assert_eq!(
+            other_cell(&codex(vec![banked(2.0, "stale")]), NOW),
+            "resets: 2 banked (stale)"
+        );
+        // From a server that predates the field, the rule runs here.
+        let mut old_server = codex(vec![banked(1.0, "fresh")]);
+        old_server.reset_credits = None;
+        assert_eq!(other_cell(&old_server, NOW), "resets: 1 banked");
+        // Claude, the same field in its own words (U: unconfirmed mapping).
+        let claude = |row: AccountLimitWindow| {
+            let mut account = account(vec![window("rolling_5h", "", "fresh"), row]);
+            account.reset_credits =
+                AccountResetCredits::of(&account.limit_provider, &account.windows);
+            account
+        };
+        let mut usable = banked(1.0, "fresh");
+        usable.label = Some("five_hour".into());
+        assert_eq!(
+            other_cell(&claude(usable.clone()), NOW),
+            "resets: 1 available"
+        );
+        let mut later = banked(0.0, "fresh");
+        later.reset_at_ms = Some(NOW + 2 * HOUR);
+        let later_cell = other_cell(&claude(later.clone()), NOW);
+        assert!(later_cell.starts_with("resets: next: "), "{later_cell}");
+        assert!(!later_cell.contains("passed"), "{later_cell}");
+        later.reset_at_ms = Some(NOW - MINUTE);
+        later.freshness = "rolled_over".into();
+        assert!(
+            other_cell(&claude(later), NOW).ends_with("(passed; not observed since)"),
+            "a passed next-available time is presumed, not shown as ahead"
+        );
+        let details = render_details(
+            &AccountLimitsList {
+                now_ms: NOW,
+                accounts: vec![claude(usable)],
+                sync_status: None,
+            },
+            &HeldCells::default(),
+        );
+        assert!(
+            details.contains("1 available  (proxy") && details.contains(", unconfirmed)"),
+            "{details}"
+        );
+
+        // Negative control: no banked-reset row, no note.
+        let plain = codex(vec![credits.clone()]);
+        assert_eq!(other_cell(&plain, NOW), "credits 12.50");
+        assert!(
+            !render_table(
+                &AccountLimitsList {
+                    now_ms: NOW,
+                    accounts: vec![plain],
+                    sync_status: None,
+                },
+                false
+            )
+            .contains("resets:")
+        );
+
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![both.clone()],
+            sync_status: None,
+        };
+        assert!(render_table(&list, false).contains("resets: 3 banked"));
+        let details = render_details(&list, &HeldCells::default());
+        assert!(
+            details.contains("banked resets") && details.contains("3 banked  (proxy"),
+            "{details}"
+        );
+        let json = serde_json::to_value(&list).expect("json");
+        assert_eq!(json["accounts"][0]["reset_credits"]["available_count"], 3);
+
+        let mut watched = list;
+        let update = AccountLimitWindowUpdated {
+            account_id: "codex:work-b".into(),
+            window: banked(2.0, "fresh"),
+            availability: both.availability.clone(),
+            now_ms: NOW + MINUTE,
+        };
+        assert!(apply_window_update(&mut watched, &update));
+        assert_eq!(
+            watched.accounts[0].reset_credits.as_ref().map(|banked| banked.available_count),
+            Some(2)
+        );
+        assert_eq!(
+            other_cell(&watched.accounts[0], NOW),
+            "credits 12.50 · resets: 2 banked"
+        );
+    }
+
     /// The badge names the agent credential's kind and phrases its expiry
     /// plainly (operator notes 1 and 2), for every kind the registry knows.
     #[test]
@@ -2767,6 +3764,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![waiting.clone()],
+                sync_status: None,
             },
             false,
         );
@@ -2790,6 +3788,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![sourceless],
+                sync_status: None,
             },
             false,
         );
@@ -2845,6 +3844,7 @@ mod tests {
                 &AccountLimitsList {
                     now_ms: NOW,
                     accounts,
+                    sync_status: None,
                 },
                 false,
             );
@@ -2964,6 +3964,7 @@ mod tests {
         AccountLimitsList {
             now_ms: NOW,
             accounts: vec![work_a, fresh, ci, team, grok, amp],
+            sync_status: None,
         }
     }
 
@@ -3023,6 +4024,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let table = render_table(&list, false);
         assert!(
@@ -3048,7 +4050,8 @@ amp:main                       -     -           -          no limit source  unk
             render_table(
                 &AccountLimitsList {
                     now_ms: NOW,
-                    accounts: Vec::new()
+                    accounts: Vec::new(),
+                    sync_status: None,
                 },
                 false
             ),
@@ -3072,6 +4075,9 @@ amp:main                       -     -           -          no limit source  unk
                 backoff_until_ms: None,
                 refused_requests: Vec::new(),
                 last_variant: variant.map(str::to_string),
+                last_exercise_outcome: None,
+                last_exercise_at_ms: None,
+                disagrees_with: None,
             }
         };
         let mut one = account(Vec::new());
@@ -3083,6 +4089,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![one],
+            sync_status: None,
         };
         let view = render_view(&list, false, &HeldCells::default(), true);
         for line in [
@@ -3104,6 +4111,7 @@ amp:main                       -     -           -          no limit source  unk
         let one = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![list.accounts[0].clone()],
+            sync_status: None,
         };
         let view = render_view(&one, false, &HeldCells::default(), true);
         let expected = "\
@@ -3139,6 +4147,7 @@ claude:work-a
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![fresh],
+                sync_status: None,
             },
             false,
             &HeldCells::default(),
@@ -3184,6 +4193,7 @@ claude:work-a
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let id = list.accounts[0].account_id.clone();
         let mut held = HeldCells::default();
@@ -3222,6 +4232,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut session = facts(Some("browser-session"));
         session.session_expires_at_ms = Some(NOW + 2 * DAY);
@@ -3287,6 +4298,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut changed = window("rolling_5h", "", "fresh");
         changed.used_percent = Some(90.0);

@@ -1065,7 +1065,6 @@ mod tests {
     use std::{thread, time::Duration};
 
     use ci_skip_tracker::{skip_in_ci, skip_void};
-    use serial_test::serial;
 
     use super::*;
 
@@ -1174,6 +1173,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when screen is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when screen is available
         // This is a simple sanity check that the function works
@@ -1298,8 +1298,9 @@ mod tests {
     /// the placement lost its marker and was not found again. A marked window
     /// keeps the marker whatever its program prints afterwards.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_screen_tag_pane_survives_a_title_escape_sequence() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let name = format!("tag-esc-{}", std::process::id());
         let Some(sty) = start_session(&name) else {
             skip_void!("GNU screen is not available");
@@ -1368,6 +1369,7 @@ mod tests {
 
     /// Verifies that id() returns "screen" for the multiplexer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_screen_id() {
         // Only run if screen is available or just create instance if possible
         // Since new() checks availability, we can assume if it fails, we can't test id() via instance
@@ -1379,6 +1381,7 @@ mod tests {
 
     /// Verifies parsing of screen -Q windows output format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output() {
         let output = "0* bash  1- vim  2  misc";
         let windows = ScreenMultiplexer::parse_windows_output(output, None).unwrap();
@@ -1390,6 +1393,7 @@ mod tests {
 
     /// Verifies window filtering by title substring in parsed output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_filter() {
         let output = "0* bash  1- vim  2  misc";
         let windows = ScreenMultiplexer::parse_windows_output(output, Some("vim")).unwrap();
@@ -1399,6 +1403,7 @@ mod tests {
 
     /// Verifies current window resolution from STY and WINDOW variables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_current_window() {
         // Test with valid session
         let res = ScreenMultiplexer::resolve_current_window(Some("session1".to_string())).unwrap();
@@ -1415,6 +1420,7 @@ mod tests {
 
     /// Verifies current pane resolution from environment variables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_current_pane() {
         // Test with valid window ID
         let res = ScreenMultiplexer::resolve_current_pane(Some("5".to_string())).unwrap();
@@ -1433,6 +1439,7 @@ mod tests {
     /// arguments; each is escaped so a command line reaches the window as
     /// written. A window's script starts in its cwd, quoted for `sh`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_screen_command_args_are_escaped_and_scripts_quoted() {
         assert_eq!(
             escape_screen_command_arg(r"a\b $HOME ^A plain"),
@@ -1449,6 +1456,7 @@ mod tests {
     /// The formatted window listing keeps titles with spaces whole and skips
     /// anything that is not a `<number>\t<title>` record.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_window_records() {
         let output = "0\tbash\n1\tah-attach-s1\n2\tah_attach_session=s2\n3\ttitle with spaces\n\
                       garbage\nx\tnot-a-number\n";
@@ -1470,8 +1478,9 @@ mod tests {
     /// A window known only by its title (one `open_window` made) is not
     /// re-titled by a marker; a bad marker value is refused.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_screen_tag_pane_keeps_titled_windows() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let previous = env::var("STY").ok();
         env::set_var("STY", "1.m6-unit");
         let mux = ScreenMultiplexer;
@@ -1492,6 +1501,7 @@ mod tests {
 
     /// Verifies methods return NotAvailable error when screen is not running.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_screen_not_available_methods() {
         // Even if screen is not available, we can test the behavior of these methods if we could instantiate it.
         // Since we can't easily instantiate ScreenMultiplexer without availability check passing,
@@ -1511,8 +1521,9 @@ mod tests {
 
     /// Verifies current_window() returns session from WINDOW environment variable.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_window_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_window() with WINDOW env var set
         env::set_var("WINDOW", "5");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1524,8 +1535,9 @@ mod tests {
 
     /// Verifies current_window() returns None when WINDOW is unset.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_window_without_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_window() with WINDOW env var unset
         env::remove_var("WINDOW");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1536,8 +1548,9 @@ mod tests {
 
     /// Verifies current_window() handles empty WINDOW variable.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_window_empty_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_window() with empty WINDOW env var
         env::set_var("WINDOW", "");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1549,8 +1562,9 @@ mod tests {
 
     /// Verifies current_pane() returns value from WINDOW environment variable.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_pane_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_pane() with WINDOW env var set
         env::set_var("WINDOW", "5");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1562,8 +1576,9 @@ mod tests {
 
     /// Verifies current_pane() returns None when WINDOW is unset.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_pane_without_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_pane() with WINDOW env var unset
         env::remove_var("WINDOW");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1574,8 +1589,9 @@ mod tests {
 
     /// Verifies current_pane() handles empty WINDOW variable.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_current_pane_empty_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test current_pane() with empty WINDOW env var
         env::set_var("WINDOW", "");
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -1587,6 +1603,7 @@ mod tests {
 
     /// Verifies parsing returns empty list for empty input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_empty() {
         // Test with empty output
         let windows = ScreenMultiplexer::parse_windows_output("", None).unwrap();
@@ -1595,6 +1612,7 @@ mod tests {
 
     /// Verifies parsing handles malformed window output gracefully.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_malformed() {
         // Test with malformed output (no window titles)
         let output = "some random text without proper format";
@@ -1604,6 +1622,7 @@ mod tests {
 
     /// Verifies parsing recognizes special flags like * and $ in window list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_special_flags() {
         // Test with various flag combinations
         let output = "0* active  1! bell  2- previous  3 normal";
@@ -1617,6 +1636,7 @@ mod tests {
 
     /// Verifies parsing handles multiple windows correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_many_windows() {
         // Test with many windows
         let mut output = String::new();
@@ -1629,6 +1649,7 @@ mod tests {
 
     /// Verifies parsing handles window titles containing numbers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_windows_output_with_numbers_in_title() {
         // Test window titles containing numbers
         let output = "0* task-123  1- window-456  2  test789";
@@ -1642,6 +1663,7 @@ mod tests {
     /// Verifies that split_pane builds the exact shell payload sent via
     /// `screen -X stuff` for commands containing shell-sensitive characters.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_screen_stuff_shell_command_escapes_initial_cmd() {
         let log_path = unique_test_log_path("stuff-shell-command-escaping");
         let input = "echo 'test $HOME \\path'";
@@ -1660,6 +1682,7 @@ mod tests {
     /// Verifies short-lived GNU Screen control commands are bounded before
     /// nextest's outer timeout has to kill the whole test process.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(windows))]
     fn test_screen_output_with_timeout_reports_hung_command() {
         let log_path = unique_test_log_path("command-timeout");
@@ -1702,8 +1725,9 @@ mod tests {
 
     /// Verifies send_text sends keystrokes to a screen session.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_send_text_integration() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-sendtext-{}", std::process::id());
 
@@ -1741,8 +1765,9 @@ mod tests {
 
     /// Verifies send_text fails gracefully for invalid session.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_send_text_invalid_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Set STY to a non-existent session
@@ -1759,8 +1784,9 @@ mod tests {
 
     /// Verifies proper escaping of single quotes in commands.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_escaping_single_quotes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-escape-quotes-{}", std::process::id());
 
@@ -1804,8 +1830,9 @@ mod tests {
 
     /// Verifies proper escaping of dollar signs in commands.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_escaping_dollar_signs() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-escape-dollar-{}", std::process::id());
 
@@ -1849,8 +1876,9 @@ mod tests {
 
     /// Verifies proper escaping of backslashes in commands.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_escaping_backslashes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-escape-backslash-{}", std::process::id());
 
@@ -1894,8 +1922,9 @@ mod tests {
 
     /// Verifies proper escaping of mixed special characters in commands.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_escaping_mixed_special_chars() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-escape-mixed-{}", std::process::id());
 
@@ -1939,8 +1968,9 @@ mod tests {
 
     /// Verifies split_pane properly escapes initial command.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_split_pane_escaping_initial_cmd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-split-escape-{}", std::process::id());
 
@@ -1991,8 +2021,9 @@ mod tests {
 
     /// Verifies split_pane changes working directory correctly.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_split_pane_with_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-split-cwd-{}", std::process::id());
 
@@ -2055,8 +2086,9 @@ mod tests {
 
     /// Verifies split_pane with both cwd and initial command.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_split_pane_with_cwd_and_initial_cmd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-split-cwd-cmd-{}", std::process::id());
 
@@ -2108,8 +2140,9 @@ mod tests {
 
     /// Verifies split_pane handles special characters in cwd path.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_split_pane_with_special_chars_in_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-split-cwd-special-{}", std::process::id());
 
@@ -2162,8 +2195,9 @@ mod tests {
 
     /// Verifies open_window creates new session when STY is unset.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_without_sty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Ensure STY is not set
@@ -2189,8 +2223,9 @@ mod tests {
 
     /// Verifies open_window creates window with specified title.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_with_title() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-window-title-{}", std::process::id());
 
@@ -2227,8 +2262,9 @@ mod tests {
 
     /// Verifies open_window creates window with default title when none specified.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_without_title() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-window-no-title-{}", std::process::id());
 
@@ -2265,8 +2301,9 @@ mod tests {
 
     /// Verifies open_window reuses existing session instead of creating duplicate.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_reuse_existing() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-window-reuse-{}", std::process::id());
 
@@ -2308,8 +2345,9 @@ mod tests {
 
     /// Verifies multiple windows can be opened in the same session.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_multiple_windows() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-multiple-windows-{}", std::process::id());
 
@@ -2373,8 +2411,9 @@ mod tests {
 
     /// Verifies open_window handles special characters in title.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_with_special_chars_in_title() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-window-special-{}", std::process::id());
 
@@ -2413,8 +2452,9 @@ mod tests {
 
     /// Verifies open_window is idempotent for same session name.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_open_window_idempotent() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-window-idempotent-{}", std::process::id());
 
@@ -2457,8 +2497,9 @@ mod tests {
 
     /// Verifies list_windows returns empty list when STY is unset.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_list_windows_without_sty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Ensure STY is not set
@@ -2474,8 +2515,9 @@ mod tests {
 
     /// Verifies run_command fails gracefully for invalid session.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_run_command_invalid_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Set STY to a non-existent session
@@ -2497,8 +2539,9 @@ mod tests {
 
     /// Verifies list_windows handles invalid session gracefully.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_list_windows_invalid_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Set STY to a non-existent session
@@ -2516,8 +2559,9 @@ mod tests {
 
     /// Verifies init_agent_harbor_layout fails when STY is unset.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_init_agent_harbor_layout_without_sty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Ensure STY is not set
@@ -2533,8 +2577,9 @@ mod tests {
 
     /// Verifies focus_window fails gracefully for invalid session.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_focus_window_invalid_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         if let Ok(mux) = ScreenMultiplexer::new() {
@@ -2547,8 +2592,9 @@ mod tests {
 
     /// Verifies complete screen session lifecycle: create, use, destroy.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_screen_integration_lifecycle() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let session_name = format!("test-screen-{}", std::process::id());
 
@@ -2566,7 +2612,7 @@ mod tests {
         // We'll explicit cleanup at end.
 
         // 2. Set STY env var so ScreenMultiplexer connects to this session
-        // IMPORTANT: This modifies global state, so #[serial] is required
+        // IMPORTANT: This modifies global state, so `serial(env)` is required
         env::set_var("STY", &sty);
         // Screen sometimes needs WINDOW env var for context, but for layout creation it might rely on STY
         // Setting WINDOW to 0 to simulate being in the first window
@@ -2748,8 +2794,9 @@ mod tests {
     /// spawned in a background thread.  We poll `screen -list` until the
     /// session appears, then kill it to unblock the thread.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_start_session_creates_new_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("screen not available in CI environment");
 
@@ -2811,8 +2858,9 @@ mod tests {
     /// Verifies that `start_session` does NOT create a duplicate when the
     /// session already exists.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_start_session_no_duplicate_for_existing_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("screen not available in CI environment");
 
@@ -2868,8 +2916,9 @@ mod tests {
     /// it, and verifies that start_session returns immediately and sends the
     /// command to the current session, regardless of the session name.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_start_session_already_inside_target_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("screen not available in CI environment");
 
@@ -2925,8 +2974,9 @@ mod tests {
     /// Verifies that `start_session` returns immediately when inside ANY
     /// Screen session, regardless of the session name.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_start_session_inside_different_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("screen not available in CI environment");
 
@@ -3000,8 +3050,9 @@ mod tests {
     /// must not leak its `SCREENDIR` tempdir or fail to restore the
     /// environment.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_screen_dir_guard_cleans_up_on_panic() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Snapshot any pre-existing SCREENDIR so we can verify restoration.
         let pre = std::env::var("SCREENDIR").ok();
         std::env::set_var("SCREENDIR", "/tmp/sentinel-pre-existing-screen-dir");

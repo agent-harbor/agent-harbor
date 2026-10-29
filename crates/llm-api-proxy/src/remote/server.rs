@@ -33,6 +33,10 @@
 //!    table is refused with `403`; a path without the prefix is `404`.
 //! 7. `POST /.well-known/agent-harbor/capture-sessions` (authenticated, no
 //!    upstream) issues a capture session ([`super::capture`]).
+//! 8. `POST /.well-known/agent-harbor/credential-shim` (authenticated, bound
+//!    to the capture session it names, no upstream) upgrades the connection
+//!    to the session's credential shim channel ([`super::shim_link`]),
+//!    attached to the session's switch coordinator until it closes.
 //!
 //! # Credential injection
 //!
@@ -144,6 +148,13 @@ use crate::mitm::{
     read_http11_body, read_http11_head, tunnel_unconfigured_connect, write_error_response,
 };
 
+/// Error code of a `CONNECT` to a host this proxy does not route (its JSON
+/// refusal body; decision Q104).
+pub const CONNECT_UNROUTED: &str = "remote_proxy_connect_unrouted";
+
+/// Error code of a `CONNECT` whose target is not `host:port` (decision Q104).
+pub const CONNECT_BAD_TARGET: &str = "remote_proxy_connect_bad_target";
+
 /// Path of the published CA certificate (PEM).
 pub const WELL_KNOWN_CA_PEM: &str = "/.well-known/agent-harbor/proxy-ca.pem";
 /// Path of the published CA metadata ([`CaMetadata`] as JSON).
@@ -201,6 +212,11 @@ pub struct RemoteProxyConfig {
     /// whether a host without one may fall back to `ca-key.pem`; `None`
     /// keeps the key in `ca-key.pem` (a debug build under a test harness).
     pub ca_key_store: Option<(Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)>,
+    /// The CA key as a systemd credential (decision Q62): read before the
+    /// store and the file when the unit loads it
+    /// (`$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`); never
+    /// written.
+    pub ca_key_credential: Option<ah_proxy_ca_custody::SystemdCredential>,
     /// Names the listener is reachable under; its certificate covers them
     /// and the CA permits them. At least one is required.
     pub public_names: Vec<PublicName>,
@@ -516,6 +532,7 @@ impl Shared {
                     sha256 = %generation.ca.metadata().sha256,
                     "reloaded rotated CA"
                 );
+                report_key_source(&self.state, &generation.ca);
                 let generation = Arc::new(generation);
                 *self.current.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     generation.clone();
@@ -532,6 +549,25 @@ impl Shared {
                 current
             }
         }
+    }
+}
+
+/// Log where the CA key came from and record it in `ca-key-source.json`
+/// for `ah health` (decision Q62). A failed record is a warning: the proxy
+/// serves either way.
+fn report_key_source(state: &CaStateDir, ca: &crate::remote::ProxyCa) {
+    tracing::info!(
+        sha256 = %ca.metadata().sha256,
+        key_source = ?ca.key_source(),
+        "the proxy CA key was loaded from {}",
+        ca.key_source().describe()
+    );
+    if let Err(error) = state.record_key_source(ca) {
+        tracing::warn!(
+            %error,
+            "could not record where the proxy CA key came from; `ah health --proxy-state-dir` \
+             cannot report a systemd credential"
+        );
     }
 }
 
@@ -579,8 +615,10 @@ impl RemoteProxyServer {
                 CaStateDir::new(config.state_dir).with_key_store(store, file_fallback)
             }
             None => CaStateDir::new(config.state_dir),
-        };
+        }
+        .with_systemd_credential(config.ca_key_credential);
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
+        report_key_source(&state, &ca);
         // After the CA load: that checked the state directory is private.
         let capture_sessions = Arc::new(
             CaptureSessions::open(&capture_root, config.capture_session_limits)
@@ -591,7 +629,14 @@ impl RemoteProxyServer {
             book: Arc::default(),
             sessions: capture_sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: super::switch_coordinator::SwitchCoordinator::default(),
         });
+        // Account health (decision Q95) is kept in the store's health file,
+        // restored here so an unhealthy mark survives a restart, and read by
+        // `ah credentials status` on this host.
+        if let Some(dir) = config.credentials.health_store() {
+            accounts.book.health().attach_store(dir);
+        }
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -626,6 +671,48 @@ impl RemoteProxyServer {
     /// Metadata of the CA currently in use.
     pub fn ca_metadata(&self) -> CaMetadata {
         self.shared.current().ca.metadata().clone()
+    }
+
+    /// Report the limit windows of every response the listener serves to
+    /// `reporter` (sink (c): the server ingest, milestone AL17). Set once; a
+    /// second call is ignored and returns `false`.
+    pub fn set_limit_reporter(
+        &self,
+        reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
+    ) -> bool {
+        self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Check accounts that answered a `401` through `check`
+    /// (Credential-Automation's account page; decision Q95, § The second
+    /// channel). Without one, the persistence rule alone marks an account
+    /// unhealthy. Set once; a second call is ignored and returns `false`.
+    pub fn set_second_channel_check(
+        &self,
+        check: Arc<dyn ah_credentials::account_health::SecondChannelCheck>,
+    ) -> bool {
+        self.shared.accounts.book.health().set_second_channel(check)
+    }
+
+    /// Attach the credential shim of the capture session its endpoint names
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`): from then on
+    /// a switch of that session reaches its agent through the agent's own
+    /// login where the agent's measured strategy allows (M1), and by
+    /// substitution otherwise. The transport that carries the channel (the
+    /// device relay) attaches it once the shim connected and detaches it
+    /// when the channel closes. Returns whether an earlier channel of the
+    /// session was replaced.
+    pub fn attach_credential_shim(
+        &self,
+        channel: ah_credentials::switch_shim::SharedShimChannel,
+    ) -> bool {
+        self.shared.accounts.coordinator.attach(channel)
+    }
+
+    /// Detach the credential shim of `capture_session_id`; its switches are
+    /// substituted again. Returns whether one was attached.
+    pub fn detach_credential_shim(&self, capture_session_id: &str) -> bool {
+        self.shared.accounts.coordinator.detach(capture_session_id)
     }
 
     /// Hand every CA the listener serves to `sink`: the current one now, and
@@ -671,6 +758,21 @@ impl RemoteProxyServer {
                 }
             }))
         });
+        // Decision Q86: this proxy's live sessions per account reach every
+        // other device (through the limit reporter, the server's ingest) as
+        // `load` reports, checked every minute.
+        let _load_reports = {
+            let accounts = self.shared.accounts.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut schedule = ah_account_limits::LoadReportSchedule::new();
+                let mut ticks = tokio::time::interval(Duration::from_secs(60));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    accounts.report_load(&mut schedule).await;
+                }
+            }))
+        };
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
@@ -768,6 +870,8 @@ async fn handle_connection(
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
         serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+    } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
+        serve_credential_shim(&shared, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
         serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
@@ -901,6 +1005,11 @@ fn bound_session(
     device: &AuthenticatedDevice,
 ) -> Result<Arc<super::capture::CaptureSession>, Refusal> {
     let Some(session_id) = device.capture_session_id.as_deref() else {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            code = "remote_proxy_capture_session_required",
+            "refused a request that names no capture session"
+        );
         return Err(Refusal {
             status: 403,
             reason: "Forbidden",
@@ -1133,6 +1242,204 @@ where
     .await
 }
 
+/// How often an attached shim link checks that its capture session is still
+/// open (a revoked device token closes it).
+const SHIM_LINK_SESSION_CHECK: Duration = Duration::from_secs(5);
+
+/// A refusal of a shim link, with its code.
+fn shim_refusal(status: u16, reason: &'static str, code: &'static str, message: &str) -> Refusal {
+    Refusal {
+        status,
+        reason,
+        code,
+        message: message.to_string(),
+        retry_after_secs: None,
+    }
+}
+
+/// Answer `POST /.well-known/agent-harbor/credential-shim`
+/// ([`super::shim_link`]): check the request, answer `101`, attach the
+/// connection to the session's switch coordinator as its shim channel, and
+/// detach it when the connection ends or the session is closed.
+///
+/// Refused, with nothing attached: another method (`405`), no `Upgrade` to
+/// the shim protocol or a malformed body (`400`), a capture session not
+/// issued to this device and token (`403`, as every proxied request), an
+/// agent that is not the session's (`400`), and an agent version whose
+/// strategy writes no native login (`409`: the shim would only be asked to
+/// do nothing, and the device should not have started one).
+async fn serve_credential_shim<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    use super::shim_link::{CREDENTIAL_SHIM_PROTOCOL, ShimAttachRequest};
+    use ah_credentials::switch_shim::{LineShimChannel, SharedShimChannel, ShimEndpoint};
+    use ah_credentials::switch_strategy::StrategyTable;
+
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "POST")],
+            b"a credential shim link is opened with POST",
+        )
+        .await;
+    }
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if !header("upgrade").is_some_and(|value| value.eq_ignore_ascii_case(CREDENTIAL_SHIM_PROTOCOL))
+    {
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_upgrade_required",
+            &format!("a credential shim link upgrades to {CREDENTIAL_SHIM_PROTOCOL}"),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let session = match bound_session(shared, device) {
+        Ok(session) => session,
+        Err(refusal) => return refusal.send(&mut stream).await,
+    };
+    let attach = match ShimAttachRequest::parse(&request.body) {
+        Ok(attach) => attach,
+        Err(message) => {
+            return shim_refusal(400, "Bad Request", "remote_proxy_shim_bad_request", message)
+                .send(&mut stream)
+                .await;
+        }
+    };
+    let agent = ah_domain_types::AgentSoftware::from_str(&attach.agent).ok();
+    if agent != Some(session.agent()) {
+        tracing::warn!(
+            device_id = %device.identity.device_id,
+            capture_session_id = %session.id(),
+            "refused a credential shim link for another agent than the session's"
+        );
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_agent_mismatch",
+            "the credential shim runs beside another agent than the capture session's",
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let agent = session.agent();
+    let strategy = StrategyTable::measured().lookup(agent, Some(&attach.version));
+    if !strategy.writes_native_login() {
+        return shim_refusal(
+            409,
+            "Conflict",
+            "remote_proxy_shim_not_needed",
+            &format!(
+                "{} {} is switched by substitution ({}); it needs no credential shim",
+                agent.cli_arg(),
+                attach.version,
+                strategy.selection.as_str()
+            ),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: \
+                 {CREDENTIAL_SHIM_PROTOCOL}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .context("write the shim link's 101")?;
+    stream.flush().await.context("flush the shim link's 101")?;
+
+    // The channel the coordinator orders through is one end of an
+    // in-memory pipe; this task carries the pipe's bytes over the
+    // connection, so the connection's end is seen even while no order is
+    // pending.
+    let (proxy_end, mut link_end) =
+        tokio::io::duplex(super::shim_link::MAX_ATTACH_REQUEST_BYTES * 64);
+    let (reader, writer) = tokio::io::split(proxy_end);
+    let endpoint = ShimEndpoint {
+        session: session.id().to_string(),
+        key: attach.key.clone(),
+        agent,
+        version: Some(attach.version.clone()),
+        root: attach.root,
+    };
+    let channel: SharedShimChannel = Arc::new(LineShimChannel::new(endpoint, reader, writer));
+    let coordinator = &shared.accounts.coordinator;
+    let replaced = coordinator.attach(Arc::clone(&channel));
+    let account = session.binding().account.unwrap_or_default();
+    let event = |name: &str, reason: String| AccountEventLine {
+        at: chrono::Utc::now(),
+        event: name.to_string(),
+        account: account.clone(),
+        from_account: None,
+        reason,
+        reset_at_ms: None,
+        wait_seconds: None,
+    };
+    session.record_event(&event(
+        "shim_attached",
+        format!("{} {}", agent.cli_arg(), attach.version),
+    ));
+    tracing::info!(
+        device_id = %device.identity.device_id,
+        capture_session_id = %session.id(),
+        agent = agent.cli_arg(),
+        version = %attach.version,
+        replaced,
+        "credential shim attached"
+    );
+
+    let (mut link_read, mut link_write) = tokio::io::split(&mut link_end);
+    let (mut remote_read, mut remote_write) = tokio::io::split(stream);
+    let mut checks = tokio::time::interval(SHIM_LINK_SESSION_CHECK);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let session_closed = async {
+        loop {
+            checks.tick().await;
+            if session.is_closed() {
+                return;
+            }
+        }
+    };
+    let ended = tokio::select! {
+        result = tokio::io::copy(&mut remote_read, &mut link_write) => match result {
+            Ok(_) => "link_closed",
+            Err(_) => "link_failed",
+        },
+        _ = tokio::io::copy(&mut link_read, &mut remote_write) => "link_failed",
+        () = session_closed => "session_closed",
+    };
+    let _ = remote_write.shutdown().await;
+    let detached = coordinator.detach_channel(session.id(), &channel);
+    if detached {
+        session.record_event(&event("shim_detached", ended.to_string()));
+    }
+    tracing::info!(
+        capture_session_id = %session.id(),
+        reason = ended,
+        detached,
+        "credential shim link ended"
+    );
+    Ok(())
+}
+
 /// Unwrap one step of reading the proxy request, answering `400` for a
 /// malformed request and `408` for one that missed its deadline.
 async fn request_read_step<T, W>(
@@ -1172,6 +1479,14 @@ where
     if let Some(host) =
         connect_authority_host(&request.target).filter(|host| !generation.host_permitted(host))
     {
+        // Decision Q104: every CONNECT refusal is logged with its host and
+        // reason.
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            host = %host,
+            code = CA_ROTATION_REQUIRED,
+            "refused CONNECT: the CA does not permit the host"
+        );
         return ca_rotation_required(&host).send(&mut stream).await;
     }
     let decision = decide_connect(
@@ -1207,25 +1522,34 @@ where
             tracing::info!(
                 device_id = %device.identity.device_id,
                 target = %request.target,
+                code = CONNECT_UNROUTED,
                 "refused CONNECT to an unrouted host"
             );
-            respond(
-                &mut stream,
-                403,
-                "Forbidden",
-                &[],
-                b"CONNECT target is not a provider host routed by this proxy",
-            )
+            Refusal {
+                status: 403,
+                reason: "Forbidden",
+                code: CONNECT_UNROUTED,
+                message: "CONNECT target is not a provider host routed by this proxy".to_string(),
+                retry_after_secs: None,
+            }
+            .send(&mut stream)
             .await
         }
         Err(_) => {
-            respond(
-                &mut stream,
-                400,
-                "Bad Request",
-                &[],
-                b"CONNECT target is not host:port",
-            )
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                target = %request.target,
+                code = CONNECT_BAD_TARGET,
+                "refused CONNECT: the target is not host:port"
+            );
+            Refusal {
+                status: 400,
+                reason: "Bad Request",
+                code: CONNECT_BAD_TARGET,
+                message: "CONNECT target is not host:port".to_string(),
+                retry_after_secs: None,
+            }
+            .send(&mut stream)
             .await
         }
     }

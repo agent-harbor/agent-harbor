@@ -458,6 +458,7 @@ async fn agy_google_login_is_served_and_refreshed_on_the_proxy_host() {
 /// and `www.googleapis.com`.
 fn write_q26_ca(state_dir: &Path) -> String {
     use llm_api_proxy::remote::ca;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
     let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
@@ -474,9 +475,11 @@ fn write_q26_ca(state_dir: &Path) -> String {
         name_constraints: inspected.name_constraints.expect("constraints").constraints,
     };
     std::fs::create_dir_all(state_dir).expect("state dir");
+    #[cfg(unix)]
     std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let key = state_dir.join("ca-key.pem");
     std::fs::write(&key, &generated.key_pem).expect("key");
+    #[cfg(unix)]
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
     std::fs::write(state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
     std::fs::write(
@@ -668,6 +671,17 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
             no_client.body_text()
         ),
     );
+    // Decision Q51: the message says what is missing, never that Google
+    // rejected a refresh that was not attempted.
+    log.check(
+        no_client.body_text().contains("has no Google OAuth client recorded")
+            && no_client.body_text().contains("no refresh was attempted")
+            && !no_client.body_text().contains("Google rejected"),
+        format!(
+            "the missing client is named as such: {}",
+            no_client.body_text()
+        ),
+    );
     log.check(
         google_grants(&sim).len() == grants_before,
         "a login without a client sends no grant",
@@ -700,6 +714,11 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
     log.check(
         rejected.body_text().contains("ah credentials import agy"),
         "the refusal names the fix",
+    );
+    log.check(
+        rejected.body_text().contains("Google rejected the refresh")
+            && !rejected.body_text().contains("no refresh was attempted"),
+        format!("a real rejection says so: {}", rejected.body_text()),
     );
     let grants = google_grants(&sim).len();
     let again = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;

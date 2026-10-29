@@ -1116,6 +1116,165 @@ fn session_run_as_on_unix(
     }
 }
 
+/// The account this executor runs its agent sessions as when no request
+/// decides it, and how to run a command as it: the subject of the
+/// session-root probe (`crate::server::session_root_probe`,
+/// `specs/Executor-Enrollment.md` §3.1.1).
+///
+/// Decided exactly as [`session_run_as`] decides it with no workspace (so a
+/// workspace-scoped `agent-session-user` is not seen), but without its
+/// fail-closed warning: a host whose session account depends on the request
+/// is reported as such, not logged as a refused session.
+pub(crate) struct SessionAccountForReport {
+    account: String,
+    superuser: bool,
+    /// Unix: how to run a command as the account. `None`: the daemon's own
+    /// user is the account.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    wrapper: Option<AgentPrivilegeWrapper>,
+}
+
+impl SessionAccountForReport {
+    /// The account's name.
+    pub(crate) fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// Whether the account is the superuser (uid 0) under any name.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn is_superuser(&self) -> bool {
+        self.superuser
+    }
+
+    /// The `sudo` binary, when this host has one.
+    #[cfg(unix)]
+    pub(crate) fn sudo_binary(&self) -> Option<String> {
+        select_sudo_binary(SUDO_BINARY_CANDIDATES).map(|path| path.display().to_string())
+    }
+
+    /// The command that lists the account's `sudo` rules without prompting:
+    /// `sudo -n -l` as the account itself (directly when it is the daemon's
+    /// own user, through the privilege-drop wrapper from the `ah-enroll`
+    /// service account), or `sudo -n -l -U <account>` from a root daemon,
+    /// which may list any account's rules.
+    #[cfg(unix)]
+    pub(crate) fn sudo_listing_argv(&self, sudo: &str) -> (String, Vec<String>) {
+        let own = vec![sudo.to_string(), "-n".to_string(), "-l".to_string()];
+        match &self.wrapper {
+            Some(AgentPrivilegeWrapper::DirectDrop { user, .. }) => (
+                sudo.to_string(),
+                vec![
+                    "-n".to_string(),
+                    "-l".to_string(),
+                    "-U".to_string(),
+                    user.clone(),
+                ],
+            ),
+            Some(_) | None => self.as_account(own),
+        }
+    }
+
+    /// `argv` run as the account.
+    #[cfg(unix)]
+    pub(crate) fn as_account(&self, mut argv: Vec<String>) -> (String, Vec<String>) {
+        match &self.wrapper {
+            Some(target) => drop_privs_command_for(target, argv),
+            None => {
+                let program = argv.remove(0);
+                (program, argv)
+            }
+        }
+    }
+}
+
+/// Resolve [`SessionAccountForReport`]; the error explains why no account
+/// resolves without a request.
+pub(crate) fn session_account_for_report() -> Result<SessionAccountForReport, String> {
+    let configured = session_identity::configured_agent_session_user(None);
+    #[cfg(unix)]
+    {
+        let daemon = session_identity::unix_daemon_account();
+        let decision = session_identity::decide_unix_session_account(
+            daemon,
+            configured.as_deref(),
+            session_identity::unix_account_named,
+            || {
+                Err(
+                    ah_core::session_identity::SessionIdentityError::Unresolvable {
+                        reason: "it is the requesting user or the workspace owner".to_string(),
+                    },
+                )
+            },
+            |_, _| Ok(()),
+        )
+        .map_err(|err| err.to_string())?;
+        match decision {
+            session_identity::UnixSessionAccount::DaemonUser => {
+                let uid = nix::unistd::geteuid();
+                let name = nix::unistd::User::from_uid(uid)
+                    .ok()
+                    .flatten()
+                    .map(|user| user.name)
+                    .unwrap_or_else(|| uid.to_string());
+                Ok(SessionAccountForReport {
+                    account: name,
+                    superuser: uid.is_root(),
+                    wrapper: None,
+                })
+            }
+            session_identity::UnixSessionAccount::Switch { account, .. } => {
+                Ok(SessionAccountForReport {
+                    superuser: account.is_superuser,
+                    wrapper: agent_privilege_wrapper_for(daemon, &account),
+                    account: account.name,
+                })
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let configured = configured.map(|name| name.trim().to_string()).filter(|n| !n.is_empty());
+        let account = match configured {
+            Some(name) => name,
+            None if !session_identity::daemon_service_account().is_service() => {
+                current_windows_account()
+                    .ok_or_else(|| "this process's account name is unknown".to_string())?
+            }
+            None => {
+                return Err(
+                    "this daemon is a machine service and `agent-session-user` is not set, so \
+                     it is the requesting user or the workspace owner"
+                        .to_string(),
+                );
+            }
+        };
+        Ok(SessionAccountForReport {
+            account,
+            superuser: false,
+            wrapper: None,
+        })
+    }
+}
+
+/// This process's account, as `DOMAIN\name` when it is not a local account.
+#[cfg(not(unix))]
+fn current_windows_account() -> Option<String> {
+    let name = std::env::var("USERNAME").ok().filter(|n| !n.is_empty())?;
+    let domain = std::env::var("USERDOMAIN").ok().filter(|d| !d.is_empty());
+    let computer = std::env::var("COMPUTERNAME").ok();
+    // A local account's domain is the computer name, which Windows compares
+    // case-insensitively.
+    let local = |domain: &str| {
+        computer
+            .as_deref()
+            .is_some_and(|computer| computer.eq_ignore_ascii_case(domain))
+    };
+    Some(match domain {
+        Some(domain) if !local(&domain) => format!("{domain}\\{name}"),
+        _ => name,
+    })
+}
+
 /// The drop-privs target for the ancillary Unix helpers (`git`, session-file
 /// reads) that must run as the same account the agent does in `cwd`
 /// ([`session_run_as`]). A refusal is an error: they never run as the daemon
@@ -1499,11 +1658,36 @@ async fn install_remote_extras_bundle(
     Ok(written)
 }
 
-fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
+/// The scoped credential variables of an `ExecuteAgent`, for an agent whose
+/// home is `agent_home`. A value starting with
+/// [`crate::agent::remote_llm_proxy::guest::AGENT_HOME_REFERENCE`] names a
+/// file of the request's credential files, whose path the host could not
+/// know; the reference is replaced by `agent_home` (RLP-AREQ5, decision Q65).
+pub(crate) fn scoped_credential_env(
+    env: &[AgentCredentialEnv],
+    agent_home: &Path,
+) -> Vec<(String, String)> {
     env.iter()
         .filter(|entry| !entry.name.trim().is_empty())
-        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                crate::agent::remote_llm_proxy::guest::expand_agent_home_reference(
+                    &entry.value,
+                    agent_home,
+                ),
+            )
+        })
         .collect()
+}
+
+/// Whether the scoped credential variables mark a session served by a guest
+/// relay on the host (RLP-AREQ5, decision Q65): the agent's `HTTPS_PROXY` is
+/// that relay, so this executor must not start a capture proxy of its own.
+pub(crate) fn is_remote_llm_proxy_guest_session(env: &[(String, String)]) -> bool {
+    env.iter().any(|(name, value)| {
+        name == crate::agent::remote_llm_proxy::guest::GUEST_SESSION_ENV && value == "1"
+    })
 }
 
 fn upsert_agent_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
@@ -4368,7 +4552,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
-        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::PriorityChanged(_)
+        | RestSessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -4401,6 +4587,39 @@ impl LocalServices for InVmLocalServices {
         .await
     }
 
+    /// Fleet-Session-Archive FSA7: resume an archived session here
+    /// ([`crate::server::archived_resume_executor`]). The working directory is
+    /// checked against the roots this executor serves and the session's OS
+    /// account is decided exactly as for an `ExecuteAgent`.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let executor = self.vm_id.clone().unwrap_or_else(|| "(this executor)".to_string());
+        let workspace = Arc::clone(&self.workspace);
+        let check_cwd = move |cwd: &str| workspace.check_agent_cwd(cwd);
+        let origin = self.request_origin.clone();
+        let secrets = self.workspace.daemon_secrets();
+        let runs_as_daemon = move |cwd: &Path| {
+            let run_as = session_run_as(Some(cwd), &origin, &secrets)
+                .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
+            Ok(run_as.drop_target.is_none()
+                && (cfg!(unix)
+                    || matches!(
+                        run_as.spawn_identity,
+                        ah_core::session_identity::SpawnIdentity::InheritCallerToken
+                    )))
+        };
+        let context = crate::server::archived_resume_executor::ExecutorResumeContext {
+            executor: &executor,
+            server_url: self.server_url.as_deref(),
+            credentials: self.recording_credentials.as_ref(),
+            check_cwd: &check_cwd,
+            runs_as_daemon: &runs_as_daemon,
+        };
+        crate::server::archived_resume_executor::resume_agent_here(&context, request).await
+    }
+
     async fn execute_operation(
         &self,
         request: ah_executor_control_proto::OperationExecutionRequest,
@@ -4427,19 +4646,18 @@ impl LocalServices for InVmLocalServices {
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
-        // populated by `execute_agent`; sessions that never invoked
-        // execute_agent on THIS dispatcher (e.g. an SC8 host-side
-        // session that uploaded recordings only) fall back to the
-        // daemon's configured default cwd.
+        // populated by `execute_agent`. A session that never ran on THIS
+        // executor has no workspace here: answering the diff of the default
+        // workspace would report another session's changes as its own
+        // (Self-Hosted-Fleet M20), so it is not found.
         let cwd = {
             let guard = self.session_workdirs.read().await;
             guard.get(session_id).cloned()
         }
-        .or_else(|| self.default_cwd.clone())
         .ok_or_else(|| {
             PullRpcError::not_found(format!(
-                "in-VM diff: no working directory registered for session_id={session_id} \
-                 and no default_cwd configured"
+                "in-VM diff: session_id={session_id} did not run on this executor, so it has \
+                 no workspace here"
             ))
         })?;
 
@@ -5248,7 +5466,8 @@ impl LocalServices for InVmLocalServices {
                 );
             }
         }
-        let credential_env = scoped_credential_env(request.credential_env);
+        let credential_env = scoped_credential_env(request.credential_env, &agent_home);
+        let remote_llm_proxy_guest = is_remote_llm_proxy_guest_session(&credential_env);
         if !credential_env.is_empty() {
             env_vars.extend(credential_env);
             info!(
@@ -5407,7 +5626,11 @@ impl LocalServices for InVmLocalServices {
         // fallback for tools that bypass env vars but its key is
         // unrecoverable on the image, which is the security
         // contract documented in install-ah-mitm-ca.sh.
-        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
+        // RLP-AREQ5: a session served by a guest relay on the host already
+        // has its `HTTPS_PROXY`; a capture proxy here would take the agent
+        // around the relay.
+        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1")
+            && !remote_llm_proxy_guest;
         let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = match (
             mitm_enabled,
             mitm_proxy_listen,
@@ -6699,6 +6922,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
             profile: None,
             plaintext_artifacts: Some(true),
             record_llm_bodies: None,
+            ..Default::default()
         },
         ca_dir.join("plaintext"),
         Some("the in-VM local MITM capture service"),
@@ -11069,6 +11293,64 @@ touch '{}'
         }
     }
 
+    /// K2a: the session-root probe asks about the session account with
+    /// exactly that account's view: a root daemon lists its `sudo` rules with
+    /// `-U`, the `ah-enroll` service runs `sudo -n -l` as the account through
+    /// the drop-privs bridge, a user's own daemon (which is the account) runs
+    /// it directly, and the `doas` check always runs as the account.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_root_probe_asks_as_the_session_account() {
+        let report = |wrapper| SessionAccountForReport {
+            account: "agent".to_string(),
+            superuser: false,
+            wrapper,
+        };
+        let direct = || {
+            Some(AgentPrivilegeWrapper::DirectDrop {
+                user: "agent".to_string(),
+                home: PathBuf::from("/home/agent"),
+            })
+        };
+        let bridged = Some(AgentPrivilegeWrapper::SudoDrop {
+            user: "agent".to_string(),
+            home: PathBuf::from("/home/agent"),
+        });
+        let tail = |args: &[String], want: &[&str]| {
+            args.len() >= want.len() && args[args.len() - want.len()..] == *want
+        };
+
+        let (program, args) = report(direct()).sudo_listing_argv("/usr/bin/sudo");
+        assert_eq!(program, "/usr/bin/sudo");
+        assert_eq!(args, ["-n", "-l", "-U", "agent"]);
+
+        let (_, args) = report(bridged.clone()).sudo_listing_argv("/usr/bin/sudo");
+        assert!(
+            args.iter().any(|arg| arg == "drop-privs-exec")
+                && tail(&args, &["/usr/bin/sudo", "-n", "-l"]),
+            "{args:?}"
+        );
+
+        let (program, args) = report(None).sudo_listing_argv("/usr/bin/sudo");
+        assert_eq!(program, "/usr/bin/sudo");
+        assert_eq!(args, ["-n", "-l"]);
+
+        let doas =
+            || ["/usr/bin/doas", "-C", "/etc/doas.conf", "true"].map(str::to_string).to_vec();
+        for wrapper in [direct(), bridged] {
+            let (_, args) = report(wrapper).as_account(doas());
+            assert!(
+                args.iter().any(|arg| arg == "drop-privs-exec")
+                    && tail(&args, &["/usr/bin/doas", "-C", "/etc/doas.conf", "true"]),
+                "{args:?}"
+            );
+        }
+        let (program, args) = report(None).as_account(doas());
+        assert_eq!(program, "/usr/bin/doas");
+        assert_eq!(args, ["-C", "/etc/doas.conf", "true"]);
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
@@ -11195,6 +11477,51 @@ touch '{}'
                 "path should be rejected: {path}"
             );
         }
+    }
+
+    /// RLP-AREQ5 (decision Q65): a guest-relay session's trust variables
+    /// name payload files under the agent's home, and the session is marked
+    /// so no in-guest capture proxy takes the agent around the relay.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn scoped_credential_env_expands_the_agent_home_and_marks_guest_sessions() {
+        let _log = create_test_log("scoped-credential-env-guest-relay");
+        let entry = |name: &str, value: &str| AgentCredentialEnv {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let env = scoped_credential_env(
+            &[
+                entry(
+                    "NODE_EXTRA_CA_CERTS",
+                    "${AH_AGENT_HOME}/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem",
+                ),
+                entry("ANTHROPIC_API_KEY", "ah-proxy-managed"),
+                entry("UNTOUCHED", "a${AH_AGENT_HOME}"),
+                entry(" ", "dropped"),
+            ],
+            Path::new("/home/agent"),
+        );
+        assert_eq!(
+            env,
+            vec![
+                (
+                    "NODE_EXTRA_CA_CERTS".to_string(),
+                    "/home/agent/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem".to_string()
+                ),
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "ah-proxy-managed".to_string()
+                ),
+                ("UNTOUCHED".to_string(), "a${AH_AGENT_HOME}".to_string()),
+            ]
+        );
+        assert!(!is_remote_llm_proxy_guest_session(&env));
+        let marked = scoped_credential_env(
+            &[entry("AH_REMOTE_LLM_PROXY_GUEST", "1")],
+            Path::new("/home/agent"),
+        );
+        assert!(is_remote_llm_proxy_guest_session(&marked));
     }
 
     #[tokio::test]
@@ -12640,6 +12967,25 @@ diff --git a/y b/y
         run(&["add", "README.md"]);
         run(&["commit", "-q", "-m", "seed"]);
         Some((tmp, cwd))
+    }
+
+    /// Self-Hosted-Fleet M20: a session that never ran on this executor (a
+    /// direct launch of the same host, or another executor's session) has no
+    /// workspace here. Its diff is not found — never the diff of the default
+    /// workspace, which would report another session's changes as its own.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_session_diff_of_a_session_that_did_not_run_here_is_not_found() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        std::fs::write(cwd.join("README.md"), "someone else's change\n").expect("modify");
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let err = services
+            .get_session_diff("a-session-launched-elsewhere")
+            .await
+            .expect_err("no workspace for a session that did not run here");
+        assert_eq!(err.code, "not_found", "{err:?}");
     }
 
     #[tokio::test]

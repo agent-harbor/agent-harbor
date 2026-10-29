@@ -330,6 +330,16 @@ impl Gateway {
     /// `run_fleet_service` does before accepting a connection) and run
     /// `handle_executor_connection` for every connection it accepts.
     async fn start(ca: &TestCa, database: Arc<Database>, local_tenant: &str) -> Self {
+        Self::start_with_recording_tokens(ca, database, local_tenant, None).await
+    }
+
+    /// [`Self::start`], issuing recording-upload tokens with `tokens`.
+    async fn start_with_recording_tokens(
+        ca: &TestCa,
+        database: Arc<Database>,
+        local_tenant: &str,
+        tokens: Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    ) -> Self {
         let endpoint = Endpoint::server(gateway_server_config(ca), "127.0.0.1:0".parse().unwrap())
             .expect("bind the gateway endpoint");
         let addr = endpoint.local_addr().expect("gateway address");
@@ -359,7 +369,7 @@ impl Gateway {
                 // so it registers no assignable host.
                 host_registry: None,
                 credential_key: None,
-                recording_upload_tokens: None,
+                recording_upload_tokens: tokens,
             };
             let (outcomes, finished) = (outcomes.clone(), finished.clone());
             tokio::spawn(async move {
@@ -783,6 +793,7 @@ impl HostedCell {
                     issued_at: now - 1,
                     expires_at: now + 3_600,
                     revoked_at: None,
+                    session: None,
                 })
                 .await
                 .expect("record the organization's SVID for the instance");
@@ -1576,4 +1587,549 @@ async fn local_gateway_leases_by_the_fleet_tenant_and_releases_on_disconnect() {
     );
     assert!(renewed, "the live lease is renewed");
     assert_eq!(released, "released: Some((false, 1, false, None))");
+}
+
+/// A live connection's SVID is re-checked against the issuance store on the
+/// workstation access point too (Executor-Enrollment §6.7.1, Batch K1): once
+/// the serial the executor presented is revoked, the gateway closes the
+/// connection within one periodic re-check, without waiting for a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
+    let mut log = TestLog::new("local-revoked-live-connection");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-revoked"), &[], true);
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: "exec-revoked".to_string(),
+            spiffe_id: executor_spiffe_id("exec-revoked"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+        })
+        .await
+        .expect("record the executor's SVID as the local enrollment service does");
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-revoked",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the local executor is admitted while its SVID is active");
+    let revoked = ah_local_db::IssuedSvidStore::new(database.pool())
+        .revoke_by_serial(&svid.serial_hex, chrono::Utc::now().timestamp())
+        .await
+        .expect("revoke the serial");
+    let started = Instant::now();
+    let closed = timeout(PAST_ONE_RENEWAL, connection.closed()).await.is_ok();
+    log.record(format!(
+        "revoked={revoked} closed={closed} after {:?}",
+        started.elapsed()
+    ));
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert_eq!(revoked, 1, "the serial was active");
+    assert!(
+        closed,
+        "the local gateway must close a live connection whose SVID was revoked"
+    );
+}
+
+/// Ask the gateway, over `connection`, for `message`'s answer on a stream of
+/// its own.
+async fn ask(connection: &quinn::Connection, message: &ControlMessage) -> Option<ControlMessage> {
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
+    write_message(&mut send, message).await.expect("send the request");
+    timeout(STEP_TIMEOUT, read_message(&mut recv))
+        .await
+        .expect("the gateway answers in time")
+        .expect("read the answer")
+}
+
+/// A session-scoped identity (a per-session VM's; Executor-Enrollment §3.1.1)
+/// is issued a recording-upload token for its own session only, even for
+/// another session placed on the same executor id, and never a session-import
+/// token; the workstation access point applies the same scope as a hosted
+/// gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
+    use ah_connectivity::control_messages::{IssueRecordingUploadToken, IssueSessionImportToken};
+    let mut log = TestLog::new("session-scoped-tokens");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start_with_recording_tokens(
+        &ca,
+        database.clone(),
+        LOCAL_TENANT,
+        Some(ah_rest_server::recording_upload_auth::RecordingUploadTokens::ephemeral()),
+    )
+    .await;
+    let executor_id = "vm-session-exec";
+    let svid = issue_leaf(&ca, &executor_spiffe_id(executor_id), &[], true);
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: executor_spiffe_id(executor_id),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: "vm-own".to_string(),
+                lease_id: None,
+            }),
+        })
+        .await
+        .expect("record the VM's session-scoped SVID");
+    // Both sessions are placed on the executor id, so only the scope tells
+    // them apart.
+    for session in ["vm-own", "vm-other"] {
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind(session)
+            .bind("2026-10-26T00:00:00Z")
+            .execute(database.pool())
+            .await
+            .expect("seed a session");
+        ah_local_db::HostedExecutorAssignmentStore::new(database.pool())
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id: session,
+                org_id: LOCAL_TENANT,
+                team_id: None,
+                executor_id,
+                executor_session_id: session,
+                command_id: &format!("command-{session}"),
+                request_payload: "{}",
+            })
+            .await
+            .expect("place the session on the executor");
+    }
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        executor_id,
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the VM is admitted");
+    let token_for = |session: &str| {
+        ControlMessage::IssueRecordingUploadToken(IssueRecordingUploadToken {
+            session_id: session.to_string(),
+        })
+    };
+    let own = ask(&connection, &token_for("vm-own")).await;
+    let other = ask(&connection, &token_for("vm-other")).await;
+    let import = ask(
+        &connection,
+        &ControlMessage::IssueSessionImportToken(IssueSessionImportToken {}),
+    )
+    .await;
+    let issued = |answer: &Option<ControlMessage>| {
+        matches!(answer, Some(ControlMessage::RecordingUploadTokenIssued(_)))
+    };
+    log.record(format!(
+        "own={} other={} import={}",
+        issued(&own),
+        issued(&other),
+        issued(&import)
+    ));
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert!(issued(&own), "the VM's own session gets its token: {own:?}");
+    assert!(
+        !issued(&other),
+        "another session's recording token must not be issued to a per-session VM"
+    );
+    assert!(!issued(&import), "a per-session VM imports no sessions");
+}
+
+/// The executor side of the long-running-daemon test: dial the gateway with
+/// whatever identity the enrollment's identity directory holds at that moment,
+/// as the production connector loads it, counting the dials.
+struct IdentityDirConnector {
+    identity_dir: std::path::PathBuf,
+    ca: CertificateDer<'static>,
+    gateway: SocketAddr,
+    dials: Arc<AtomicU32>,
+}
+
+#[async_trait::async_trait]
+impl ah_cli::server::enrollment_pool::Connector for IdentityDirConnector {
+    async fn connect(
+        &self,
+        _entry: &ah_enroll_config::EnrollmentEntry,
+    ) -> anyhow::Result<quinn::Connection> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        let cert = std::fs::read_to_string(self.identity_dir.join("cert.pem"))?;
+        let key = std::fs::read_to_string(self.identity_dir.join("key.pem"))?;
+        let cert_der =
+            rustls_pemfile::certs(&mut cert.as_bytes()).next().context("a certificate")??;
+        let key_der = rustls_pemfile::private_key(&mut key.as_bytes())?.context("a key")?;
+        let mut roots = RootCertStore::empty();
+        roots.add(self.ca.clone())?;
+        let mut crypto = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert_der], key_der)?;
+        crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+        endpoint.set_default_client_config(ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
+        )));
+        Ok(endpoint.connect(self.gateway, "localhost")?.await?)
+    }
+}
+
+/// A workstation hub (SQLite) with the production local gateway and its
+/// enrollment endpoint, and the production enrollment pool running one
+/// bootstrap-redeemed enrollment against it: a personal or BYO executor, as
+/// its daemon runs it. SVIDs the hub issues live `svid_ttl_secs`.
+struct LocalDaemon {
+    gateway: Gateway,
+    database: Arc<Database>,
+    rest_task: tokio::task::JoinHandle<()>,
+    executor_id: String,
+    identity_dir: std::path::PathBuf,
+    first_serial: String,
+    pool: ah_cli::server::enrollment_pool::EnrollmentPool,
+    dials: Arc<AtomicU32>,
+    /// The database and state directories, removed when dropped.
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+impl LocalDaemon {
+    async fn start(label: &str, svid_ttl_secs: i64) -> Self {
+        use ah_rest_server::enrollment::EnrollmentService;
+        use ah_rest_server::enrollment::iid::{AwsIidVerifier, GenericIidVerifier};
+        use ah_rest_server::enrollment::svid::SvidIssuer;
+        use ah_rest_server::enrollment::tokens::{BootstrapTokenIssuer, BootstrapTokenScope};
+        use ah_rest_server::mock_dependencies::MockServerDependencies;
+        use ah_rest_server::{DeploymentMode, Server, ServerConfig as RestConfig};
+
+        let ca = generate_test_ca();
+        let (database, db_dir) = local_database().await;
+        let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+
+        // The workstation hub's enrollment endpoint, on the gateway's store.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let rest_addr = listener.local_addr().expect("the port");
+        drop(listener);
+        let rest_config = RestConfig {
+            bind_addr: rest_addr,
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let mut state = MockServerDependencies::new(rest_config.clone())
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+            b"local-daemon-hub-secret".to_vec(),
+        ));
+        state.enrollment_service = Some(EnrollmentService {
+            token_issuer: token_issuer.clone(),
+            svid_issuer: Arc::new(
+                SvidIssuer::from_pem_materials(&ca.cert.pem(), &ca.key.serialize_pem())
+                    .expect("the hub's executor CA"),
+            ),
+            aws_iid_verifier: Arc::new(AwsIidVerifier::new()),
+            gcp_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            azure_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            oci_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            k8s_token_verifier: Arc::new(GenericIidVerifier::new()),
+            nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
+            db: database.clone(),
+            trust_domain: TRUST_DOMAIN.to_string(),
+            svid_ttl_secs,
+        });
+        let rest = Server::with_state(rest_config, state).await.expect("the hub's REST server");
+        let rest_task = tokio::spawn(async move {
+            let _ = rest.run().await;
+        });
+        let base = format!("http://{rest_addr}");
+        let http = reqwest::Client::new();
+        timeout(STEP_TIMEOUT, async {
+            while !http
+                .get(format!("{base}/api/v1/healthz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the hub's REST server comes up");
+
+        // The bootstrap redemption, as the daemon's first connect performs it,
+        // leaves the identity directory and the persisted bootstrap identity.
+        let executor_id = format!("{label}-{}", uniq());
+        let minted = token_issuer
+            .mint(BootstrapTokenScope {
+                vm_id: executor_id.clone(),
+                org_id: LOCAL_TENANT.to_string(),
+                team_id: None,
+                owner_user_id: None,
+                project_id: None,
+                session: None,
+                feature_set_hint: Vec::new(),
+                expires_at: None,
+            })
+            .expect("mint the daemon's bootstrap token");
+        let enrolled: serde_json::Value = http
+            .post(format!("{base}/api/v1/executors/enroll"))
+            .json(&serde_json::json!({
+                "method": "jwt_token",
+                "proof": { "token": minted.token },
+                "vm_id": executor_id,
+            }))
+            .send()
+            .await
+            .expect("redeem the bootstrap token")
+            .json()
+            .await
+            .expect("the enrollment response");
+        let state_dir = tempfile::tempdir().expect("the daemon's state directory");
+        let daemon_dir = state_dir.path().join("enrollment-daemon");
+        let identity_dir = daemon_dir.join("local");
+        std::fs::create_dir_all(&identity_dir).expect("the identity directory");
+        for (file, field) in [
+            ("cert.pem", "cert_pem"),
+            ("key.pem", "key_pem"),
+            ("ca.pem", "ca_cert_pem"),
+        ] {
+            std::fs::write(
+                identity_dir.join(file),
+                enrolled[field].as_str().unwrap_or_else(|| panic!("{field}: {enrolled}")),
+            )
+            .expect("write the identity");
+        }
+        let bootstrap = daemon_dir.join("bootstrap.json");
+        std::fs::write(
+            &bootstrap,
+            serde_json::json!({ "vm_id": executor_id, "tenant_id": LOCAL_TENANT }).to_string(),
+        )
+        .expect("write the persisted bootstrap identity");
+        let first_serial = enrolled["serial_hex"].as_str().expect("serial").to_string();
+
+        // The daemon.
+        let dials = Arc::new(AtomicU32::new(0));
+        let connector = Arc::new(IdentityDirConnector {
+            identity_dir: identity_dir.clone(),
+            ca: ca.cert.der().clone(),
+            gateway: gateway.addr,
+            dials: dials.clone(),
+        });
+        let pool = ah_cli::server::enrollment_pool::EnrollmentPool::new(
+            ah_cli::server::enrollment_pool::PoolConfig::new(connector),
+        );
+        let mut entry = ah_enroll_config::EnrollmentEntry::new("local", &base);
+        entry.identity_provider = ah_enroll_config::IdentityProviderKind::Spiffe;
+        entry.bootstrap_source = Some(bootstrap.clone());
+        let mut registry = ah_enroll_config::EnrollmentRegistry::default();
+        registry.upsert(entry);
+        pool.start(&registry).await;
+
+        LocalDaemon {
+            gateway,
+            database,
+            rest_task,
+            executor_id,
+            identity_dir,
+            first_serial,
+            pool,
+            dials,
+            _dirs: (db_dir, state_dir),
+        }
+    }
+}
+
+/// A personal or BYO executor stays connected to a workstation hub (SQLite)
+/// past its SVID's lifetime (Executor-Enrollment §3.1.1, "A service daemon
+/// renews its SVID"; the owner decision of 2026-10-26 keeps such hosts
+/// low-friction). Once the gateway re-checks a live connection's SVID, an
+/// enrollment daemon that did not renew would be closed when its hour ran out.
+///
+/// The production enrollment pool runs one bootstrap-redeemed enrollment
+/// against the production local gateway, and an in-process enrollment service
+/// issues SVIDs living 12 seconds. Over more than three lifetimes the daemon
+/// renews by itself, the gateway adopts each renewed serial, and the one
+/// connection it dialled stays up: no reconnect, no closed handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() {
+    const SVID_TTL_SECS: i64 = 12;
+    const RUN_FOR: Duration = Duration::from_secs(40);
+    let mut log = TestLog::new("local-daemon-renews");
+    let LocalDaemon {
+        gateway,
+        database,
+        rest_task,
+        executor_id,
+        identity_dir,
+        first_serial,
+        pool,
+        dials,
+        _dirs,
+    } = LocalDaemon::start("k1-local-daemon", SVID_TTL_SECS).await;
+
+    tokio::time::sleep(RUN_FOR).await;
+
+    // The daemon keeps renewing while the test reads, and one renewal is not
+    // one write: the hub records the issuance first, then the daemon writes
+    // the new identity to disk and rebinds the gateway's lease. Renewals fall
+    // two thirds into each 12 s lifetime, every 8 s, so RUN_FOR (40 s) lands
+    // on one, and a single read taken inside it sees the new issuance with
+    // the previous lease serial. Read until the three agree on the newest
+    // serial: a renewal settles in milliseconds and the next is 8 s away, so
+    // SETTLE is ample, and a lease or identity that never follows the newest
+    // renewal still fails the assertions below with the last reading.
+    const SETTLE: Duration = Duration::from_secs(3);
+    let disk_serial = |pem: &str| {
+        use x509_parser::prelude::FromDer as _;
+        let der = rustls_pemfile::certs(&mut pem.as_bytes()).next()?.ok()?;
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der.as_ref()).ok()?;
+        Some(cert.raw_serial_as_string().to_ascii_lowercase().replace(':', ""))
+    };
+    let settle_by = tokio::time::Instant::now() + SETTLE;
+    let mut readings = 0u32;
+    let (issued, lease_serial, on_disk) = loop {
+        readings += 1;
+        let issued: Vec<(String, i64)> = sqlx::query(
+            "SELECT serial_hex, expires_at FROM issued_svids WHERE vm_id = ? ORDER BY issued_at",
+        )
+        .bind(&executor_id)
+        .fetch_all(database.pool())
+        .await
+        .expect("read the daemon's issuances")
+        .iter()
+        .map(|row| (row.get("serial_hex"), row.get("expires_at")))
+        .collect();
+        let lease_serial = ExecutorGatewayStore::new(database.pool())
+            .get(DEFAULT_CELL_ID, &executor_id, LOCAL_TENANT)
+            .await
+            .expect("read the lease")
+            .and_then(|lease| lease.svid_serial);
+        let on_disk = std::fs::read_to_string(identity_dir.join("cert.pem")).expect("cert");
+        let newest = issued.last().map(|(serial, _)| serial.clone());
+        let settled = newest.is_some() && lease_serial == newest && disk_serial(&on_disk) == newest;
+        if settled || tokio::time::Instant::now() >= settle_by {
+            break (issued, lease_serial, on_disk);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    log.record(format!("readings until settled: {readings}"));
+    let dialled = dials.load(Ordering::SeqCst);
+    let finished = gateway.finished.load(Ordering::SeqCst);
+    let outcomes = gateway.outcomes.lock().await.clone();
+    let now = chrono::Utc::now().timestamp();
+    log.record(format!(
+        "first={first_serial} issued={issued:?} lease={lease_serial:?} dials={dialled} \
+         finished={finished} outcomes={outcomes:?} now={now}"
+    ));
+    pool.shutdown().await;
+    rest_task.abort();
+
+    let latest = issued.last().map(|(serial, _)| serial.clone());
+    assert!(
+        issued.len() >= 4,
+        "the daemon must have renewed at least three times in {RUN_FOR:?} of {SVID_TTL_SECS}s \
+         SVIDs: {issued:?}"
+    );
+    assert!(
+        issued
+            .first()
+            .is_some_and(|(serial, expires)| *serial == first_serial && *expires < now),
+        "the identity the daemon connected with has expired: {issued:?}"
+    );
+    assert_eq!(
+        dialled, 1,
+        "the daemon must keep the one connection it dialled, never reconnect"
+    );
+    assert_eq!(
+        finished, 0,
+        "the gateway must not have closed the connection: {outcomes:?}"
+    );
+    assert_eq!(
+        lease_serial, latest,
+        "the gateway's lease follows the latest renewal"
+    );
+    assert!(
+        latest.is_some_and(|serial| {
+            use x509_parser::prelude::FromDer as _;
+            let der = rustls_pemfile::certs(&mut on_disk.as_bytes())
+                .next()
+                .expect("a certificate")
+                .expect("decode");
+            let (_, cert) =
+                x509_parser::certificate::X509Certificate::from_der(der.as_ref()).expect("parse");
+            cert.raw_serial_as_string().to_ascii_lowercase().replace(':', "") == serial
+        }),
+        "the identity directory holds the latest renewal"
+    );
+    drop(gateway);
+}
+
+/// K2a (Executor-Enrollment §3.1.1, "The session-root label"): the production
+/// enrollment pool reports in its `Hello` whether the account it runs agent
+/// sessions as can become root, and the production gateway persists the label
+/// with the rest of the executor's feature inventory, which is what the
+/// executor listing reads. The label is this host's own probe's answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemons_hello_reports_whether_its_session_account_can_become_root() {
+    use ah_domain_types::executor_features::session_root::{FEATURE, SessionRootReport};
+
+    let mut log = TestLog::new("hello-session-root");
+    let daemon = LocalDaemon::start(
+        "k2a-session-root",
+        ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
+    )
+    .await;
+    let inventory = ah_local_db::ExecutorFeaturesStore::new(daemon.database.pool());
+    let advertised = timeout(STEP_TIMEOUT, async {
+        loop {
+            let features = inventory
+                .list_for_executor_of_org(&daemon.executor_id, LOCAL_TENANT)
+                .await
+                .expect("read the executor's inventory");
+            if features.iter().any(|feature| feature.name.as_str() == FEATURE) {
+                return features;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let outcomes = daemon.gateway.outcomes.lock().await.clone();
+    log.record(format!("advertised={advertised:?} outcomes={outcomes:?}"));
+    let expected =
+        tokio::task::spawn_blocking(ah_cli::server::session_root_probe::probe_session_root)
+            .await
+            .expect("probe this host");
+    log.record(format!("expected={expected:?}"));
+    daemon.pool.shutdown().await;
+    daemon.rest_task.abort();
+
+    let advertised = advertised.unwrap_or_else(|_| {
+        panic!("the daemon's Hello must carry `{FEATURE}` within {STEP_TIMEOUT:?}: {outcomes:?}")
+    });
+    assert_eq!(
+        SessionRootReport::from_features(&advertised),
+        expected,
+        "the persisted label is this host's probe's answer"
+    );
 }

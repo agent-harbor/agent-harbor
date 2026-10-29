@@ -58,6 +58,8 @@
 
 #![cfg(unix)]
 
+#[path = "common/archived_session_fixture.rs"]
+mod archived_session_fixture;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -67,20 +69,16 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
+use archived_session_fixture::{
+    BlockingProxy, FIRST_MARKER, LAST_MARKER, MOCK_REPLY, NATIVE_SESSION, REQUIRE_REAL_CLAUDE_ENV,
+    REQUIRE_REAL_CODEX_ENV, ScenarioMockLlm, TOOL_MARKER, agent_events_of,
+    assert_holds_the_resumed_turn, real_binary_or_skip, strings_in, write_claude_fixture,
+};
 use failure_log::FailureLog;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 
 const SUITE: &str = "session-resume-archived";
 const API_KEY: &str = "fsa7-test-api-key";
-const NATIVE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
-const FIRST_MARKER: &str = "FSA7-FIRST-USER-7c1d";
-const TOOL_MARKER: &str = "FSA7-TOOL-OUTPUT-2b9e";
-const LAST_MARKER: &str = "FSA7-LAST-ASSISTANT-5f0a";
-const THINKING_MARKER: &str = "FSA7-THINKING-0d3c";
-const MOCK_REPLY: &str = "MIGRATED-SESSION-MOCK-REPLY";
-const REQUIRE_REAL_CLAUDE_ENV: &str = "AH_TEST_REQUIRE_REAL_CLAUDE";
-const REQUIRE_REAL_CODEX_ENV: &str = "AH_TEST_REQUIRE_REAL_CODEX";
 const AH_RUN_TIMEOUT: Duration = Duration::from_secs(240);
 
 fn ah_bin() -> PathBuf {
@@ -284,56 +282,6 @@ fn path_with(binary: Option<&Path>) -> String {
 // The synthetic session and the test server
 // ---------------------------------------------------------------------------
 
-/// A Claude Code transcript recorded in `cwd`: a user turn, an assistant turn
-/// with thinking, text and a tool call, the call's result, and a closing
-/// assistant text. Synthetic: no real transcript content.
-fn write_claude_fixture(dir: &Path, cwd: &Path) -> PathBuf {
-    let record = |fields: Value| {
-        let mut record = json!({
-            "parentUuid": null, "isSidechain": false, "userType": "external",
-            "cwd": cwd, "sessionId": NATIVE_SESSION, "version": "2.1.300",
-            "gitBranch": "main",
-        });
-        for (key, value) in fields.as_object().expect("object") {
-            record[key] = value.clone();
-        }
-        record.to_string()
-    };
-    let lines = [
-        record(json!({
-            "type": "user", "uuid": "u1", "timestamp": "2026-01-02T03:04:05.000Z",
-            "message": {"role": "user", "content": format!("{FIRST_MARKER} list the files")},
-        })),
-        record(json!({
-            "type": "assistant", "uuid": "a1", "parentUuid": "u1",
-            "timestamp": "2026-01-02T03:04:06.000Z",
-            "message": {"role": "assistant", "model": "claude-synthetic-1", "content": [
-                {"type": "thinking", "thinking": THINKING_MARKER, "signature": "sig"},
-                {"type": "text", "text": "Listing them."},
-                {"type": "tool_use", "id": "toolu_fsa7", "name": "Bash", "input": {"command": "ls"}},
-            ]},
-        })),
-        record(json!({
-            "type": "user", "uuid": "u2", "parentUuid": "a1",
-            "timestamp": "2026-01-02T03:04:07.000Z",
-            "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "toolu_fsa7",
-                 "content": [{"type": "text", "text": TOOL_MARKER}], "is_error": false},
-            ]},
-        })),
-        record(json!({
-            "type": "assistant", "uuid": "a2", "parentUuid": "u2",
-            "timestamp": "2026-01-02T03:04:08.000Z",
-            "message": {"role": "assistant", "model": "claude-synthetic-1",
-                        "content": [{"type": "text", "text": format!("{LAST_MARKER} done.")}]},
-        })),
-    ];
-    let path = dir.join(format!("{NATIVE_SESSION}.jsonl"));
-    std::fs::create_dir_all(dir).expect("fixture dir");
-    std::fs::write(&path, lines.join("\n") + "\n").expect("write fixture");
-    path
-}
-
 /// Convert the fixture with the real `ah session import`; returns the AHR and
 /// the JSON result.
 fn import_fixture(env: &Env, log: &mut FailureLog) -> (PathBuf, PathBuf, Value) {
@@ -426,92 +374,16 @@ fn authed(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     request.header("Authorization", format!("ApiKey {API_KEY}"))
 }
 
-/// Register the imported fixture on the server and upload its frames, as
-/// FSA6's `ah session import --upload` will; returns the server session id.
+/// Register the imported fixture on `server` and upload its frames.
 async fn upload_imported(server: &TestServer, native: &Path, ahr: &Path, import: &Value) -> String {
-    let client = reqwest::Client::new();
-    let bytes = std::fs::read(native).expect("read native");
-    let provenance = &import["provenance"];
-    let registration = json!({
-        "agent": "claude-code",
-        "native_session_id": provenance["native_session_id"],
-        "device_id": ah_device_id::DeviceId::random().as_str(),
-        "origin_host": "fsa7-test-host",
-        "cwd": provenance["cwd"],
-        "agent_version": provenance["agent_version"],
-        "converter_version": provenance["converter_version"],
-        "native_len": bytes.len(),
-        "native_sha256": hex::encode(Sha256::digest(&bytes)),
-        "prefix_stable": true,
-    });
-    let response = authed(client.post(format!("{}/api/v1/sessions/import", server.url)))
-        .json(&registration)
-        .send()
-        .await
-        .expect("register");
-    assert!(
-        response.status().is_success(),
-        "register: {:?}",
-        response.text().await
-    );
-    let registered: Value = response.json().await.expect("registration JSON");
-    let session_id = registered["session_id"].as_str().expect("session_id").to_string();
-    // An imported session's uploads name the recording generation its
-    // registration returned (FSA4's fence against a superseded upload).
-    let generation = registered["recording_generation"]
-        .as_u64()
-        .expect("recording_generation")
-        .to_string();
-
-    let records = ah_recorder::AhrReader::new(ahr)
-        .expect("open AHR")
-        .read_all_records()
-        .expect("read records");
-    let mut body = Vec::new();
-    for record in &records {
-        let mut bytes = Vec::new();
-        record.write_to(&mut bytes).expect("encode record");
-        body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        body.extend_from_slice(&bytes);
-    }
-    let response = authed(client.post(format!(
-        "{}/api/v1/sessions/{session_id}/recording/append",
-        server.url
-    )))
-    .header("Content-Type", "application/vnd.ah.ahr-frames")
-    .header("X-AH-Last-Event-Seq", records.len().to_string())
-    .header("X-AH-Frame-Count", records.len().to_string())
-    .header(
-        ah_rest_api_contract::RECORDING_GENERATION_HEADER,
-        &generation,
+    archived_session_fixture::upload_imported(
+        &server.url,
+        &format!("ApiKey {API_KEY}"),
+        native,
+        ahr,
+        import,
     )
-    .body(body)
-    .send()
     .await
-    .expect("append");
-    assert!(
-        response.status().is_success(),
-        "append: {:?}",
-        response.text().await
-    );
-    let response = authed(client.post(format!(
-        "{}/api/v1/sessions/{session_id}/recording/finalize",
-        server.url
-    )))
-    .header(
-        ah_rest_api_contract::RECORDING_GENERATION_HEADER,
-        &generation,
-    )
-    .json(&json!({"final_event_seq": records.len()}))
-    .send()
-    .await
-    .expect("finalize");
-    assert!(
-        response.status().is_success(),
-        "finalize: {:?}",
-        response.text().await
-    );
-    session_id
 }
 
 async fn get_session(server: &TestServer, session_id: &str) -> Value {
@@ -555,173 +427,6 @@ async fn ah_async(
     })
     .await
     .expect("ah task")
-}
-
-// ---------------------------------------------------------------------------
-// The scenario mock LLM and the blocking proxy
-// ---------------------------------------------------------------------------
-
-struct ScenarioMockLlm {
-    child: std::process::Child,
-    url: String,
-    request_log: PathBuf,
-}
-
-impl ScenarioMockLlm {
-    fn start(dir: &Path, agent_type: &str) -> Self {
-        let scenario = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/scenarios/session/migrated_session_resume_probe.yaml");
-        assert!(scenario.is_file(), "scenario {} exists", scenario.display());
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("free port")
-            .port();
-        let request_log = dir.join(format!("mock-llm-{agent_type}-requests.json"));
-        let child = Command::new(ah_agents::test_utils::llm_api_proxy_bin())
-            .args([
-                "test-server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-            ])
-            .arg("--scenario-file")
-            .arg(&scenario)
-            .args(["--agent-type", agent_type, "--log-body", "--request-log"])
-            .arg(&request_log)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start llm-api-proxy test-server");
-        let mock = Self {
-            child,
-            url: format!("http://127.0.0.1:{port}"),
-            request_log,
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while ureq::get(&format!("{}/health", mock.url)).call().is_err() {
-            assert!(std::time::Instant::now() < deadline, "mock LLM not healthy");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        mock
-    }
-
-    /// Every logged request body.
-    fn bodies(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(&self.request_log).unwrap_or_default();
-        serde_json::Deserializer::from_str(&text)
-            .into_iter::<Value>()
-            .map_while(Result::ok)
-            .map(|entry| entry["body"].clone())
-            .filter(|body| !body.is_null())
-            .collect()
-    }
-}
-
-impl Drop for ScenarioMockLlm {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// A proxy that refuses everything and counts what reached it.
-struct BlockingProxy {
-    url: String,
-    attempts: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl BlockingProxy {
-    fn start() -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-        let url = format!("http://{}", listener.local_addr().expect("proxy addr"));
-        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = attempts.clone();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().map_while(Result::ok) {
-                use std::io::{Read, Write};
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut head = [0u8; 256];
-                let read = stream.read(&mut head).unwrap_or(0);
-                let line = String::from_utf8_lossy(&head[..read])
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                recorded.lock().expect("proxy log").push(line);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-        Self { url, attempts }
-    }
-
-    fn attempts(&self) -> Vec<String> {
-        self.attempts.lock().expect("proxy log").clone()
-    }
-
-    fn env(&self) -> Vec<(&'static str, String)> {
-        let mut env = vec![
-            ("NO_PROXY", "127.0.0.1,localhost".to_string()),
-            ("no_proxy", "127.0.0.1,localhost".to_string()),
-        ];
-        for name in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            env.push((name, self.url.clone()));
-        }
-        env
-    }
-}
-
-fn strings_in(value: &Value) -> Vec<&str> {
-    match value {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(items) => items.iter().flat_map(strings_in).collect(),
-        Value::Object(map) => map.values().flat_map(strings_in).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The real binary named `name`, or a visible skip.
-fn real_binary_or_skip(name: &str, require_env: &str, test: &str) -> Option<PathBuf> {
-    if name == "claude" {
-        if let Some(obstacle) = ah_agents::claude_code::session_verify::managed_settings_obstacle()
-        {
-            return skip(
-                test,
-                require_env,
-                &format!(
-                    "{obstacle}, which could route the real `claude` away from the local mock"
-                ),
-            );
-        }
-    }
-    match which::which(name) {
-        Ok(path) => Some(path),
-        Err(_) => skip(
-            test,
-            require_env,
-            &format!("the real `{name}` is not on PATH; this test runs it against a local mock"),
-        ),
-    }
-}
-
-fn skip(test: &str, require_env: &str, why: &str) -> Option<PathBuf> {
-    let reason = format!("SKIPPED {test}: {why}. Set {require_env}=1 to make this a failure.");
-    assert!(std::env::var(require_env).as_deref() != Ok("1"), "{reason}");
-    let _ = std::io::Write::write_all(
-        &mut std::io::stderr().lock(),
-        format!("{reason}\n").as_bytes(),
-    );
-    ci_skip_tracker::record_skipped_test(test, &reason);
-    None
 }
 
 /// The continuation is a new session of the server that continues the
@@ -1023,6 +728,137 @@ async fn e2e_imported_claude_session_resumes_in_real_codex_with_its_history() {
         &env.codex_home.join("sessions"),
         &installed,
     );
+}
+
+// ---------------------------------------------------------------------------
+// The continuation's turns
+// ---------------------------------------------------------------------------
+
+/// The agent events of the continuation's recording on the server, as
+/// `(event kind tag, payload)`.
+async fn continuation_agent_events(server: &TestServer, result: &Value) -> Vec<(u8, Value)> {
+    let continuation_id = result["continuation"]["session_id"].as_str().expect("continuation id");
+    let response = authed(reqwest::Client::new().get(format!(
+        "{}/api/v1/sessions/{continuation_id}/recording?format=ahr",
+        server.url
+    )))
+    .send()
+    .await
+    .expect("download continuation");
+    assert!(response.status().is_success(), "continuation recording");
+    agent_events_of(&response.bytes().await.expect("bytes"))
+}
+
+/// FSA7 verification, Claude Code: after a resumed turn, the continuation's
+/// uploaded recording holds that turn as conversation events, not only the
+/// terminal output and session metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_recording_holds_the_resumed_turn_of_claude_code() {
+    let test = "continuation_recording_holds_the_resumed_turn_of_claude_code";
+    let Some(claude) = real_binary_or_skip("claude", REQUIRE_REAL_CLAUDE_ENV, test) else {
+        return;
+    };
+    let env = Arc::new(Env::new());
+    let mut log = FailureLog::new(SUITE, "turns-claude");
+    let (native, ahr, import) = import_fixture(&env, &mut log);
+    let server = start_server().await;
+    let source = upload_imported(&server, &native, &ahr, &import).await;
+    let mock = ScenarioMockLlm::start(&env.root, "claude");
+    let proxy = BlockingProxy::start();
+    let probe = format!("FSA7-TURN-{}", uuid::Uuid::new_v4().simple());
+    let mut extra = proxy.env();
+    extra.extend([
+        ("ANTHROPIC_BASE_URL", mock.url.clone()),
+        (
+            "ANTHROPIC_API_KEY",
+            "sk-ant-test-dummy-not-a-real-key".to_string(),
+        ),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+        ("DISABLE_AUTOUPDATER", "1".to_string()),
+        ("DISABLE_TELEMETRY", "1".to_string()),
+        ("DISABLE_ERROR_REPORTING", "1".to_string()),
+    ]);
+    let (output, _log) = ah_async(
+        &env,
+        log,
+        "turns-claude",
+        resume_args(&source, &server, "claude-code", &probe),
+        path_with(Some(&claude)),
+        extra,
+    )
+    .await;
+    assert!(output.status.success(), "resume: {}", combined(&output));
+    let result = stdout_json(&output);
+    let events = continuation_agent_events(&server, &result).await;
+    assert_holds_the_resumed_turn(&events, &probe);
+}
+
+/// FSA7 verification, Codex: the same, with the real `codex`, which appends
+/// the resumed turn to the rollout it was installed with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_recording_holds_the_resumed_turn_of_codex() {
+    let test = "continuation_recording_holds_the_resumed_turn_of_codex";
+    let Some(codex) = real_binary_or_skip("codex", REQUIRE_REAL_CODEX_ENV, test) else {
+        return;
+    };
+    let env = Arc::new(Env::new());
+    let mut log = FailureLog::new(SUITE, "turns-codex");
+    let (native, ahr, import) = import_fixture(&env, &mut log);
+    let server = start_server().await;
+    let source = upload_imported(&server, &native, &ahr, &import).await;
+    let mock = ScenarioMockLlm::start(&env.root, "codex");
+    write_codex_config(&env, &mock);
+    let probe = format!("FSA7-TURN-{}", uuid::Uuid::new_v4().simple());
+    let (output, _log) = ah_async(
+        &env,
+        log,
+        "turns-codex",
+        resume_args(&source, &server, "codex", &probe),
+        path_with(Some(&codex)),
+        vec![("OPENAI_API_KEY", "test-fsa7-key".to_string())],
+    )
+    .await;
+    assert!(output.status.success(), "resume: {}", combined(&output));
+    let result = stdout_json(&output);
+    let events = continuation_agent_events(&server, &result).await;
+    assert_holds_the_resumed_turn(&events, &probe);
+}
+
+/// `ah --json session resume <source> --agent <agent> --non-interactive
+/// --message <probe>` against `server`.
+fn resume_args(source: &str, server: &TestServer, agent: &str, probe: &str) -> Vec<String> {
+    [
+        "--json",
+        "session",
+        "resume",
+        source,
+        "--server",
+        &server.url,
+        "--api-key",
+        API_KEY,
+        "--agent",
+        agent,
+        "--non-interactive",
+        "--message",
+        probe,
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+/// Codex's model endpoint: the mock, through a provider of its own.
+fn write_codex_config(env: &Env, mock: &ScenarioMockLlm) {
+    std::fs::write(
+        env.codex_home.join("config.toml"),
+        format!(
+            "model = \"test-model\"\nmodel_provider = \"agent_harbor\"\n\
+             [model_providers.agent_harbor]\nname = \"agent_harbor\"\n\
+             base_url = \"{}/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n\
+             [features]\nresponses_websockets = false\nresponses_websockets_v2 = false\n",
+            mock.url
+        ),
+    )
+    .expect("write codex config");
 }
 
 // ---------------------------------------------------------------------------

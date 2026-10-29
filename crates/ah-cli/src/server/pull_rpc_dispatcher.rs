@@ -180,13 +180,46 @@ async fn dispatch_non_idempotent_journaled(
     };
     match decision {
         DeliveryDecision::Execute => {
-            // CRITICAL: `mark_started` must be durably committed BEFORE the side
+            // CRITICAL: `started` must be durably committed BEFORE the side
             // effect runs, so a crash before the terminal write is recoverable
-            // as `outcome_unknown`.
-            if let Err(e) = journal.mark_started(command_id).await {
-                return PullRpcResponse::Error(PullRpcError::internal(format!(
-                    "command journal mark_started failed: {e}"
-                )));
+            // as `outcome_unknown`. The transition is a claim: every delivery
+            // that read the entry while it was `received` was told `Execute`,
+            // and only the one whose claim wins runs the side effect. Another
+            // delivery of the same command (a gateway that reclaimed an
+            // expired claim while the first was still being delivered) answers
+            // what the journal holds now: the stored result, or
+            // `OutcomeUnknown` while the winner is still running.
+            match journal.claim_started(command_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return match journal.begin_or_dedupe(command_id, false).await {
+                        Ok(DeliveryDecision::ReturnStored(state, stored)) => {
+                            decode_stored_response(command_id, state, stored)
+                        }
+                        Ok(_) => {
+                            warn!(
+                                component = "pull-rpc-dispatcher",
+                                command_id = %command_id,
+                                "M5: a concurrent delivery of this non-idempotent command is running it; reporting OutcomeUnknown (no second run)"
+                            );
+                            PullRpcResponse::OutcomeUnknown {
+                                command_id: command_id.to_string(),
+                                message: Some(
+                                    "another delivery of this non-idempotent command is running it; never run twice"
+                                        .to_string(),
+                                ),
+                            }
+                        }
+                        Err(e) => PullRpcResponse::Error(PullRpcError::internal(format!(
+                            "command journal begin_or_dedupe failed: {e}"
+                        ))),
+                    };
+                }
+                Err(e) => {
+                    return PullRpcResponse::Error(PullRpcError::internal(format!(
+                        "command journal claim_started failed: {e}"
+                    )));
+                }
             }
             // The run's credentials, if the command references them: redeemed
             // now, at task start, after `started` is durable, so a redelivery
@@ -705,6 +738,21 @@ pub trait LocalServices: Send + Sync {
             "cancel_operation not implemented in this LocalServices",
         ))
     }
+
+    /// Resume a session on this executor under `ah agent record`
+    /// ([`PullRpcRequest::ResumeAgent`], Fleet-Session-Archive.md §5).
+    /// Production wires [`crate::server::archived_resume_executor`]; the
+    /// default is `not_implemented`, so an executor without it answers a
+    /// defined error and runs nothing.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "resume_agent not implemented in this LocalServices",
+        ))
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -1091,6 +1139,10 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 Err(e) => PullRpcResponse::Error(e),
             }
         }
+        PullRpcRequest::ResumeAgent(request) => match services.resume_agent(request).await {
+            Ok(p) => PullRpcResponse::AgentResumed(p),
+            Err(e) => PullRpcResponse::Error(e),
+        },
     }
 }
 

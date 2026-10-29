@@ -37,15 +37,20 @@
 //!       cache/antigravity-keyring-unavailable     fresh: agy stays off the keyring
 //!       antigravity-cli/antigravity-oauth-token   0600
 //!       antigravity-cli/cache/antigravity-keyring-unavailable
+//!       antigravity{,-ide}/antigravity-oauth-token          0600, for --app_data_dir
+//!       antigravity{,-ide}/cache/antigravity-keyring-unavailable
 //!     home/                                       agy's HOME: links every entry
 //!       .gemini -> ../.gemini                     of the caller's HOME but .gemini
 //!     .agent-harbor/mirrored-home                 the caller's HOME, for the return
 //! ```
 //!
 //! So agy and every command it runs see the caller's files through links,
-//! and only the login and the keyring markers are the projection's. Nothing
-//! is written into the caller's agy login (its token files or its keyring
-//! entry). What agy creates in the rebuilt directories during the session
+//! and only the login and the keyring markers are the projection's. The
+//! login is in every data root `agy --app_data_dir` names routinely (`ai`
+//! passes `antigravity`), since the CLI stack reads its token file from the
+//! root it runs in. Nothing is written into the caller's agy login (its
+//! token files or its keyring entry). What agy creates in the rebuilt
+//! directories during the session
 //! (conversation state, new top-level entries of HOME) is moved into the
 //! caller's HOME when the last launch out releases the home
 //! ([`return_agy_state_to_host`]); agy's caches are not.
@@ -102,6 +107,7 @@ const MIRRORED_HOME_FILE: &str = "mirrored-home";
 /// How often a launch holding an agy projection home refreshes its keyring
 /// markers, well inside agy's one-hour window
 /// ([`ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL`]).
+#[cfg(unix)]
 const AGY_MARKER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The `HOME` agy runs with for the projection home `projection_home`.
@@ -118,21 +124,34 @@ fn mirrored_home_file(projection_home: &Path) -> PathBuf {
 /// entries that are the projection's own. Every other entry of the
 /// counterpart is linked. `home` itself (the caller's HOME minus `.gemini`) is
 /// handled apart.
-fn agy_rebuilt_dirs() -> [(&'static str, &'static [&'static str]); 4] {
-    use ah_agents::antigravity::{AGY_CLI_TOKEN_FILE_NAME, AGY_KEYRING_UNAVAILABLE_MARKER_NAME};
+///
+/// Every data root the login is projected to
+/// ([`ah_agents::antigravity::projected_data_roots`]: `antigravity-cli` and
+/// the roots `--app_data_dir` names routinely) holds its own token file and
+/// keyring marker.
+fn agy_rebuilt_dirs() -> Vec<(PathBuf, Vec<&'static str>)> {
+    use ah_agents::antigravity::{
+        AGY_CLI_TOKEN_FILE_NAME, AGY_KEYRING_UNAVAILABLE_MARKER_NAME, projected_data_roots,
+    };
     const JETSKI: &str = "jetski-standalone-oauth-token";
-    [
-        (".gemini", &["antigravity-cli", "cache", JETSKI]),
-        (".gemini/cache", &[AGY_KEYRING_UNAVAILABLE_MARKER_NAME]),
+    let gemini = Path::new(".gemini");
+    let mut gemini_own: Vec<&'static str> = projected_data_roots().collect();
+    gemini_own.extend(["cache", JETSKI]);
+    let mut dirs = vec![
+        (gemini.to_path_buf(), gemini_own),
         (
-            ".gemini/antigravity-cli",
-            &["cache", AGY_CLI_TOKEN_FILE_NAME],
+            gemini.join("cache"),
+            vec![AGY_KEYRING_UNAVAILABLE_MARKER_NAME],
         ),
-        (
-            ".gemini/antigravity-cli/cache",
-            &[AGY_KEYRING_UNAVAILABLE_MARKER_NAME],
-        ),
-    ]
+    ];
+    for root in projected_data_roots() {
+        dirs.push((gemini.join(root), vec!["cache", AGY_CLI_TOKEN_FILE_NAME]));
+        dirs.push((
+            gemini.join(root).join("cache"),
+            vec![AGY_KEYRING_UNAVAILABLE_MARKER_NAME],
+        ));
+    }
+    dirs
 }
 
 /// Whether `name` is one of `own` or named after one (a lock, a temporary
@@ -174,10 +193,11 @@ pub(super) async fn mirror_host_home_for_agy(
     projection_home: &Path,
     host_home: &Path,
 ) -> anyhow::Result<()> {
+    unlink_agy_own_entries(projection_home)?;
     for (relative, own) in agy_rebuilt_dirs() {
-        let target = projection_home.join(relative);
+        let target = projection_home.join(&relative);
         create_private_dir(&target)?;
-        link_missing_entries(&host_home.join(relative), &target, own)?;
+        link_missing_entries(&host_home.join(&relative), &target, &own)?;
     }
     let home = agy_launch_home(projection_home);
     create_private_dir(&home)?;
@@ -206,6 +226,34 @@ pub(super) async fn mirror_host_home_for_agy(
     Ok(())
 }
 
+/// Remove every link among the projection's own entries of the rebuilt
+/// directories of the agy projection home `projection_home` (outermost
+/// first). A projection home made before an entry became the projection's
+/// own (HL13 added the `antigravity` and `antigravity-ide` data roots) links
+/// the caller's entry there, and writing the account's login into it would
+/// write the caller's. Run before
+/// anything is written into the home.
+fn unlink_agy_own_entries(projection_home: &Path) -> anyhow::Result<()> {
+    for (relative, own) in agy_rebuilt_dirs() {
+        let dir = projection_home.join(&relative);
+        let Ok(kind) = std::fs::symlink_metadata(&dir).map(|meta| meta.file_type()) else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            if is_link && is_own_entry(&entry.file_name().to_string_lossy(), &own) {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("unlink {}", entry.path().display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Not supported off Unix: the mirror is made of symbolic links.
 #[cfg(not(unix))]
 pub(super) async fn mirror_host_home_for_agy(
@@ -222,6 +270,7 @@ pub(super) async fn mirror_host_home_for_agy(
 /// process lives and the home exists, so a session longer than agy's
 /// one-hour window does not go back to the OS keyring (where a refresh would
 /// be saved into the caller's own agy login).
+#[cfg(unix)]
 fn spawn_agy_marker_refresh(projection_home: PathBuf) {
     static REFRESHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut refreshed) = REFRESHED.lock() else {
@@ -267,26 +316,25 @@ fn return_agy_state_to_host(projection_home: &Path) -> bool {
         return true;
     };
     let host_home = PathBuf::from(host_home);
-    let rows: [(PathBuf, PathBuf, &[&str]); 3] = {
-        let rebuilt = agy_rebuilt_dirs();
-        [
-            (
-                agy_launch_home(projection_home),
-                host_home.clone(),
-                &[".gemini"],
-            ),
-            (
-                projection_home.join(rebuilt[0].0),
-                host_home.join(rebuilt[0].0),
-                rebuilt[0].1,
-            ),
-            (
-                projection_home.join(rebuilt[2].0),
-                host_home.join(rebuilt[2].0),
-                rebuilt[2].1,
-            ),
-        ]
-    };
+    // HOME itself and every rebuilt directory but the caches.
+    let rebuilt = agy_rebuilt_dirs();
+    let rows = std::iter::once((
+        agy_launch_home(projection_home),
+        host_home.clone(),
+        vec![".gemini"],
+    ))
+    .chain(
+        rebuilt
+            .into_iter()
+            .filter(|(relative, _)| relative.file_name().is_some_and(|name| name != "cache"))
+            .map(|(relative, own)| {
+                (
+                    projection_home.join(&relative),
+                    host_home.join(&relative),
+                    own,
+                )
+            }),
+    );
     let mut all_returned = true;
     for (source, target, own) in rows {
         let Ok(entries) = std::fs::read_dir(&source) else {
@@ -295,7 +343,7 @@ fn return_agy_state_to_host(projection_home: &Path) -> bool {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            if is_link || is_own_entry(&name.to_string_lossy(), own) {
+            if is_link || is_own_entry(&name.to_string_lossy(), &own) {
                 continue;
             }
             let destination = target.join(&name);
@@ -584,6 +632,9 @@ impl AgentStartArgs {
         }
 
         let projected = async {
+            if account.agent == AgentSoftware::AntiGravity {
+                unlink_agy_own_entries(&home)?;
+            }
             let projection = self.copy_registry_credentials(account, &home).await?;
             Self::restrict_credential_parent_dirs(&home, &projection.credential_path).await?;
             anyhow::Ok(projection)

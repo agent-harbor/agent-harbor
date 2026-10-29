@@ -52,6 +52,10 @@ chrono = { workspace = true }
 config-core = { path = "../config-core" }
 
 # System interfaces
+# The credential shim's native-login writer (`switch_shim`): handle-relative,
+# no-follow writes inside the session's configuration root.
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 libc = { workspace = true }
@@ -118,5 +122,7 @@ ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+# Captures the credential shim's log lines in its tests (no secret may reach them).
+tracing-subscriber = { workspace = true }
 which = { workspace = true }
 wiremock = "0.6"

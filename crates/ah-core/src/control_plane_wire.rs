@@ -313,6 +313,178 @@ pub struct ReconcileFleetResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Federated-Remote-Daemon M1: ask the daemon for the state of its persistent
+/// upstream connections, one per enabled `[servers.<name>]` entry
+/// (`specs/Remote-Mode.md` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetServerConnectionsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetServerConnectionsRequest`].
+///
+/// `result_json` is a JSON-encoded `Result<Vec<ServerConnectionStatus>, String>`
+/// (the row type lives in `ah-server`, which owns the pool). A daemon with no
+/// connection pool answers `Err(...)`, so a caller can tell "no servers
+/// configured" (an empty list) from "this daemon keeps no upstream
+/// connections". Rows never carry a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetServerConnectionsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
+/// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
+/// Elevation").
+///
+/// The daemon elevates its upstream subscription for the session while at
+/// least one local subscriber holds one, fans the frames out to every
+/// subscriber, and closes the upstream streams as soon as the last one
+/// unsubscribes or its control connection closes. Frames arrive as
+/// [`SessionStreamFramePush`]es carrying the acknowledged `subscription_id`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsRequest {
+    pub request_id: u64,
+    /// The remote session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the daemon looks it up
+    /// in its index of remote sessions.
+    pub server: Vec<u8>,
+}
+
+/// Reply to [`SubscribeSessionEventsRequest`]: the subscription and the
+/// server it was resolved to when `ok`, the refusal in `error` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub subscription_id: u64,
+    pub server: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// Server-pushed: one frame of an elevated session subscription.
+/// `frame_json` is a JSON-encoded `ElevatedFrame` (the type lives in
+/// `ah-server`, which owns the elevation).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionStreamFramePush {
+    pub subscription_id: u64,
+    pub frame_json: Vec<u8>,
+}
+
+/// End an elevated session subscription of this connection.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsRequest {
+    pub request_id: u64,
+    pub subscription_id: u64,
+}
+
+/// Reply to [`UnsubscribeSessionEventsRequest`]; `ok` is `false` for a
+/// subscription this connection does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+}
+
+/// Federated-Remote-Daemon M2: ask for the daemon's index of remote sessions.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetRemoteSessionsRequest`]. `result_json` is a JSON-encoded
+/// `Result<RemoteSessionsSnapshot, String>` (the type lives in `ah-server`);
+/// a daemon with no connection pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: read one session wherever it runs
+/// (`specs/Remote-Mode.md` §3.5, "Transparent CLI Brokering").
+///
+/// This and the four requests after it share the daemon's session routing
+/// table: a session this daemon holds answers `local` (the caller uses its
+/// local path), one on a connected server is proxied over that server's pooled
+/// connection, and the reply is a [`SessionRouteResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionRequest {
+    pub request_id: u64,
+    /// The session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the routing table
+    /// decides (local, the index of remote sessions, else a lookup on every
+    /// online server).
+    pub server: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: gracefully stop a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/stop` on its server).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct StopSessionRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The stop reason, UTF-8; empty: none.
+    pub reason: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: deliver a prompt to a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/prompt`). Named `SendSessionPrompt` on the
+/// wire because `SendPrompt` is the task manager's follow-up prompt, which
+/// keeps its meaning.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SendSessionPromptRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// JSON-encoded `SessionPromptRequest` (`ah-rest-api-contract`).
+    pub prompt_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's whole diff, or one file's diff,
+/// wherever it runs (`GET /api/v1/sessions/{id}/diff[/{path}]`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionDiffRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The file to diff, UTF-8; empty: the whole session.
+    pub path: Vec<u8>,
+    /// JSON-encoded `SessionFileDiffQuery` for a file diff; empty: none.
+    pub query_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's timeline wherever it runs
+/// (`GET /api/v1/sessions/{id}/timeline`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionTimelineRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+}
+
+/// Reply to the five routed session requests above.
+///
+/// `result_json` is a JSON-encoded `Result<SessionRouteReply, String>` (the
+/// type lives in `ah-server`, which owns the routing table): `local`,
+/// `remote` with the server's JSON answer, `remote_failed` with its error,
+/// `server_offline` with the server's `GetServerConnections` row, or
+/// `not_found` with the servers that were asked. A daemon with no connection
+/// pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionRouteResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
 pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
 /// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token. It
@@ -467,6 +639,17 @@ pub enum ControlRequest {
     ReconcileFleet(ReconcileFleetRequest),
     MintUiCredential(MintUiCredentialRequest),
     MintSessionCapability(MintSessionCapabilityRequest),
+    GetServerConnections(GetServerConnectionsRequest),
+    SubscribeSessionEvents(SubscribeSessionEventsRequest),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest),
+    GetRemoteSessions(GetRemoteSessionsRequest),
+    // Federated-Remote-Daemon M3: routed session operations. Appended, so
+    // every earlier variant keeps its union tag.
+    GetSession(GetSessionRequest),
+    StopSession(StopSessionRequest),
+    SendSessionPrompt(SendSessionPromptRequest),
+    GetSessionDiff(GetSessionDiffRequest),
+    GetSessionTimeline(GetSessionTimelineRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -497,6 +680,20 @@ pub enum ControlResponse {
     ReconcileFleet(ReconcileFleetResponse),
     MintUiCredential(MintUiCredentialResponse),
     MintSessionCapability(MintSessionCapabilityResponse),
+    GetServerConnections(GetServerConnectionsResponse),
+    SubscribeSessionEvents(SubscribeSessionEventsResponse),
+    /// Server-pushed: a frame of the subscription acknowledged by
+    /// `SubscribeSessionEvents`.
+    SessionStreamFrame(SessionStreamFramePush),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse),
+    GetRemoteSessions(GetRemoteSessionsResponse),
+    // Federated-Remote-Daemon M3: one reply per routed session request, in
+    // the same order as the requests.
+    GetSession(SessionRouteResponse),
+    StopSession(SessionRouteResponse),
+    SendSessionPrompt(SessionRouteResponse),
+    GetSessionDiff(SessionRouteResponse),
+    GetSessionTimeline(SessionRouteResponse),
 }
 
 impl ControlRequest {
@@ -521,6 +718,15 @@ impl ControlRequest {
             ControlRequest::ReconcileFleet(r) => r.request_id,
             ControlRequest::MintUiCredential(r) => r.request_id,
             ControlRequest::MintSessionCapability(r) => r.request_id,
+            ControlRequest::GetServerConnections(r) => r.request_id,
+            ControlRequest::SubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::UnsubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::GetRemoteSessions(r) => r.request_id,
+            ControlRequest::GetSession(r) => r.request_id,
+            ControlRequest::StopSession(r) => r.request_id,
+            ControlRequest::SendSessionPrompt(r) => r.request_id,
+            ControlRequest::GetSessionDiff(r) => r.request_id,
+            ControlRequest::GetSessionTimeline(r) => r.request_id,
         }
     }
 
@@ -703,6 +909,174 @@ mod tests {
         })
         .as_ssz_bytes();
         assert_eq!(ingest[0], ui[0] + 1);
+    }
+
+    /// Federated-Remote-Daemon M1: the upstream-connection status exchange
+    /// round-trips and is appended after every existing variant, so an older
+    /// peer decodes every earlier request and reply unchanged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_server_connections_round_trips_as_the_last_variant() {
+        let request =
+            ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id: 12 });
+        assert_eq!(request.request_id(), 12);
+        round_trip_request(request.clone()).await;
+        let reply = GetServerConnectionsResponse {
+            request_id: 12,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        };
+        round_trip_response(ControlResponse::GetServerConnections(reply.clone())).await;
+
+        let previous_request =
+            ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+                request_id: 1,
+                session_id: Vec::new(),
+                limit_accounts: Vec::new(),
+                bind_to_connection: false,
+            })
+            .as_ssz_bytes();
+        assert_eq!(request.as_ssz_bytes()[0], previous_request[0] + 1);
+        let previous_reply =
+            ControlResponse::MintSessionCapability(MintSessionCapabilityResponse {
+                request_id: 1,
+                ok: false,
+                token: Vec::new(),
+                session_url: Vec::new(),
+                error: Vec::new(),
+            })
+            .as_ssz_bytes();
+        assert_eq!(
+            ControlResponse::GetServerConnections(reply).as_ssz_bytes()[0],
+            previous_reply[0] + 1
+        );
+    }
+
+    /// Federated-Remote-Daemon M2: the elevated-subscription and remote-index
+    /// exchanges round-trip and are appended after `GetServerConnections`,
+    /// so every earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_subscription_variants_round_trip_after_get_server_connections() {
+        let subscribe = ControlRequest::SubscribeSessionEvents(SubscribeSessionEventsRequest {
+            request_id: 13,
+            session_id: b"s-1".to_vec(),
+            server: b"hub".to_vec(),
+        });
+        let unsubscribe =
+            ControlRequest::UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest {
+                request_id: 14,
+                subscription_id: 7,
+            });
+        let remote = ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 15 });
+        for (request, id) in [(&subscribe, 13), (&unsubscribe, 14), (&remote, 15)] {
+            assert_eq!(request.request_id(), id);
+            round_trip_request(request.clone()).await;
+        }
+        let previous =
+            ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        assert_eq!(subscribe.as_ssz_bytes()[0], previous + 1);
+        assert_eq!(unsubscribe.as_ssz_bytes()[0], previous + 2);
+        assert_eq!(remote.as_ssz_bytes()[0], previous + 3);
+
+        let replies = [
+            ControlResponse::SubscribeSessionEvents(SubscribeSessionEventsResponse {
+                request_id: 13,
+                ok: true,
+                subscription_id: 7,
+                server: b"hub".to_vec(),
+                error: Vec::new(),
+            }),
+            ControlResponse::SessionStreamFrame(SessionStreamFramePush {
+                subscription_id: 7,
+                frame_json: br#"{"kind":"ended"}"#.to_vec(),
+            }),
+            ControlResponse::UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse {
+                request_id: 14,
+                ok: true,
+            }),
+            ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+                request_id: 15,
+                result_json: br#"{"Ok":{}}"#.to_vec(),
+            }),
+        ];
+        let previous = ControlResponse::GetServerConnections(GetServerConnectionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
+    }
+
+    /// Federated-Remote-Daemon M3: the routed session requests and their
+    /// replies round-trip and are appended after `GetRemoteSessions`, so every
+    /// earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn routed_session_variants_round_trip_after_get_remote_sessions() {
+        let requests = [
+            ControlRequest::GetSession(GetSessionRequest {
+                request_id: 21,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+            ControlRequest::StopSession(StopSessionRequest {
+                request_id: 22,
+                session_id: b"s-1".to_vec(),
+                server: b"hub".to_vec(),
+                reason: b"done".to_vec(),
+            }),
+            ControlRequest::SendSessionPrompt(SendSessionPromptRequest {
+                request_id: 23,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                prompt_json: br#"{"prompt":"hi"}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionDiff(GetSessionDiffRequest {
+                request_id: 24,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                path: b"src/a.rs".to_vec(),
+                query_json: br#"{"context":3}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+                request_id: 25,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+        ];
+        let previous =
+            ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        for (offset, request) in requests.into_iter().enumerate() {
+            assert_eq!(request.request_id(), 21 + offset as u64);
+            assert_eq!(request.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_request(request).await;
+        }
+
+        let reply = |request_id| SessionRouteResponse {
+            request_id,
+            result_json: br#"{"Ok":{"route":"local"}}"#.to_vec(),
+        };
+        let replies = [
+            ControlResponse::GetSession(reply(21)),
+            ControlResponse::StopSession(reply(22)),
+            ControlResponse::SendSessionPrompt(reply(23)),
+            ControlResponse::GetSessionDiff(reply(24)),
+            ControlResponse::GetSessionTimeline(reply(25)),
+        ];
+        let previous = ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
     }
 
     #[tokio::test]

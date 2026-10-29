@@ -1264,6 +1264,7 @@ impl RestTaskHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // Create task via REST API

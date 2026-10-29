@@ -2235,6 +2235,31 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Whether `session_id` is an imported session of the current tenant: its
+    /// `sessions.imported` marker, which `ImportedSessions::insert` sets in the
+    /// registration's transaction (Fleet-Session-Archive.md §3, "Sub-agents
+    /// and forks"). `false` when the tenant has no such session.
+    ///
+    /// Reads `sessions` only, so it answers on every principal that reads
+    /// session rows: a request store in its signed tenant transaction, and
+    /// the hosted background worker login through its cross-organization
+    /// policy on `sessions`, which holds no grant on the request-signed
+    /// `imported_sessions`.
+    pub async fn is_imported(&self, session_id: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "SELECT imported FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let marker: Option<i64> = sqlx::query_scalar(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(marker.is_some_and(|marker| marker != 0))
+    }
+
     /// Get a session by its ID.
     ///
     /// Only returns the session if it belongs to the current tenant.

@@ -1,0 +1,191 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session search wire types (`GET /api/v1/search/sessions`,
+//! `GET /api/v1/sessions/{id}/excerpt`).
+//!
+//! The hit schema is `specs/Federated-Session-Search.md` §5: every hit names
+//! its `session_kind`, `agent_harbor` for a session the server holds (a live
+//! recorded session, or one imported from a native store, which carries
+//! `imported: true` and its origin) and `agent_native` for a native session an
+//! executor found in place. The server's index and its ranking are
+//! `specs/Fleet-Session-Archive.md` §4.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// The `origin_node` of a session that ran on the answering server itself.
+pub const SESSION_SEARCH_LOCAL_NODE: &str = "local";
+
+/// The most hits one search returns.
+pub const SESSION_SEARCH_MAX_LIMIT: usize = 100;
+
+/// The hits a search returns when it names no limit.
+pub const SESSION_SEARCH_DEFAULT_LIMIT: usize = 20;
+
+/// One session that matched a search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "session_kind", rename_all = "snake_case")]
+pub enum SessionSearchHit {
+    /// A session the server holds: recorded live, or imported.
+    AgentHarbor(Box<AgentHarborSessionHit>),
+    /// A native session found in place on an executor (not served by the
+    /// server's own index; the federated fan-out produces it).
+    AgentNative(Box<AgentNativeSessionHit>),
+}
+
+impl SessionSearchHit {
+    /// The hit's score, in `[0, 1)`.
+    pub fn score(&self) -> f32 {
+        match self {
+            Self::AgentHarbor(hit) => hit.score,
+            Self::AgentNative(hit) => hit.score,
+        }
+    }
+
+    /// The session id the hit names.
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::AgentHarbor(hit) => &hit.session_id,
+            Self::AgentNative(hit) => &hit.session_id,
+        }
+    }
+}
+
+/// An `agent_harbor` hit (`specs/Federated-Session-Search.md` §5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentHarborSessionHit {
+    pub session_id: String,
+    pub task_id: Option<String>,
+    pub title: String,
+    /// `"local"` for a session that ran on the server itself, else the
+    /// executor id it ran on or was imported from.
+    pub origin_node: String,
+    /// The server the client asked; the server leaves it `None` and the client
+    /// names the server it queried.
+    pub origin_server: Option<String>,
+    pub agent_type: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub matched_snippet: String,
+    /// In `[0, 1)`; higher ranks first (`specs/Fleet-Session-Archive.md` §4,
+    /// "Ranking").
+    pub score: f32,
+    /// `false` for an imported session: it ran outside Agent Harbor.
+    pub has_filesystem_snapshots: bool,
+    /// Imported from a native session file
+    /// (`specs/Fleet-Session-Archive.md`). The four fields after it are set
+    /// only when it is `true`, except `working_directory`, which a live
+    /// session's recording may state as well.
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    /// Where the best match was found: `pull_request_call`,
+    /// `linked_pull_request`, `user_message`, `assistant_message`, `thinking`,
+    /// `tool_call`, `metadata`, `tool_result`, `log` or `urls`; absent when the
+    /// query's words are spread over the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_in: Option<String>,
+    /// The pull requests the session is linked to (a Claude Code `pr-link`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<String>,
+}
+
+/// An `agent_native` hit (`specs/Federated-Session-Search.md` §5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentNativeSessionHit {
+    pub session_id: String,
+    /// The agent that wrote the session (`claude-code`, `codex`, …).
+    pub source_agent: String,
+    pub title: String,
+    pub origin_node: String,
+    pub origin_server: Option<String>,
+    pub node_hostname: String,
+    pub native_file_path: String,
+    pub working_directory: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub matched_snippet: String,
+    pub score: f32,
+    pub has_filesystem_snapshots: bool,
+    pub resumable: bool,
+    pub forkable: bool,
+}
+
+/// `GET /api/v1/search/sessions` without `stream=true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchResponse {
+    pub query: String,
+    /// Ranked, best first.
+    pub hits: Vec<SessionSearchHit>,
+    /// `hits.len()`.
+    pub total_hits: usize,
+    /// More sessions were candidates than one search verifies; the most
+    /// recently updated were searched.
+    #[serde(default)]
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+/// The `progress` event of a streamed search: one node finished
+/// (`specs/Federated-Session-Search.md` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchProgress {
+    pub node: String,
+    pub status: String,
+    pub duration_ms: u64,
+}
+
+/// The `done` event of a streamed search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchDone {
+    pub total_hits: usize,
+    pub completed_nodes: usize,
+    pub timed_out_nodes: usize,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One turn of an excerpt (`GET /api/v1/sessions/{id}/excerpt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExcerptTurn {
+    pub turn_index: u32,
+    /// What the turn holds (`user_message`, `tool_call`, `tool_result`, …).
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    pub text: String,
+    pub matched: bool,
+}
+
+/// The turns around one match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExcerptWindow {
+    pub matched_turn_index: u32,
+    /// Where the match is (`created`, `authored`, `observed`).
+    pub tier: String,
+    /// The whole query occurred as written.
+    pub phrase: bool,
+    pub turns: Vec<SessionExcerptTurn>,
+}
+
+/// `GET /api/v1/sessions/{id}/excerpt?around=<query>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExcerptResponse {
+    pub session_id: String,
+    pub query: String,
+    pub title: String,
+    pub agent_type: String,
+    /// How many turns of the session match.
+    pub total_matches: usize,
+    /// The first matches, in session order.
+    pub windows: Vec<SessionExcerptWindow>,
+}

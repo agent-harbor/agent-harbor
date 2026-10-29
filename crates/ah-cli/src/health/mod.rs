@@ -12,6 +12,9 @@ mod credentials;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+#[cfg(unix)]
+mod leaks;
+mod local_state;
 pub mod proxy_trust;
 mod self_test;
 pub mod starting_points;
@@ -241,6 +244,30 @@ impl HealthArgs {
             ))
         };
 
+        // Local state (DBISO-M7): the embedded head version and set digest of
+        // every migration root. Constants of this binary; opens no store.
+        let local_state = local_state::collect();
+
+        // Leaked resources: ZFS objects that outlived their owner and
+        // sandboxes whose launcher is gone — the leak GC's own selection,
+        // read-only (`specs/Task-Resource-Management.md` § "Owner death and
+        // the leak GC").
+        #[cfg(unix)]
+        let leaks_report = leaks::collect().await;
+
+        // Executor-Enrollment §3.1.1: whether the account agent sessions run
+        // as here can become root, and so read an executor identity key on this
+        // host. Informational, never fatal to the exit status.
+        let session_root =
+            tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+                .await
+                .unwrap_or_else(|error| {
+                    ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                        None,
+                        format!("the probe did not complete: {error}"),
+                    )
+                });
+
         // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
         let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
         if let Err(error) = &proxy_trust_checks {
@@ -298,6 +325,19 @@ impl HealthArgs {
                     );
                 }
                 map.insert(
+                    "local_state".to_string(),
+                    serde_json::to_value(&local_state).unwrap_or_default(),
+                );
+                map.insert(
+                    "session_root".to_string(),
+                    serde_json::to_value(&session_root).unwrap_or_default(),
+                );
+                #[cfg(unix)]
+                map.insert(
+                    "leaks".to_string(),
+                    serde_json::to_value(&leaks_report).unwrap_or_default(),
+                );
+                map.insert(
                     "proxy_trust".to_string(),
                     match &proxy_trust_checks {
                         Ok(checks) => serde_json::to_value(checks).unwrap_or_default(),
@@ -340,6 +380,13 @@ impl HealthArgs {
                 }
             }
             print!("{}", environment::format_human(&environment_caps));
+            print!("{}", local_state::format_human(&local_state));
+            print!(
+                "{}",
+                crate::server::session_root_probe::format_human(&session_root)
+            );
+            #[cfg(unix)]
+            print!("{}", leaks::format_human(&leaks_report));
             match &proxy_trust_checks {
                 Ok(checks) => print!("{}", proxy_trust::format_human(checks)),
                 Err(error) => println!("\nProxy trust: could not be checked: {error}"),

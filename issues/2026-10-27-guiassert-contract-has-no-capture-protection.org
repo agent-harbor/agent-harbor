@@ -1,0 +1,41 @@
+#+TITLE: GuiAssert's window record says nothing about capture protection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor, SDS15 (the capture building blocks, =crates/ah-screen-activity=; GuiAssert 0.1.0 as pinned by =flake.lock=, contract =guiassert-desktop/1=)
+  :area: GuiAssert's =Window= record (=windows=, =app-launch=); consumed through =crates/ah-desktop-guiassert= and =ah_screen_activity::guiassert_source=
+  :owner: GuiAssert; this record is the consumer's, until it is filed in GuiAssert's own ledger
+  :END:
+
+* Observed
+
+  The contract's =Window= (=id=, =pid=, =app=, =appId=, =title=,
+  =document=, =bounds=, =display=, =layer=, =onScreen=, =focused=,
+  =minimized=) has no field saying whether the window asked not to be
+  captured. macOS has one (=NSWindow.sharingType=, read as
+  =kCGWindowSharingState= in =CGWindowListCopyWindowInfo=) and Windows has
+  one (=SetWindowDisplayAffinity=, read with =GetWindowDisplayAffinity=).
+  Password managers, DRM players and some chat clients set them.
+
+  The capture building blocks must exclude such windows before anything
+  leaves them (SAA-AREQ5), and treat a state they cannot establish as
+  excluded. So the GuiAssert reader reports capture protection as *unknown*
+  on macOS and Windows, which excludes every window there: through GuiAssert,
+  =ah desktop snapshot= captures nothing on those platforms. (Linux has no
+  such mechanism, so the reader reports a known =false=.)
+
+* Expected
+
+  [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]] § "Capture building blocks as implemented
+  (SDS15)": capture-protected surfaces are excluded on every platform. A
+  consumer of GuiAssert's window list should be able to tell them apart
+  without its own per-platform window-server code.
+
+* Proposed
+
+  A nullable =Window.captureProtected= (=true=, =false=, or =null= where the
+  platform cannot say), set from the platform state above, in a minor
+  contract version; until then Agent Harbor's native macOS and Windows
+  readers (=native-desktop-snapshot=) read the state directly.

@@ -281,7 +281,7 @@ class CacheModeTests(LoggedBenchTestCase):
     Two guarantees are pinned here, because both are invisible in the report
     if they silently break:
 
-    * `warm-overlay` must pass the host cache to `ah agent sandbox` as
+    * `warm-overlay` must pass the host cache to `ah sandbox` as
       `--overlay <dir>` — the Overlay-backed cache class in
       specs/Sandboxing/Local-Sandboxing-on-Windows.md §5.2 ("Read
       existing host data at same path; writes copy-up into session upper;

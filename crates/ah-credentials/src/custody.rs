@@ -17,6 +17,10 @@
 //!   ([`native_login_files`]) and AH-managed agent homes the caller names.
 //!   In a file that holds several logins (OpenCode's `auth.json`, Amp's
 //!   `secrets.json`) the copy is the entries that hold the token.
+//! - [`adopt_custody`] takes custody in place of a login already stored in
+//!   the proxy's store (decision Q80): it writes the holder record under the
+//!   lock and never the key file; [`held_record_problems`] checks a holder
+//!   record naming this device (one written by hand included).
 //! - [`retire_copy`] retires one copy, never deleting anything: a whole file
 //!   is renamed ([`retire_file`]); entries are retired by keeping the original
 //!   file under the retired name and atomically rewriting the file without
@@ -38,8 +42,8 @@ use serde_json::Value;
 use crate::config::CredentialsConfig;
 use crate::held::{HeldLoginShape, remove_journal, sha256_hex};
 use crate::storage::{
-    credential_file_path, load_registry, lock_account_credentials, save_registry,
-    write_account_credentials_while_locked,
+    credential_file_path, load_registry, lock_account_credentials, read_account_credentials,
+    save_registry, write_account_credentials_while_locked,
 };
 use crate::types::{Account, AccountStatus, AgentSoftware, HolderRecord};
 
@@ -132,6 +136,9 @@ pub fn refresh_token_sha256(agent: AgentSoftware, payload: &Value) -> Option<Str
 /// `auth.json` (`$XDG_DATA_HOME/opencode`, `~/.local/share/opencode`;
 /// [`crate::opencode_login::native_auth_files`]) is then another native copy
 /// of it, so it is listed for both agents too.
+/// Goose's `chatgpt_codex/tokens.json` and `xai_oauth/tokens.json` are
+/// copies of the same logins too (decision Q57,
+/// [`crate::goose_login::native_token_files`]).
 ///
 /// Amp keeps its logins in `secrets.json` (`$XDG_DATA_HOME/amp`,
 /// `~/.local/share/amp`; [`crate::amp_login::native_secret_files`]), one
@@ -172,6 +179,8 @@ pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<Path
         files.push(home.join(dir).join("auth.json"));
     }
     files.extend(crate::opencode_login::native_auth_files(home));
+    // Goose's ChatGPT and SuperGrok logins (decision Q57).
+    files.extend(crate::goose_login::native_token_files(agent, home));
     files
 }
 
@@ -229,6 +238,16 @@ fn entries_holding(agent: AgentSoftware, payload: &Value, sha: &str) -> Option<V
     if refresh_token_sha256(agent, payload).as_deref() == Some(sha) {
         return Some(Vec::new());
     }
+    // Goose's `chatgpt_codex` / `xai_oauth` `tokens.json` (decision Q57):
+    // the whole file is the login, its refresh token at the top level.
+    if matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok)
+        && payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|refresh| sha256_hex(refresh) == sha)
+    {
+        return Some(Vec::new());
+    }
     let mut entries: Vec<String> = crate::opencode_login::rotating_entries(payload)
         .into_iter()
         .filter(|(_, refresh)| sha256_hex(refresh) == sha)
@@ -277,6 +296,28 @@ fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// The name `path` would be retired under now ([`retired_name`]), for a
+/// handover journal, which records it **before** the rename
+/// (`specs/Vault-Account-Registry.md` § Handover keeps one holder and a
+/// recoverable copy, decision Q72, step D3).
+pub fn planned_retired_name(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
+    retired_name(path, owner)
+}
+
+/// Rename `path` to `target`, a name [`planned_retired_name`] chose, with
+/// mode `0600`. Never deletes and never overwrites: an existing `target`
+/// fails the rename.
+pub fn retire_file_as(path: &Path, target: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("the retired name {} is taken", target.display()),
+        ));
+    }
+    std::fs::rename(path, target)?;
+    make_private(target)
 }
 
 /// Retire one copy: rename `path` to its retired name ([`retired_name`])
@@ -418,6 +459,154 @@ pub async fn commit_custody(
     Ok(account)
 }
 
+/// What [`adopt_custody`] found or did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Adoption {
+    /// The holder record naming this device was written; the entry as saved.
+    Adopted(Account),
+    /// The entry already had a holder record (written by hand, by an earlier
+    /// adoption, or by any other custody); nothing was changed.
+    AlreadyHeld(Account),
+}
+
+/// Take custody **in place** of the login `account` already stored in this
+/// store (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Adopting a login
+/// already in the proxy's store, decision Q80): under the account's
+/// credential-file lock, re-read the entry and its key file and save the
+/// entry with a holder record naming `device`, `status = "active"`.
+///
+/// Unlike [`commit_custody`] it never writes the key file: the login is the
+/// one already stored, read under the lock, so a concurrent writer can never
+/// be overwritten by an older copy, and a crash at any point leaves the key
+/// file as it was. A refresh journal is kept, not dropped: it can only belong
+/// to the login stored under this name, and the next refresh of the now held
+/// login recovers it ([`crate::held::refresh_held_login`]).
+///
+/// An entry that already has a holder record is returned unchanged
+/// ([`Adoption::AlreadyHeld`]), whatever device it names. Refuses an
+/// encrypted account, a missing entry or key file, and a login that is not a
+/// shape the proxy can hold.
+pub async fn adopt_custody(
+    config: &CredentialsConfig,
+    account: &Account,
+    device: &str,
+) -> crate::Result<Adoption> {
+    let label = format!("{}:{}", account.agent.cli_arg(), account.name);
+    let lock = lock_account_credentials(config, account).await?;
+    let mut registry = load_registry(config).await?;
+    let Some(entry) = registry
+        .accounts
+        .iter_mut()
+        .find(|entry| entry.name == account.name && entry.agent == account.agent)
+    else {
+        return Err(crate::Error::AccountNotFound(label));
+    };
+    if entry.holder.is_some() {
+        return Ok(Adoption::AlreadyHeld(entry.clone()));
+    }
+    if entry.encrypted {
+        return Err(crate::Error::Validation(format!(
+            "{label} is encrypted at rest; the LLM proxy cannot open an encrypted account, so it \
+             cannot hold it (`ah credentials decrypt` it first)"
+        )));
+    }
+    let payload = read_account_credentials(config, entry, None).await?;
+    let Some(sha) = refresh_token_sha256(entry.agent, &payload) else {
+        return Err(crate::Error::Validation(format!(
+            "{label} is not a login the LLM proxy can hold"
+        )));
+    };
+    entry.holder = Some(HolderRecord::new(device, sha));
+    entry.status = AccountStatus::Active;
+    entry.credential_kind = Some(crate::kind::CredentialKind::RotatingToken);
+    let adopted = entry.clone();
+    save_registry(config, &registry).await?;
+    drop(lock);
+    Ok(Adoption::Adopted(adopted))
+}
+
+/// Something wrong with a holder record naming this device (one written by
+/// hand, or by any custody), as [`held_record_problems`] reports it. Nothing
+/// is repaired: the record and the key file are the operator's, and a wrong
+/// repair could destroy the one copy of a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRecordProblem {
+    /// The entry is marked retired although its record names this device.
+    Retired,
+    /// The entry is encrypted at rest, which the proxy cannot open.
+    Encrypted,
+    /// No key file holds the login.
+    KeyFileMissing,
+    /// The key file cannot be read as JSON.
+    KeyFileUnreadable,
+    /// The key file holds no login of a shape the proxy can hold.
+    NotHoldable,
+}
+
+impl HeldRecordProblem {
+    /// The stable code reported in JSON.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Retired => "held_record_retired",
+            Self::Encrypted => "held_record_encrypted",
+            Self::KeyFileMissing => "held_record_key_file_missing",
+            Self::KeyFileUnreadable => "held_record_key_file_unreadable",
+            Self::NotHoldable => "held_record_not_holdable",
+        }
+    }
+
+    /// What it means, for the operator.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Retired => {
+                "the entry is retired although its holder record names this device; the proxy \
+                 does not serve it"
+            }
+            Self::Encrypted => "the entry is encrypted at rest; the proxy cannot open it",
+            Self::KeyFileMissing => {
+                "no key file holds the login, so the proxy has nothing to serve; the vault \
+                 object is left as it is"
+            }
+            Self::KeyFileUnreadable => {
+                "the key file cannot be read as a login; the vault object is left as it is"
+            }
+            Self::NotHoldable => {
+                "the key file holds no login the proxy can hold (a Codex ChatGPT, grok OIDC, \
+                 Amp OAuth or Claude Code claude.ai login); the vault object is left as it is"
+            }
+        }
+    }
+}
+
+/// The problems of `account`'s holder record, which names this device: what
+/// keeps the proxy from serving it. Empty for a sound record. Reads the key
+/// file; changes nothing.
+pub async fn held_record_problems(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Vec<HeldRecordProblem> {
+    let mut problems = Vec::new();
+    if account.status == AccountStatus::Retired {
+        problems.push(HeldRecordProblem::Retired);
+    }
+    if account.encrypted {
+        problems.push(HeldRecordProblem::Encrypted);
+        return problems;
+    }
+    let present = credential_file_path(config, &account.name, &account.agent, false)
+        .is_ok_and(|path| path.is_file());
+    if !present {
+        problems.push(HeldRecordProblem::KeyFileMissing);
+        return problems;
+    }
+    match read_account_credentials(config, account, None).await {
+        Ok(payload) if refresh_token_sha256(account.agent, &payload).is_some() => {}
+        Ok(_) => problems.push(HeldRecordProblem::NotHoldable),
+        Err(_) => problems.push(HeldRecordProblem::KeyFileUnreadable),
+    }
+    problems
+}
+
 /// Retire the registry entry `account` (a copy of a login that `holder.device`
 /// now holds): under its credential-file lock, rename its key file (plain or
 /// encrypted) to `.retired-<UTC timestamp>`, then save the entry with
@@ -448,6 +637,39 @@ pub async fn retire_account_while_locked(
         if path.is_file() {
             renamed.push(retire_file(&path, CopyOwner::AgentHarbor)?);
         }
+    }
+    let _ = remove_journal(config, account).await;
+    let mut registry = load_registry(config).await?;
+    if let Some(entry) = registry
+        .accounts
+        .iter_mut()
+        .find(|entry| entry.name == account.name && entry.agent == account.agent)
+    {
+        entry.status = AccountStatus::Retired;
+        entry.holder = Some(holder);
+    }
+    save_registry(config, &registry).await?;
+    Ok(renamed)
+}
+
+/// [`retire_account_while_locked`] for a handover, whose journal recorded
+/// the name the key file is retired under before the rename (decision Q72,
+/// step D3): the plain key file is renamed to `retired_key_file`.
+pub async fn retire_account_while_locked_as(
+    config: &CredentialsConfig,
+    account: &Account,
+    holder: HolderRecord,
+    retired_key_file: &Path,
+) -> crate::Result<Vec<PathBuf>> {
+    let mut renamed = Vec::new();
+    let plain = credential_file_path(config, &account.name, &account.agent, false)?;
+    if plain.is_file() {
+        retire_file_as(&plain, retired_key_file)?;
+        renamed.push(retired_key_file.to_path_buf());
+    }
+    let encrypted = credential_file_path(config, &account.name, &account.agent, true)?;
+    if encrypted.is_file() {
+        renamed.push(retire_file(&encrypted, CopyOwner::AgentHarbor)?);
     }
     let _ = remove_journal(config, account).await;
     let mut registry = load_registry(config).await?;
@@ -566,6 +788,109 @@ mod tests {
         assert_eq!(entry.holder.unwrap().device, "dev2");
     }
 
+    /// Decision Q80: adopting a login already in the store writes only the
+    /// holder record, never the key file, keeps a refresh journal for the
+    /// next refresh to recover, leaves an entry that already has a holder
+    /// record (a hand-written one) unchanged, and refuses what the proxy
+    /// cannot hold.
+    #[tokio::test]
+    async fn adoption_writes_only_the_holder_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CredentialsConfig {
+            storage_path: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let account = Account::new("work".into(), AgentSoftware::Codex);
+        let mut registry = AccountRegistry::new();
+        registry.accounts.push(account.clone());
+        save_registry(&config, &registry).await.unwrap();
+        crate::storage::write_account_credentials(
+            &config,
+            &account,
+            &codex("fake-rt-adopt"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let key = credential_file_path(&config, "work", &AgentSoftware::Codex, false).unwrap();
+        let key_before = std::fs::read(&key).unwrap();
+        let journal = crate::held::journal_path(&config, &account).unwrap();
+        std::fs::write(&journal, b"{\"state\":\"sent\"}").unwrap();
+
+        let Adoption::Adopted(held) = adopt_custody(&config, &account, "dev1").await.unwrap()
+        else {
+            panic!("an unheld login is adopted");
+        };
+        let holder = held.holder.clone().unwrap();
+        assert_eq!(holder.device, "dev1");
+        assert_eq!(
+            holder.handed_over_refresh_token_sha256,
+            sha256_hex("fake-rt-adopt")
+        );
+        assert_eq!(
+            std::fs::read(&key).unwrap(),
+            key_before,
+            "the key file is untouched"
+        );
+        assert!(journal.exists(), "the journal is kept for the next refresh");
+        assert!(held_record_problems(&config, &held).await.is_empty());
+
+        // Again: already held, nothing changes.
+        let registry_before = std::fs::read(config.accounts_file().unwrap()).unwrap();
+        assert!(matches!(
+            adopt_custody(&config, &account, "dev1").await.unwrap(),
+            Adoption::AlreadyHeld(_)
+        ));
+        assert_eq!(
+            std::fs::read(config.accounts_file().unwrap()).unwrap(),
+            registry_before
+        );
+
+        // A hand-written record without the key file is reported, not fixed.
+        std::fs::remove_file(&key).unwrap();
+        assert_eq!(
+            held_record_problems(&config, &held).await,
+            vec![HeldRecordProblem::KeyFileMissing]
+        );
+        std::fs::write(&key, b"{\"OPENAI_API_KEY\":\"sk-fake\"}").unwrap();
+        assert_eq!(
+            held_record_problems(&config, &held).await,
+            vec![HeldRecordProblem::NotHoldable]
+        );
+
+        // An API key and an encrypted entry are refused, a missing entry too.
+        let api = Account::new("api".into(), AgentSoftware::Codex);
+        let mut registry = load_registry(&config).await.unwrap();
+        registry.accounts.push(api.clone());
+        let mut sealed = Account::new("sealed".into(), AgentSoftware::Codex);
+        sealed.encrypted = true;
+        registry.accounts.push(sealed.clone());
+        save_registry(&config, &registry).await.unwrap();
+        crate::storage::write_account_credentials(
+            &config,
+            &api,
+            &json!({ "OPENAI_API_KEY": "sk-fake" }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(adopt_custody(&config, &api, "dev1").await.is_err());
+        assert!(adopt_custody(&config, &sealed, "dev1").await.is_err());
+        let missing = Account::new("missing".into(), AgentSoftware::Grok);
+        assert!(adopt_custody(&config, &missing, "dev1").await.is_err());
+        let registry = load_registry(&config).await.unwrap();
+        assert!(
+            registry
+                .accounts
+                .iter()
+                .filter(|entry| entry.name != "work")
+                .all(|entry| entry.holder.is_none()),
+            "a refused adoption writes no record"
+        );
+    }
+
     #[test]
     fn copies_are_found_by_refresh_token_hash_and_retired_by_rename() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,6 +917,69 @@ mod tests {
         assert_ne!(
             moved, moved_again,
             "an existing retired name is never overwritten"
+        );
+    }
+
+    /// Decision Q57: Goose's `chatgpt_codex` and `xai_oauth` `tokens.json`
+    /// are copies of a held Codex or grok login (the whole file), found by
+    /// the refresh token's hash at the top level and listed among the native
+    /// files.
+    #[test]
+    fn goose_token_files_are_copies_of_held_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".config/goose");
+        let chatgpt = crate::goose_login::tokens_file(&config, "chatgpt_codex");
+        let xai = crate::goose_login::tokens_file(&config, "xai_oauth");
+        for (file, refresh) in [(&chatgpt, "fake-goose-rt-1"), (&xai, "fake-goose-rt-2")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                file,
+                json!({
+                    "access_token": "a",
+                    "refresh_token": refresh,
+                    "expires_at": "2026-10-25T10:00:00Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let candidates = vec![
+            (chatgpt.clone(), CopyOwner::Native),
+            (xai.clone(), CopyOwner::Native),
+        ];
+        assert_eq!(
+            find_copies(
+                AgentSoftware::Codex,
+                &sha256_hex("fake-goose-rt-1"),
+                &candidates
+            ),
+            vec![LoginCopy::whole_file(chatgpt.clone(), CopyOwner::Native)]
+        );
+        assert_eq!(
+            find_copies(
+                AgentSoftware::Grok,
+                &sha256_hex("fake-goose-rt-2"),
+                &candidates
+            ),
+            vec![LoginCopy::whole_file(xai.clone(), CopyOwner::Native)]
+        );
+        // Another agent's login is never matched by a top-level token.
+        assert!(
+            find_copies(
+                AgentSoftware::Claude,
+                &sha256_hex("fake-goose-rt-1"),
+                &candidates
+            )
+            .is_empty()
+        );
+        assert!(
+            crate::goose_login::native_token_files(AgentSoftware::Codex, Some(dir.path()))
+                .iter()
+                .any(|file| file.ends_with(".config/goose/chatgpt_codex/tokens.json"))
+        );
+        assert!(
+            crate::goose_login::native_token_files(AgentSoftware::Claude, Some(dir.path()))
+                .is_empty()
         );
     }
 

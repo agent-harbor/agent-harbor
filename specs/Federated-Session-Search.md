@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-27
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -17,20 +17,20 @@ All native search hits delivered—whether originating from the local workstatio
 
 ## Implementation Status
 
-| Component                                                 | Status | Notes                                                                                            |
-| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
-| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity |
-| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))               |
-| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                      |
-| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                  |
-| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                   |
-| Search Hit Classification (`session_kind`)                | ☐      | Planned (`agent_harbor` vs `agent_native` discriminant in wire types)                            |
-| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                          |
-| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                          |
-| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | Planned (Brokered via local resident daemon, works offline and connected)                        |
-| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                    |
-| Import of native sessions as recorded sessions            | ☐      | Planned ([Fleet-Session-Archive.md](Fleet-Session-Archive.md), FSA3–FSA6)                        |
-| Native resume in place on an executor (§7.1)              | ☐      | Planned (Fleet-Session-Archive.md, FSA7b)                                                        |
+| Component                                                 | Status | Notes                                                                                                                           |
+| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity                                |
+| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))                                              |
+| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                                                     |
+| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                                                 |
+| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                                                  |
+| Search Hit Classification (`session_kind`)                | ✓      | FSA5: `SessionSearchHit` (`ah-rest-api-contract`); the server returns `agent_harbor` hits                                       |
+| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                                                         |
+| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                                                         |
+| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | `ah search --sessions` asks one server (FSA5); fan-out, merge and `ah session search` planned                                   |
+| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                                                   |
+| Import of native sessions as recorded sessions            | ☐      | FSA3–FSA6 ✓ (indexed, searchable, `ah session import --upload`); fleet backfill FSA8 planned ([spec](Fleet-Session-Archive.md)) |
+| Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)                                            |
 
 ---
 
@@ -168,7 +168,7 @@ The developer issues a search from the CLI (`ah search --sessions <query>`, `ah 
 The local daemon initiates parallel streaming searches across:
 
 1. **Local Node Provider**:
-   - **Unified Encrypted AH Session & Chat History Search (`EncryptedChatHistoryStore`)**: Queries both local Agent Harbor **coding sessions** (`SessionKind::Coding`, indexed from `.ahr` recordings and supervised tasks) and **chat sessions** (`SessionKind::Chat`, interactive human chats, backfilled web threads from ChatGPT/Claude/Gemini/Grok, and `ah ask` consultations) using the HMAC-SHA-256 blind token/trigram index (`chat_blind_index`), encrypted warm BM25 snapshot (`chat_fts_snapshots`), and optional `ah-semantic-index` vector embeddings (see [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)), with `SessionKindFilter` (`All | Coding | Chat`) and `ChatOriginFilter` (`HumanOnly | AgentAskOnly | All`).
+   - **Unified Encrypted AH Session & Chat History Search**: Queries both local Agent Harbor **coding sessions** (`SessionKind::Coding`, indexed from `.ahr` recordings and supervised tasks) and **chat sessions** (`SessionKind::Chat`, interactive human chats, backfilled web threads from ChatGPT/Claude/Gemini/Grok, and `ah ask` consultations) through the `HistoryStore` seam over the page-encrypted `history.sqlite` (SDS3): SQLite FTS5 indexes — `unicode61` for words, phrases and prefixes and `trigram` for substrings — ranked with `bm25()` and a title weight, with optional `ah-semantic-index` vector embeddings (see [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)), and with `SessionKindFilter` (`All | Coding | Chat`) and `ChatOriginFilter` (`HumanOnly | AgentAskOnly | All`). Because every page of `history.sqlite` is SQLCipher-encrypted, the FTS5 inverted lists leak nothing on disk, which is why they replace the former HMAC-SHA-256 blind index and the in-memory BM25 snapshot.
    - **Local Native Scanner**: Runs format-optimized scans across the local workstation's filesystem (`~/.claude/projects`, `~/.codex/sessions`, Goose SQLite, OpenCode multi-file, etc.).
 2. **Upstream Servers**:
    - Every connected upstream server in parallel over persistent HTTP/2 or HTTP/3 streaming connections (`GET /api/v1/search/sessions?stream=true`).
@@ -177,7 +177,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5).
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -338,11 +338,11 @@ Local search (and executor search) is tailored to the exact storage format of ea
 
 ### 4.2 Agent Harbor Unified Encrypted Session & Chat History Index
 
-For managed Agent Harbor coding sessions and chat conversations, local search uses the **Unified Encrypted Session & Chat History Index** (`crates/ah-local-db/src/chat_history.rs`, specified in [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)):
+For managed Agent Harbor coding sessions and chat conversations, local search uses the **Unified Encrypted Session & Chat History Index** in the page-encrypted `history.sqlite` (`crates/ah-local-db/src/history/fts_store.rs`, specified in [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)):
 
-1. **HMAC-SHA-256 Blind Index + Encrypted BM25 Ranking (`chat_sessions`, `chat_blind_index`, `chat_fts_snapshots`)**: Both coding sessions (`SessionKind::Coding`, populated from `.ahr` recordings and `SessionStore`) and chat sessions (`SessionKind::Chat`, populated from interactive chats, backfilled web threads, and `ah ask`) are `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` / `XChaCha20-Poly1305`) at rest, indexed via 128-bit keyed HMAC-SHA-256 word and trigram tokens (`K_idx`), and ranked with BM25 in memory after AEAD verification. Callers can filter by `SessionKindFilter` (`All`, `Coding`, `Chat`) and `ChatOriginFilter` (`HumanOnly`, `AgentAskOnly`, `All`).
+1. **On-disk FTS5 inside SQLCipher (`conversations`, `conversations_words`, `conversations_subs`)**: Both coding sessions (`SessionKind::Coding`, populated from `.ahr` recordings and `SessionStore`) and chat sessions (`SessionKind::Chat`, populated from interactive chats, backfilled web threads, and `ah ask`) are stored in `history.sqlite`, whose every page — the conversations, the FTS5 shadow tables and the WAL — is SQLCipher-encrypted (SDS3). Two external-content FTS5 indexes cover the conversations (`unicode61` for words, phrases and prefixes; `trigram` for substrings), ranked with `bm25()` and a title weight. Payloads stay `zstd`-compressed; the former per-row AEAD envelope and the HMAC-SHA-256 blind index are no longer needed, because page encryption hides the index structure. Callers filter by `SessionKindFilter` (`All`, `Coding`, `Chat`) and `ChatOriginFilter` (`HumanOnly`, `AgentAskOnly`, `All`).
 2. **Semantic Vector Index**: When `ah-semantic-index` is enabled (see `specs/Semantic-Index.md`), semantic embeddings match conceptual queries (e.g. "auth failure retry loop") even when exact keywords differ, with vector shards sealed under `K_fts` at rest.
-3. **Graceful Fallback**: If encrypted index snapshots are cold, Tier 1 (`chat_blind_index`) narrows candidates in $O(1)$ B-tree lookups and Tier 2 decrypts only matching candidate rows alongside standard `sessions` metadata.
+3. **Per-reader masking**: The on-disk FTS5 indexes narrow the candidate conversations; the final `bm25()` ranking and the snippet are computed over the decrypted, **masked** candidates, so a secret a reader may not see is dropped from what is matched and quoted (masking is per-principal and cannot live in the shared on-disk index).
 
 ---
 
@@ -375,11 +375,20 @@ pub enum SessionSearchHit {
         native_file_path: Option<String>,  // path on the origin machine
         node_hostname: Option<String>,     // hostname of the origin machine
         working_directory: Option<String>, // cwd recorded in the native file
+                                           // (or in a live session's recording)
+        /// Where the best match was (`pull_request_call`,
+        /// `linked_pull_request`, `user_message`, `assistant_message`,
+        /// `thinking`, `tool_call`, `metadata`, `tool_result`, `log`,
+        /// `urls`); absent when the query's words are spread over the session.
+        matched_in: Option<String>,
+        /// The pull requests the session is linked to.
+        #[serde(default)]
+        pull_requests: Vec<String>,
     },
     /// Discovered 3rd-party agent session running outside Agent Harbor
     AgentNative {
         session_id: String,
-        source_agent: AgentType,      // ClaudeCode, Codex, OpenCode, etc.
+        source_agent: String,         // "claude-code", "codex", "opencode", …
         title: String,
         origin_node: String,          // "local" or executor ID
         origin_server: Option<String>,// None for local, Some("work-server") for remote
@@ -402,6 +411,7 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - `session_id` is the server's session id; `native_session_id` is the id the agent gave it, and `agent_type` is the agent that wrote it.
 - `origin_node` is the executor id of the machine it was imported from, the same id that machine's live `agent_native` hits carry. `node_hostname`, `native_file_path` and `working_directory` are the values recorded on that machine at import.
 - `has_filesystem_snapshots` is `false`: the session ran outside Agent Harbor.
+- A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - `#[serde(default)]` on `imported`, and absent optional fields, keep the type compatible with hits produced before import existed.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
@@ -519,7 +529,10 @@ Native sessions discovered on either the local workstation or remote executors s
   - The agent process is wrapped by Agent Harbor's supervisor (`ah agent record`) so that all _subsequent_ turns are captured into Agent Harbor AHR and streamed to the fleet.
 - **Command form**: `ah session resume <id>` already resumes Agent Harbor sessions through the server (`POST /api/v1/sessions/{id}/resume`), so a native session is named with `--native <agent>:<native-id>`, plus `--executor <e>` when it is remote ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §5). A session that has been imported can also be resumed from its archived AHR on any executor (the same section).
 
-**Implementation Status:** ☐ Planned. FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org) builds remote resume in place: the server asks the executor over the enrollment control channel, and the executor refuses a session that a live process owns.
+**Implementation Status:** ◐ Remote resume in place, with the executor named, is built (FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org)); the local form and routing from a search hit are not built (Federated Session Search M5).
+
+- **Built (FSA7b):** `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>` for Claude Code and Codex. The server (`POST /api/v1/native-sessions/resume`) places a continuation on `e` and sends it `PullRpcRequest::ResumeAgent` with the source `ResumeSource::Native` over the enrollment control channel, reusing the placement, durable dispatch and outcome FSA7 built for archived recordings. Only an executor that advertises `sessions.resume` with `native` in its `sources` is sent one. On `e`, the session is found in the agent's own store. An unknown id is refused as `resume_source_not_found`, naming the id. A session that a live process owns is refused as `resume_source_in_use`, naming the evidence: Claude Code's live-session registry, Codex's thread writer lock, an open descriptor, or a write in the last 60 s. Otherwise one non-interactive turn of the agent's own resume runs in the session's recorded working directory, under `ah agent record --follow-native-session`. The transcript grows in place, and the continuation's recording holds only the new turns. The continuation continues no session of the server: it names its source in the label `agentHarbor.continuation.nativeSource`. [Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume), "Native session in place", specifies it.
+- **Not built, and never part of FSA7b:** resuming a local native session through the local daemon (`origin_node: "local"` above), and routing the resume of a native session chosen from a federated search hit to the executor that holds it. FSA7b's deliverable was the remote form with the executor named (`--executor <e>`); both of these remain with M5 of [the Federated Session Search plan](../milestones/2026-09-25-Federated-Session-Search.milestones.org) ("route to executor, locate native session file"), which depends on the search hits of its earlier milestones. The FSA7b resume runs one non-interactive turn, because no terminal is attached to an executor's agent.
 
 ### 7.2 Forking (`ah session fork <id>` / `ah session branch <id>`)
 
@@ -578,6 +591,16 @@ OPTIONS
   --format <text|json>       Output format (default: text)
   --timeout <SECS>           Search timeout per executor in seconds (default: 3)
 ```
+
+Built so far (FSA5, [Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4):
+`--server <NAME|URL>` (one server; without it, this machine's daemon),
+`--agent`, `--limit` and `--format text|table|json` (`table` is the same
+table as `text`: one row per hit, then where it matched and the snippet).
+The server answers from its own index. `--server all`, `--executor`,
+`--include-native` and `--timeout` need the executors' fan-out and the merge
+of several servers, which are planned; so is the example output below.
+`ah session show <ID> --around <QUERY> [--context <N>]` prints the turns of
+one session around the turns that match.
 
 #### Example Output
 

@@ -979,6 +979,133 @@ pub fn declared_tool_definitions(request_body: &JsonValue) -> Option<&Vec<JsonVa
     })
 }
 
+/// The model the Muse catalog serves when the scenario declares none: the
+/// invented id of the M1 fixture `agent-requests/muse/1.4.8/models.json`.
+pub const MUSE_DEFAULT_SCENARIO_MODEL: &str = "muse-test";
+
+/// The `release_date` of the default catalog row. Any date works; a row
+/// without one is not eligible as Muse's default model.
+const MUSE_CATALOG_RELEASE_DATE: &str = "2026-01-01";
+
+/// The body of Muse Code's `GET /muse-code/models` for a scenario's models.
+///
+/// `models` are `(model id, display name)` pairs, the default first; an empty
+/// list serves [`MUSE_DEFAULT_SCENARIO_MODEL`]. The shape is the one Muse 1.4.8
+/// accepts (specs/3rd-Party-Agents/Muse.md, "Provider wire shape"): an
+/// OpenAI-style model list whose rows are visible only with an object under
+/// `metadata["muse-code"]`, where `name` is the display label. Only the first
+/// row carries a `release_date`, so it is the one Muse picks when no
+/// `--model` is given; the others stay selectable.
+pub fn muse_model_catalog(models: &[(String, Option<String>)]) -> JsonValue {
+    let default = [(MUSE_DEFAULT_SCENARIO_MODEL.to_string(), None)];
+    let models = if models.is_empty() {
+        &default[..]
+    } else {
+        models
+    };
+    let rows: Vec<JsonValue> = models
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name))| {
+            let mut muse_code = serde_json::json!({ "name": name.as_deref().unwrap_or(id) });
+            if index == 0 {
+                muse_code["release_date"] = JsonValue::from(MUSE_CATALOG_RELEASE_DATE);
+            }
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "meta",
+                "metadata": { "muse-code": muse_code },
+            })
+        })
+        .collect();
+    serde_json::json!({ "object": "list", "data": rows })
+}
+
+/// The one tool a Muse reminder child declares (see [`muse_reminder_decision_args`]).
+pub const MUSE_REMINDER_DECISION_TOOL: &str = "submit_reminder_decision";
+
+/// What a reminder child's `reason` says when the mock declines to remind.
+const MUSE_REMINDER_NONE_REASON: &str = "No reminder needed.";
+
+/// The arguments of a `decision: "none"` answer to a Muse reminder child, or
+/// `None` when `request_body` is not a reminder child's request.
+///
+/// Muse 1.4.8 runs reminder observers (`skill-reminder`, `goal-reminder`,
+/// `verify-reminder`) beside the main agent. Under `serve` they cannot be
+/// switched off (it has no `--disable-reminders`), and each sends its own
+/// `POST /v1/responses` (header `x-tbh-agent-role: reminder:<name>`) whose only
+/// tool is `submit_reminder_decision` inside the `muse` namespace. A reply that
+/// does not call it is retried, so a scenario that never scripted these calls
+/// would see them consume its turns. Verified against the real binary in M2
+/// (specs/3rd-Party-Agents/Muse.md, "Extra model calls under `serve`").
+///
+/// The request is recognized by that tool surface alone — exactly one callable
+/// tool, named `submit_reminder_decision` — never by the header, so the
+/// decision is the same whichever transport forwarded it. The arguments are
+/// built from the declared schema, because each reminder declares a different
+/// required set: `decision` is `"none"`, `reason` (and any other required
+/// string that is not nullable) gets a short fixed text, and every other
+/// required member is `null`, which each declaration admits.
+pub fn muse_reminder_decision_args(
+    request_body: &JsonValue,
+) -> Option<HashMap<String, serde_yaml::Value>> {
+    fn callable<'a>(entry: &'a JsonValue, out: &mut Vec<&'a JsonValue>) {
+        if entry.get("type").and_then(JsonValue::as_str) == Some("namespace") {
+            for child in entry.get("tools").and_then(JsonValue::as_array).into_iter().flatten() {
+                callable(child, out);
+            }
+        } else {
+            out.push(entry);
+        }
+    }
+
+    let mut tools = Vec::new();
+    for entry in declared_tool_definitions(request_body)? {
+        callable(entry, &mut tools);
+    }
+    let [tool] = tools.as_slice() else {
+        return None;
+    };
+    if tool.get("name").and_then(JsonValue::as_str) != Some(MUSE_REMINDER_DECISION_TOOL) {
+        return None;
+    }
+
+    let parameters = tool.get("parameters");
+    let properties = parameters.and_then(|p| p.get("properties"));
+    let required = parameters
+        .and_then(|p| p.get("required"))
+        .and_then(JsonValue::as_array)
+        .map(|names| names.iter().filter_map(JsonValue::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    // Whether the member's declared `type` admits `kind`; an untyped member
+    // admits anything.
+    let admits = |name: &str, kind: &str| match properties
+        .and_then(|p| p.get(name))
+        .and_then(|schema| schema.get("type"))
+    {
+        Some(JsonValue::Array(types)) => types.iter().any(|t| t == kind),
+        Some(single) => single == kind,
+        None => true,
+    };
+
+    let mut args = HashMap::from([(
+        "decision".to_string(),
+        serde_yaml::Value::String("none".to_string()),
+    )]);
+    for name in required.into_iter().filter(|name| *name != "decision") {
+        let text = admits(name, "string") && (name == "reason" || !admits(name, "null"));
+        let value = if text {
+            serde_yaml::Value::String(MUSE_REMINDER_NONE_REASON.to_string())
+        } else {
+            serde_yaml::Value::Null
+        };
+        args.insert(name.to_string(), value);
+    }
+    Some(args)
+}
+
 fn declared_custom_tool_names(request_body: &JsonValue) -> HashSet<String> {
     fn collect(entry: &JsonValue, names: &mut HashSet<String>) {
         if entry.get("type").and_then(JsonValue::as_str) == Some("namespace") {
@@ -3572,6 +3699,26 @@ impl ScenarioSession {
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
         let response_format = self.get_response_format(request.client_format);
+
+        // A Muse reminder child is answered before anything else: its request
+        // declares only `submit_reminder_decision`, so letting it reach the
+        // code below would replace the main agent's declared tools (which
+        // reconcile every later scripted call) and consume a scripted turn.
+        if self.agent_type == tool_profiles::AgentSoftware::Muse {
+            if let Some(args) = muse_reminder_decision_args(&request.payload) {
+                tracing::info!(
+                    session = %self.session_id,
+                    "answered a Muse reminder child with decision \"none\""
+                );
+                return self.generate_synthetic_tool_response(
+                    MUSE_REMINDER_DECISION_TOOL,
+                    args,
+                    response_format,
+                    request.streaming,
+                );
+            }
+        }
+
         self.remember_spawn_agent_outputs(request);
 
         // Capture the tool names the agent declared in this request. This is

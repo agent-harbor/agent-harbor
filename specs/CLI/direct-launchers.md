@@ -33,6 +33,7 @@ SUPPORTED AGENTS
   ah gemini      Google Gemini
   ah goose       Goose
   ah grok        Grok Build
+  ah muse        Muse Code
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -241,13 +242,18 @@ non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 | `ah agy`      | `--dangerously-skip-permissions`             |
 | `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
 | `ah grok`     | `--always-approve`                           |
+| `ah muse`     | `--approval-mode never --disable-sandbox`    |
 | `ah amp`      | `--dangerously-allow-all`                    |
 | `ah opencode` | none                                         |
 
 OpenCode gets no bypass argument from Agent Harbor: its default permission
 set already allows its tools, and an operator who wants its `--auto` passes it
 after `--`. Grok also gets `--always-approve` when launched non-interactively
-under a sandbox.
+under a sandbox. Muse also gets `--approval-judge off` (its LLM approval judge
+would otherwise settle approvals Agent Harbor never sees) and
+`--trust-workspace` (for this run only); its `--llm-api` becomes Muse's
+`--base-url`, its key travels only as `META_API_KEY`, and it always runs in a
+synthetic HOME ([Muse.md](../3rd-Party-Agents/Muse.md)).
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -309,6 +315,7 @@ one-shot mode (before any inner `--`):
 | `ah opencode` | `run`                       |
 | `ah claude`   | `-p`, `--print`             |
 | `ah grok`     | `-p`, `--single`            |
+| `ah muse`     | `exec`                      |
 | `ah agy`      | `-p`, `--print`, `--prompt` |
 | `ah amp`      | `-x`, `--execute`           |
 
@@ -358,6 +365,16 @@ the proxy's):
   HOME, which is kept off the keyring, so it checks that HOME's two token
   files only
   ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
+  The CLI stack's token file is the one in the data root agy's
+  `--app_data_dir` selects (the last one: `$HOME/.gemini/<value>/antigravity-oauth-token`,
+  cleaned lexically; without the flag `antigravity-cli`), since agy reads its
+  login there. A launch with a stored
+  account whose `--app_data_dir` names a data root the account is not placed
+  in (anything but `antigravity-cli`, `antigravity` and `antigravity-ide`) is
+  refused before agy starts: "agy: --app_data_dir=<root> makes agy read its
+  login from that data root, where Agent Harbor does not place the stored agy
+  account this launch uses (...); drop --app_data_dir or name one of those".
+  A refused launch releases the account's projection at once.
   An isolated agy launch reads its managed home and is not checked here, nor
   is agy's own `--llm-api` backend.
 - **OpenCode** with no provider credential is a valid setup: it uses the

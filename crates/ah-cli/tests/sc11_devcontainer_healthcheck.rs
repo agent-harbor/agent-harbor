@@ -30,8 +30,6 @@
 //!     daemon + a built project image). The `--host` mode is the
 //!     in-process equivalent that runs in any environment.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use ah_cli::repo::{RepoCheckArgs, run_repo_check};
@@ -44,11 +42,7 @@ fn write_executable(path: &std::path::Path, body: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
-    let mut f = std::fs::File::create(path).unwrap();
-    f.write_all(body.as_bytes()).unwrap();
-    let mut perm = std::fs::metadata(path).unwrap().permissions();
-    perm.set_mode(0o755);
-    std::fs::set_permissions(path, perm).unwrap();
+    ah_test_process_tree::write_executable(path, body).unwrap();
 }
 
 /// SC11: --host mode invokes the script directly and 0 → Ok.

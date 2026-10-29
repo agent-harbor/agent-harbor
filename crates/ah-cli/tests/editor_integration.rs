@@ -12,7 +12,6 @@ use ah_cli::editor::{
     EmacsMelpaChannel, VimPluginManager, VscodeMarketplace, build_emacs_install_plan,
     build_vim_install_plan, build_vscode_install_plan, install_emacs, install_vim,
 };
-use clap::Parser;
 #[cfg(unix)]
 use serial_test::serial;
 use url::Url;
@@ -47,7 +46,7 @@ fn editor_install_vscode_builds_marketplace_plan() {
 
 #[test]
 fn editor_install_vscode_cli_parses_fixture_url() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -60,7 +59,8 @@ fn editor_install_vscode_cli_parses_fixture_url() {
         "/tmp/agent-harbor-vscode-download",
         "--no-launch",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
@@ -173,7 +173,7 @@ fn editor_install_emacs_builds_direct_clone_plan() {
 
 #[test]
 fn editor_install_emacs_cli_parses_modes() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -183,7 +183,8 @@ fn editor_install_emacs_cli_parses_modes() {
         "--doom-dir",
         "/tmp/doom",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
@@ -268,8 +269,6 @@ fn editor_install_emacs_refuses_nix_store_config_symlink() {
 #[serial]
 fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
     use std::ffi::OsString;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     struct EnvVarGuard {
@@ -296,19 +295,12 @@ fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let fake_emacs = temp.path().join("fake-emacs");
-    // Flush the script and drop the writable file descriptor before chmod +
-    // exec, otherwise `install_emacs` racing in below trips ETXTBSY ("Text
-    // file busy", os error 26): the kernel refuses to execve(2) a file
-    // whose inode still has an open writable FD. The drop must happen
-    // BEFORE `install_emacs` is called.
-    {
-        let mut file = std::fs::File::create(&fake_emacs).expect("fake emacs");
-        writeln!(file, "#!/bin/sh\nexec sleep 30\n").expect("write fake emacs");
-        file.sync_all().expect("sync fake emacs");
-    }
-    let mut permissions = std::fs::metadata(&fake_emacs).expect("metadata").permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_emacs, permissions).expect("chmod fake emacs");
+    // `install_emacs` below executes the script at once. Written with
+    // `write_executable`, no process (this one or a child another test
+    // thread forks) holds a writable descriptor of it, which would make
+    // execve(2) fail with ETXTBSY ("Text file busy", os error 26).
+    ah_test_process_tree::write_executable(&fake_emacs, "#!/bin/sh\nexec sleep 30\n\n")
+        .expect("write fake emacs");
 
     let args = EditorInstallEmacsArgs {
         method: Some(EmacsInstallMethod::Melpa),
@@ -434,7 +426,7 @@ require("lazy").setup({})
 
 #[test]
 fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -447,7 +439,8 @@ fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
         "/repo/ide-plugins/nvim",
         "--force",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");

@@ -16,7 +16,15 @@
 //! 3. restore a stored key's Keychain access list to this installation's
 //!    binaries;
 //! 4. on macOS, trust each current CA for SSL and remove the trust of the
-//!    stale CAs Agent Harbor added.
+//!    stale CAs Agent Harbor added. These changes need an administrator
+//!    authorization that macOS shows on the Mac's own screen (the mechanism
+//!    that obtains it is being replaced, decision Q102); when the session
+//!    cannot answer it ([`super::system_trust::SessionSignals::reach`]) they
+//!    are not asked about or attempted, and fail with a message naming the
+//!    Mac's own screen and Screen Sharing.
+//!
+//! A run exits `1` ([`RepairReport::exit_code`]) when a check still fails or
+//! a change failed or was declined.
 //!
 //! It never trusts a CA without the name constraints, nor a remote CA that
 //! was not verified against the server's fingerprint report just now, and it
@@ -26,10 +34,14 @@
 use serde::Serialize;
 
 use super::record::TrustRecord;
-use super::system_trust::TrustState;
+use super::system_trust::{
+    Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState, diagnose,
+    needs_console_user_message,
+};
 use super::{CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect, pem_to_der};
-use llm_api_proxy::remote::KeyLocation;
+use ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME;
 use llm_api_proxy::remote::ca;
+use llm_api_proxy::remote::{CredentialEvidence, KeyLocation};
 
 /// A change the repair can make (`action` in the JSON).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -77,6 +89,36 @@ pub struct Change {
     /// Why it failed or was skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The known cause of a failed trust change (decision Q102), such as
+    /// `needs-console-user` when nobody could answer the macOS authorization
+    /// prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FailureReason>,
+}
+
+/// Why a change failed: what the operator is told, and the known cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeError {
+    detail: String,
+    reason: Option<FailureReason>,
+}
+
+impl From<String> for ChangeError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            reason: None,
+        }
+    }
+}
+
+impl From<Diagnosis> for ChangeError {
+    fn from(diagnosis: Diagnosis) -> Self {
+        Self {
+            detail: diagnosis.message,
+            reason: diagnosis.reason,
+        }
+    }
 }
 
 /// The result of a run: the checks afterwards and the changes.
@@ -89,13 +131,34 @@ pub struct RepairReport {
 }
 
 impl RepairReport {
-    /// `0` when every check passes, `1` otherwise.
+    /// `0` when every check passes and no change failed or was declined,
+    /// `1` otherwise (`specs/CLI/repo.md` § ah health fix-proxy-trust,
+    /// "Output and exit codes"). A change that did not happen fails the run
+    /// even when the checks read afterwards pass: a repair command that did
+    /// not repair must not report success to a script or a rollout.
     pub fn exit_code(&self) -> i32 {
-        if self.checks.iter().all(CaCheck::passes) {
-            0
-        } else {
-            1
+        let checks_pass = self.checks.iter().all(CaCheck::passes);
+        let changes_made = self
+            .changes
+            .iter()
+            .all(|change| !matches!(change.outcome, Outcome::Failed | Outcome::Declined));
+        if checks_pass && changes_made { 0 } else { 1 }
+    }
+
+    /// The distinct explanations of the changes that failed for a known
+    /// cause (decision Q102), to repeat after the summary.
+    pub fn failure_explanations(&self) -> Vec<&str> {
+        let mut explanations: Vec<&str> = Vec::new();
+        for change in &self.changes {
+            if change.outcome != Outcome::Failed || change.reason.is_none() {
+                continue;
+            }
+            match change.detail.as_deref() {
+                Some(detail) if !explanations.contains(&detail) => explanations.push(detail),
+                _ => {}
+            }
         }
+        explanations
     }
 }
 
@@ -127,6 +190,9 @@ pub async fn repair(
         conversation,
         mode,
         changes: Vec::new(),
+        blocked: None,
+        notice: None,
+        session: SessionSignals::default(),
     };
     let initial = inspect(ctx);
     if initial
@@ -187,6 +253,14 @@ struct Run<'a> {
     conversation: &'a mut dyn Conversation,
     mode: Mode,
     changes: Vec<Change>,
+    /// Set by step 4 when no trust change can be made because nobody can
+    /// answer the macOS authorization prompt (decision Q102): the message.
+    blocked: Option<String>,
+    /// What step 4 tells the operator about the authorization prompt before
+    /// the first trust change, once.
+    notice: Option<String>,
+    /// The session the trust changes run in (step 4).
+    session: SessionSignals,
 }
 
 fn short(sha256: Option<&str>) -> String {
@@ -195,8 +269,18 @@ fn short(sha256: Option<&str>) -> String {
         .unwrap_or_else(|| "(new)".to_string())
 }
 
+/// Whether `action` changes the system trust settings, which needs the
+/// macOS authorization prompt.
+const fn needs_authorization_prompt(action: Action) -> bool {
+    matches!(action, Action::TrustCa | Action::UntrustStaleCa)
+}
+
 impl Run<'_> {
     /// Explain a change, ask, and (when accepted) make it with `make`.
+    ///
+    /// A trust change while [`Run::blocked`] is set is not asked about and
+    /// not attempted: it fails with the reason (decision Q102), since asking
+    /// for something that cannot happen would only hide why it did not.
     fn propose(
         &mut self,
         ca: CaRole,
@@ -204,11 +288,30 @@ impl Run<'_> {
         action: Action,
         explanation: &str,
         question: &str,
-        make: &mut dyn FnMut() -> Result<(), String>,
+        make: &mut dyn FnMut() -> Result<(), ChangeError>,
     ) -> Outcome {
+        if needs_authorization_prompt(action) {
+            if let Some(notice) = self.notice.take() {
+                self.conversation.say(&notice);
+            }
+        }
         self.conversation.say(explanation);
-        let (outcome, detail) = match self.mode {
+        let (outcome, error) = match self.mode {
             Mode::Explain => (Outcome::Skipped, None),
+            Mode::Apply if needs_authorization_prompt(action) && self.blocked.is_some() => {
+                let message = self.blocked.clone().unwrap_or_default();
+                self.conversation.say(
+                    "  Not attempted: nobody can answer the macOS administrator authorization from \
+                     this session (see above).",
+                );
+                (
+                    Outcome::Failed,
+                    Some(ChangeError {
+                        detail: message,
+                        reason: Some(FailureReason::NeedsConsoleUser),
+                    }),
+                )
+            }
             Mode::Apply if !self.conversation.confirm(action, question) => {
                 self.conversation.say("  Declined; nothing changed.");
                 (Outcome::Declined, None)
@@ -219,10 +322,14 @@ impl Run<'_> {
                     (Outcome::Done, None)
                 }
                 Err(error) => {
-                    self.conversation.say(&format!("  Failed: {error}"));
+                    self.conversation.say(&format!("  Failed: {}", error.detail));
                     (Outcome::Failed, Some(error))
                 }
             },
+        };
+        let (detail, reason) = match error {
+            Some(error) => (Some(error.detail), error.reason),
+            None => (None, None),
         };
         self.changes.push(Change {
             ca,
@@ -230,6 +337,7 @@ impl Run<'_> {
             action,
             outcome,
             detail,
+            reason,
         });
         outcome
     }
@@ -243,6 +351,7 @@ impl Run<'_> {
             action,
             outcome: Outcome::Skipped,
             detail: Some(why),
+            reason: None,
         });
     }
 
@@ -288,7 +397,7 @@ impl Run<'_> {
                 } else {
                     device.load_or_generate(&[]).map(|_| ())
                 };
-                result.map_err(|error| error.to_string())
+                result.map_err(|error| ChangeError::from(error.to_string()))
             },
         );
         true
@@ -302,6 +411,8 @@ impl Run<'_> {
         let sha = state.sha256.clone();
         let store = self.ctx.key_store.store_name();
         let key_file = state.key_file().map(|path| path.display().to_string()).unwrap_or_default();
+        let state_dir =
+            state.dir.as_deref().map(|dir| dir.display().to_string()).unwrap_or_default();
         let ca_dir = match state.role {
             CaRole::Local => self.ctx.device_ca(),
             _ => match self.ctx.serve_remote() {
@@ -314,14 +425,13 @@ impl Run<'_> {
                 if state.store_unavailable() {
                     let why =
                         state.store_problem.as_ref().map(ToString::to_string).unwrap_or_default();
-                    self.impossible(
-                        state.role,
-                        sha.as_deref(),
-                        Action::MoveKeyToOsStore,
-                        format!(
-                            "this host has no OS secret store ({why}); the key stays in {key_file}"
-                        ),
+                    let mut detail = format!(
+                        "this host has no OS secret store ({why}); the key stays in {key_file}"
                     );
+                    if state.role == CaRole::ServeRemote {
+                        detail.push_str(&systemd_credential_steps(&key_file, &state_dir));
+                    }
+                    self.impossible(state.role, sha.as_deref(), Action::MoveKeyToOsStore, detail);
                     return;
                 }
                 let moved = self.propose(
@@ -336,13 +446,41 @@ impl Run<'_> {
                         short(sha.as_deref())
                     ),
                     "Move the key into the OS secret store? [y/N] ",
-                    &mut || ca_dir.move_key_file_to_store().map(|_| ()).map_err(|e| e.to_string()),
+                    &mut || {
+                        ca_dir
+                            .move_key_file_to_store()
+                            .map(|_| ())
+                            .map_err(|e| ChangeError::from(e.to_string()))
+                    },
                 );
                 if moved == Outcome::Done || self.mode == Mode::Explain {
                     self.delete_file(state, &ca_dir, &key_file);
                 }
             }
-            Some(KeyLocation::OsStoreAndFile) => self.delete_file(state, &ca_dir, &key_file),
+            Some(KeyLocation::SystemdCredentialAndFile)
+                if state.credential != Some(CredentialEvidence::Read) =>
+            {
+                // Only serve-remote's record says the credential holds the
+                // key; deleting the file on that alone could lose the only
+                // copy (decision Q62). The deletion runs where the credential
+                // is read again, as the unit's next start reads it.
+                self.impossible(
+                    state.role,
+                    sha.as_deref(),
+                    Action::DeleteKeyFile,
+                    format!(
+                        "serve-remote recorded loading this CA's key from the systemd credential \
+                         {CA_KEY_CREDENTIAL_NAME}, but this command cannot read the credential to \
+                         confirm it still holds the key, so {key_file} is kept. To delete it, \
+                         run this command where the credential is decrypted as at the unit's \
+                         start: {}",
+                        credential_context_command(&state_dir)
+                    ),
+                );
+            }
+            Some(KeyLocation::OsStoreAndFile | KeyLocation::SystemdCredentialAndFile) => {
+                self.delete_file(state, &ca_dir, &key_file);
+            }
             Some(KeyLocation::Missing) if state.role == CaRole::ServeRemote => self.impossible(
                 state.role,
                 sha.as_deref(),
@@ -377,7 +515,9 @@ impl Run<'_> {
                         .get(&fingerprint)
                         .map_err(|error| error.to_string())?
                         .ok_or_else(|| "the key is no longer in the store".to_string())?;
-                    key_store.put(&fingerprint, &key).map_err(|error| error.to_string())
+                    key_store
+                        .put(&fingerprint, &key)
+                        .map_err(|error| ChangeError::from(error.to_string()))
                 },
             );
         }
@@ -390,18 +530,50 @@ impl Run<'_> {
         key_file: &str,
     ) {
         let store = self.ctx.key_store.store_name();
+        let holder = match &state.credential {
+            Some(CredentialEvidence::Read) => format!(
+                "the systemd credential {CA_KEY_CREDENTIAL_NAME} holds the identical key (read \
+                 again right before the file is deleted). Keep the encrypted credential: after \
+                 the deletion it is the only copy of the key"
+            ),
+            // A record alone never reaches here (see `key_custody`); with a
+            // store holding the key too, the store is what is checked.
+            Some(CredentialEvidence::Reported { .. }) | None => format!(
+                "{store} holds the identical key (checked again right before the file is deleted)"
+            ),
+        };
         self.propose(
             state.role,
             state.sha256.as_deref(),
             Action::DeleteKeyFile,
             &format!(
-                "Delete {key_file}: {store} holds the identical key (checked again right before \
-                 the file is deleted). Until it is deleted any process of this user can read the \
-                 key."
+                "Delete {key_file}: {holder}. Until it is deleted any process of this user can \
+                 read the key."
             ),
             "Delete the key file? [y/N] ",
-            &mut || ca_dir.delete_key_file().map_err(|error| error.to_string()),
+            &mut || ca_dir.delete_key_file().map_err(|error| ChangeError::from(error.to_string())),
         );
+    }
+
+    /// Read the session the trust changes run in, and decide whether the
+    /// macOS authorization prompt can be answered from it (decision Q102).
+    fn assess_session(&mut self, system_trust: &dyn super::system_trust::SystemTrust) {
+        self.session = system_trust.session();
+        match self.session.reach() {
+            PromptReach::Unreachable { why } => {
+                let message = needs_console_user_message(&why);
+                self.notice = Some(message.clone());
+                self.blocked = Some(message);
+            }
+            PromptReach::OnTheMacsScreen { why } => {
+                self.notice = Some(format!(
+                    "The trust changes below need an administrator authorization that macOS shows \
+                     on the Mac's own screen, and {why}: answer it there or over Screen \
+                     Sharing. If nobody can, the changes fail and nothing is changed."
+                ));
+            }
+            PromptReach::Here => {}
+        }
     }
 
     /// Step 4.
@@ -409,6 +581,7 @@ impl Run<'_> {
         let Some(system_trust) = self.ctx.system_trust.clone() else {
             return;
         };
+        self.assess_session(system_trust.as_ref());
         let record_path = self.ctx.record_path();
         for state in states {
             if state.stale {
@@ -417,6 +590,7 @@ impl Run<'_> {
                 };
                 let trust = system_trust.clone();
                 let path = record_path.clone();
+                let session = self.session.clone();
                 self.propose(
                     state.role,
                     Some(&sha),
@@ -430,10 +604,12 @@ impl Run<'_> {
                     ),
                     "Remove the stale trust? [y/N] ",
                     &mut || {
-                        trust.untrust(&pem, &sha)?;
+                        trust
+                            .untrust(&pem, &sha)
+                            .map_err(|error| ChangeError::from(diagnose(&error, &session)))?;
                         let mut record = TrustRecord::load(&path).map_err(|e| e.to_string())?;
                         record.remove(&sha);
-                        record.save(&path).map_err(|e| e.to_string())
+                        record.save(&path).map_err(|e| ChangeError::from(e.to_string()))
                     },
                 );
                 continue;
@@ -471,6 +647,9 @@ impl Run<'_> {
                     // server's fingerprint report is trusted.
                     let verified = match self.mode {
                         Mode::Explain => Ok(state.cert_pem.clone()),
+                        // Nothing can be trusted from this session: the
+                        // change fails without fetching (decision Q102).
+                        Mode::Apply if self.blocked.is_some() => Ok(state.cert_pem.clone()),
                         Mode::Apply => remote.verified().await.map(Some),
                     };
                     match verified {
@@ -522,6 +701,7 @@ impl Run<'_> {
     ) {
         let trust = system_trust.clone();
         let path = record_path.to_path_buf();
+        let session = self.session.clone();
         let (pem_for_make, sha_for_make) = (pem.clone(), sha.clone());
         self.propose(
             role,
@@ -541,11 +721,11 @@ impl Run<'_> {
             &mut || {
                 let (Some(pem), Some(sha)) = (pem_for_make.as_deref(), sha_for_make.as_deref())
                 else {
-                    return Err("the certificate is not available".to_string());
+                    return Err("the certificate is not available".to_string().into());
                 };
                 let inspected = ca::inspect(pem).map_err(|error| error.to_string())?;
                 if inspected.sha256 != sha {
-                    return Err("the certificate changed since it was checked".to_string());
+                    return Err("the certificate changed since it was checked".to_string().into());
                 }
                 // Never a CA without the name constraints.
                 let declared = match role {
@@ -558,13 +738,47 @@ impl Run<'_> {
                 };
                 ca::require_name_constrained(&inspected, &declared)
                     .map_err(|error| error.to_string())?;
-                trust.trust(pem, sha)?;
+                trust
+                    .trust(pem, sha)
+                    .map_err(|error| ChangeError::from(diagnose(&error, &session)))?;
                 let mut record = TrustRecord::load(&path).map_err(|e| e.to_string())?;
                 record.add(role, sha, pem);
-                record.save(&path).map_err(|e| e.to_string())
+                record.save(&path).map_err(|e| ChangeError::from(e.to_string()))
             },
         );
     }
+}
+
+/// How an operator keeps a serve-remote key on a headless Linux host as a
+/// systemd credential instead of `key_file` (decision Q62,
+/// `specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "A headless
+/// Linux proxy host"). The commands need root, which this command never
+/// obtains, so it only names them.
+fn systemd_credential_steps(key_file: &str, state_dir: &str) -> String {
+    format!(
+        ". On a headless Linux host, keep it as an encrypted systemd credential instead: as root, \
+         `systemd-creds encrypt --with-key=host+tpm2 --name={CA_KEY_CREDENTIAL_NAME} {key_file} \
+         /etc/credstore.encrypted/{CA_KEY_CREDENTIAL_NAME}` (`--with-key=host` without a TPM2), \
+         add `LoadCredentialEncrypted={CA_KEY_CREDENTIAL_NAME}:/etc/credstore.encrypted/\
+         {CA_KEY_CREDENTIAL_NAME}` to the serve-remote unit, restart it, and delete the file by \
+         running this command where the credential is decrypted as at the unit's start: {}",
+        credential_context_command(state_dir)
+    )
+}
+
+/// The command that runs `fix-proxy-trust` in the serve-remote unit's
+/// credential context (decision Q62): a transient unit with the same user
+/// and the same `LoadCredentialEncrypted=`, so the service manager decrypts
+/// the credential exactly as the next start of the unit will, and this
+/// command reads it before deleting `ca-key.pem`. `--pty` keeps the
+/// confirmation interactive.
+fn credential_context_command(state_dir: &str) -> String {
+    format!(
+        "as root, `systemd-run --pty --wait --collect -p User=<the unit's User=> -p \
+         LoadCredentialEncrypted={CA_KEY_CREDENTIAL_NAME}:/etc/credstore.encrypted/\
+         {CA_KEY_CREDENTIAL_NAME} ah health fix-proxy-trust --proxy-state-dir {state_dir}` (the \
+         same User= and LoadCredentialEncrypted= path as the unit)"
+    )
 }
 
 fn describe_action(action: Action) -> &'static str {

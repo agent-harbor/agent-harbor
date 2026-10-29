@@ -1,0 +1,36 @@
+#+TITLE: An e-mail whose From header names the user is marked as the user's own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, SDS9 review (code reading of =crates/ah-history-adapters/src/email/mod.rs=; not reproduced by a test)
+  :area: crates/ah-history-adapters/src/email/ (=threads_of=, Gmail, Outlook, IMAP)
+  :END:
+
+* Observed
+
+  =threads_of= gives a message the =self= role when its =From= address equals
+  the account's own address. The =From= header is the sender's to write: a
+  message from anyone that claims to come from the user's address (common in
+  spam and phishing, and delivered when the receiving provider does not
+  reject DMARC failures) is stored as the user's own message. An agent that
+  reads the history then sees text the user never wrote attributed to the
+  user, which an instruction-following agent may weigh as the user's own
+  words.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "History adapters as implemented
+  (SDS9)", "Conversations": "the account's own id or address is =self=". For
+  e-mail the platform knows which messages the user sent, and the role should
+  come from that, not from a header any sender sets.
+
+* Suggested direction
+
+  Use the provider's own evidence of authorship: Gmail's =SENT= label
+  (=users.threads.get= returns =labelIds=), Graph's =sentItems= folder (or
+  =from= together with the =isDraft=/=parentFolderId= of Sent Items), and for
+  IMAP the configured Sent mailbox. Mark a message whose =From= is the user's
+  address but which the provider did not send as =other-human=, and test it
+  with a spoofed message on each adapter's double.

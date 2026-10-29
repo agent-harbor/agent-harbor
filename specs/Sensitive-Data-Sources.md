@@ -37,15 +37,17 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 
 ## Implementation Status
 
-| Component                                            | Status | Notes                                                                                                                                                                                                  |
-| ---------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                    |
-| Data-source configuration and grants                 | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                          |
-| Composition with repository provider/account routing | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))    |
-| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores are not yet                                                       |
-| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                     |
-| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                         |
-| Authenticated endpoints (database and RPC brokers)   | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10)) |
+| Component                                                         | Status | Notes                                                                                                                                                                                                                                                                          |
+| ----------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Chat/session history store and REST endpoints                     | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                                                                                            |
+| Data-source configuration and grants                              | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
+| Composition with repository provider/account routing              | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                            |
+| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9                                                                                                                                |
+| Daemon authentication, session capability tokens                  | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                                                                                             |
+| Step-up, read budgets, masking, audit                             | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
+| Authenticated endpoints (database and RPC brokers)                | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
+| History conversation model, `ah history`, `ah mcp history`        | ⚠     | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
+| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠     | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
 
 ## Authoritative Requirements
 
@@ -150,10 +152,10 @@ Same-user malware is assumed to be able to capture the screen and run OCR on
 it, so anything an Agent Harbor UI displays can be extracted. The goal is not
 to prevent that, which is impossible on an ordinary desktop, but to make a
 **full extraction** slow, visible and incomplete: displaying content costs read
-budget like fetching it, secrets stay masked unless revealed one at a time, and
-every reveal is audited. Observed: an automated loop that pages through the
-history in the GUI exhausts the principal's read budget at the same point as
-the equivalent API loop, and gets masked secrets throughout.
+budget like fetching it, secrets stay masked unless a step-up lifts masking for
+the grant, and every reveal is audited. Observed: an automated loop that pages
+through the history in the GUI exhausts the principal's read budget at the same
+point as the equivalent API loop, and gets masked secrets throughout.
 
 ## Current state
 
@@ -165,12 +167,22 @@ What exists today, stated plainly so the planned work is measured against it:
   default for a loopback daemon. Since SDS5 the data endpoints refuse that
   path and require a session token, a UI credential or a validated REST
   credential ([as implemented](#daemon-authentication-as-implemented-sds5)).
-  The rest of the loopback REST API still takes it.
+  Since the Fleet-Session-Archive FSA5 follow-up the session search
+  (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`) is a
+  `session-history` data endpoint too. The rest of the loopback REST API still
+  takes it, including a session's `/events`, `/conversation` and `/recording`
+  routes, which serve one recording's events.
 - Since SDS6 every content read through those endpoints is charged to the
   principal's read budget, masked, and recorded in the hash-chained audit log;
   a human over budget, or reading a `human-access = "step-up"` source, steps up
   first ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)).
-  The CLI's `ah chat-history` reads still open the store directly.
+  The CLI's `ah chat-history` reads still open the store directly outside a
+  session.
+- Since SDS8 agents read history only through the daemon, one source at a
+  time: `ah history`, `ah mcp history` and the live chat tools call
+  `/api/v1/history/*` with the session's token, and the conversation model
+  sits behind a store seam SDS3 replaces
+  ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8)).
 - Since SDS1 the history master key is read from the OS store first and is
   kept only there on macOS and Windows; Linux uses a `0600` key file only when
   configured or without a Secret Service. There is no fallback key: history
@@ -181,7 +193,8 @@ What exists today, stated plainly so the planned work is measured against it:
   and CLI databases, key files, `recordings/` and the credential `vault/`
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
-  Mail and chat client stores are not hidden yet.
+  Since SDS9 the local stores of the mail and chat clients are hidden too
+  ([as implemented](#history-adapters-as-implemented-sds9)).
 - On macOS, a sandbox profile with networking enabled could reach the daemon's
   loopback port, because the Seatbelt network rule was all or nothing. Since
   SDS5 the default launcher denies the daemon's main REST port in such
@@ -193,14 +206,15 @@ What exists today, stated plainly so the planned work is measured against it:
 
 A data source is a named store the daemon can serve content from:
 
-| Kind               | Content                                                                                         |
-| ------------------ | ----------------------------------------------------------------------------------------------- |
-| `llm-chat-history` | Web LLM conversations (backfilled or interactive) and `ah ask` consultations                    |
-| `session-history`  | Coding-session transcripts, events, `.ahr` recordings                                           |
-| `messages`         | Messages received or sent through the chat adapters (Slack, Telegram, Matrix, Zulip, WhatsApp)  |
-| `email`            | Messages through the e-mail adapter                                                             |
-| `directory`        | A directory tree on the host (notes, documents, exports), served by the sandbox, not the daemon |
-| `endpoint`         | A database or RPC service reached through a harness-authenticated local port                    |
+| Kind               | Content                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `llm-chat-history` | Web LLM conversations (backfilled or interactive) and `ah ask` consultations                                       |
+| `session-history`  | Coding-session transcripts, events, `.ahr` recordings                                                              |
+| `messages`         | Team chat and personal messaging read by the history adapters (Slack, Discord, Telegram, WhatsApp, Apple Messages) |
+| `email`            | Mailboxes read by the history adapters (Gmail, Outlook, IMAP)                                                      |
+| `forums`           | Forum, issue-tracker and code-review threads read by the history adapters (GitHub, GitLab; SDS9)                   |
+| `directory`        | A directory tree on the host (notes, documents, exports), served by the sandbox, not the daemon                    |
+| `endpoint`         | A database or RPC service reached through a harness-authenticated local port                                       |
 
 A source can be **partitioned by account**, so that, for example, the history of
 a company LLM account and a personal one, or a work mailbox and a private one,
@@ -436,6 +450,10 @@ A session `S` can read source `D` only when all three hold:
   daemon socket under `$AH_HOME` stays reachable, and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
 - The local stores of the mail and chat clients the adapters use.
+  ✓ Delivered by SDS9 in the same set (`crates/ah-domain-types/src/client_stores.rs`,
+  joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
+  stores a history account names are hidden like a directory source the session
+  is not granted ([as implemented](#history-adapters-as-implemented-sds9)).
 
 The daemon's loopback port is reachable from a session only through the
 session's capability token. On Linux this is the existing per-port exception.
@@ -482,7 +500,18 @@ Account-Limits-Dashboard AL7 they serve the daemon's credential registry
 (account names, credential kinds and expiry, enrolled factor labels,
 browser-session origins and each account's `limits_summary`), the same
 account data as `/api/v1/account-limits`, and a separate source would grant
-the same names twice. A request with any other method on that tree is not a
+the same names twice. The `GET` and `HEAD` requests of the session search,
+`/api/v1/search/sessions` and `/api/v1/sessions/{id}/excerpt` (exactly these
+two paths, so no other route under `/api/v1/sessions/` is classified), are
+data endpoints of the `session-history` source: they serve the full text of
+every recorded session through the session index, the coding-session entries
+of the chat history store
+([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4). Their reads are
+charged, masked and audited as SDS6 describes for the history reads, a search
+as one snippet per hit and an excerpt as one transcript. The session's other
+routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet
+and keep the tenant-zero path (Current state). A request with any other
+method on the credentials tree is not a
 data endpoint: it keeps the owner model of
 [Credential-Automation.md](Credential-Automation.md) M12, and the daemon's
 registry-backed provider refuses every such action (`400`). A data credential
@@ -496,7 +525,7 @@ accepts only these credentials, and answers `401` with problem type
 
 | Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified history endpoint, until SDS8 splits it); otherwise `403 data-source-not-granted`                                                                                                                                                                                                            |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                           |
 | `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below)                                                                                                                                                                                                                                                                                                                                                     |
 | Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none` |
 | `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                             |
@@ -588,8 +617,8 @@ and whose main executable is either the daemon's own executable file or the
 **same-build CLI** recorded beside it (below). Only credential-minting
 requests require the check: the other control-socket requests are also made by
 agents inside sandboxes, which run the same signed binary and are told apart
-by the sandbox attestation instead. CLI and TUI reads of history over REST
-arrive with SDS8 and will use a connection-bound GUI token minted the same way.
+by the sandbox attestation instead. Since SDS8 the CLI reads history over REST
+(`ah history`) with a connection-bound GUI token minted the same way.
 
 **Same-build CLI (unsigned daemons).** A host that pins the flake by revision
 runs two Agent Harbor executables of one revision: the app's bundled
@@ -688,9 +717,11 @@ principal. Methods, configured by `step-up-methods`:
   sources.
 
 A grant raises the principal's read budget and satisfies
-`human-access = "step-up"`. Lifting masking is a separate, per-item grant with
-its own small budget ([Display is disclosure](#display-is-disclosure)), so one
-step-up does not unmask a whole conversation on screen.
+`human-access = "step-up"`. The same grant also lifts masking: a step-up
+unmasks the conversation grant-wide for the grant's lifetime
+([Display is disclosure](#display-is-disclosure)), not one value at a time, and
+the lift ends when the grant does. Lifting masking is not separately budgeted;
+it rides the step-up grant.
 
 ### Read budgets
 
@@ -707,8 +738,8 @@ Before content leaves the daemon, secrets are replaced with typed placeholders
 (`[masked: api-key …1a2b]`). Masking reuses the detectors of
 [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) plus high-entropy
 token heuristics. Masking is applied server-side for every principal, so the
-WebUI, Electron, TUI and CLI all show the masked form. A per-item unmask grant
-returns that one value unmasked, for that principal only, for a short time
+WebUI, Electron, TUI and CLI all show the masked form. A live step-up grant
+lifts masking grant-wide, for that principal only, for the grant's lifetime
 ([Display is disclosure](#display-is-disclosure)). Agent sessions always get
 masked content.
 
@@ -721,13 +752,12 @@ The UIs are a read path like any other (SDS-AREQ12):
   principal's read budget exactly as the API fetch of the same content would
   be. Over budget, the UI shows titles and metadata only, with the
   step-up prompt.
-- **Unmasking is per item, short-lived and separately budgeted.** Step-up
-  reveals one masked value (one secret in one message), not a whole
-  conversation. The revealed value is shown for a short time (default 30
-  seconds) and then masked again, and it is not left on screen when the view
-  changes. Unmask grants have their own small budget (default 10 per hour),
-  separate from the read budget. Copying a revealed value to the clipboard is
-  audited, and the clipboard is cleared after a timeout where the OS allows it.
+- **Unmasking is grant-wide and rides the step-up grant.** A step-up lifts
+  masking for the whole conversation, for that principal only, and the revealed
+  content is shown for the grant's lifetime and masked again when the grant
+  ends. Lifting masking is not separately budgeted; it rides the step-up grant.
+  Copying a revealed value to the clipboard is audited, and the clipboard is
+  cleared after a timeout where the OS allows it.
 - **Capture exclusion is cheap friction, not protection.** Windows that show
   revealed secrets set `WDA_EXCLUDEFROMCAPTURE` on Windows
   (`SetWindowDisplayAffinity`) and `setContentProtection(true)` in Electron on
@@ -807,7 +837,13 @@ principal:
 
 A transcript fetch (`GET …/sessions/{id}`) is one session; a list or search
 (`GET …/sessions`) is one snippet per result; bytes are the serialized
-response. The handler builds the response, then charges it in one locked step
+response. The session search of `session-history` is charged the same way:
+`GET /api/v1/search/sessions` one snippet per hit, and
+`GET /api/v1/sessions/{id}/excerpt` one session, because repeated excerpts
+with different `around` text would otherwise read a whole session without
+touching the transcript budget. Only a single-user server charges, masks and
+audits them; a multi-tenant server's one REST-credential ledger would be
+shared by every tenant. The handler builds the response, then charges it in one locked step
 with the check, so concurrent reads cannot together exceed the budget, and a
 response that does not fit is not sent. A cheap check before the store is
 opened refuses a principal whose budget is already spent. A dimension a read
@@ -922,15 +958,15 @@ URL, tags and metadata values. Agent sessions always get masked content. A
 human gets masked content unless the source sets `masking = false` or, as the
 SDS6 milestone specifies, the UI credential holds a live step-up grant.
 
-**Open conflict, for the operator.** The grant-wide lift follows the SDS6
-milestone and the Key Integration Tests line "After a step-up it succeeds,
-unmasked", which SDS6's verification test implements. It conflicts with
-§ "Step-up" ("Lifting masking is a separate, per-item grant with its own
-small budget") and with § "Display is disclosure" (SDS-AREQ12, SDS27), under
-which one step-up never unmasks a whole conversation. The operator has not
-decided which governs; the Key Integration Tests line is left as written
-until they do. `ContentRead::masks` in `crate::data_access` is the one place
-the decision is made, so SDS27's per-item unmasking replaces it there.
+**Resolved by the operator (2026-10-29): masking lifts grant-wide.** The
+operator decided that a step-up lifts masking for the whole grant — the entire
+conversation, for the grant's lifetime — not one value at a time. This is the
+SDS6 behaviour as shipped, and the Key Integration Tests line "After a step-up
+it succeeds, unmasked" stands as written. The earlier per-item unmasking of
+§ "Step-up" and § "Display is disclosure" (SDS-AREQ12, SDS27) is not adopted;
+those sections now state the grant-wide rule. `ContentRead::masks` in
+`crate::data_access` remains the one place the decision is made, and SDS27
+implements the grant-wide rule there.
 
 **Audit.** Three verbs in the policy decision log: `data-source.read` (every
 read, admitted or refused), `data-source.step-up` (every attempt the lockout admits; an attempt refused during a lockout is not recorded, the lockout raises a notification instead) and
@@ -957,9 +993,10 @@ reach the deployment owner's WebUI inbox through the notification router
 wired.
 
 **The CLI's direct store reads.** `ah chat-history list`, `search`, `show` and
-`export` open the history store with its key, outside the daemon. Until SDS8
-moves them onto the daemon they refuse to run when either source needs a
-step-up, and mask what they print when masking is on; they are not budgeted or
+`export` open the history store with its key, outside the daemon. Outside a
+session they still do (inside one they are the daemon-backed view of `ah
+history` since SDS8, and `export` is refused); they refuse to run when either
+source needs a step-up, and mask what they print when masking is on; they are not budgeted or
 audited. The refusal keeps the user on the audited path; it does not stop a
 same-user process, which can read the store's key the same way these commands
 do until the key moves out of its reach (SDS3, SDS21–SDS23).
@@ -983,7 +1020,8 @@ accepted:
 - **Restarts.** Budgets, grants and the lockout reset when the daemon
   restarts.
 - **Other data endpoints.** Budgets, masking, `human-access` and the read
-  audit cover the two history sources. The `account-limits` data endpoints
+  audit cover the two history sources, including the session search's two
+  `session-history` routes on a single-user server. The `account-limits` data endpoints
   (`/api/v1/account-limits` and, since Account-Limits-Dashboard AL7, the
   reads of `/api/v1/credentials`), added alongside SDS6, are authenticated
   like every data endpoint (SDS5) but are not yet budgeted, masked or
@@ -1074,8 +1112,9 @@ api = "openai-compatible"                      # or anthropic-compatible
   which partition a history item belongs to, so a read of a source is judged
   by the source and all its configured partitions together (the strictest
   `human-access` and budgets, the intersection of the lists): sound, and
-  coarser than per-item partitions, which arrive with SDS8's conversation
-  model.
+  coarser than per-item partitions. Since SDS8 every conversation carries its
+  partition, but the read path still judges a source by all of them
+  ([as implemented (SDS8)](#history-conversation-model-and-delivery-as-implemented-sds8)).
 - A configuration that does not resolve still fails closed: history sources
   at `human-access = "step-up"`, and no source offered to agents.
 
@@ -1532,6 +1571,431 @@ returned. It never holds a literal value, a result, or the credential.
 - **MySQL and Redis** brokers do not exist; their protocols are refused at
   configuration time.
 
+### History conversation model and delivery as implemented (SDS8)
+
+The decisions below settle what § "History adapters on the conversation
+model" and § "Delivery to agents" leave open. They are implemented in
+`crates/ah-domain-types/src/conversation.rs` (the model),
+`crates/ah-local-db/src/history.rs` and `history/query.rs` (the store seam,
+search and sync cursors), `crates/ah-rest-server/src/handlers/history.rs`
+(the REST endpoints), `crates/ah-rest-server/src/handlers/chat_tools.rs`
+(the live chat tools), `crates/ah-rest-server/src/data_auth.rs` (the
+token rules) and `crates/ah-cli/src/history_cmd.rs` with `history_cmd/`
+(`ah history`, `ah mcp history`, the `ah chat-history` view).
+
+**The model extends the live one.** `InboundMessage`, `BoundedThread` and
+`ConversationUnit` moved from `ah-bot-manager` to
+`ah_domain_types::conversation` (re-exported unchanged), so the history store,
+which `ah-bot-manager` depends on, can build on them. A `HistoryMessage` is an
+`InboundMessage` (its `platform_message_id` is the message's id within the
+conversation) plus `role` (`self`, `other-human`, `bot`, `llm`),
+`platformTime`, `editedAt`, `replyTo`, `reactions` and `attachments` (name,
+media type, URL, extracted text). A `Conversation` carries its id, `source`,
+`partition`, `platform`, `platformConversationId`, `unit`, `title`,
+`participants`, first and last activity, `messageCount` and `url`. A
+transcript maps onto a `BoundedThread` (the first message is the body, the
+rest the comments). These are also the JSON of `/api/v1/history/*`, of `ah
+history --format json` and of the MCP tools' structured content, so their
+field names are a stable contract (a test pins them).
+
+**The store seam, and what SDS3 replaces.** `ah_local_db::history::HistoryStore`
+is the only interface readers use: sources, conversations, search, transcript,
+thread, sync cursors. `EncryptedHistoryStore` implements it over today's
+row-encrypted `chat_sessions` in `daemon.sqlite`, since SDS3 has not landed:
+
+- a chat session is an `llm-chat-history` conversation partitioned by
+  `<provider>:<account>` (the account e-mail, else the browser profile),
+  exactly the partition names `[data-sources."llm-chat-history:<p>"]` uses; a
+  coding session is a `session-history` conversation without a partition; each
+  turn is a message, and a turn's citations are its attachments;
+- the message fields a turn has no column for (reply parent, reactions,
+  edits, another author, attachments without a URL) are kept inside the
+  encrypted payload's metadata, so the model round-trips through the store;
+- **search narrows with the blind index and verifies with FTS5 in memory.**
+  The lowercased 3-grams of the query's indexable words are looked up as keyed
+  HMACs in `chat_blind_index`, the candidates (at most 1 000, most recently
+  active first; without an indexable word, the 2 000 most recent) are
+  decrypted (the caps count only conversations of the sources the reader may
+  read, classified by their plaintext columns first, so another source can
+  neither crowd them out nor be measured through them), passed through the reader's content filter, and indexed in a
+  private in-memory SQLite database with two FTS5 tables: `unicode61
+remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
+  substrings. A conversation matches when every term matches in it (by word,
+  or as a substring when every term has at least three characters); it is
+  ranked by `bm25()` with the title weighted 3:1 (a substring-only match counts
+  half), multiplied by a recency factor from 1.5 (active now) down towards
+  1.0 over a few months. No FTS5 table is ever written to `daemon.sqlite`: its
+  shadow tables would hold every word in the clear
+  ([Encrypted-Chat-History-Database.md § 2.1](Encrypted-Chat-History-Database.md#21-threat-model)).
+  SDS3's page-encrypted `history.sqlite` replaces the blind index and the
+  per-query index with the on-disk FTS5 indexes it already plans; the query
+  language, the model and every caller stay as they are;
+- **content is filtered before it is indexed.** The REST layer passes the
+  daemon's masking as the filter whenever the read is masked (always for an
+  agent), so a masked secret can be neither matched nor quoted in a snippet,
+  and the masked count reaches the audit record. The filter covers every text
+  field of the model, not only bodies and titles: ids (a message's, its
+  author's, its reply parent and thread), reaction labels, attachment kinds,
+  the partition, the platform and its conversation id; only the
+  conversation's own id (the handle a reader passes back), the fixed
+  vocabulary and the times are left as they are;
+- **sync cursors** are rows of `history_sync_cursors` (source, partition, a
+  position sealed under the history key, completion, a count), one per source
+  partition. `sync_adapter` drives a `HistoryAdapter` a page at a time and
+  writes each page's conversations, then its cursor; a page written twice is
+  harmless because a conversation written again replaces itself, so an
+  interrupted sync resumes after the last page whose cursor was written. The
+  store refuses a page of a source it does not know and a conversation that
+  does not belong to the page's partition (since SDS9 it holds the adapter
+  sources too: [as implemented (SDS9)](#history-adapters-as-implemented-sds9)).
+
+**The query language** is small on purpose: whitespace-separated terms that
+must all match, `"quoted phrases"` (an unterminated quote runs to the end),
+and `word*` prefixes of at least three characters. Everything else is literal
+text: `OR`, `NOT`, `NEAR(…)`, `title:x`, `^x`, parentheses and SQL are
+words. Each term is emitted as an FTS5 string literal (quotes doubled), the
+one construct that cannot carry an operator, and the expression is a bound
+parameter. A query is at most 512 bytes and 16 terms; an empty one, or one of
+punctuation only, is `400`.
+
+**REST: one source at a time.** `/api/v1/history` is a data endpoint of both
+history sources, but unlike `/api/v1/chat-history` (which still needs a token
+listing both, because it serves both at once) a session token needs to list
+only **one** of them (`data_auth::requires_every_source`), and the handlers
+then read exactly the sources the token lists:
+
+| Route                                                                   | Reads                                                                 | Charged                           |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------- |
+| `GET /api/v1/history/sources`                                           | sources, counts per partition (no content)                            | bytes (partitions are accounts)   |
+| `GET /api/v1/history/conversations`                                     | conversations, newest first (at most 200)                             | a snippet per conversation, bytes |
+| `GET /api/v1/history/search?q=`                                         | conversation-level hits with a snippet                                | a snippet per hit, bytes          |
+| `GET /api/v1/history/conversations/{id}`                                | one transcript                                                        | one transcript, bytes             |
+| `GET /api/v1/history/conversations/{id}/thread?message=&before=&after=` | the messages around one (at most 50 on each side, plus replies to it) | one transcript, bytes             |
+
+The filters are `source` (comma-separated), `partition`, `participant`,
+`platform`, `after` and `before` (RFC 3339). For an agent session the read
+covers the sources its token lists that the configuration still offers to
+agents; asking for another source is `403 data-source-not-granted`, a
+conversation of another source is `404` even by its id (its existence is not
+disclosed), and when none of the token's sources is offered any more the read
+is judged against them so the governance refuses it (`403`, audited). A human
+reads every source by default. Every route goes through `ContentRead` like
+the chat-history routes: the governance probe before anything is loaded, the
+governing set recorded before anything is served (**first access joins the
+session's governing set**, also for the sources listing), the budget, masking
+and the hash-chained audit (resources `history/sources`, `history/search`,
+`history/conversations/<id>[/thread]`, `history/recent/<room>`). The routes
+are not in the published OpenAPI document, like the chat-history routes.
+
+**`ah history`** (`sources`, `list`, `search`, `show`, `thread`; Markdown by
+default, the model's JSON with `--format json` or `--json`;
+[CLI/history.md](CLI/history.md)) never opens the store. Inside a session
+(`AH_SESSION_TOKEN` set) it presents the token on the session listener
+(`AH_DAEMON_SESSION_URL`), the only daemon port a sandbox reaches; a token
+without the listener is an error, never a fallback to another credential or to
+the store. Outside a session it uses a connection-bound GUI token minted over
+the control socket, like `ah audit data-sources`, so the human's budget,
+step-up and masking apply.
+
+**`ah chat-history` as a view.** Inside a session, `ah chat-history list`,
+`search` and `show` run as `ah history list|search|show` (`--kind chat` is
+`--source llm-chat-history`, `coding` is `session-history`, `all` every source
+the token lists; `--service` is the platform and `--browser-profile` a
+participant; `--origin` has no counterpart and is ignored) and print `ah
+history`'s output; `export` is refused. **Deviation:** outside a session they
+keep reading the store directly (SDS6's step-up refusal and masking, no
+budget or audit), because the plan requires their existing behaviour and
+tests to keep working; moving the human path onto the daemon is left open.
+
+**`ah mcp history`** serves `history_list_sources`, `history_search`,
+`history_get_conversation` and `history_get_thread` over stdio (MCP
+`2024-11-05`), each calling the same endpoint as the matching `ah history`
+subcommand. The text content is the Markdown rendering and the structured
+content the model's JSON. A refusal is a tool result with `isError: true` and
+the status and problem type in its structured content (`403`,
+`data-source-not-granted`), so the agent can reason about it. **Decision:**
+the server runs only inside a session, with its token. An MCP client outside
+Agent Harbor is an agent the daemon cannot govern, and serving it a human's
+credential would give it the human's view without the session governance every
+agent read is held to.
+
+**The live chat tools.** `POST /api/v1/chat/tools/search-messages` and
+`/recent-history` accept a session capability token on a single-user daemon
+and on the session listener (`data_auth::is_session_tool_route`); every other
+non-data route still refuses one. With a token that lists a history source,
+search-messages adds the history hits of the token's offered sources in a
+`history` field and recent-history adds the last `n` messages of the history
+conversation the `room_id` names (its id or its platform id), both through the
+same governed read path. The "corresponding source" of § "Delivery to agents"
+is read as the conversation-model sources the token lists: today the two
+history sources, and `messages` when SDS9 brings it. A refused history read
+serves no history and says why in `historyError`, without failing the call.
+**A session token is served the history only.** The live buffer
+(`channel_messages`, the team chats a bot relays) is not a source a token can
+list, so for a session `messages` stays empty and the Slack fallback is not
+called; a token that lists no history source is refused with `403
+data-source-not-granted`, as every session token was on these routes before
+SDS8: admitting one would serve a sandboxed session the live buffer, unmasked,
+unbudgeted and unaudited. (SDS9's `messages` source holds the adapters'
+history, which a token listing it now reads here; the live buffer is still
+not served to a session: an open item of SDS9.) Without a token the tools answer exactly
+as before.
+
+**What SDS8 does not do.** Known gaps:
+
+- **Per-item partition governance** is still coarse: a read of a source is
+  judged by the source and all its configured partitions together (SDS7),
+  although every conversation now carries its partition. A grant that names
+  only a partition (`llm-chat-history:<p>`) reads nothing on the history
+  routes: the token must list the source itself (fail closed).
+- **Attachment text is not searched** today: the blind index covers titles and
+  message bodies only, so the candidates never include a conversation that
+  matches only in an attachment. SDS3's FTS indexes can cover it. (Since
+  SDS9 the adapter sources' blind index covers attachment text, and every
+  search matches and quotes it.)
+- **The blind index caps what it indexes** (4 096 words and 3-grams per
+  conversation, secrets and stop words excluded), so a word far into a long
+  conversation may not make it a candidate; the old ranker had the same limit.
+- **No production adapter writes sync pages yet**: the cursors and the driver
+  exist and are tested with a deterministic adapter; SDS9's adapters and
+  SDS11's background backfill are their first writers. The existing
+  `chat_backfill_cursors` of the web LLM backfill stay where they are.
+  A page carries a partition label, not the provider account id a backfill
+  provider's chat must be keyed by
+  ([Chat-History-Sync-State.md](Chat-History-Sync-State.md) §4.4 invariant 1),
+  so the store refuses a page of `chatgpt`, `claude`, `gemini` or `grok`
+  until those adapters carry the key. (Since SDS9 a page carries its
+  provider account, `SyncPage::account`, and such a page is keyed
+  `id:<account id>`.)
+- **The WebUI and the GUI** still read `/api/v1/chat-history`.
+- **Filters see unmasked fields.** The `participant` and `partition` filters
+  are matched against the stored conversation before it is masked, so a
+  masked reader can confirm a guessed secret-shaped participant name one
+  query at a time
+  ([issue](../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org)).
+- **An empty read is free.** A `404` by id, and a `chat_recent_history` room
+  lookup that finds nothing (a decrypting scan of up to 2 000 conversations),
+  are neither charged nor audited, as on the chat-history tree; a search's
+  candidates are bounded in number, not in bytes
+  ([issue](../issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org)).
+- **Platforms.** The CLI, MCP and REST parts are platform-neutral and verified
+  on Linux, the sandbox path through the real Linux sandbox; macOS and Windows
+  have not run them.
+
+### History adapters as implemented (SDS9)
+
+The decisions below settle what § "History adapters on the conversation
+model" leaves open. They are implemented in `crates/ah-history-adapters`
+(the adapters, their HTTP edge, the extraction, the deterministic doubles),
+`crates/ah-config-types/src/data_sources/history_accounts.rs` (the account
+configuration), `crates/ah-local-db/src/history.rs` and
+`history/adapter_store.rs` (the store), `crates/ah-rest-server/src/history_sync.rs`
+and `handlers/history.rs` (the daemon's runner and `POST
+/api/v1/history/sync`), `crates/ah-domain-types/src/client_stores.rs` (the
+client stores the sandbox hides), and `crates/ah-cli/src/history_cmd.rs`
+(`ah history sync`, the Apple Messages reader). The user guide is
+[docs/guides/connecting-communication-history.md](../docs/guides/connecting-communication-history.md).
+
+**One source per family.** Team chat and personal messaging write
+`messages` (the data-source table above lists both kinds of platform under
+it), e-mail writes `email`, and forums and issue trackers write a new kind,
+`forums`, because the table has no kind for them and an issue tracker's
+reviews are not the user's chats: a grant for Slack must not also be one for
+GitHub. `forums` is a history kind like the others (it can be partitioned, it is in the
+schema, offered to agents only by the user's configuration).
+
+**One partition per account, keyed by the provider's id.** An account's
+partition is `<platform>:<provider account id>`, the id the platform's own
+identity call names (`auth.test`'s `<team id>.<user id>`, Gmail's profile
+address, Graph's user id, GitHub's and GitLab's numeric user ids, the IMAP
+login or `<login>@<host>`), never
+a label the user chose, so two labels of one account cannot split it and a
+renamed account keeps its history (the HBR8 lesson,
+[Chat-History-Sync-State.md](Chat-History-Sync-State.md) §4.4 invariant 1).
+Every sync page carries its account (`ah_local_db::history::SyncAccount`),
+and the store refuses an adapter page without one, written to another
+partition, or holding another platform's conversation. A configured
+`account` pins the id: a credential that signs in as another account fails
+the sync rather than fill another partition. An export or a local store has
+no identity call, so its configuration must name its `account`. The same
+page shape now carries an `llm-chat-history` page's provider account, which
+the store keys `id:<account id>` (closing the SDS8 gap).
+
+**Accounts.** `[history-accounts.<name>]` (`platform`, `credential`,
+`account`, `api-base`, the IMAP `host`/`port`/`security`/`username`/`mailboxes`,
+GitHub `repositories`, an export's `path` and `self-names`, `max-pages`) is
+defined only by a layer that may widen, like an endpoint's or a directory's
+definition: a repository that could define an account could make the daemon
+send a vault credential to an API base of its choosing, or read a file of its
+choosing into the history. A definition from another layer is ignored and
+reported. The credential is only a `vault:<name>` reference to a vault service
+credential, resolved in the daemon by the endpoint brokers' resolver; a
+value is a configuration error whose message never repeats it. An API base
+is https, or http only to a loopback host; IMAP is TLS from the first byte
+(RFC 8314), plaintext only to a loopback server.
+
+**The daemon runs the adapters; a human starts them.** `POST
+/api/v1/history/sync` (`ah history sync [--account <name>]`) is served to a
+human UI only: an agent session (whatever it is granted, on either listener)
+and a REST credential get `403`, because a sync makes the daemon sign in to
+the user's accounts. `ah history sync` refuses inside a session before it
+asks. One sync of an account runs at a time (a second is reported `busy`).
+Each account's outcome is reported without content or credential (the
+partition, the conversations written, whether it is complete, or the failure's
+kind: `auth`, `rate-limited`, `malformed`, `status`, `transport`,
+`account-mismatch`, `credential`, `config`, `io`), and audited as a
+`data-source.sync` record naming the account by its configured name, never
+by the provider id its partition holds. A complete cursor is reopened before
+a sync (`HistoryStore::reopen_sync_cursor`), and every adapter's final
+position is a valid start for an incremental pass (Slack's newest `ts`,
+Gmail's `after:`, IMAP's highest UID per mailbox and `UIDVALIDITY`, GitHub's
+`since`, an export's fingerprint, Apple Messages' highest `ROWID`).
+Scheduling syncs in the background is SDS11's.
+
+**The store keeps the adapter sources apart and sealed.** They are written to
+`history_conversations` and `history_blind_index` in the history database,
+never to `chat_sessions`: every legacy reader of `chat_sessions` (the
+`/api/v1/chat-history` tree, the WebUI's sidebar, `ah chat-history`) serves
+that table to any reader of `llm-chat-history` and `session-history`. A
+conversation's id is minted by the store as a keyed HMAC (`msg-…`, `mail-…`,
+`forum-…`), so no account or address is part of the handle a reader gets;
+its partition is on disk only as a keyed tag (for filtering and counting) and
+sealed (opened only to name it in the sources listing); its cursor row is
+keyed by the same tag; the transcript is sealed whole under its own
+conversation key with its id and source as associated data. A test reads
+the database file and its write-ahead log and finds neither the account id,
+the partition, a content word nor an attachment's text. Writing a
+conversation again **merges** it (messages united by id, the newer copy
+winning; the activity range widened; at most 5 000 messages kept, the
+newest), so an incremental page writes only what is new and a page written
+twice stays harmless. One search spans both tables, in one order of
+recency, with the decrypt caps still counting only readable sources.
+
+**Conversations.** A sliding window (a channel, a chat) is cut into one
+conversation per channel and UTC day, `<channel>/<YYYY-MM-DD>`, with a
+thread's replies kept in the day of the message they reply to; a mail
+thread, an issue, a pull request and a discussion are bounded threads,
+whole. Replies carry `replyTo` (and `thread_ref` within a thread): Slack's
+`thread_ts`, e-mail's `In-Reply-To` (threads by the first `References` id,
+RFC 5322 § 3.6.4, or Gmail's thread id), GitHub's review comments'
+`in_reply_to_id` (or their review), discussions' replies, Telegram's
+`reply_to_message_id`, Apple Messages' `thread_originator_guid`. Roles: the
+account's own id or address is `self`, bots, integrations, `Auto-Submitted`
+mail (RFC 3834) and system lines are `bot`.
+
+**Extraction quality.** Slack `mrkdwn` (emphasis, links, `<@U…>` and `<#C…>`
+mentions resolved to names through `users.info`, cached, special mentions,
+the three entities; code verbatim), e-mail HTML (structure, emphasis, links
+with `http`, `https` or `mailto` targets only, lists, quotes, code; scripts,
+styles and the head dropped; entities decoded) and Telegram's text entities
+become Markdown; GitHub's and Discord's bodies are Markdown already.
+Attachment text is read from text attachments (any `text/*`, JSON, XML, YAML,
+CSV, source files; HTML as Markdown), at most 1 MiB read and 64 KiB kept,
+and is indexed and searched with the body; binary formats keep their name
+and type only.
+
+**Bounds on hostile input.** Every platform's content is someone else's to
+write (an e-mail's sender, any member of a Slack channel, whoever made an
+export), so the extraction is bounded in time and size: the Markdown
+converters run in time linear in their input, with list indentation and
+quote nesting capped at eight levels and a link inside a link (which HTML
+forbids) not nested again; one message keeps at most 256 KiB of body and 100
+attachments; a thread follows at most 50 pages of comments, reviews or
+discussions (a server answering with a next page forever is cut there). An
+e-mail that cannot be read (larger than 25 MiB or the response bound, or not
+a message) is skipped with a warning naming its provider id rather than
+failing its page, since a message anyone can send must not stop the
+account's sync; and Gmail's incremental mark is its own receive time
+(`internalDate`), never the `Date` header a sender writes, which a date in
+the future would otherwise turn into "only mail after it" for every later
+pass.
+
+**The HTTP edge** (`ah_history_adapters::http`): `429`, and a `403` that says
+it is a rate limit, wait the `Retry-After` (seconds or HTTP date, bounded at
+five minutes) or `x-ratelimit-reset`, else back off exponentially; server
+errors and transport failures back off; six attempts in all. `401` (or a
+non-rate-limit `403`) ends the sync as `auth`. The credential is sent only to
+the API's host, with the base's scheme and port, and to Slack's file host
+over https only (a plain-http base, accepted only on loopback, never carries
+it off the host): a `Link` URL or file URL elsewhere is not followed,
+redirects are never followed, and responses are bounded (32 MiB). Platform error text is scrubbed of token shapes before it is kept.
+Slack calls are paced to its Tier 3 rate.
+
+**Platform choices.** Slack: the Web API with a user token (the member's
+conversations through `users.conversations`), and the workspace export.
+Discord: the data package, not the API, because reading a user's history
+with the user's own token automates a user account, which Discord's terms
+forbid.
+Telegram: the Telegram Desktop JSON export; the user-account (MTProto) API is
+not implemented. WhatsApp: the chat export (its times carry no zone and are
+read as UTC). GitHub: issues, pull requests, reviews and review comments
+through REST with the user's token, discussions through GraphQL for
+configured repositories. Outlook: Microsoft Graph (the messages oldest first,
+each read as MIME, threaded by Graph's `conversationId`), partitioned by the
+Graph user id. GitLab: the configured projects' issues and merge requests
+with their discussions (a discussion's notes reply to its first note;
+system notes are `bot`), since its API lists no cross-project
+"involved" issues. Gmail and Outlook take an access token or a refresh
+token exchanged at each sync (`ah_history_adapters::oauth`). This deviates
+from "the existing
+`ConversationalChannel` adapters' `fetch_thread`": the bot manager's GitHub
+client authenticates as a GitHub App installation, not as the user, so the
+history adapter fetches the same thread shape (`GithubAdapter::fetch_thread`,
+mapping onto `BoundedThread`) with the user's token. Apple Messages: the
+`chat.db` store, read by a helper process (`ah history read-apple-messages`,
+spawned by the daemon with bounded output and time) with the hardened
+read-only open that leaves no side file, because the history key must never
+share a process with the parse of a foreign database (the SDS2 isolation
+condition); an attachment is read only from inside the store's own
+`Attachments` directory. An export's files are read only when they are
+regular files that resolve inside the export: a linked file is refused, and
+so is a path through a directory link that leads out of the export (an
+unzipped archive can carry links); a file above 512 MiB is refused.
+
+**The sandbox hides the client stores.** The `sensitive-data` set gains the
+local stores of the mail and chat clients (`client_stores.rs`: the Slack,
+Discord, Element, Teams and Zulip desktop apps, Telegram Desktop, Signal
+Desktop, WhatsApp, Apple Messages, Apple Mail, Outlook, Thunderbird,
+Evolution, Geary, KMail, Mailspring and `~/Maildir`, with their Flatpak and
+Snap locations, Ubuntu's default Thunderbird among them),
+resolved from the launch's `HOME`, `APPDATA` and `LOCALAPPDATA` on each
+platform, and hidden wherever Agent Harbor's own state is (the Linux mount
+backend, the Seatbelt deny rules, every resolved `SandboxSpec`; no profile
+can un-hide them). The `path` of every history account is hidden like a
+directory source a session is not granted, whatever the session is granted.
+
+**What SDS9 does not do.** Known gaps:
+
+- **No live account was used**: every adapter is verified against its
+  platform's documented API through loopback doubles; a live run per
+  platform is open.
+- **Platforms outstanding**: Discourse, Microsoft Teams, Zulip, Matrix,
+  Signal, and a Telegram user-account client.
+- **An incremental Slack pass** does not see a new reply to a thread whose
+  root is older than the last pass.
+- **The live channel buffer** (`channel_messages`) is still not served to a
+  session; the `messages` source holds the adapters' history only.
+- **Per-item partition governance** stays as coarse as SDS7 and SDS8 left it.
+- **Binary attachments** (PDF, office documents, images) are not read.
+- **Windows** does not hide history account paths (it hides no directory
+  source yet); macOS and Windows have not run the adapters' suites.
+- **A deleted message stays**: the merge only adds and replaces, no adapter
+  reports a deletion, and the store has no way to forget a conversation, so
+  a message withdrawn on its platform is still served (masked like the rest)
+  ([issue](../issues/2026-10-26-a-message-deleted-on-its-platform-stays-in-the-history-for-good.org)).
+- **An e-mail's `self` role trusts its `From` header**, which a sender can
+  set to the user's address
+  ([issue](../issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org)).
+- **An export is parsed whole on a daemon runtime worker**, with a bound per
+  file but none per export
+  ([issue](../issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org)),
+  and **IMAP buffers a message whole** before its size is checked
+  ([issue](../issues/2026-10-26-the-imap-adapter-reads-a-message-whole-before-it-checks-its-size.org)).
+- **Platform terms**: the Slack user-token and Gmail/Graph reads use the
+  platforms' documented APIs under the user's own credential; Discord is
+  read only from the data package because its terms forbid automating a user
+  account. A live run should confirm each platform's rate limits and scopes.
+
 ## Planned Changes
 
 - ✓ Fix the key-handling defects and hide Agent Harbor's state in all sandbox
@@ -1546,10 +2010,16 @@ returned. It never holds a literal value, a result, or the credential.
 - ⚠ Data-source configuration, the `data-sources` grant, and composition with
   repository routing, including custom providers (SDS7). Verified on Linux;
   Windows does not hide directory sources yet.
-- ☐ The history conversation model, `ah history` CLI and `ah mcp history`
+- ⚠ The history conversation model, `ah history` CLI and `ah mcp history`
   server for agents, over the LLM-chat and session-history sources (SDS8).
-- ☐ History adapters for team chat, personal messaging, e-mail, and forums and
-  issue trackers (SDS9).
+  Verified on Linux, through the real sandbox; macOS and Windows have not run
+  it ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8)).
+- ⚠ History adapters for team chat, personal messaging, e-mail, and forums and
+  issue trackers (SDS9): Slack (API and export), Gmail, Outlook, IMAP, GitHub,
+  GitLab, the Telegram, Discord and WhatsApp exports and Apple Messages,
+  verified on Linux against platform doubles; Signal, Teams, Zulip, Matrix,
+  Discourse and a Telegram user-account client are outstanding
+  ([as implemented](#history-adapters-as-implemented-sds9)).
 - ⚠ Authenticated endpoints: protocol-aware brokers for databases and RPC
   services, with allowlists, dynamic approval, budgets and audit (SDS10).
   Verified on Linux; macOS is type-checked only and Windows has no sandbox
@@ -1583,6 +2053,6 @@ Planned (see the milestones file for exact names):
 - The third transcript fetch over a budget of two returns `step-up-required`. After a step-up it succeeds, unmasked.
 - Paging through history in the WebUI with a scripted browser exhausts the read
   budget after the same amount of content as the equivalent API loop.
-- A per-item unmask reveals one value, re-masks it after the timeout, and is
-  refused beyond the unmask budget; each reveal and each clipboard copy appears
-  in the audit log.
+- A step-up lifts masking grant-wide: the whole conversation is unmasked for
+  the grant's lifetime and masked again when the grant ends; each reveal and
+  each clipboard copy appears in the audit log.

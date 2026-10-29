@@ -50,6 +50,8 @@ agentharborfs-core = { workspace = true }
 
 # API contracts
 ah-acp-bridge = { workspace = true }
+# `bounded_output`: the bounded `git --version` probe of `git_invocation`.
+ah-proc-contain = { workspace = true }
 
 # AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
 # the required_executor_features set from the bound install's adapter
@@ -99,12 +101,23 @@ ah-executor-control-proto = { workspace = true }
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
+# The privileged daemon's client: a dormant resume re-adopts a surviving but
+# unmounted ZFS clone through `clone_zfs_owned` so the daemon re-mounts it
+# (`resume_machinery::ProductionZfsCloneRemounter`).
+ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# SDS9: the history adapters the daemon runs (`history_sync`).
+ah-history-adapters = { workspace = true }
 ah-ipc = { workspace = true }
+# Base and role prompts resolve through the ah-lib chain; prompt programs run
+# under the workflow-command contract (EP2).
+ah-lib-loader = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
+# Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
@@ -112,6 +125,7 @@ ah-sudo-broker = { workspace = true }
 ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
+ah-workflows = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -187,6 +201,10 @@ similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }
+# The host's IANA zone name, which the passive agent-output collector checks
+# a limit message's named zone against (milestone AL19b; already in the tree
+# through chrono).
+iana-time-zone = "0.1.65"
 
 # CLI parsing
 clap = { workspace = true }
@@ -246,7 +264,7 @@ rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
-x509-parser = "0.16"
+x509-parser = { version = "0.16", features = ["verify"] }
 # Inbound message API adapter keys are wiped from memory on drop.
 zeroize = "1.6"
 
@@ -398,6 +416,9 @@ ah-migrate = { path = "../ah-migrate" }
 ah-notification-routing = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
+# Stand-in executables the tests write and then run are written without the
+# ETXTBSY race (`write_executable`).
+ah-test-process-tree = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # M16: the task-graph tests install a stub AdmissionFunding, whose trait is
@@ -413,6 +434,9 @@ ci-skip-tracker = { workspace = true }
 # speaking SMTP directly instead of going through Mailpit's
 # `POST /send` rewrite path).
 lettre = { workspace = true }
+# Account Limits AL17: the executor-report test records its observations
+# with the proxy's real limit recorder (already linked through ah-cli).
+llm-api-proxy = { workspace = true }
 # Email-Channel M1: low-level mail parser used by the cfdkim signer
 # API surface in tests.
 mailparse = "0.14"
@@ -448,12 +472,6 @@ tracing-test = "0.2"
 which = "6"
 wiremock = "0.6"
 
-# The file identity (volume serial and file index) by which a cached AHR events
-# writer notices that its file was removed or replaced (`ahr_events::FileIdentity`;
-# Unix uses the device and inode from `stat` instead).
-[target.'cfg(not(unix))'.dependencies]
-same-file = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
 
@@ -478,6 +496,9 @@ windows-sys = { version = "0.60", features = [
   # `GetFileInformationByHandle` for the hard-link count in
   # `durable_session_inspection`. The `std` spelling of that query,
   # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  # `GetFileInformationByHandleEx` (`FileIdInfo`) for the file identity by which
+  # a cached AHR events writer notices that its file was removed or replaced
+  # (`ahr_events::FileIdentity`).
   "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }

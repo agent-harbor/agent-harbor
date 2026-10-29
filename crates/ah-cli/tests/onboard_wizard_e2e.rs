@@ -124,12 +124,7 @@ impl ScopedMachine {
 
 /// A shim that exists and answers `--version`, which is all detection asks.
 fn write_shim(path: &Path) -> Result<()> {
-    std::fs::write(path, "#!/bin/sh\necho 'shim 1.0.0'\n")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
+    ah_test_process_tree::write_executable(path, "#!/bin/sh\necho 'shim 1.0.0'\n")?;
     Ok(())
 }
 

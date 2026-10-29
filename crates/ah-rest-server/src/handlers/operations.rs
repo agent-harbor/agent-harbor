@@ -114,13 +114,14 @@ use ah_local_db::{
 use ah_rest_api_contract::workflow::{
     BudgetShortfall, ContractError, ContractErrorCode, CreateOperationRequest,
     CreateOperationResponse, DeliverWaitEventRequest, DeliverWaitEventResponse,
-    IntegrationOperationRequest, MAX_WAIT_EVENT_PAYLOAD_BYTES, OperationCaller,
-    OperationDisposition, OperationEventKind, OperationEventList, OperationKind, OperationList,
-    OperationReceiptKind, OperationRecord, OperationStatus, PinnedExecution,
-    ReconcileOperationRequest, ScriptOperationRequest, SessionOperationRequest, UnmetRequirement,
-    WaitEventList, WaitEventRecord, WaitOperationRequest, WaitUntil, WorkflowOperationRequest,
-    canonical_json, is_operation_id, negotiate_operations_version, operation_id,
-    peek_operation_header, validate_identifier,
+    IntegrationOperationRequest, MAX_DESCRIPTION_CHARS, MAX_QUESTION_CHARS,
+    MAX_WAIT_EVENT_PAYLOAD_BYTES, MAX_WAIT_TIMEOUT_SECONDS, OperationCaller, OperationDisposition,
+    OperationEventKind, OperationEventList, OperationKind, OperationList, OperationReceiptKind,
+    OperationRecord, OperationStatus, PinnedExecution, ReconcileOperationRequest,
+    ScriptOperationRequest, SessionOperationRequest, UnmetRequirement, WaitEventList,
+    WaitEventRecord, WaitOperationRequest, WaitUntil, WorkflowOperationRequest, canonical_json,
+    is_operation_id, negotiate_operations_version, operation_id, peek_operation_header,
+    validate_identifier, validate_registered_name,
 };
 use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
 use axum::{
@@ -307,8 +308,6 @@ const MAX_OPERATION_WAIT_DEPTH: usize = 8;
 /// driver.
 const MAX_HOLDER_ROUNDS: usize = 8;
 
-/// The longest human-response question accepted.
-const MAX_QUESTION_CHARS: usize = 4000;
 /// The most options a human-response wait may offer.
 const MAX_WAIT_OPTIONS: usize = 20;
 /// The most arguments a workflow operation may append.
@@ -317,10 +316,6 @@ const MAX_WORKFLOW_ARGS: usize = 64;
 const MAX_WORKFLOW_ARG_BYTES: usize = 4096;
 /// The longest execution timeout an operation may ask for (one day).
 const MAX_EXECUTION_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
-/// The longest timeout a wait may ask for (a year).
-const MAX_WAIT_TIMEOUT_SECONDS: u64 = 366 * 24 * 60 * 60;
-/// The longest description of a script operation.
-const MAX_DESCRIPTION_CHARS: usize = 2000;
 /// What an HTTP effect keeps of its claim's lease as a margin: the request is
 /// abandoned that long before the lease lapses, so a replica taking the claim
 /// over never overlaps a request still in flight.
@@ -2868,21 +2863,6 @@ fn validate_script_shape(request: &ScriptOperationRequest) -> Result<(), Contrac
         .with_field("description"));
     }
     validate_timeout(request.timeout_seconds)
-}
-
-/// A registered command or action name, in the registry's alphabet.
-fn validate_registered_name(field: &str, name: &str) -> Result<(), ContractError> {
-    let valid_start = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let valid_rest =
-        name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if name.len() > 100 || !valid_start || !valid_rest {
-        return Err(ContractError::new(
-            ContractErrorCode::InvalidOperation,
-            format!("{field} must be a registered name: 1..=100 characters of [A-Za-z0-9._-]"),
-        )
-        .with_field(field));
-    }
-    Ok(())
 }
 
 fn validate_workflow_shape(request: &WorkflowOperationRequest) -> Result<(), ContractError> {

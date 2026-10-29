@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/migration-promotion-gate-contract.XXXXXX.log")"
+
+fail() {
+  printf 'migration promotion gate contract failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+python3 "${root}/tests/migration_promotion_gate_contract.py" >"$log_file" 2>&1 || fail
+
+printf 'ok: migration-promotion-gate.yml runs the range check on pull requests into dev and stable and in the merge queue, without SKIP\n'

@@ -118,6 +118,47 @@ connect themselves to it.
 
 Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and its communication channels. See [Communication-Channels.md](../Communication-Channels.md). The Manager Agent supports two execution modes — **transparent workspace** and **opaque API** — described in [Long-Horizon-Task-Execution.md § Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes).
 
+<a id="ah-manager-assign"></a>
+
+### ah manager assign / list / retire
+
+☐ Proposed (2026-10-23). A manager role is given to an ordinary session
+([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+
+```text
+ah manager assign <SESSION_ID|@ALIAS> --role <fleet|campaign> [OPTIONS]
+
+DESCRIPTION
+  Give a session a manager role. The session's role becomes `manager`; the
+  assignment (role, plans, scope, assigner) is recorded on the session and
+  shown by `ah manager list`. A plan's `:manager:` property is written when a
+  campaign role names it. The session is told by a turn naming its new job.
+
+OPTIONS
+  --role <fleet|campaign>    The job. `fleet` also grants the operator-scope
+                             envelope and is refused unless the caller is the
+                             operator; one fleet manager per operator, so
+                             assigning a second retires the first's role after
+                             asking for confirmation
+  --plan <FILE>              A plan the campaign manager owns (repeatable)
+  --alias <NAME>             Alias to bind (default `fleet-manager`, or the
+                             plan's slug)
+  --workspace <ID>           Scope of a fleet manager (repeatable; default all)
+
+ah manager list [--tree] [--json]
+
+DESCRIPTION
+  Every live manager: alias, role, plans with progress, state, and the
+  manager that started or assigned it. `--tree` nests managers under the
+  manager that started them, with each manager's live fleet agents beneath.
+
+ah manager retire <SESSION_ID|@ALIAS> [--handover <SESSION_ID|@ALIAS>]
+
+DESCRIPTION
+  Remove the role. `--handover` assigns the retiring manager's plans to
+  another manager in the same step and tells both sessions.
+```
+
 ### ah manager join
 
 ```text

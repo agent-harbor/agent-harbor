@@ -351,6 +351,7 @@ async fn create_task_with_scenario(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

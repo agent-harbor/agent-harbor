@@ -60,6 +60,9 @@
 //! from `ah`'s own owner-only token cache only to prove it is absent
 //! elsewhere.
 
+#[path = "common/host_names.rs"]
+mod host_names;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,6 +74,7 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
+use host_names::{HostNames, sandbox_available_under};
 use llm_api_proxy::mitm::{generate_ca, issue_server_certificate};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -378,6 +382,12 @@ impl Server {
 struct Proxy {
     child: Option<Child>,
     port: u16,
+    /// The name the proxy's certificate carries and the device's URL names
+    /// (`--public-name`).
+    public_name: &'static str,
+    /// The address it listens on: this host's loopback, or a non-loopback
+    /// address of this host the sandbox reaches through its uplink.
+    listen_ip: std::net::IpAddr,
     work: PathBuf,
     state_dir: PathBuf,
     runs: usize,
@@ -392,6 +402,30 @@ impl Drop for Proxy {
 
 impl Proxy {
     async fn start(server: &Server, provider: &Provider, work: &Path, log: &mut TestLog) -> Self {
+        Self::start_named(server, provider, work, PUBLIC_NAME, log).await
+    }
+
+    /// [`Proxy::start`] with the proxy known to the device as `public_name`.
+    async fn start_named(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        public_name: &'static str,
+        log: &mut TestLog,
+    ) -> Self {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        Self::start_at(server, provider, work, public_name, loopback, log).await
+    }
+
+    /// [`Proxy::start_named`], listening on `listen_ip`.
+    async fn start_at(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        public_name: &'static str,
+        listen_ip: std::net::IpAddr,
+        log: &mut TestLog,
+    ) -> Self {
         let credentials_dir = work.join("proxy-host-credentials");
         std::fs::write(
             work.join("proxy-host-config.toml"),
@@ -434,6 +468,8 @@ impl Proxy {
         let mut proxy = Self {
             child: None,
             port: 0,
+            public_name,
+            listen_ip,
             work: work.to_path_buf(),
             state_dir: work.join("proxy-state"),
             runs: 0,
@@ -457,8 +493,9 @@ impl Proxy {
             // Nothing the proxy calls itself may reach a real provider: a host
             // not routed to a simulator is refused (ah_credentials::outbound_guard).
             .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
-            .args(["--listen", &format!("127.0.0.1:{}", self.port)])
-            .args(["--public-name", PUBLIC_NAME])
+            .arg("--listen")
+            .arg(std::net::SocketAddr::new(self.listen_ip, self.port).to_string())
+            .args(["--public-name", self.public_name])
             .arg("--state-dir")
             .arg(&self.state_dir)
             .arg("--token-verifier")
@@ -518,7 +555,7 @@ impl Proxy {
     }
 
     fn url(&self) -> String {
-        format!("https://{PUBLIC_NAME}:{}", self.port)
+        format!("https://{}:{}", self.public_name, self.port)
     }
 
     fn ca_pem(&self) -> String {
@@ -541,7 +578,7 @@ impl Proxy {
             .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
-            .args(["--public-name", PUBLIC_NAME])
+            .args(["--public-name", self.public_name])
             .output()
             .expect("rotate-ca");
         log.line(format!("rotate-ca: {}", output.status));
@@ -839,7 +876,7 @@ impl Launch {
 
 /// Options for one launch.
 #[derive(Default)]
-struct LaunchOptions {
+struct LaunchOptions<'a> {
     /// Hold the agent's request until this file exists (and announce the
     /// agent is running in `ready`).
     hold: Option<(PathBuf, PathBuf)>,
@@ -852,6 +889,13 @@ struct LaunchOptions {
     /// `ah agent start --no-record`. The stand-in agent and its report live
     /// in the working copy, which the sandbox mounts writable.
     sandboxed: bool,
+    /// Run `ah` with this host's name service replaced by these names
+    /// ([`HostNames`]): a proxy name this host resolves and the sandbox's
+    /// own resolver does not.
+    host_names: Option<&'a HostNames>,
+    /// Addresses the stand-in agent tries to connect to directly
+    /// (`--connect-probe`), bypassing the relay.
+    connect_probes: Vec<std::net::SocketAddr>,
     /// `--account`: in remote mode, an account of the proxy host's registry.
     account: Option<&'static str>,
     /// Further `ah agent start` options (the plain launch only).
@@ -863,7 +907,16 @@ struct LaunchOptions {
 /// and proxy state (token store, verified CA) and its working copy as the
 /// current directory.
 fn device_ah(device: &Device) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    device_ah_with(device, None)
+}
+
+/// [`device_ah`], under `host_names` when given.
+fn device_ah_with(device: &Device, host_names: Option<&HostNames>) -> tokio::process::Command {
+    let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
+    let mut command = match host_names {
+        Some(names) => names.command(ah),
+        None => tokio::process::Command::new(ah),
+    };
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str() else {
             continue;
@@ -872,7 +925,10 @@ fn device_ah(device: &Device) -> tokio::process::Command {
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || name.to_ascii_lowercase().ends_with("_proxy")
-            || name == "LLM_API_PROXY";
+            || name == "LLM_API_PROXY"
+            // Claude Code's auto-updater switch: a remote-mode launch sets
+            // it itself (decision Q104), which a test must see.
+            || name == "DISABLE_AUTOUPDATER";
         if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
             command.env_remove(name);
         }
@@ -893,7 +949,7 @@ fn device_ah(device: &Device) -> tokio::process::Command {
 async fn launch(
     device: &mut Device,
     provider: &Provider,
-    options: LaunchOptions,
+    options: LaunchOptions<'_>,
     log: &mut TestLog,
 ) -> Launch {
     device.launches += 1;
@@ -916,9 +972,12 @@ async fn launch(
             shell_words::quote(&release.to_string_lossy())
         );
     }
+    for addr in &options.connect_probes {
+        hold_args.push_str(&format!(" --connect-probe {addr}"));
+    }
     // The stand-in for `claude`, pinned through `AH_CLAUDE_BINARY`.
     let claude = probe_dir.join(format!("claude-{run}"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &claude,
         format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.200 (Claude Code)'; exit 0 ;; esac\n\
@@ -929,12 +988,8 @@ async fn launch(
         ),
     )
     .expect("stand-in claude");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
 
-    let mut command = device_ah(device);
+    let mut command = device_ah_with(device, options.host_names);
     // Before any positional prompt.
     let account_args: Vec<&str> =
         options.account.map(|account| vec!["--account", account]).unwrap_or_default();
@@ -1124,8 +1179,10 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -1135,6 +1192,12 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
             );
         }
     }
+    // Decision Q104: the launch keeps Claude Code at the version it
+    // started (the device's environment does not set the switch).
+    log.check(
+        env.get("DISABLE_AUTOUPDATER").and_then(Value::as_str) == Some("1"),
+        "Claude Code runs with its auto-updater disabled (DISABLE_AUTOUPDATER=1)",
+    );
     let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
     let trusted = std::fs::read_to_string(ca_env).unwrap_or_default();
     log.check(
@@ -1421,6 +1484,12 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
         refused.stderr.contains(&proxy.url()) && refused.stderr.contains("unreachable"),
         "the diagnostic names the unreachable proxy",
     );
+    // Decision Q103: a refused connection is retried within the launch's
+    // budget before the launch is refused, and the diagnostic says so.
+    log.check(
+        refused.stderr.contains("retried 4 times over 3.75 s"),
+        "the diagnostic says the connection was retried",
+    );
     log.check(
         refused.report.is_none() && !refused.report_path.exists(),
         "the agent never started",
@@ -1438,6 +1507,51 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
             "the diagnostic carries no token or key",
         );
     }
+}
+
+/// Decision Q103: a proxy that is down when the launch starts and is back
+/// (restarted on the same port) within the launch's retry budget serves the
+/// launch; the agent's request is answered through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_rides_out_a_proxy_restart() {
+    let mut log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart");
+    let (_work, server, provider, mut proxy, mut device) = topology(&mut log).await;
+
+    // A first launch caches the verified CA and the device token, so the
+    // next one reaches the proxy only for its capture session.
+    let ok = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        ok.status.success() && ok.report()["request"]["status"] == 200,
+        format!("the first launch succeeds: {}", ok.describe()),
+    );
+
+    proxy.stop();
+    let mut restart_log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart-proxy");
+    let started = std::time::Instant::now();
+    let (relaunched, ()) = tokio::join!(
+        launch(&mut device, &provider, LaunchOptions::default(), &mut log),
+        async {
+            sleep(Duration::from_millis(900)).await;
+            proxy.spawn(&server, &provider, &mut restart_log).await;
+        }
+    );
+    log.line(format!("relaunched in {:?}", started.elapsed()));
+    log.check(
+        relaunched.status.success() && relaunched.report()["request"]["status"] == 200,
+        format!(
+            "the launch is served once the proxy is back: {}",
+            relaunched.describe()
+        ),
+    );
+    // Not vacuous: the launch reached the proxy while it was down, and its
+    // retries are in `ah`'s log (wherever under the device it writes it) or
+    // on its stderr.
+    let logged = relaunched.stderr.contains("transient connection failure; retrying")
+        || files_under(&[device.dir.path()]).iter().any(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.contains("transient connection failure; retrying"))
+        });
+    log.check(logged, "the launch's retries are logged");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1624,8 +1738,16 @@ async fn e2e_remote_proxy_invalid_config_layer_naming_llm_proxy_fails_closed() {
 /// repository's other sandboxed-launch tests do
 /// (`agent_launch_developer_caches.rs`).
 fn sandbox_available() -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(["sandbox", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
@@ -1756,8 +1878,10 @@ async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -1815,6 +1939,220 @@ async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<
     Ok(())
 }
 
+/// The name the device knows the proxy host by in the FC8 tests
+/// ([`sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service`]): one
+/// only this host's name service resolves (`.test` is reserved, RFC 6761
+/// § 6.2, so it never reaches a real resolver as a real name).
+const HOST_RESOLVED_NAME: &str = "remote-llm-proxy.test";
+
+/// FC8, decision Q93: the default sandboxed launch (`ah claude`) reaches a
+/// proxy the device knows by a name only this host's name service resolves,
+/// as an enrolled device knows its proxy host by a `.local` mDNS name. Before
+/// Q93 the sandbox admitted the proxy by name and left the relay, inside it,
+/// to resolve the name itself: here that answered with the sandbox's own
+/// loopback (in production, with nothing, or with an address the egress
+/// firewall had never admitted), so the relay answered the agent's request
+/// `502 Bad Gateway` and the launch failed; `--no-sandbox` worked. Now `ah`
+/// resolves the name on this host, and the relay dials that address (here
+/// this host's loopback, so the sandbox's gateway for the proxy's one port).
+///
+/// The sandbox stays as narrow as it was: from inside it, the agent cannot
+/// open a connection to the simulated provider or to the server on this
+/// host's loopback, only to the proxy's port.
+///
+/// @tag sandbox
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox()
+-> anyhow::Result<()> {
+    sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+        "e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox",
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await
+}
+
+/// FC8, decision Q93, as on an enrolled device: the name resolves on this
+/// host to an address of another interface than the loopback (in the fleet,
+/// the proxy host's LAN address; here one of this host's own, which the
+/// sandbox reaches through its uplink as it would a LAN host). The relay
+/// dials that address, and the sandbox admits it for the proxy's port only:
+/// another service listening on the same address stays out of the agent's
+/// reach, as do the provider and the server on this host's loopback.
+///
+/// @tag sandbox
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox()
+-> anyhow::Result<()> {
+    let Some(address) = host_names::non_loopback_host_ipv4() else {
+        ci_skip_tracker::skip!(
+            "this host has no non-loopback IPv4 address for the sandbox to reach the proxy at \
+             through its uplink"
+        );
+    };
+    sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+        "e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox",
+        address,
+    )
+    .await
+}
+
+/// The FC8 tests: the default sandboxed launch, `ah` resolving
+/// [`HOST_RESOLVED_NAME`] to `address` with a private name service the
+/// sandbox's own resolver does not see, and the proxy listening there.
+async fn sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+    test: &str,
+    address: std::net::Ipv4Addr,
+) -> anyhow::Result<()> {
+    let names = HostNames::new(&[(HOST_RESOLVED_NAME, address.into())]);
+    if let Err(reason) = sandbox_available_under(&names, Path::new(env!("CARGO_BIN_EXE_ah"))).await
+    {
+        let reason = format!(
+            "the local sandbox cannot start under a private name service on this host \
+             ({reason}). Runs on a Linux host with unprivileged user namespaces (nested), \
+             `unshare` and a delegated cgroup."
+        );
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let mut provider = Provider::start(work.path()).await;
+    let proxy = Proxy::start_at(
+        &server,
+        &provider,
+        work.path(),
+        HOST_RESOLVED_NAME,
+        address.into(),
+        &mut log,
+    )
+    .await;
+    // Another service on the proxy's address, which the sandbox must not
+    // reach (only the proxy's port is admitted).
+    let other_service = std::net::TcpListener::bind((address, 0)).expect("other service");
+    let other_service_addr = other_service.local_addr().expect("other service addr");
+    let mut device = Device::new(&server);
+    device.write_config(&server, Some(&proxy.url()), None);
+    let gateway = sandbox_core::SLIRP_HOST_ADDR;
+    let server_port = reqwest::Url::parse(&server.url())
+        .ok()
+        .and_then(|url| url.port())
+        .expect("server port");
+    // Where the relay dials the proxy from inside the sandbox: the gateway
+    // for a proxy on this host's loopback, else the resolved address.
+    let proxy_addr = if address.is_loopback() {
+        std::net::SocketAddr::new(gateway.into(), proxy.port)
+    } else {
+        std::net::SocketAddr::new(address.into(), proxy.port)
+    };
+    let provider_addr = std::net::SocketAddr::new(gateway.into(), provider.addr.port());
+    let server_addr = std::net::SocketAddr::new(gateway.into(), server_port);
+    let mut unreachable = vec![
+        ("the simulated provider", provider_addr),
+        ("the server", server_addr),
+    ];
+    if !address.is_loopback() {
+        unreachable.push(("another service on the proxy's address", other_service_addr));
+    }
+
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            sandboxed: true,
+            host_names: Some(&names),
+            connect_probes: std::iter::once(proxy_addr)
+                .chain(unreachable.iter().map(|(_, addr)| *addr))
+                .collect(),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    let report = run.report().clone();
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the sandboxed agent's request reached the provider through the relay (before \
+             Q93: 502 Bad Gateway): {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        run.status.success(),
+        format!("the sandboxed launch succeeds: {}", run.describe()),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+    let launcher: Value = files_under(&[&device.relay_out])
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "launcher.json"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("relay launcher.json: {launcher}"));
+    log.check(
+        launcher["mode"] == "remote-relay"
+            && launcher["remote_proxy"] == proxy.url()
+            && launcher["remote_proxy_dial"] == proxy_addr.to_string(),
+        format!(
+            "the relay dialled {proxy_addr}, where this host resolved {HOST_RESOLVED_NAME} to \
+             ({address}), and verified the proxy for its name: {launcher}"
+        ),
+    );
+
+    // ---- the sandbox admits the proxy's port and nothing else ----
+    let connects = report["connects"].clone();
+    log.line(format!(
+        "direct connections from inside the sandbox: {connects}"
+    ));
+    log.check(
+        connects[proxy_addr.to_string()] == "connected",
+        format!("the probe reaches the one admitted port, the proxy's: {connects}"),
+    );
+    for (label, addr) in unreachable {
+        log.check(
+            connects[addr.to_string()]
+                .as_str()
+                .is_some_and(|result| result.starts_with("error:")),
+            format!("the sandboxed agent cannot connect to {label} at {addr}: {connects}"),
+        );
+    }
+    log.check(
+        provider.accepted() == 1,
+        format!(
+            "the provider accepted only the proxy's one connection: {}",
+            provider.accepted()
+        ),
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+    ] {
+        log.check(
+            !report["env"].to_string().contains(secret)
+                && !run.stdout.contains(secret)
+                && !run.stderr.contains(secret),
+            format!("neither the agent's environment nor ah's output carries {label}"),
+        );
+    }
+    drop(other_service);
+    Ok(())
+}
+
 /// `--account` in remote mode names an account of the proxy host's registry
 /// (decision Q2): it travels in the capture-session request and is resolved
 /// there, never against the device's registry.
@@ -1862,7 +2200,7 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     );
     let env = run.report()["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
             && env.values().all(|value| {
                 let value = value.as_str().unwrap_or_default();
                 !value.contains(HOST_TEAM_KEY) && !value.contains(HOST_CLAUDE_KEY)
@@ -2033,7 +2371,7 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     for launched in [&named, &continued] {
         let env = launched.report()["env"].as_object().cloned().unwrap_or_default();
         log.check(
-            env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+            env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
                 && env
                     .values()
                     .all(|value| !value.as_str().unwrap_or_default().contains(DEVICE_TEAM_KEY)),
@@ -2389,7 +2727,7 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
     log.check(
         served.status.success()
             && served.report()["request"]["status"] == 200
-            && served.report()["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER,
+            && served.report()["env"]["ANTHROPIC_AUTH_TOKEN"] == PLACEHOLDER,
         format!(
             "a servable agent goes through the proxy: {}",
             served.describe()
@@ -2456,4 +2794,1600 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
         provider.accepted() == accepted,
         "neither refused launch connected to the provider",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Devcontainer and VM guests (RLP-AREQ5, decisions Q63-Q66)
+// ---------------------------------------------------------------------------
+//
+// `ah agent start --sandbox --sandbox-type devcontainer|vm` in remote mode,
+// end to end with the real server, proxy and `ah`. The guest's executor is
+// stood in for by a loopback endpoint at `AH_VM_SESSION_LAUNCH_URL` (the
+// production test seam of `run_vm_task`) that does what the guest's executor
+// daemon does with the launch's scoped credential payload: installs its files
+// under the agent's home, expands `${AH_AGENT_HOME}` in its variables
+// (`guest::expand_agent_home_reference`, the function the daemon calls) and
+// starts the agent with them, in a **real guest**:
+//
+// - a Docker or Podman container on the host's network (`--network host`, the
+//   devcontainer launcher's default), whose root filesystem is a locally
+//   present image and whose agent binary comes from the host's Nix store
+//   (mounted read-only);
+// - a QEMU/KVM guest with user-mode networking, booted from the host's
+//   kernel with an initramfs holding busybox, the agent and the payload.
+//
+// The agent is `remote-proxy-probe-agent`, as above. What is mocked, and why:
+// the enrollment channel (bootstrap, QUIC `ExecuteAgent`) between the host and
+// the guest's daemon, which carries the payload unchanged and is not what
+// RLP-AREQ5 changes, and whose real form needs an `ah`-baked image and a
+// running fleet; and the starting-point image, recorded in a test database
+// (`AH_STARTING_POINT_DB_URL`) so the launch selects it instead of building a
+// project image. The network path from the guest to the host's relay is the
+// real one: the host's loopback in the container, `10.0.2.2` in the VM.
+//
+// A host without a container runtime (or a local image), or without KVM,
+// QEMU, a busybox and the running kernel's e1000 module, skips the test with
+// a message and a skip record; `AH_TEST_REQUIRE_DEVCONTAINER=1` and
+// `AH_TEST_REQUIRE_KVM=1` turn those skips into failures.
+
+const REQUIRE_DEVCONTAINER_ENV: &str = "AH_TEST_REQUIRE_DEVCONTAINER";
+const REQUIRE_KVM_ENV: &str = "AH_TEST_REQUIRE_KVM";
+/// The guest agent's home.
+const GUEST_HOME: &str = "/home/agent";
+const GUEST_REPORT: &str = "/home/agent/probe-report.json";
+const GUEST_PROBE: &str = "/opt/ah/probe";
+const CONSOLE_REPORT_BEGIN: &str = "AH-GUEST-REPORT-BEGIN";
+const CONSOLE_REPORT_END: &str = "AH-GUEST-REPORT-END";
+const GUEST_DEADLINE_SECS: u64 = 150;
+
+/// Skip (or, when `require_env` is `1`, fail) a guest test whose substrate
+/// this host lacks.
+fn guest_unavailable(log: &mut TestLog, test: &str, require_env: &str, reason: &str) {
+    log.line(format!("SKIPPED: {reason}"));
+    println!("SKIPPED {test}: {reason}. Set {require_env}=1 to make this a failure.");
+    if std::env::var(require_env).as_deref() == Ok("1") {
+        log.check(false, format!("{require_env}=1 but {reason}"));
+    }
+    ci_skip_tracker::record_skipped_test(test, reason);
+}
+
+/// How the stand-in executor runs a guest.
+#[derive(Clone, Debug)]
+enum GuestSubstrate {
+    /// A `--network host` container of `image`, running the probe, or the
+    /// real agent binary `real_agent` (from the Nix store).
+    Container {
+        runtime: String,
+        image: String,
+        real_agent: Option<PathBuf>,
+    },
+    /// A QEMU/KVM guest with user-mode networking and an e1000 NIC.
+    Qemu {
+        kernel: PathBuf,
+        busybox: PathBuf,
+        nic_module: PathBuf,
+    },
+}
+
+/// What one guest session left for the test to inspect.
+#[derive(Clone, Debug, Default)]
+struct GuestEvidence {
+    /// The `vm-sessions/launch` request `ah` sent.
+    request: Value,
+    /// The guest agent's report.
+    report: Value,
+    /// The `HTTPS_PROXY` the guest was given.
+    proxy_url: String,
+    /// The files installed in the guest agent's home, by relative path.
+    files: Vec<(String, String)>,
+    /// Everything the guest held, by where: its environment, its files and
+    /// filesystem, the container's or VM's configuration, its console.
+    held: Vec<(String, Vec<u8>)>,
+}
+
+/// The stand-in for the guest's executor (see the section header).
+struct StandInExecutor {
+    url: String,
+    evidence: Arc<std::sync::Mutex<Vec<GuestEvidence>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StandInExecutor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl StandInExecutor {
+    async fn start(substrate: GuestSubstrate, work: &Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind executor");
+        let url = format!("http://{}", listener.local_addr().expect("executor addr"));
+        let evidence = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = evidence.clone();
+        let work = work.to_path_buf();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let substrate = substrate.clone();
+                let work = work.clone();
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    serve_executor(stream, substrate, work, shared).await;
+                });
+            }
+        });
+        Self {
+            url,
+            evidence,
+            task,
+        }
+    }
+
+    fn sessions(&self) -> Vec<GuestEvidence> {
+        self.evidence.lock().expect("evidence").clone()
+    }
+}
+
+/// One HTTP exchange with `ah`: `POST /api/v1/vm-sessions/launch` runs the
+/// guest and answers `agent_exited`; anything else is `404`.
+async fn serve_executor(
+    mut stream: TcpStream,
+    substrate: GuestSubstrate,
+    work: PathBuf,
+    evidence: Arc<std::sync::Mutex<Vec<GuestEvidence>>>,
+) {
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let head_end = loop {
+        if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while raw.len() < head_end + length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let respond = |status: &str, body: String| {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    if !head.starts_with("POST /api/v1/vm-sessions/launch ") {
+        let _ = stream.write_all(respond("404 Not Found", "{}".to_string()).as_bytes()).await;
+        return;
+    }
+    let request: Value = serde_json::from_slice(&raw[head_end..head_end + length])
+        .unwrap_or_else(|error| json!({ "unparsed": error.to_string() }));
+    let session = tokio::task::spawn_blocking(move || run_guest(&substrate, &work, request))
+        .await
+        .expect("guest task");
+    let response = json!({
+        "session_id": "g11-guest-session",
+        "executor_id": "g11-stand-in-executor",
+        "status": "agent_exited",
+        "bootstrap_jti": "",
+        "exit_code": session.1,
+        "stdout": "",
+        "stderr": session.2,
+    });
+    evidence.lock().expect("evidence").push(session.0);
+    let _ = stream.write_all(respond("200 OK", response.to_string()).as_bytes()).await;
+}
+
+/// Install the payload as the guest's executor daemon does, run the agent in
+/// the guest, and collect the evidence, the agent's exit code and a
+/// diagnostic.
+fn run_guest(
+    substrate: &GuestSubstrate,
+    work: &Path,
+    request: Value,
+) -> (GuestEvidence, i32, String) {
+    let dir = work.join(format!("guest-{}", uuid::Uuid::new_v4().simple()));
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).expect("guest home");
+    let mut evidence = GuestEvidence {
+        request: request.clone(),
+        ..GuestEvidence::default()
+    };
+    for file in request["credential_files"].as_array().into_iter().flatten() {
+        let relative = file["relative_path"].as_str().unwrap_or_default().to_string();
+        let contents = file["contents_utf8"].as_str().unwrap_or_default().to_string();
+        let path = Path::new(&relative);
+        assert!(
+            !relative.is_empty()
+                && path.components().all(|part| matches!(part, std::path::Component::Normal(_))),
+            "a credential file path stays under the agent's home: {relative}"
+        );
+        let target = home.join(path);
+        std::fs::create_dir_all(target.parent().expect("parent")).expect("file dir");
+        std::fs::write(&target, &contents).expect("install file");
+        evidence.files.push((relative, contents));
+    }
+    let mut env: Vec<(String, String)> = request["credential_env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap_or_default().to_string(),
+                ah_cli::agent::remote_llm_proxy::guest::expand_agent_home_reference(
+                    entry["value"].as_str().unwrap_or_default(),
+                    Path::new(GUEST_HOME),
+                ),
+            )
+        })
+        .collect();
+    env.push(("HOME".to_string(), GUEST_HOME.to_string()));
+    evidence.proxy_url = env
+        .iter()
+        .find(|(name, _)| name == "HTTPS_PROXY")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    evidence.held.push((
+        "the guest agent's environment".to_string(),
+        env.iter()
+            .map(|(name, value)| format!("{name}={value}\n"))
+            .collect::<String>()
+            .into_bytes(),
+    ));
+    let (exit_code, diagnostic) = match substrate {
+        GuestSubstrate::Container {
+            runtime,
+            image,
+            real_agent,
+        } => run_container(
+            runtime,
+            image,
+            real_agent.as_deref(),
+            &dir,
+            &home,
+            &env,
+            &mut evidence,
+        ),
+        GuestSubstrate::Qemu {
+            kernel,
+            busybox,
+            nic_module,
+        } => run_qemu(
+            kernel,
+            busybox,
+            nic_module,
+            &dir,
+            &home,
+            &env,
+            &mut evidence,
+        ),
+    };
+    for file in files_under(&[&home]) {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        evidence.held.push((format!("the guest file {}", file.display()), bytes));
+    }
+    (evidence, exit_code, diagnostic)
+}
+
+/// The bound on each container-runtime call of [`ContainerGuard`]'s cleanup.
+const CONTAINER_CLEANUP_STEP_SECS: u64 = 30;
+
+/// Removes the container when dropped.
+struct ContainerGuard {
+    runtime: String,
+    name: String,
+}
+
+impl Drop for ContainerGuard {
+    /// `rm -f` right after a run can leave the container `Dead` (its removal
+    /// raced the runtime releasing its mounts), so it is retried until the
+    /// container is gone. Every runtime call is bounded by `timeout`, so a
+    /// hung runtime cannot hang the test; a container still present after the
+    /// last attempt is named on stderr for manual removal.
+    fn drop(&mut self) {
+        let runtime = |args: &[&str]| {
+            Command::new("timeout")
+                .arg(CONTAINER_CLEANUP_STEP_SECS.to_string())
+                .arg(&self.runtime)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        for _ in 0..40 {
+            runtime(&["rm", "-f", &self.name]);
+            if !runtime(&["container", "inspect", &self.name]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!(
+            "WARNING: the test container {} could not be removed; remove it with `{} rm -f {}`",
+            self.name, self.runtime, self.name
+        );
+    }
+}
+
+/// Run the agent in a `--network host` container of `image`.
+fn run_container(
+    runtime: &str,
+    image: &str,
+    real_agent: Option<&Path>,
+    dir: &Path,
+    home: &Path,
+    env: &[(String, String)],
+    evidence: &mut GuestEvidence,
+) -> (i32, String) {
+    use std::os::unix::fs::MetadataExt as _;
+    let probe = ah_test_paths::require_executable("remote-proxy-probe-agent");
+    let owner = std::fs::metadata(home).expect("home metadata");
+    let guard = ContainerGuard {
+        runtime: runtime.to_string(),
+        name: format!("ah-g11-guest-{}", uuid::Uuid::new_v4().simple()),
+    };
+    let mut create = Command::new(runtime);
+    create
+        .args(["create", "--name", &guard.name, "--network", "host"])
+        .args(["--user", &format!("{}:{}", owner.uid(), owner.gid())])
+        // The agent binary is the host's build, linked against the Nix store.
+        .args(["-v", "/nix/store:/nix/store:ro"])
+        .arg("-v")
+        .arg(format!("{}:{GUEST_PROBE}:ro", probe.display()))
+        .arg("-v")
+        .arg(format!("{}:{GUEST_HOME}", home.display()))
+        .args(["-w", GUEST_HOME]);
+    for (name, value) in env {
+        create.arg("-e").arg(format!("{name}={value}"));
+    }
+    match real_agent {
+        // The real agent, one non-interactive turn; its updater and other
+        // non-essential traffic are switched off (the relay refuses any
+        // local tunnel in this test anyway).
+        Some(agent) => {
+            create
+                .args(["-e", "DISABLE_AUTOUPDATER=1"])
+                .args(["-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"])
+                .arg(image)
+                .arg(agent)
+                .args(["-p", "Say hello.", "--output-format", "text"]);
+        }
+        None => {
+            create.args([image, GUEST_PROBE, "--report", GUEST_REPORT]);
+        }
+    }
+    let created = create.output().expect("create the container");
+    if !created.status.success() {
+        return (
+            125,
+            format!(
+                "{runtime} create failed: {}",
+                String::from_utf8_lossy(&created.stderr)
+            ),
+        );
+    }
+    let started = Command::new("timeout")
+        .arg(GUEST_DEADLINE_SECS.to_string())
+        .args([runtime, "start", "-a", &guard.name])
+        .output()
+        .expect("run the container");
+    let config = Command::new(runtime)
+        .args(["inspect", &guard.name])
+        .output()
+        .expect("inspect the container");
+    evidence.held.push(("the container's configuration".to_string(), config.stdout));
+    let rootfs = Command::new(runtime)
+        .args(["export", &guard.name])
+        .output()
+        .expect("export the container");
+    evidence.held.push(("the container's filesystem".to_string(), rootfs.stdout));
+    evidence.report = std::fs::read_to_string(home.join("probe-report.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let _ = dir;
+    (
+        started.status.code().unwrap_or(1),
+        format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        ),
+    )
+}
+
+/// One `newc` cpio entry (the initramfs format,
+/// <https://docs.kernel.org/driver-api/early-userspace/buffer-format.html>).
+fn cpio_entry(archive: &mut Vec<u8>, ino: u32, name: &str, mode: u32, data: &[u8]) {
+    let header = format!(
+        "070701{ino:08X}{mode:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+        0,
+        0,
+        1,
+        0,
+        data.len(),
+        0,
+        0,
+        0,
+        0,
+        name.len() + 1,
+        0
+    );
+    archive.extend_from_slice(header.as_bytes());
+    archive.extend_from_slice(name.as_bytes());
+    archive.push(0);
+    while !archive.len().is_multiple_of(4) {
+        archive.push(0);
+    }
+    archive.extend_from_slice(data);
+    while !archive.len().is_multiple_of(4) {
+        archive.push(0);
+    }
+}
+
+/// The shared objects `binary` loads, by absolute path (`ldd`), with its
+/// program interpreter under the path the binary names (the left side of
+/// ldd's interpreter line).
+fn shared_objects(binary: &Path) -> Vec<PathBuf> {
+    let output = Command::new("ldd").arg(binary).output().expect("ldd");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .flat_map(|line| {
+            let (left, right) = match line.split_once("=>") {
+                Some((left, right)) => (left.trim(), right),
+                None => ("", line),
+            };
+            let right = right.split(" (").next().unwrap_or_default().trim();
+            [left, right]
+                .into_iter()
+                .filter(|path| path.starts_with('/'))
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Boot a QEMU/KVM guest whose `/init` runs the agent with `env`, and read
+/// its report from the console.
+#[allow(clippy::too_many_arguments)]
+fn run_qemu(
+    kernel: &Path,
+    busybox: &Path,
+    nic_module: &Path,
+    dir: &Path,
+    home: &Path,
+    env: &[(String, String)],
+    evidence: &mut GuestEvidence,
+) -> (i32, String) {
+    let probe = ah_test_paths::require_executable("remote-proxy-probe-agent");
+    let mut exports = String::new();
+    for (name, value) in env {
+        exports.push_str(&format!("export {name}={}\n", shell_words::quote(value)));
+    }
+    let init = format!(
+        "#!/bin/busybox sh\nB=/bin/busybox\n$B mkdir -p /proc /sys /dev /tmp\n\
+         $B mount -t proc proc /proc\n$B mount -t sysfs sysfs /sys\n\
+         $B mount -t devtmpfs devtmpfs /dev\n$B insmod /nic.ko\n\
+         $B ip link set lo up\n$B ip link set eth0 up\n\
+         $B ip addr add 10.0.2.15/24 dev eth0\n$B ip route add default via 10.0.2.2\n\
+         i=0; while [ \"$($B cat /sys/class/net/eth0/carrier 2>/dev/null)\" != 1 ] && [ $i -lt 100 ]; \
+         do $B usleep 100000; i=$((i+1)); done\n$B ip addr show eth0\n$B ip route\n\
+         {exports}cd {GUEST_HOME}\n{GUEST_PROBE} --report {GUEST_REPORT}\nstatus=$?\n\
+         echo {CONSOLE_REPORT_BEGIN}\n$B cat {GUEST_REPORT}\necho\necho {CONSOLE_REPORT_END}\n\
+         echo AH-GUEST-EXIT=$status\n$B sync\n$B poweroff -f\n"
+    );
+    let mut entries: Vec<(String, u32, Vec<u8>)> = vec![
+        ("/init".to_string(), 0o100755, init.into_bytes()),
+        (
+            "/bin/busybox".to_string(),
+            0o100755,
+            std::fs::read(busybox).expect("read busybox"),
+        ),
+        (
+            GUEST_PROBE.to_string(),
+            0o100755,
+            std::fs::read(&probe).expect("read the probe"),
+        ),
+        (
+            "/nic.ko".to_string(),
+            0o100644,
+            std::fs::read(nic_module).expect("read the NIC module"),
+        ),
+    ];
+    let mut libraries: Vec<PathBuf> = shared_objects(busybox);
+    libraries.extend(shared_objects(&probe));
+    libraries.sort();
+    libraries.dedup();
+    for library in libraries {
+        entries.push((
+            library.display().to_string(),
+            0o100755,
+            std::fs::read(&library).expect("read a shared object"),
+        ));
+    }
+    for file in files_under(&[home]) {
+        let relative = file.strip_prefix(home).expect("under home");
+        entries.push((
+            format!("{GUEST_HOME}/{}", relative.display()),
+            0o100644,
+            std::fs::read(&file).expect("read a payload file"),
+        ));
+    }
+    let mut directories = std::collections::BTreeSet::new();
+    for (path, _, _) in &entries {
+        let mut parent = Path::new(path).parent();
+        while let Some(dir) = parent.filter(|dir| *dir != Path::new("/")) {
+            directories.insert(dir.display().to_string());
+            parent = dir.parent();
+        }
+    }
+    directories.insert(GUEST_HOME.to_string());
+    let mut archive = Vec::new();
+    let mut ino = 1;
+    for directory in &directories {
+        cpio_entry(
+            &mut archive,
+            ino,
+            directory.trim_start_matches('/'),
+            0o040755,
+            &[],
+        );
+        ino += 1;
+    }
+    for (path, mode, data) in &entries {
+        cpio_entry(&mut archive, ino, path.trim_start_matches('/'), *mode, data);
+        ino += 1;
+    }
+    cpio_entry(&mut archive, ino, "TRAILER!!!", 0, &[]);
+    let initrd = dir.join("initramfs.cpio");
+    std::fs::write(&initrd, &archive).expect("write the initramfs");
+    let args: Vec<String> = vec![
+        "-enable-kvm".into(),
+        "-cpu".into(),
+        "host".into(),
+        "-m".into(),
+        "512".into(),
+        "-display".into(),
+        "none".into(),
+        "-serial".into(),
+        "stdio".into(),
+        "-monitor".into(),
+        "none".into(),
+        "-no-reboot".into(),
+        "-kernel".into(),
+        kernel.display().to_string(),
+        "-initrd".into(),
+        initrd.display().to_string(),
+        "-append".into(),
+        "console=ttyS0 panic=-1 rdinit=/init loglevel=3".into(),
+        "-nic".into(),
+        "user,model=e1000".into(),
+    ];
+    evidence.held.push((
+        "the VM's configuration".to_string(),
+        args.join(" ").into_bytes(),
+    ));
+    evidence.held.push(("the guest's filesystem".to_string(), archive));
+    let output = Command::new("timeout")
+        .arg(GUEST_DEADLINE_SECS.to_string())
+        .arg("qemu-system-x86_64")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run qemu");
+    let _ = std::fs::remove_file(&initrd);
+    let console = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    evidence.held.push((
+        "the guest's console".to_string(),
+        console.clone().into_bytes(),
+    ));
+    evidence.report = console
+        .split_once(CONSOLE_REPORT_BEGIN)
+        .and_then(|(_, rest)| rest.split_once(CONSOLE_REPORT_END))
+        .and_then(|(report, _)| serde_json::from_str(report.trim()).ok())
+        .unwrap_or(Value::Null);
+    let exit_code = console
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("AH-GUEST-EXIT="))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(1);
+    // The console without the report, which the evidence holds already.
+    let tail: String = match console.split_once(CONSOLE_REPORT_BEGIN) {
+        Some((before, after)) => format!(
+            "{before}{}",
+            after.split_once(CONSOLE_REPORT_END).map(|(_, rest)| rest).unwrap_or_default()
+        ),
+        None => console.clone(),
+    };
+    let tail: String = tail.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+    (
+        exit_code,
+        format!(
+            "qemu {}; console tail:\n{tail}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+/// The container runtime and a locally present image, or why there is none.
+fn container_substrate() -> Result<GuestSubstrate, String> {
+    let runtime = ["docker", "podman"]
+        .into_iter()
+        .find(|runtime| {
+            Command::new(runtime)
+                .arg("info")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .ok_or("no reachable Docker or Podman")?;
+    // Only an image already present: the test never pulls.
+    let image = [
+        "alpine:latest",
+        "debian:12",
+        "ubuntu:24.04",
+        "busybox:latest",
+    ]
+    .into_iter()
+    .find(|image| {
+        Command::new(runtime)
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+    .ok_or(format!(
+        "{runtime} has none of alpine:latest, debian:12, ubuntu:24.04, busybox:latest locally"
+    ))?;
+    Ok(GuestSubstrate::Container {
+        runtime: runtime.to_string(),
+        image: image.to_string(),
+        real_agent: None,
+    })
+}
+
+/// A KVM guest booted from the running kernel, or why there is none.
+/// `AH_TEST_VM_KERNEL`, `AH_TEST_VM_BUSYBOX` and `AH_TEST_VM_MODULES_DIR`
+/// override where the kernel, a busybox binary and the kernel's modules are
+/// found.
+fn qemu_substrate(work: &Path) -> Result<GuestSubstrate, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .map_err(|error| format!("/dev/kvm is not usable: {error}"))?;
+    let on_path = |name: &str| {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    };
+    on_path("qemu-system-x86_64").ok_or("qemu-system-x86_64 is not on PATH")?;
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|error| format!("the kernel release: {error}"))?
+        .trim()
+        .to_string();
+    let kernel = std::env::var_os("AH_TEST_VM_KERNEL")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([
+            PathBuf::from("/run/current-system/kernel"),
+            PathBuf::from(format!("/boot/vmlinuz-{release}")),
+        ])
+        .find(|path| std::fs::File::open(path).is_ok())
+        .ok_or("no readable kernel image (set AH_TEST_VM_KERNEL)")?;
+    let busybox = std::env::var_os("AH_TEST_VM_BUSYBOX")
+        .map(PathBuf::from)
+        .or_else(|| on_path("busybox"))
+        .filter(|path| path.is_file())
+        .ok_or("no busybox binary (set AH_TEST_VM_BUSYBOX)")?;
+    let modules = std::env::var_os("AH_TEST_VM_MODULES_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([
+            PathBuf::from(format!(
+                "/run/current-system/kernel-modules/lib/modules/{release}"
+            )),
+            PathBuf::from(format!("/lib/modules/{release}")),
+        ])
+        .find(|dir| dir.is_dir())
+        .ok_or("no module directory for the running kernel (set AH_TEST_VM_MODULES_DIR)")?;
+    let nic = modules.join("kernel/drivers/net/ethernet/intel/e1000");
+    let nic_module = work.join("e1000.ko");
+    if nic.join("e1000.ko").is_file() {
+        std::fs::copy(nic.join("e1000.ko"), &nic_module)
+            .map_err(|error| format!("copy e1000.ko: {error}"))?;
+    } else {
+        let compressed = nic.join("e1000.ko.xz");
+        let output = Command::new("xz")
+            .arg("-dc")
+            .arg(&compressed)
+            .output()
+            .map_err(|error| format!("xz cannot be run: {error}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(format!("no e1000 module at {}", compressed.display()));
+        }
+        std::fs::write(&nic_module, output.stdout)
+            .map_err(|error| format!("write e1000.ko: {error}"))?;
+    }
+    Ok(GuestSubstrate::Qemu {
+        kernel,
+        busybox,
+        nic_module,
+    })
+}
+
+/// Record the starting point the guest launch selects (`--starting-point`),
+/// in a database of the test's own; returns its id and the database URL.
+async fn record_guest_starting_point(
+    work: &Path,
+    provider: &str,
+    reference: &str,
+) -> (String, String) {
+    use ah_domain_types::starting_point::{
+        StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+        StartingPointExecutionEnvironmentKind,
+    };
+    let url = format!("sqlite:{}", work.join("starting-points.sqlite").display());
+    let db = ah_local_db::Database::open(&url, &Default::default())
+        .await
+        .expect("starting-point database");
+    let (kind, environment) = if provider == "oci" {
+        (
+            StartingPointArtifactKind::OciImage,
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+        )
+    } else {
+        (
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+        )
+    };
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let record =
+        ah_local_db::StartingPointStore::new(db.pool(), &ah_local_db::TenantContext::default())
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: "file:///g11-guest-e2e".to_string(),
+                    resolved_source_commit: "0".repeat(40),
+                    source_ref: Some("refs/heads/main".to_string()),
+                    recipe_cache_key: format!("g11-guest-{run}"),
+                    recipe_name: "g11-guest".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: format!("g11-guest-parent-{run}"),
+                    artifact_kind: kind,
+                    provider: provider.to_string(),
+                    provider_reference: reference.to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: environment,
+                        name: if provider == "oci" {
+                            "devcontainer"
+                        } else {
+                            "local-vm"
+                        }
+                        .to_string(),
+                    },
+                    architecture: StartingPointArchitecture::current(),
+                    size_bytes: 4096,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(4096),
+                    build_duration: Duration::from_millis(1),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("record the starting point");
+    (record.id, url)
+}
+
+/// `ah agent start --agent claude --sandbox` with `target_args` on `device`,
+/// served by `executor`.
+async fn guest_launch(
+    device: &mut Device,
+    executor: &StandInExecutor,
+    db_url: &str,
+    target_args: &[&str],
+    extra_env: &[(&str, &str)],
+    log: &mut TestLog,
+) -> Launch {
+    device.launches += 1;
+    let run = device.launches;
+    let mut command = device_ah(device);
+    command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "claude",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--sandbox",
+        ])
+        .args(target_args)
+        .arg("--cwd")
+        .arg(&device.work)
+        .args([
+            "--session-id",
+            &format!("ses-guest-e2e-{run}"),
+            "--prompt",
+            "Say hello.",
+        ])
+        .env("AH_VM_SESSION_LAUNCH_URL", &executor.url)
+        .env("AH_STARTING_POINT_DB_URL", db_url)
+        // The host side never runs the agent; a stand-in keeps the adapter's
+        // version probe off the developer's own `claude`.
+        .env(
+            "AH_CLAUDE_BINARY",
+            ah_test_paths::require_executable("remote-proxy-probe-agent"),
+        )
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy"),
+        )
+        // The operator exported a key of their own; it must not reach the guest.
+        .env("ANTHROPIC_API_KEY", OPERATOR_KEY)
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let child = command.spawn().expect("spawn ah agent start");
+    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("ah agent start did not finish (log {})", log.path.display()))
+        .expect("wait for ah");
+    let launch = Launch {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        report_path: PathBuf::new(),
+        report: None,
+    };
+    log.line(format!(
+        "guest launch {run}: {}\nstdout:\n{}\nstderr:\n{}",
+        launch.status, launch.stdout, launch.stderr
+    ));
+    launch
+}
+
+/// RLP-AREQ5 for one guest launch: the guest's agent completed its request
+/// through the guest relay and the proxy, and nothing the guest held, nor the
+/// launch request, carries the device token, the capture session, a real
+/// credential or the CA's key; the relay is gone once the launch returned.
+fn assert_guest_served(
+    log: &mut TestLog,
+    run: &Launch,
+    executor: &StandInExecutor,
+    provider: &mut Provider,
+    proxy: &Proxy,
+    device: &Device,
+    guest_host: &str,
+) {
+    log.check(
+        run.status.success(),
+        format!("the guest launch succeeds: {}", run.describe()),
+    );
+    let sessions = executor.sessions();
+    log.check(
+        sessions.len() == 1,
+        format!(
+            "the executor ran exactly one guest session: {}",
+            sessions.len()
+        ),
+    );
+    let guest = sessions[0].clone();
+    log.line(format!("guest report: {}", {
+        let mut shown = guest.report.clone();
+        if let Some(object) = shown.as_object_mut() {
+            object.remove("ancestors");
+        }
+        shown
+    }));
+
+    // ---- vacuity guard: the guest's agent was served through the relay ----
+    log.check(
+        guest.report["request"]["status"] == 200
+            && guest.report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the guest agent's request reached the provider: {}",
+            guest.report["request"]
+        ),
+    );
+    log.check(
+        guest.proxy_url.starts_with("http://ah-guest:")
+            && guest.proxy_url.contains(&format!("@{guest_host}:")),
+        "the guest's HTTPS_PROXY is the guest relay at its host address, with the guest key",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received one request with the proxy-host key: {seen:?}"),
+    );
+    log.check(
+        capture_session_count(proxy) == 1,
+        "the launch opened exactly one capture session",
+    );
+    let session_dir = std::fs::read_dir(proxy.state_dir.join("capture-sessions"))
+        .expect("capture sessions")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("the capture session");
+    let capture_session_id = session_dir.file_name().expect("name").to_string_lossy().into_owned();
+    let served = std::fs::read_to_string(session_dir.join("requests.jsonl")).unwrap_or_default();
+    log.check(
+        served.lines().filter(|line| !line.trim().is_empty()).count() == 1,
+        "the proxy served the guest's request under that capture session",
+    );
+
+    // ---- the guest has the placeholder and the public CA only ----
+    let env = guest.report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER),
+        "the guest's ANTHROPIC_AUTH_TOKEN is the placeholder",
+    );
+    let ca_path = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
+    let ca_relative = ca_path.strip_prefix(&format!("{GUEST_HOME}/")).unwrap_or_default();
+    let ca_pem = guest
+        .files
+        .iter()
+        .find(|(relative, _)| relative == ca_relative)
+        .map(|(_, contents)| contents.clone())
+        .unwrap_or_default();
+    log.check(
+        llm_api_proxy::remote::ca::inspect(&ca_pem).ok().map(|ca| ca.sha256)
+            == Some(proxy.sha256()),
+        format!("the guest's NODE_EXTRA_CA_CERTS ({ca_path}) is the verified proxy CA"),
+    );
+
+    // ---- nothing secret reached the guest, or the launch request ----
+    let token = device.cached_token().expect("ah cached a device token");
+    let ca_key = std::fs::read_to_string(proxy.state_dir.join("ca-key.pem")).unwrap_or_default();
+    let ca_key_body: String = ca_key
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    log.check(
+        ca_key_body.len() > 40,
+        "the proxy's CA key was read for the scan",
+    );
+    let mut scanned = guest.held.clone();
+    scanned.push((
+        "the vm-sessions/launch request".to_string(),
+        guest.request.to_string().into_bytes(),
+    ));
+    scanned.push((
+        "the guest agent's report (environment, argv)".to_string(),
+        guest.report.to_string().into_bytes(),
+    ));
+    log.check(
+        scanned.len() >= 6,
+        format!("the scan covers {} sources", scanned.len()),
+    );
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the capture session id", capture_session_id.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the proxy host's other key", HOST_TEAM_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+        ("the proxy CA's private key", ca_key_body.as_str()),
+    ] {
+        for (source, bytes) in &scanned {
+            let found = bytes.windows(secret.len()).any(|window| window == secret.as_bytes());
+            log.check(!found, format!("{source} does not carry {label}"));
+        }
+    }
+
+    // ---- the relay ended with the session ----
+    let port = guest
+        .proxy_url
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.trim_end_matches('/').parse::<u16>().ok())
+        .expect("the relay port");
+    log.check(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        format!("nothing listens at the guest relay's port {port} after the launch"),
+    );
+}
+
+/// RLP-AREQ5 in a devcontainer: a `--network host` container's agent is
+/// served by the guest relay on the host's loopback, and the container holds
+/// no device token or real credential. Before G11 the launch was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_a_devcontainer_guest_through_the_guest_relay() {
+    let test = "e2e_remote_proxy_serves_a_devcontainer_guest_through_the_guest_relay";
+    let mut log = TestLog::new(test);
+    let substrate = match container_substrate() {
+        Ok(substrate) => substrate,
+        Err(reason) => return guest_unavailable(&mut log, test, REQUIRE_DEVCONTAINER_ENV, &reason),
+    };
+    log.line(format!("substrate: {substrate:?}"));
+    let GuestSubstrate::Container { image, .. } = &substrate else {
+        unreachable!("a container substrate")
+    };
+    let (work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let (starting_point, db_url) = record_guest_starting_point(work.path(), "oci", image).await;
+    let executor = StandInExecutor::start(substrate, work.path()).await;
+    let run = guest_launch(
+        &mut device,
+        &executor,
+        &db_url,
+        &[
+            "--sandbox-type",
+            "devcontainer",
+            "--starting-point",
+            &starting_point,
+        ],
+        &[],
+        &mut log,
+    )
+    .await;
+    assert_guest_served(
+        &mut log,
+        &run,
+        &executor,
+        &mut provider,
+        &proxy,
+        &device,
+        "127.0.0.1",
+    );
+}
+
+/// RLP-AREQ5 in a VM: a local QEMU guest's agent reaches the guest relay at
+/// its user-mode gateway (`10.0.2.2`), and the VM holds no device token or
+/// real credential. Before G11 the launch was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_a_qemu_guest_through_the_guest_relay() {
+    let test = "e2e_remote_proxy_serves_a_qemu_guest_through_the_guest_relay";
+    let mut log = TestLog::new(test);
+    let scratch = tempfile::tempdir().expect("scratch");
+    let substrate = match qemu_substrate(scratch.path()) {
+        Ok(substrate) => substrate,
+        Err(reason) => return guest_unavailable(&mut log, test, REQUIRE_KVM_ENV, &reason),
+    };
+    log.line(format!("substrate: {substrate:?}"));
+    let (work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    // The image the launch selects; the stand-in boots the host's kernel.
+    let image = work.path().join("g11-guest.qcow2");
+    std::fs::write(&image, b"QFI\xfb not a real image").expect("image file");
+    let (starting_point, db_url) =
+        record_guest_starting_point(work.path(), "qemu", &image.display().to_string()).await;
+    let executor = StandInExecutor::start(substrate, work.path()).await;
+    let run = guest_launch(
+        &mut device,
+        &executor,
+        &db_url,
+        &[
+            "--sandbox-type",
+            "vm",
+            "--vm-orchestrator",
+            "qemu",
+            "--starting-point",
+            &starting_point,
+        ],
+        &[],
+        &mut log,
+    )
+    .await;
+    assert_guest_served(
+        &mut log,
+        &run,
+        &executor,
+        &mut provider,
+        &proxy,
+        &device,
+        "10.0.2.2",
+    );
+}
+
+/// Decision Q63: a guest without a channel to the host's loopback (a bridged
+/// devcontainer, a Tart VM, a guest another host's daemon starts) is refused
+/// before anything is opened or booted, never launched with a direct provider
+/// route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_refuses_a_guest_without_a_channel_to_the_relay() {
+    let mut log = TestLog::new("e2e_remote_proxy_refuses_a_guest_without_a_channel_to_the_relay");
+    let (work, _server, provider, proxy, mut device) = topology(&mut log).await;
+    let substrate = GuestSubstrate::Container {
+        runtime: "docker".to_string(),
+        image: "unused".to_string(),
+        real_agent: None,
+    };
+    let executor = StandInExecutor::start(substrate, work.path()).await;
+    let db_url = format!("sqlite:{}", work.path().join("unused.sqlite").display());
+    for (target, env, named) in [
+        (
+            &["--sandbox-type", "devcontainer"][..],
+            &[("AH_DEVCONTAINER_NETWORK", "bridge")][..],
+            "`bridge` network",
+        ),
+        (
+            &["--sandbox-type", "vm", "--vm-orchestrator", "tart"][..],
+            &[][..],
+            "`tart` VM guest",
+        ),
+        // A guest another host's daemon would start: its loopback (and its
+        // QEMU gateway) is that host's, where this host's relay is not.
+        (
+            &["--sandbox-type", "vm", "--vm-orchestrator", "qemu"][..],
+            &[("AH_VM_SESSION_LAUNCH_URL", "http://192.0.2.10:9")][..],
+            "daemon at http://192.0.2.10:9",
+        ),
+    ] {
+        let run = guest_launch(&mut device, &executor, &db_url, target, env, &mut log).await;
+        log.check(
+            !run.status.success() && run.stderr.contains(named),
+            format!(
+                "the launch is refused naming the {named}: {}",
+                run.describe()
+            ),
+        );
+    }
+    log.check(
+        executor.sessions().is_empty(),
+        "no guest session was launched",
+    );
+    log.check(
+        capture_session_count(&proxy) == 0,
+        "no capture session was opened",
+    );
+    log.check(provider.accepted() == 0, "the provider was never contacted");
+}
+
+const REQUIRE_REAL_AGENTS_ENV: &str = "AH_TEST_REQUIRE_REAL_AGENTS";
+
+/// The real Claude Code binary in the Nix store (`claude` on `PATH`), which a
+/// container with the store mounted can run, or why there is none.
+fn real_claude_in_nix_store() -> Result<PathBuf, String> {
+    let found = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("claude"))
+                .find(|candidate| candidate.is_file())
+        })
+        .ok_or("no `claude` on PATH")?;
+    let resolved = std::fs::canonicalize(&found)
+        .map_err(|error| format!("resolve {}: {error}", found.display()))?;
+    if !resolved.starts_with("/nix/store") {
+        return Err(format!(
+            "`claude` resolves to {}, outside the Nix store the container mounts",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// RLP-AREQ5 with the real Claude Code in a devcontainer: its own HTTP
+/// stack honours the guest relay's proxy URL with the guest key (decision
+/// Q64) and its request reaches the provider through the proxy with the
+/// proxy host's key, while the container holds no device token or real
+/// credential. The simulated provider's answer is not a Messages response,
+/// so Claude Code's turn itself fails; what is asserted is the request. The
+/// relay refuses every local tunnel (`_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS`),
+/// so Claude Code's other traffic reaches no real network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_real_claude_code_in_a_devcontainer_guest() {
+    let test = "e2e_remote_proxy_serves_real_claude_code_in_a_devcontainer_guest";
+    let mut log = TestLog::new(test);
+    let (runtime, image) = match container_substrate() {
+        Ok(GuestSubstrate::Container { runtime, image, .. }) => (runtime, image),
+        Ok(_) => unreachable!("a container substrate"),
+        Err(reason) => return guest_unavailable(&mut log, test, REQUIRE_DEVCONTAINER_ENV, &reason),
+    };
+    let claude = match real_claude_in_nix_store() {
+        Ok(claude) => claude,
+        Err(reason) => return guest_unavailable(&mut log, test, REQUIRE_REAL_AGENTS_ENV, &reason),
+    };
+    log.line(format!(
+        "runtime {runtime}, image {image}, claude {}",
+        claude.display()
+    ));
+    let (work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let (starting_point, db_url) = record_guest_starting_point(work.path(), "oci", &image).await;
+    let executor = StandInExecutor::start(
+        GuestSubstrate::Container {
+            runtime,
+            image,
+            real_agent: Some(claude),
+        },
+        work.path(),
+    )
+    .await;
+    let run = guest_launch(
+        &mut device,
+        &executor,
+        &db_url,
+        &[
+            "--sandbox-type",
+            "devcontainer",
+            "--starting-point",
+            &starting_point,
+        ],
+        &[(
+            llm_api_proxy::remote::relay::REFUSE_LOCAL_TUNNELS_TEST_ENV,
+            "1",
+        )],
+        &mut log,
+    )
+    .await;
+    let sessions = executor.sessions();
+    log.check(
+        sessions.len() == 1,
+        format!("the executor ran one guest session: {}", run.describe()),
+    );
+    let seen: Vec<(String, Vec<String>)> = provider
+        .seen()
+        .iter()
+        .map(|seen| {
+            (
+                seen.head.lines().next().unwrap_or_default().to_string(),
+                seen.header_values("x-api-key"),
+            )
+        })
+        .collect();
+    log.line(format!("provider saw: {seen:?}"));
+    log.check(
+        seen.iter().any(|(line, _)| line.starts_with("POST /v1/messages")),
+        format!("the real Claude Code's Messages request reached the provider: {seen:?}"),
+    );
+    log.check(
+        seen.iter().all(|(_, keys)| *keys == vec![HOST_CLAUDE_KEY.to_string()]),
+        "every request carried the proxy host's key, injected by the proxy",
+    );
+    log.check(
+        capture_session_count(&proxy) == 1,
+        "the launch opened exactly one capture session",
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    let guest = &sessions[0];
+    let mut scanned = guest.held.clone();
+    scanned.push((
+        "the vm-sessions/launch request".to_string(),
+        guest.request.to_string().into_bytes(),
+    ));
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+    ] {
+        for (source, bytes) in &scanned {
+            let found = bytes.windows(secret.len()).any(|window| window == secret.as_bytes());
+            log.check(!found, format!("{source} does not carry {label}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q96: the ACP client is served as its bridged agent
+// ---------------------------------------------------------------------------
+
+/// The prompt the ACP launches send and the `acp_echo` scenario's answer.
+const ACP_PROMPT: &str = "Hello from Scenario";
+const ACP_REPLY: &str = "Echo: Hello from Scenario";
+
+/// Write a stand-in bridged agent named `name` into `dir`: it sends one
+/// provider request the way the agent it stands in for would (the probe,
+/// whose own output goes to stderr so the ACP stream stays clean), then
+/// speaks ACP on its stdio as the repository's `mock-agent` with the
+/// `acp_echo` scenario. Returns its path and its probe report's path.
+fn write_stand_in_bridge(
+    dir: &Path,
+    name: &str,
+    provider: &Provider,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let report = dir.join(format!("{name}-report.json"));
+    let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/basic/acp_echo.yaml")
+        .canonicalize()?;
+    let quote = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
+    let path = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo '0.0.1'; exit 0 ;; esac\n\
+             {probe} --report {report} --direct-addr 127.0.0.1:{port} -- \"$@\" 1>&2\n\
+             exec {mock} --disable-follower --scenario {scenario}\n",
+            probe = quote(&ah_test_paths::require_executable(
+                "remote-proxy-probe-agent"
+            )),
+            report = quote(&report),
+            port = provider.addr.port(),
+            mock = quote(&ah_test_paths::require_executable("mock-agent")),
+            scenario = quote(&scenario),
+        ),
+    )?;
+    Ok((path, report))
+}
+
+/// Run `ah agent start --agent acp --acp-agent-cmd <bridge>` on `device`,
+/// with the operator's own Anthropic key exported (remote mode removes it).
+async fn launch_acp(device: &Device, bridge: &str, log: &mut TestLog) -> Launch {
+    let mut command = device_ah(device);
+    command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            bridge,
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&device.work)
+        .args(["--session-id", "ses-remote-e2e-acp", "--prompt", ACP_PROMPT])
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy"),
+        )
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
+        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000")
+        .env("ANTHROPIC_API_KEY", OPERATOR_KEY)
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn ah agent start --agent acp");
+    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("the ACP launch did not finish (log {})", log.path.display()))
+        .expect("wait for ah");
+    let launch = Launch {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        report_path: PathBuf::new(),
+        report: None,
+    };
+    log.line(format!(
+        "acp launch `{bridge}`: {}\nstdout:\n{}\nstderr:\n{}",
+        launch.status, launch.stdout, launch.stderr
+    ));
+    launch
+}
+
+/// Decision Q96 (gap G10): `ah agent start --agent acp` in remote mode is
+/// served as the agent its `--acp-agent-cmd` bridges to. The real `ah`, the
+/// real relay, `serve-remote` and server; a stand-in `claude-code-acp` that
+/// makes one provider request and then speaks ACP:
+///
+/// - the ACP session completes (the bridged agent answered the client);
+/// - the bridged agent's request reached the provider through the loopback
+///   relay carrying the proxy host's Claude key: the capture session was
+///   Claude's (the proxy host has Claude accounts only, so a session opened
+///   for any other agent would have been refused);
+/// - the bridged agent ran under the ACP client under the relay, and held
+///   only the placeholder (`ANTHROPIC_AUTH_TOKEN`) and the verified CA;
+/// - neither the device token, the proxy host's key nor the operator's
+///   exported key is in its environment, argv, its ancestors' `/proc`, the
+///   files of the device or `ah`'s output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent() {
+    let mut log = TestLog::new("e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent");
+    let (_work, _server, mut provider, proxy, device) = topology(&mut log).await;
+    let (bridge, report_path) = write_stand_in_bridge(
+        &device.dir.path().join("acp-bridge"),
+        "claude-code-acp",
+        &provider,
+    )
+    .expect("stand-in bridge");
+
+    let run = launch_acp(&device, &bridge.to_string_lossy(), &mut log).await;
+    log.check(
+        run.status.success(),
+        format!("the ACP launch succeeds: {}", run.describe()),
+    );
+    log.check(
+        run.stdout.contains(ACP_REPLY),
+        "the bridged agent answered the ACP client",
+    );
+    let report: Value = std::fs::read_to_string(&report_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("bridged agent report: {}", {
+        let mut shown = report.clone();
+        if let Some(object) = shown.as_object_mut() {
+            object.remove("ancestors");
+        }
+        shown
+    }));
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the bridged agent's request reached the provider: {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the bridged agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+    log.check(
+        capture_session_count(&proxy) == 1,
+        "the launch opened exactly one capture session",
+    );
+
+    // ---- where the bridged agent ran, and what it held ----
+    let ancestors = report["ancestors"].as_array().cloned().unwrap_or_default();
+    let ancestor_running = |needles: &[&str]| {
+        ancestors.iter().any(|ancestor| {
+            let cmdline = ancestor["cmdline"].to_string();
+            needles.iter().all(|needle| cmdline.contains(needle))
+        })
+    };
+    log.check(
+        ancestor_running(&["tui", "acp-client"]),
+        "the bridged agent is the ACP client's child",
+    );
+    log.check(
+        ancestor_running(&["raw-tls-mitm-launch", "--remote-proxy"]),
+        "the ACP client runs under the device relay",
+    );
+    let env = report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "the bridged agent holds Claude's placeholder, not the operator's key",
+    );
+    for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
+        if let Some(value) = env.get(*name) {
+            log.check(
+                value == PLACEHOLDER,
+                format!("credential variable {name} holds only the placeholder"),
+            );
+        }
+    }
+    let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
+    log.check(
+        llm_api_proxy::remote::ca::inspect(&std::fs::read_to_string(ca_env).unwrap_or_default())
+            .ok()
+            .map(|ca| ca.sha256)
+            == Some(proxy.sha256()),
+        "the bridged agent's trust variable names the verified remote CA",
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+    ] {
+        for (name, value) in &env {
+            log.check(
+                !value.as_str().unwrap_or_default().contains(secret),
+                format!("environment variable {name} does not carry {label}"),
+            );
+        }
+        log.check(
+            !report["argv"].to_string().contains(secret),
+            format!("the bridged agent's argv does not carry {label}"),
+        );
+        if secret != OPERATOR_KEY {
+            // `ah` itself was given the operator's key; its descendants
+            // below the relay were not.
+            for ancestor in &ancestors {
+                let text = format!("{}{}", ancestor["cmdline"], ancestor["environ"]);
+                log.check(
+                    !text.contains(secret),
+                    format!(
+                        "ancestor {} does not carry {label} in its /proc cmdline or environ",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        } else {
+            for ancestor in ancestors.iter().filter(|ancestor| {
+                let cmdline = ancestor["cmdline"].to_string();
+                cmdline.contains("acp-client") || cmdline.contains("raw-tls-mitm-launch")
+            }) {
+                log.check(
+                    !ancestor["environ"].to_string().contains(secret),
+                    format!(
+                        "the relay and the ACP client ({}) do not carry {label}",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        }
+        let scanned = files_under(&[&device.home, &device.work, &device.relay_out]);
+        for file in &scanned {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+            log.check(
+                !text.contains(secret),
+                format!("{} does not carry {label}", file.display()),
+            );
+        }
+        log.check(
+            !run.stdout.contains(secret) && !run.stderr.contains(secret),
+            format!("ah's output does not carry {label}"),
+        );
+    }
+}
+
+/// Decision Q96: an ACP client whose bridged command names no agent remote
+/// mode serves fails before anything starts, naming the command and the
+/// served bridges: an unknown command (the same stand-in under a name no
+/// agent has) and Goose's ACP mode, whose remote-mode launch needs Goose's
+/// own adapter. No capture session is opened and the provider is not
+/// contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge() {
+    let mut log = TestLog::new("e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge");
+    let (_work, _server, provider, proxy, device) = topology(&mut log).await;
+    let dir = device.dir.path().join("acp-bridge");
+    let (unknown, unknown_report) =
+        write_stand_in_bridge(&dir, "my-acp-wrapper", &provider).expect("stand-in");
+    let (goose, goose_report) = write_stand_in_bridge(&dir, "goose", &provider).expect("goose");
+
+    let unknown_cmd = unknown.to_string_lossy().into_owned();
+    let goose_cmd = format!("{} acp", goose.display());
+    for (bridge, report, names) in [
+        (&unknown_cmd, &unknown_report, vec!["names no agent"]),
+        (&goose_cmd, &goose_report, vec!["`goose`", "`ah goose`"]),
+    ] {
+        let run = launch_acp(&device, bridge, &mut log).await;
+        log.check(
+            !run.status.success(),
+            format!(
+                "the ACP launch bridged to `{bridge}` fails: {}",
+                run.describe()
+            ),
+        );
+        log.check(
+            run.stderr.contains("cannot launch the ACP client")
+                && run.stderr.contains(bridge.as_str())
+                && run.stderr.contains("claude-code-acp")
+                && run.stderr.contains("llm-proxy.direct-agents")
+                && names.iter().all(|name| run.stderr.contains(name)),
+            format!("the refusal names `{bridge}`, why and the served bridges"),
+        );
+        log.check(!report.exists(), "the bridged agent never started");
+    }
+    log.check(
+        capture_session_count(&proxy) == 0,
+        "no capture session was opened",
+    );
+    log.check(provider.accepted() == 0, "the provider was never contacted");
 }

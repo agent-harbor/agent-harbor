@@ -413,33 +413,13 @@ pub async fn launch(
         };
 
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
-    let scope = BootstrapTokenScope {
-        // A per-session cloud VM belongs to the fleet, not to a person: there
-        // is no owner binding to carry (Fleet Connect M1 §2.4.5).
-        owner_user_id: None,
-        vm_id: req.vm_name.clone(),
-        org_id: org_id.clone(),
-        // OT5: cloud-VM launch is org-scoped enrollment (team NULL ⇒ org-enrolled).
-        team_id: None,
-        project_id: project_id.clone(),
-        feature_set_hint: vec![],
-        expires_at: None,
-    };
-    let minted = match service.token_issuer.mint(scope) {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mint_failed",
-                format!("mint bootstrap token: {e}"),
-            );
-        }
-    };
-    let session_id = launch_session_id(&req.vm_name, &minted.jti);
-    // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
-    //     stages the share + boots the VM).
-    let spec = VmLaunchSpec {
+    // The session id is derived from the token's `jti`, and the token names
+    // the session, so the `jti` is chosen first.
+    let jti = uuid::Uuid::new_v4().to_string();
+    let session_id = launch_session_id(&req.vm_name, &jti);
+    // The launch, still without its token: the launcher sees everything it
+    // records a lease from, and the token is filled in once minted.
+    let mut spec = VmLaunchSpec {
         vm_orchestrator: req.vm_orchestrator.clone(),
         vm_name: req.vm_name.clone(),
         allow_kvm: req.allow_kvm,
@@ -448,8 +428,8 @@ pub async fn launch(
         cpus: req.cpus,
         memory_mb: req.memory_mb,
         disk_gb: req.disk_gb,
-        bootstrap_jwt: minted.token.clone(),
-        bootstrap_jti: minted.jti.clone(),
+        bootstrap_jwt: String::new(),
+        bootstrap_jti: jti.clone(),
         server_url: req.server_url.clone(),
         fleet_url: req.fleet_url.clone(),
         server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
@@ -457,6 +437,55 @@ pub async fn launch(
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
     };
+    // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
+    // that keeps a `session_instance` lease commits its intent here and names
+    // it, so the token (and the `issued_svids` row its redemption writes)
+    // carries the lease the VM will run under, and the lease exists before
+    // anything that can boot a VM does (Executor-Enrollment §3.1.1).
+    let lease_id = match state.vm_session_launcher.reserve_instance_lease(&spec).await {
+        Ok(lease_id) => lease_id,
+        Err(detail) => {
+            warn!(error = %detail, vm_id = %req.vm_name, "recording the instance lease intent failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lease_intent_failed",
+                format!("record the session's instance lease: {detail}"),
+            );
+        }
+    };
+    let scope = vm_session_bootstrap_scope(
+        &req.vm_name,
+        &org_id,
+        project_id.clone(),
+        &session_id,
+        lease_id.clone(),
+    );
+    let minted = match service.token_issuer.mint_with_jti(scope, jti) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
+            // Nothing was booted under the reserved lease; give it back so it
+            // does not wait for the reconciler.
+            if lease_id.is_some() {
+                if let Err(cleanup) = state.vm_session_launcher.teardown(&spec).await {
+                    warn!(
+                        vm_id = %req.vm_name,
+                        error = %cleanup,
+                        "releasing the reserved instance lease after a mint failure failed"
+                    );
+                }
+            }
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mint_failed",
+                format!("mint bootstrap token: {e}"),
+            );
+        }
+    };
+    // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
+    //     stages the share + boots the VM).
+    spec.bootstrap_jwt = minted.token.clone();
+    debug_assert_eq!(spec.bootstrap_jti, minted.jti);
     // Lifecycle: register the spec before any await that can expose this
     // session to concurrent stop/delete handlers. Those handlers first gate on
     // the session row and then consult the active-launch map; inserting the
@@ -561,6 +590,9 @@ pub async fn launch(
                     "VmSessionLauncher::teardown after mid-launch cancellation failed"
                 );
             }
+            // The concurrent teardown revoked the session's identity before
+            // the VM could have enrolled; revoke whatever it enrolled since.
+            revoke_session_identity(&state, &org_id, &session_id, "launch failure").await;
         } else if let Err(cleanup_err) =
             teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
         {
@@ -618,6 +650,9 @@ pub async fn launch(
                 "VmSessionLauncher::teardown after mid-launch cancellation failed"
             );
         }
+        // As above: the VM may have enrolled after the concurrent teardown
+        // revoked the session's identity.
+        revoke_session_identity(&state, &org_id, &session_id, "mid-launch cancellation").await;
         record_vm_session_state(
             &state,
             &req,
@@ -1019,7 +1054,44 @@ async fn teardown_claimed_vm_session_launch(
     // gone, binding-checked parent cleanup prevents this child from deleting a
     // route that has already been rebound.
     forget_executor_session_route(state, session_id, &spec.vm_name, reason).await;
+    revoke_session_identity(state, &spec.org_id, session_id, reason).await;
     Ok(true)
+}
+
+/// Revoke the session-scoped SVIDs of the session `session_id` of `org_id`
+/// once its VM is gone (Executor-Enrollment §3.1.1: a per-session VM's
+/// identity lives no longer than its session). A failure is logged and
+/// leaves the identity to expire: renewal refuses it once the session is
+/// terminal, so it cannot outlive its certificate.
+async fn revoke_session_identity(state: &AppState, org_id: &str, session_id: &str, reason: &str) {
+    let Some(service) = state.enrollment_service.as_ref() else {
+        return;
+    };
+    let revoked = async {
+        let mut tx = service.db.begin_tenant_tx(org_id).await?;
+        let revoked = ah_local_db::IssuedSvidStore::revoke_by_session_on(
+            &mut tx,
+            org_id,
+            session_id,
+            Utc::now().timestamp(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<u64, ah_local_db::Error>(revoked)
+    }
+    .await;
+    match revoked {
+        Ok(revoked) => debug!(
+            session_id,
+            reason, revoked, "revoked the torn-down VM session's identity"
+        ),
+        Err(error) => warn!(
+            session_id,
+            reason,
+            error = %error,
+            "could not revoke the torn-down VM session's identity; it expires unrenewed"
+        ),
+    }
 }
 
 async fn await_lifecycle_task(
@@ -1429,7 +1501,49 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
     }
 }
 
-fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
+/// The bootstrap scope a per-session VM's token is minted with, by
+/// `/vm-sessions/launch` and by the in-process LR2 path
+/// (`ah_cli::agent::vm_provisioning::stage_for_vm`).
+///
+/// The VM is a session instance: it runs the one session `session_id` and
+/// holds its own SVID inside it, so the identity is **session-scoped**
+/// (Executor-Enrollment §3.1.1): never a placement candidate, delivered
+/// nothing but that session's work, renewed only while the session is live,
+/// and revoked at teardown. It belongs to no person (Fleet Connect M1
+/// §2.4.5) and to no team (OT5).
+///
+/// `lease_id` is the session's `session_instance` lease
+/// (Durable-Execution-State-and-HA §2) when the launcher records one: its
+/// intent is committed before this token is minted
+/// ([`crate::vm_session_launcher::VmSessionLauncher::reserve_instance_lease`]),
+/// so the token, and the `issued_svids` row its redemption writes, name a
+/// lease that already exists. `None` for a launcher that keeps no lease.
+pub fn vm_session_bootstrap_scope(
+    vm_name: &str,
+    org_id: &str,
+    project_id: Option<String>,
+    session_id: &str,
+    lease_id: Option<String>,
+) -> BootstrapTokenScope {
+    BootstrapTokenScope {
+        owner_user_id: None,
+        vm_id: vm_name.to_string(),
+        org_id: org_id.to_string(),
+        team_id: None,
+        project_id,
+        session: Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id,
+        }),
+        feature_set_hint: vec![],
+        expires_at: None,
+    }
+}
+
+/// The session id of a per-session VM launch: derived from the VM name and
+/// the bootstrap token's `jti`, so it is unique per launch even when a VM
+/// name is reused, and known before the token (which names it) is minted.
+pub fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
     let mut vm_component = String::with_capacity(vm_name.len());
     for ch in vm_name.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
@@ -1641,6 +1755,7 @@ async fn record_vm_session_state(
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
                     priority: Default::default(),
+                    allowed_tools: None,
                 },
                 logs: Vec::new(),
                 events,

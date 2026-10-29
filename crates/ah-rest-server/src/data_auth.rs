@@ -6,9 +6,11 @@
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
-//! `account-limits` source, and the reads (`GET`, `HEAD`) of
+//! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts). On a single-user daemon every other REST route
+//! registry's accounts), and the reads of the session search
+//! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
+//! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -93,6 +95,67 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
+const SESSION_HISTORY_SOURCES: &[&str] = &[SESSION_HISTORY_SOURCE];
+
+/// The session search (Fleet-Session-Archive FSA5,
+/// `specs/Fleet-Session-Archive.md` §4): ranked hits with matched snippets
+/// from the session index, the coding-session entries of the chat history
+/// store.
+pub const SESSION_SEARCH_PATH: &str = "/api/v1/search/sessions";
+
+/// The last segment of a session's excerpt route,
+/// `/api/v1/sessions/{id}/excerpt` (`ah session show --around`).
+pub const SESSION_EXCERPT_SEGMENT: &str = "excerpt";
+
+/// Whether `path` is exactly `/api/v1/sessions/{id}/excerpt` for one non-empty
+/// `{id}` segment, as the router matches it. Every other route under
+/// `/api/v1/sessions/` keeps its own model, so this never matches a prefix.
+pub fn is_session_excerpt_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let session = segments.next().unwrap_or_default();
+    !session.is_empty()
+        && segments.next() == Some(SESSION_EXCERPT_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether `path` is one of the session search's two read routes, which
+/// serve the `session-history` source (see [`data_endpoint_sources`]).
+pub fn is_session_search_route(path: &str) -> bool {
+    path == SESSION_SEARCH_PATH || is_session_excerpt_route(path)
+}
+
+/// The history tree of the conversation model (SDS8): `ah history`, `ah mcp
+/// history` and every per-source history read.
+pub const HISTORY_PATH: &str = "/api/v1/history";
+
+/// Whether a session token must list **every** source the data endpoint at
+/// `path` serves (`true`), or at least one of them (`false`: the history tree,
+/// whose handlers serve only the sources the token lists).
+pub fn requires_every_source(path: &str) -> bool {
+    !path
+        .strip_prefix(HISTORY_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The live chat tools that also search the history for a session holding a
+/// grant (SDS8, `specs/Sensitive-Data-Sources.md` § "Delivery to agents"):
+/// `chat_search_messages` and `chat_recent_history`. On a single-user daemon
+/// (and on the session listener) they accept a session capability token,
+/// which every other non-data route refuses; without one they keep the tenant
+/// middleware's model.
+pub const SESSION_TOOL_PATHS: &[&str] = &[
+    "/api/v1/chat/tools/search-messages",
+    "/api/v1/chat/tools/recent-history",
+];
+
+/// Whether a `method` request to `path` is a live chat tool that takes a
+/// session token ([`SESSION_TOOL_PATHS`]).
+pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
+    *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
+}
 
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
@@ -186,9 +249,12 @@ pub enum IngestCaller {
 /// The data sources a `method` request to a REST path serves, when it is a
 /// data endpoint.
 ///
-/// The unified history endpoint serves both history sources, so a session
-/// token must list both until SDS8 splits per-source views
-/// (`specs/Sensitive-Data-Sources.md`). The account limits tree serves the
+/// The unified chat-history endpoint serves both history sources at once, so
+/// a session token must list both there. The history tree (SDS8,
+/// [`HISTORY_PATH`]) serves each history source on its own: a session token
+/// must list at least one of them ([`requires_every_source`]), and its
+/// handlers read only the sources the token lists
+/// (`crate::handlers::history`). The account limits tree serves the
 /// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3).
 ///
 /// The credentials tree is a data endpoint for its reads only (`GET`, `HEAD`):
@@ -200,11 +266,23 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
+/// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
+/// `session-history` source: the full text of every recorded session, through
+/// the session index, which before FSA5 a client read through
+/// `/api/v1/chat-history/sessions?kind=coding`. Only those two exact routes
+/// are classified; the other `/api/v1/sessions/…` routes are not data
+/// endpoints.
+///
 /// Future source endpoints register here.
 pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
     /// Trees that are data endpoints for every method.
-    const TREES: [(&str, &[&str]); 2] = [
+    const TREES: [(&str, &[&str]); 3] = [
         ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
+        (
+            HISTORY_PATH,
+            ah_domain_types::conversation::HISTORY_MODEL_SOURCES,
+        ),
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
@@ -220,6 +298,9 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         return Some(&[]);
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
+    if read && is_session_search_route(path) {
+        return Some(SESSION_HISTORY_SOURCES);
+    }
     TREES
         .iter()
         .chain(READ_ONLY_TREES.iter().filter(|_| read))
@@ -555,11 +636,13 @@ fn cookie_request_is_same_origin(headers: &HeaderMap) -> bool {
 }
 
 /// Validate a session capability token and require that it lists every source
-/// in `required`, for a session that is still live.
+/// in `required` (`every`), or at least one of them (`!every`: the history
+/// tree and the live chat tools), for a session that is still live.
 async fn authorize_session_token(
     state: &AppState,
     token: &str,
     required: &[&str],
+    every: bool,
 ) -> Result<DataPrincipal, ServerError> {
     let claims = state
         .sdk_tokens
@@ -586,7 +669,12 @@ async fn authorize_session_token(
         .copied()
         .filter(|source| !claims.sources.iter().any(|granted| granted == source))
         .collect();
-    if !missing.is_empty() {
+    let refused = if every {
+        !missing.is_empty()
+    } else {
+        !required.is_empty() && missing.len() == required.len()
+    };
+    if refused {
         return Err(ServerError::DataSourceNotGranted(format!(
             "the session is not granted {}",
             missing.join(", ")
@@ -611,7 +699,9 @@ async fn resolve_single_user_data_principal(
 ) -> Result<(DataPrincipal, bool), ServerError> {
     match presented_credential(headers) {
         Presented::SessionToken(token) => {
-            authorize_session_token(state, token, required).await.map(|p| (p, true))
+            authorize_session_token(state, token, required, requires_every_source(path))
+                .await
+                .map(|p| (p, true))
         }
         Presented::UiToken(token) => ui_token_principal(state, token).map(|p| (p, true)),
         Presented::SdkToken(_) => Err(ServerError::Forbidden(
@@ -756,6 +846,11 @@ pub async fn data_endpoint_auth_middleware(
             presented_credential(req.headers()),
             Presented::SessionToken(_)
         ) {
+            if is_session_tool_route(req.method(), &path)
+                && !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+            {
+                return authorize_session_tool(&state, req, next, &path).await;
+            }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
             )
@@ -1096,6 +1191,56 @@ fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
     });
 }
 
+/// Admit a live chat tool request ([`is_session_tool_route`]) that carries a
+/// session capability token: the token must verify, name a live session and
+/// list at least one conversation-model history source. A token without one
+/// is refused (`403 data-source-not-granted`), as every session token was on
+/// these routes before SDS8: the tools serve a session nothing but the
+/// history, which the handler reads only for the sources the token lists,
+/// through the governed read path (`crate::handlers::chat_tools`).
+async fn authorize_session_tool(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("a session capability token is required".to_string())
+            .into_response();
+    };
+    match authorize_session_token(
+        state,
+        token,
+        ah_domain_types::conversation::HISTORY_MODEL_SOURCES,
+        false,
+    )
+    .await
+    {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_tool_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a session token on a chat tool"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
 /// Admit a request to a human-UI-only route ([`is_human_ui_route`]) only with
 /// a UI credential, and hand the handler its [`DataPrincipal`].
 async fn authorize_human_ui_route(
@@ -1169,7 +1314,9 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.method(), req.uri().path()).is_none() {
+            if data_endpoint_sources(req.method(), req.uri().path()).is_none()
+                && !is_session_tool_route(req.method(), req.uri().path())
+            {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )
@@ -1421,6 +1568,54 @@ mod tests {
         }
     }
 
+    /// SDS8: the per-source history tree is a data endpoint of both history
+    /// sources for which a token needs to list only one, and only the two
+    /// live chat tools (by `POST`) take a session token off the data trees.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_history_tree_needs_one_source_and_two_chat_tools_take_a_session_token() {
+        for path in [
+            "/api/v1/history",
+            "/api/v1/history/sources",
+            "/api/v1/history/search",
+            "/api/v1/history/conversations/gemini:a@example.test:1/thread",
+        ] {
+            assert_eq!(
+                data_endpoint_sources(&Method::GET, path),
+                Some(ah_domain_types::conversation::HISTORY_MODEL_SOURCES),
+                "{path}"
+            );
+            assert!(!requires_every_source(path), "{path}");
+        }
+        for path in [
+            "/api/v1/historyx",
+            "/api/v1/chat-history/sessions",
+            "/api/v1/account-limits",
+        ] {
+            assert!(requires_every_source(path), "{path}");
+        }
+        assert_eq!(
+            data_endpoint_sources(&Method::GET, "/api/v1/historyx"),
+            None
+        );
+        assert!(is_session_tool_route(
+            &Method::POST,
+            "/api/v1/chat/tools/search-messages"
+        ));
+        assert!(is_session_tool_route(
+            &Method::POST,
+            "/api/v1/chat/tools/recent-history"
+        ));
+        for (method, path) in [
+            (Method::GET, "/api/v1/chat/tools/search-messages"),
+            (Method::POST, "/api/v1/chat/tools/get-user"),
+            (Method::POST, "/api/v1/chat/tools/list-room-members"),
+            (Method::POST, "/api/v1/chat/tools/search-messages/x"),
+        ] {
+            assert!(!is_session_tool_route(&method, path), "{method} {path}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn the_account_limits_tree_is_a_data_endpoint_of_its_own_source() {
@@ -1574,6 +1769,63 @@ mod tests {
             "/api/v1/credential",
             "/credentials",
             "/api/v2/credentials",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// Fleet-Session-Archive FSA5: the session search and a session's
+    /// excerpt are data endpoints of the `session-history` source for their
+    /// reads, matched exactly, so no other `/api/v1/sessions/…` route is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_search_reads_are_data_endpoints_of_the_session_history_source() {
+        let reads = [
+            "/api/v1/search/sessions",
+            "/api/v1/sessions/6c1e0000-0000-4000-8000-000000000001/excerpt",
+            "/api/v1/sessions/coding-fixture/excerpt",
+        ];
+        for method in [Method::GET, Method::HEAD] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(SESSION_HISTORY_SOURCES),
+                    "{method} {path}"
+                );
+                assert!(requires_every_source(path), "{path}");
+            }
+        }
+        assert_eq!(SESSION_HISTORY_SOURCES, [SESSION_HISTORY_SOURCE]);
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/sessions",
+            "/api/v1/sessions/",
+            "/api/v1/sessions//excerpt",
+            "/api/v1/sessions/s1",
+            "/api/v1/sessions/s1/events",
+            "/api/v1/sessions/s1/conversation",
+            "/api/v1/sessions/s1/recording",
+            "/api/v1/sessions/s1/info",
+            "/api/v1/sessions/s1/excerpt/",
+            "/api/v1/sessions/s1/excerpt/x",
+            "/api/v1/sessions/s1/excerpts",
+            "/api/v1/sessions/s1/x/excerpt",
+            "/api/v1/sessions/import",
+            "/api/v1/sessions/excerpt",
+            "/api/v1/search/sessionsx",
+            "/api/v1/search/sessions/",
+            "/api/v1/search",
+            "/api/v2/search/sessions",
+            "/search/sessions",
+            "/api/v2/sessions/s1/excerpt",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }

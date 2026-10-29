@@ -25,6 +25,9 @@
  *   Sharing"). This is the deep-link form of a **session** share (the live run +
  *   its conversation), distinct from a `agent-harbor://fs/branch/...` **code /
  *   branch** share which materializes filesystem state.
+ * - `agent-harbor://account-limits` -> Navigate to the account limits dashboard
+ *   `/portal/account-limits` (Account-Limits-Dashboard AL21). The Tier-1
+ *   tray's "Account limits" entry opens the app this way.
  *
  * @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
  */
@@ -78,7 +81,7 @@ export const FEEDBACK_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 /**
  * Represents the type of parsed URL action.
  */
-export type UrlActionType = 'task' | 'shared';
+export type UrlActionType = 'task' | 'shared' | 'account-limits';
 
 /**
  * Parsed representation of a task URL.
@@ -113,9 +116,20 @@ export interface SharedSessionUrlAction {
 }
 
 /**
+ * Parsed representation of `agent-harbor://account-limits`, the account
+ * limits dashboard (`specs/Account-Limits-Dashboard.md` § Electron app).
+ */
+export interface AccountLimitsUrlAction {
+  type: 'account-limits';
+}
+
+/** The WebUI route of the account limits dashboard. */
+export const ACCOUNT_LIMITS_ROUTE = '/portal/account-limits';
+
+/**
  * Union type for all supported URL actions.
  */
-export type ParsedUrl = TaskUrlAction | SharedSessionUrlAction;
+export type ParsedUrl = TaskUrlAction | SharedSessionUrlAction | AccountLimitsUrlAction;
 
 /**
  * Result of parsing an agent-harbor:// URL.
@@ -247,6 +261,19 @@ export function parseAgentHarborUrl(url: string): ParseResult {
 
     case 'shared':
       return parseSharedSessionUrl(parsedUrl);
+
+    case 'account-limits':
+      // The dashboard takes no arguments; a path would be a typo or another
+      // command's, so it is refused rather than ignored.
+      if (parsedUrl.pathname.replace(/\/+$/, '') !== '') {
+        return { success: false, error: 'Account limits URL must not include a path' };
+      }
+      // Nor a query or a fragment: the link opens the dashboard and nothing
+      // else, so a crafted link cannot pass it parameters or mark an account.
+      if (parsedUrl.search !== '' || parsedUrl.hash !== '' || /[?#]/.test(trimmedUrl)) {
+        return { success: false, error: 'Account limits URL must not include a query' };
+      }
+      return { success: true, action: { type: 'account-limits' } };
 
     case 'create':
       // 'create' URLs are not supported in this milestone
@@ -416,6 +443,10 @@ export function getWebuiRoute(action: ParsedUrl): string {
     if (action.scope != null && action.scope !== '') params.set('scope', action.scope);
     const query = params.toString();
     return `/shared/${action.sessionId}${query ? `?${query}` : ''}`;
+  }
+
+  if (action.type === 'account-limits') {
+    return ACCOUNT_LIMITS_ROUTE;
   }
 
   // This should be unreachable with current types, but provides a safety net
