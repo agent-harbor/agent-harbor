@@ -2662,6 +2662,7 @@ fn legacy_internal_session_from_summary(
     };
 
     let mut internal = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
@@ -3826,6 +3827,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
@@ -4983,6 +4985,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -5516,6 +5519,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -9677,6 +9681,32 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's terminal is on the machine
+    // that registered it, so its logs — its terminal output among them — are
+    // asked of that machine's daemon over its reverse stream, as its diff is
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6). While the
+    // machine cannot be reached the answer is `503 origin_unreachable`: what
+    // it uploaded holds no terminal output — an ended interactive session's
+    // would be its `[exit]` line alone — and an empty or partial list would
+    // read as "the session printed nothing".
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return match state
+            .daemon_channels
+            .request_logs(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await
+        {
+            Ok(answer) => relay_direct_session_logs(answer),
+            Err(err) => Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
+        };
+    }
+
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
         let scope = crate::executor_presence::PresenceScope::for_request(
             state.config.deployment_mode,
@@ -9705,6 +9735,10 @@ pub async fn get_session_logs(
             .filter_map(session_event_log_entry)
             .collect();
     }
+    // An interactive agent writes no log entries of its own — a session
+    // that ended has only its `[exit]` lines — because it talks to its user
+    // through its terminal: that output is its log.
+    logs = merge_session_log_sources(logs, load_terminal_log_entries(&state, &session_id).await);
     apply_log_query(&mut logs, &query);
 
     Ok(Json(SessionLogsResponse {
@@ -9712,6 +9746,61 @@ pub async fn get_session_logs(
         next_page: None,
     })
     .into_response())
+}
+
+/// The answer a direct session's origin gave to a logs request, relayed: its
+/// refusal as it is, its logs once they are known to be logs.
+fn relay_direct_session_logs(
+    answer: ah_rest_api_contract::DaemonDiffAnswer,
+) -> ServerResult<Response> {
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        return Ok((status, Json(answer.body)).into_response());
+    }
+    let logs: SessionLogsResponse = serde_json::from_value(answer.body).map_err(|err| {
+        ServerError::Internal(format!(
+            "the session's machine answered malformed logs: {err}"
+        ))
+    })?;
+    Ok(Json(logs).into_response())
+}
+
+/// A session's terminal output as log lines
+/// ([`crate::terminal_logs::terminal_log_entries`]), from the recording its
+/// live recorder writes, else the `recording.ahr` held for it. Empty when
+/// neither holds output; an unreadable recording is logged and skipped.
+async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
+    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    if let Some(dir) = state.config.recordings_dir.as_deref() {
+        if let Ok(Some(path)) = crate::handlers::recording_rpc::held_recording_path(dir, session_id)
+        {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        for path in candidates {
+            match crate::terminal_logs::terminal_log_entries(&path) {
+                Ok(entries) if !entries.is_empty() => return entries,
+                Ok(_) => {}
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    path = %path.display(),
+                    error = %error,
+                    "cannot read the session's terminal recording for its logs"
+                ),
+            }
+        }
+        Vec::new()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
@@ -14089,6 +14178,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            extras_request: None,
             session: parent_session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14539,6 +14629,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14689,6 +14780,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -15031,6 +15123,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            extras_request: None,
             session: test_session(
                 "second-precision-live-timeline",
                 SessionStatus::Running,

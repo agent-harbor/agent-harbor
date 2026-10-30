@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL28 in
+> **Status:** ☐ Planned. Milestones AL1-AL31 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -1846,6 +1846,7 @@ identifiers.
 | `deepseek`                                                                    | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs: `balance_infos[]` per currency, `CNY` or `USD`, amounts as strings; `is_available`); AL20 `deepseek.balance`, an OpenCode `deepseek` key                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | none                                                                                                                                                                                                                                                                                                                                | `credits` per currency (`cny`, `usd`); `limited` when `is_available` is false or the balance is spent                                                                                                         |
 | `moonshot` (Kimi)                                                             | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi platform docs: `data.available_balance`, cash plus vouchers, in USD; inference refused at or below 0); AL20 `moonshot.balance`, an OpenCode `moonshotai` key (not `moonshotai-cn`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | none                                                                                                                                                                                                                                                                                                                                | `credits` in `usd`; `limited` at or below 0                                                                                                                                                                   |
 | `zai` (GLM coding plan)                                                       | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, body and `Authorization: Bearer`: the community CodexBar `zai.js`, `data.limits[]` of `{type, unit, number, usage, currentValue, remaining, percentage, nextResetTime}`, `unit` 1 day, 3 hour, 5 minute, 6 week; **C** that the plan uses 5-hour and weekly windows, docs.z.ai); AL20 `zai.quota_limit`, an OpenCode `zai-coding-plan` (or `zai`) key; a `nextResetTime` more than one window length (and a minute) ahead, or an answer with no `TOKENS_LIMIT`/`CREDIT_LIMIT` window, is drift and records nothing (AL20 review)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly` (`TOKENS_LIMIT`/`CREDIT_LIMIT` by `unit` × `number`), `other/mcp` (`TIME_LIMIT`)                                                                                                       |
+| `minimax` (Token Plan)                                                        | none                                                                                                                                                                                                              | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains` (**U** endpoint, body and `Authorization: Bearer`: the community scripts (cc-switch's extractor, the OpenClaw `minimax-usage` skills), `model_remains[]` of `{model_name, start_time, end_time, remains_time, current_interval_total_count, current_interval_usage_count}` and `base_resp.status_code`; **C** that the Token Plan meters model requests in five-hour and daily intervals, platform.minimax.io). The sources **disagree** on whether `current_interval_usage_count` is used or remaining, so the used share is not stored until the live step settles it (AL-AREQ9); none sends the `GroupId`. AL29 `minimax.remains`, an OpenCode `minimax` key (not `minimax-cn`, `www.minimaxi.com`)                                                                                                                                                                                                                                                                                                                                                                                                                                         | none                                                                                                                                                                                                                                                                                                                                | one window per metered model, scoped by model name: `rolling_5h` (five-hour interval), `daily`, else `other`; total and reset (`end_time`) in `requests`, used share and status `unknown`                     |
 | `openai-api` (Codex or OpenCode with an API key)                              | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
 | `qwen` (Qwen OAuth)                                                           | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
 | Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`, `CloudJules`) | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
@@ -1890,6 +1891,7 @@ can neither claim nor omit a source. As built after AL19, AL13 and AL14
 | `deepseek` (OpenCode key)                                          | none                          | none (unattributable, below)                                                                                                                        | `deepseek.balance` (AL20)                                            | none                                          | none                                  | none                                      |
 | `moonshot` (OpenCode key)                                          | none                          | none (unattributable, below)                                                                                                                        | `moonshot.balance` (AL20)                                            | none                                          | none                                  | none                                      |
 | `zai` (OpenCode Coding Plan key)                                   | none                          | none (unattributable, below)                                                                                                                        | `zai.quota_limit` U (AL20)                                           | none                                          | none                                  | none                                      |
+| `minimax` (OpenCode Token Plan key)                                | none                          | none (unattributable, below)                                                                                                                        | `minimax.remains` U (AL29)                                           | none                                          | none                                  | none                                      |
 | `unknown` (Amp, ACP, the cloud agents, an unrecognized shape)      | none                          | none                                                                                                                                                | none                                                                 | none                                          | none                                  | none: `no_limit_source`                   |
 
 U marks a surface whose wire shape is unconfirmed (the provider table's
@@ -1942,7 +1944,45 @@ provider key `deepseek`, `moonshotai` or `zai-coding-plan` (then `zai`), read
 for the collectors only; the China platforms' entries (`moonshotai-cn`,
 `zhipuai*`) are separate accounts on other origins and are not read, and an
 OpenCode account is read through the first of its OpenRouter, DeepSeek, Kimi
-and Z.ai keys only. The coverage table
+and Z.ai keys only.
+
+### Coding-plan usage sources, for an operator-side sweeper
+
+The three coding-plan providers have **no browser page**. Their only usage
+source is the key-based endpoint below — which is also the call the vendor's
+own web app makes, which is how the community scripts found the Z.ai and
+MiniMax ones, so reading it with the key needs no browser session.
+`BrowserService` therefore has no variant for any of them and the coverage
+table lists no `browser_page` source for them; the test
+`the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper`
+(`ah_account_limits::coverage`) fails if one is added without the other.
+
+| Limit provider                         | Service name | Usage endpoint                                                                                            | Browser usage endpoint |
+| -------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `moonshot` (the Kimi API Platform)     | `moonshot`   | `GET https://api.moonshot.ai/v1/users/me/balance`                                                         | none                   |
+| `zai` (GLM Coding Plan)                | `zai`        | `GET https://api.z.ai/api/monitor/usage/quota/limit`                                                      | none                   |
+| `minimax` (Token Plan)                 | `minimax`    | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`                                      | none                   |
+| `kimi-code` (the Kimi Code membership) | `kimi-code`  | none published; `POST https://api.kimi.ai/coding/v1/messages`, whose answer's rate-limit headers are read | none                   |
+
+The **Kimi Code membership** has no usage endpoint of its own: Moonshot
+publishes none (Account-Onboarding.md §"Moonshot's two Kimi products"). Its
+one source is the `kimi_code.key_check` collector (milestone AL32), a **quota
+probe** like the setup-token probe: one minimal Messages request to
+`api.kimi.ai/coding`, whose own `anthropic-ratelimit-*` (or `x-ratelimit-*`)
+headers, if the gateway sends any, are the windows. Whether it sends such a
+family is unconfirmed; an answer without one records no window and is not a
+failure. Being a quota probe it runs only within
+`[credentials.account-limits.probe]`'s bounds, so a sweeper that wants a
+reading on demand should ask for a refresh rather than assume a recent one.
+Its console page (`www.kimi.com/code/console`) does show the plan's usage, but
+no endpoint for it is recorded anywhere here and none is guessed.
+
+The membership's member, `kimi-code`, is read as its own credential family and
+limit provider, never as the Kimi _API Platform_'s: `moonshot.balance` is the
+platform's endpoint and refuses a membership key with 401, which would be
+recorded as a signed-out account about an account that is healthy.
+`MoonshotBalanceCollector` serves `moonshot` alone and the key check serves
+`kimi-code` alone, so neither can be handed the other's key. The coverage table
 decides an unregistrable agent as `no_limit_source` (`NotARegistryAccount`).
 
 An OpenCode account's row names its limit provider only once a window is
@@ -3392,6 +3432,16 @@ commands, and the naming of `encrypt-status` and `email-forwarding status`.
 A new top-level `ah accounts` would split one domain across two command
 trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md):
 
+**`ah account-limits` (milestone AL34)** serves the same view under a verb of its
+own, because "what are my limits" is its own question and this command
+answers it beside a credential's health. It is not a second implementation:
+it maps its arguments onto the same `StatusOptions` and calls the same
+`run_status`, so the table, the single-account view and the `--json` shape
+are identical by construction, and a test pins the mapping. The reading path
+keeps its one seam — the daemon connection — which milestone AL33 switches to
+the fleet hub, so both verbs move to the merged fleet view together. Whether
+this command keeps its limits table afterwards is open (AL34).
+
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]
 
@@ -3734,6 +3784,53 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
 - **Sign-in notice.** A WebUI that has not signed in (`401
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
+
+#### Plans and subscriptions
+
+Milestone AL31. `plan_tier` is the free-form plan string an account's credential facts state. It
+cannot say which subscription family a plan belongs to or whether the tier is one Agent Harbor
+knows. Each account (and each `credentials_updated` event) therefore also carries `subscription`,
+the plan as the subscription model ([Subscription-Model.md](Subscription-Model.md)) reads it.
+`plan_tier` stays for older clients.
+
+- **`family`**: the subscription family of the account's limit provider
+  (`ah_subscriptions::account_plan`): `xai` → `grok`, `cursor` → `cursor`, `google-code-assist` →
+  `google`, `moonshot` → `moonshot`, `zai` → `zai`, `minimax` → `minimax`. A provider billed per
+  token (an API key) has no subscription and no `subscription` object.
+- **`tier`**: the tier's canonical id in the model's vocabulary (`x.premium_plus`,
+  `SuperGrok Heavy`) when it is known; clients map it to a display name.
+- **`raw_tier`**: the plan exactly as stated, kept even when unknown. An unknown tier is shown
+  verbatim and marked "unrecognized", never dropped.
+- **`surfaces`**: the surfaces one subscription entitles (one universal-X subscription backing
+  both Grok and Cursor). It is empty until the Grok subscriptions adapter (Subscription-Model SM2)
+  reads them from `/rest/subscriptions`; the WebUI then shows the shared subscription on each
+  surface's row.
+
+The dashboard row shows `Family · Tier` in place of the bare plan string when the view is present.
+
+#### Upgrade and re-authentication guidance
+
+Milestone AL30. The signals that an account needs the user (a refused credential, a collector's
+drift, a provider with no limit source) reach the user as one plain note on the account's row,
+not only as the detail's operator notes (`collectorNote`). The view model's `accountGuidance`
+picks at most one, most urgent first:
+
+1. **Re-authenticate** (`reauth`, error tone): the account's `signed_in` is `invalid` or
+   `signed_out`, or a collector's last outcome is `invalid` or `signed_out` (401/403, revoked,
+   expired). The note names the account and the command that fixes it: `ah credentials reauth
+<name>`, or for a coding-plan key (Kimi, Z.ai, MiniMax) `ah accounts add <provider> --label
+<name> --replace` with a link to the provider's key dashboard
+   ([Account-Onboarding.md](Account-Onboarding.md)).
+2. **Update Agent Harbor** (`update`, warning tone): a collector's last outcome is `drift`. The note
+   says the provider changed how it reports usage and that the readings shown are the last ones
+   this version understood (AL-AREQ9).
+3. **No usage limits** (`no_source`, info tone): the limit provider is `unknown`, so the row
+   explains instead of showing a bare id. A known provider without a source (a Gemini API key)
+   gets no note.
+
+The note augments the row and never replaces its readings. It is dismissible per viewer: the
+dismissal is kept in the browser's storage per account and kind, so a different problem on the
+same account shows again, and the page works without storage. A known-good account shows none.
 
 ### Electron app
 
@@ -4126,7 +4223,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL28 in
+All of this document is planned work. Milestones AL1-AL31 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -4204,6 +4301,38 @@ The dashboard's order and density (milestone AL28):
   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)). `ah
 credentials status` keeps its own `--sort` (availability, provider); ordering it by the score
   is not part of AL28.
+
+Plans read by the subscription model (milestone AL31):
+
+- ⚠ **`subscription` on accounts and credential updates (AL31).** Implemented (2026-10-31); see
+  [Plans and subscriptions](#plans-and-subscriptions). Rust (`plan_view`, `subscription_view`)
+  and WebUI (`toSubscriptionModel`, the row label) tests pass. Pending: the shared-subscription
+  surfaces, which wait for Subscription-Model SM2 and its recorded fixtures from the operator
+  workstation.
+
+User-facing guidance (milestone AL30):
+
+- ⚠ **Re-authenticate, update and no-source notes (AL30).** Implemented (2026-10-31); see
+  [Upgrade and re-authentication guidance](#upgrade-and-re-authentication-guidance). View model
+  and component tests pass (drift renders the update note, a refused credential the re-auth note
+  with its command, a known-good account none, dismissal hides it). The visual check on the
+  operator's dashboard is pending.
+
+MiniMax as a limit provider (milestone AL29; [Account-Onboarding.md](Account-Onboarding.md) OB2):
+
+- ⚠ **`minimax` provider and the `minimax.remains` collector (AL29).** Implemented (2026-10-29); the
+  live step is pending. `LimitProvider::Minimax` and `CredentialFamily::Minimax` (stored `minimax`),
+  read from an OpenCode account's `minimax` key like AL20's providers; a migration widens the
+  `limit_provider` CHECK of `account_limit_windows` and `account_limit_observations` on both
+  backends (SQLite rebuilds the two tables, every row copied); the surface is appended to the
+  breakage registry with `v1`. The collector reports each metered model's window, total and reset,
+  and leaves the used share and status **unknown**: the community sources disagree on whether
+  `current_interval_usage_count` counts used or remaining requests, and AL-AREQ9 forbids a guessed
+  reading. NEEDS-LIVE (operator workstation): one `ah credentials status --refresh --provider
+minimax` against the console's usage bar settles the member's meaning (then the share is
+  computed), the origin (`www.minimax.io` or `api.minimax.io`), whether the endpoint needs the
+  `GroupId`, and whether a refused key answers 401 or HTTP 200 with a non-zero
+  `base_resp.status_code` (drift today). The WebUI label is `MiniMax`.
 
 Opt-in breakage telemetry (milestone AL22):
 

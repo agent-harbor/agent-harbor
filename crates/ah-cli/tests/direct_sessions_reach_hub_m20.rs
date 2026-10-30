@@ -585,6 +585,13 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     log.record(format!("painted through the hub: {} bytes", painted.len()));
+
+    // Logs of the running session, an interactive agent that writes no log
+    // entry of its own: its terminal output, on the host and through the hub
+    // (asked of the host over its reverse stream).
+    assert_logs_show_the_screen(&host, &session_id, None, &mut log)?;
+    assert_logs_show_the_screen(&other, &session_id, Some("hub"), &mut log)?;
+
     let typed = "typed-through-the-hub";
     terminal
         .send(WsMessage::Binary(frame(&TaskManagerMessage::InjectInput(
@@ -661,7 +668,8 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
     }
 
     // End the session through the hub; the hub learns how it ended, its logs
-    // come from the hub, and its recording there is the host's own.
+    // (asked of the host) still show its screen, and its recording there is the
+    // host's own.
     terminal
         .send(WsMessage::Binary(frame(&TaskManagerMessage::InjectInput(
             b"QUIT\r".to_vec(),
@@ -683,19 +691,83 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
     let logs_body: serde_json::Value = serde_json::from_slice(&logs.stdout).unwrap_or_default();
     ensure!(
         logs.status.success()
-            && logs_body["items"].as_array().is_some_and(|items| !items.is_empty()),
-        "ah session logs --server hub must return the session's logs; {}",
+            && logs_body["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["message"].as_str().is_some_and(|message| message.contains(READY_MARKER))
+                })
+            }),
+        "ah session logs --server hub must return the ended session's terminal output, not only \
+         its exit line; {}",
         log.context()
     );
     assert_hub_recording_equals_local(&hub, &host, &session_id, &mut log).await?;
+    log.record(format!(
+        "PTY data records in the host's events.ahr (what is uploaded): {}",
+        find_events_ahr(&host.root, &session_id).map_or(0, |path| pty_data_records(&path))
+    ));
 
-    // With the host's daemon gone, the hub still lists the session and says
-    // attach cannot reach it instead of hanging.
+    // With the host's daemon gone, the hub still lists the session; its logs
+    // fail as unreachable instead of printing nothing with success.
     host.stop_daemon();
     let listed = other.run(&["--json", "session", "list", "--server", "hub"], &mut log)?;
     ensure!(stdout(&listed).contains(&session_id), "{}", log.context());
+    let offline = other.run(
+        &["session", "logs", &session_id, "--server", "hub"],
+        &mut log,
+    )?;
+    let said = format!(
+        "{}{}",
+        stdout(&offline),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    ensure!(
+        !offline.status.success() && said.contains("503"),
+        "ah session logs --server hub must fail, saying the session's machine cannot be reached, \
+         while it is offline; {}",
+        log.context()
+    );
     hub_process.stop();
     Ok(())
+}
+
+/// `ah session logs <id>` (through `server` when named) prints the agent's
+/// screen: the ready marker it painted, with success.
+fn assert_logs_show_the_screen(
+    machine: &Machine,
+    session_id: &str,
+    server: Option<&str>,
+    log: &mut TestLog,
+) -> Result<()> {
+    let mut args = vec!["session", "logs", session_id];
+    if let Some(server) = server {
+        args.extend(["--server", server]);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let output = machine.run(&args, log)?;
+        if output.status.success() && stdout(&output).contains(READY_MARKER) {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "ah {args:?} must print the agent's terminal output; {}",
+            log.context()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// How many PTY `Data` records an AHR file holds.
+fn pty_data_records(path: &Path) -> usize {
+    ah_recorder::AhrReader::new(path)
+        .and_then(|mut reader| reader.read_all_records())
+        .map(|records| {
+            records
+                .iter()
+                .filter(|record| matches!(record, ah_recorder::format::Record::Data(_)))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Two hubs, the second down when the session starts: the launch neither

@@ -10911,10 +10911,116 @@ pub struct IssuedTokenCapability {
     pub recommended: bool,
 }
 
+/// How an onboarding method obtains a credential
+/// (`specs/Account-Onboarding.md` §"The descriptor extension").
+///
+/// A kind this build does not know deserializes as
+/// [`OnboardingMethodKind::Unsupported`], so an older client renders "not
+/// supported by this version" rather than failing to parse the descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingMethodKind {
+    /// Paste a dashboard-minted API key (plus any companion fields).
+    ApiKey,
+    /// Paste a long-lived token minted by the provider's tool
+    /// (Claude `setup-token`).
+    SetupToken,
+    /// An OAuth device-authorization grant (RFC 8628).
+    OauthDevice,
+    /// The agent's own CLI login (`codex login`, `gemini` OAuth).
+    CliLogin,
+    /// A browser sign-in captured into the Agent Browser Profile.
+    BrowserSession,
+    /// A method kind this build does not recognize.
+    #[serde(other)]
+    Unsupported,
+}
+
+/// The credential kind an onboarding method produces. Mirrors
+/// `ah_credentials::CredentialKind` (same kebab-case spelling); the contract
+/// crate does not depend on `ah-credentials`, so the server maps between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OnboardingCredentialKind {
+    /// A static, non-expiring API key.
+    StaticKey,
+    /// A long-lived issued token (setup-token, `CURSOR_API_KEY`, a reusable
+    /// OAuth refresh token).
+    LongLivedIssuedToken,
+    /// A rotating OAuth token; one live holder per login.
+    RotatingToken,
+    /// A browser cookie session.
+    BrowserSession,
+}
+
+/// Where a sealed credential lives. Derived from the credential kind
+/// (`ah_credentials::CredentialKind::scope`), never chosen independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OnboardingCustody {
+    /// One vault object for the whole fleet.
+    Shared,
+    /// One vault object per executor; never applied onto another executor.
+    ExecutorScoped,
+}
+
+/// One input an onboarding method collects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingField {
+    /// Stable field name, sent back in the submission (`api_key`, `group_id`).
+    pub name: String,
+    /// Human label.
+    pub label: String,
+    /// Whether the submission must carry a non-blank value.
+    pub required: bool,
+    /// Whether the value is a secret: read without echo, never rendered,
+    /// logged or returned.
+    pub secret: bool,
+    /// Optional client-side sanity pattern. Advisory only: the probe is the
+    /// real check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Where the user finds this value on the provider's dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+}
+
+/// One way to add an account for a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingMethod {
+    /// How the credential is obtained.
+    pub kind: OnboardingMethodKind,
+    /// The credential kind this method produces.
+    pub credential_kind: OnboardingCredentialKind,
+    /// Where the credential is sealed; derived from `credential_kind`.
+    pub custody: OnboardingCustody,
+    /// Whether front ends default to this method. Exactly one per provider.
+    #[serde(default)]
+    pub preferred: bool,
+    /// What the provider's dashboard calls the credential.
+    pub label: String,
+    /// The page that mints the credential; the target of re-mint and upgrade
+    /// guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+    /// The inputs to collect, in display order. Empty for flow-driven methods
+    /// (`cli_login`, `browser_session`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<OnboardingField>,
+}
+
 /// Per-provider login capabilities that drive the Add-account consent UX.
 ///
 /// `GET /api/v1/login-capabilities/{provider}`. See
-/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2, and
+/// `specs/Account-Onboarding.md` for `onboardingMethods`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -10935,6 +11041,160 @@ pub struct LoginCapabilitiesResponse {
     pub notice: Option<String>,
     /// The autonomy level applied when "keep signed in" is checked.
     pub default_autonomy: LoginAutonomy,
+    /// The ways to add an account, most preferred first. Absent from an older
+    /// server; a client reads absence as an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub onboarding_methods: Vec<OnboardingMethod>,
+}
+
+/// One provider an account can be added for, as the Add-account picker lists
+/// it (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProviderSummary {
+    /// The canonical provider key (`claude`, `minimax`, …).
+    pub provider: String,
+    /// Human display name.
+    pub display_name: String,
+    /// The kind of the provider's preferred onboarding method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_method: Option<OnboardingMethodKind>,
+}
+
+/// `GET /api/v1/login-capabilities`: every provider the server can onboard,
+/// in catalog order, so no front end hard-codes the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProvidersResponse {
+    /// The providers.
+    pub providers: Vec<LoginProviderSummary>,
+}
+
+/// `POST /api/v1/accounts`: add an account with a key-shaped onboarding method
+/// (`specs/Account-Onboarding.md` §"REST: key submission", milestone OB5).
+///
+/// `fields` carries the method's declared fields by name, the secret ones
+/// included. The server never echoes, logs or returns a field value, and the
+/// `Debug` form of this type prints field names only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountRequest {
+    /// The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the
+    /// descriptor accepts).
+    pub provider: String,
+    /// The method (`api_key`); the provider's preferred one when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// The account label; the provider key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The method's fields by name (`api_key`, `group_id`).
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// Whether to check the key with the provider before storing it (default
+    /// true; false stores it unverified).
+    #[serde(default = "default_true")]
+    pub probe: bool,
+    /// Whether a different key already stored under the label may be replaced.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl std::fmt::Debug for CreateAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateAccountRequest")
+            .field("provider", &self.provider)
+            .field("method", &self.method)
+            .field("label", &self.label)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("probe", &self.probe)
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// How the submitted key was checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AccountProbeView {
+    /// The provider accepted the key.
+    Verified {
+        /// Limit windows the check read.
+        windows: usize,
+        /// Whether any of them carries a known reading.
+        #[serde(rename = "limitsKnown")]
+        limits_known: bool,
+    },
+    /// Stored without a check; the first use verifies it.
+    Unverified,
+    /// The same key was already stored under the label; nothing changed.
+    Unchanged,
+}
+
+/// `POST /api/v1/accounts` response. It never contains a field value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountResponse {
+    /// The account label.
+    pub label: String,
+    /// The canonical provider key.
+    pub provider: String,
+    /// The registry id (`opencode:<label>`).
+    pub account_id: String,
+    /// The method used (`api_key`).
+    pub method: String,
+    /// The credential kind stored (`static-key`).
+    pub credential_kind: String,
+    /// How the key was checked.
+    pub probe: AccountProbeView,
+    /// Whether anything was written.
+    pub changed: bool,
+}
+
+impl OnboardingMethodKind {
+    /// The wire spelling (`api_key`, …); `unsupported` for an unknown kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnboardingMethodKind::ApiKey => "api_key",
+            OnboardingMethodKind::SetupToken => "setup_token",
+            OnboardingMethodKind::OauthDevice => "oauth_device",
+            OnboardingMethodKind::CliLogin => "cli_login",
+            OnboardingMethodKind::BrowserSession => "browser_session",
+            OnboardingMethodKind::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl LoginCapabilitiesResponse {
+    /// The method a front end uses: the one `wanted` names (the wire spelling
+    /// or its kebab form, `api-key`), else the preferred one, else the first.
+    /// `None` when nothing matches. One rule for the CLI and the WebUI
+    /// (`specs/Account-Onboarding.md`).
+    pub fn onboarding_method(&self, wanted: Option<&str>) -> Option<&OnboardingMethod> {
+        match wanted {
+            Some(wanted) => {
+                let wanted = wanted.trim().replace('-', "_");
+                self.onboarding_methods.iter().find(|method| {
+                    method.kind != OnboardingMethodKind::Unsupported
+                        && method.kind.as_str() == wanted
+                })
+            }
+            None => self
+                .onboarding_methods
+                .iter()
+                .find(|method| method.preferred)
+                .or(self.onboarding_methods.first()),
+        }
+    }
 }
 
 /// Links for login request resources.

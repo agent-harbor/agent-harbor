@@ -7285,6 +7285,654 @@
 *** Modules to Study & Entry Points
     - =electron-app/src/main/index.ts= (window creation, =loadURL=), =electron-app/src/main/daemon-ui-token.ts=, =electron-app/src/main/ah-webui-subprocess.ts=, =electron-app/tests/webui-loading.spec.ts= (a test pattern).
 
+** AL29: MiniMax as a limit provider: the minimax.remains collector
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL20 AL24
+   :external_prereqs: specs/Account-Onboarding.md OB2 (the onboarding seals the key this collector reads)
+   :complexity: small
+   :END:
+
+*** Goal
+    MiniMax (Token Plan) joins the limit providers the dashboard reads, as
+    AL20's providers did, so an account added by =ah accounts add minimax=
+    shows its windows. Accepted when the collector passes its fixture tests,
+    the migration widens both tables' provider list on both backends, and no
+    reading is guessed (AL-AREQ9).
+
+*** Status
+    Partially completed (2026-10-29). The provider, migration, parser,
+    collector, coverage, registry, CLI phrase and WebUI label are in; every
+    automated verification below passes under cargo nextest except the
+    =ah-cli= legs, which are not yet built on this host (disk), and the
+    WebUI tests, which need a =yarn install= this checkout lacks. Open: the
+    live step (NEEDS-LIVE below).
+
+*** Deliverables
+    - *Model.* =LimitProvider::Minimax= and =CredentialFamily::Minimax=
+      (stored =minimax=); =limit_provider_for= maps an OpenCode API key of
+      the family to it, and no other agent's.
+    - *Migration.* =20261030000100_account_limits_minimax_provider= widens
+      the =limit_provider= CHECK of =account_limit_windows= and
+      =account_limit_observations=: SQLite rebuilds both tables with the
+      same columns, keys and indexes (every row copied); PostgreSQL drops
+      and re-adds the named constraints. The down migration deletes MiniMax
+      rows and restores the AL1 list. Checksums pinned.
+    - *Parser.* =UsageEndpoint::MinimaxRemains= (=GET
+      /v1/api/openplatform/coding_plan/remains= on =www.minimax.io=), variant
+      =v1= (a top-level =model_remains= array): one window per entry with a
+      positive =current_interval_total_count=, scoped by its sanitized
+      =model_name=, kind from =end_time - start_time= (five hours
+      =rolling_5h=, a day =daily=, else =other=), total in =requests=, reset
+      =end_time=, used share and status =unknown=. Drift: a non-zero
+      =base_resp.status_code=, a count above the total or negative, an
+      interval ending before it starts, two entries for one model, an
+      unusable model name, no metered model.
+    - *Collector.* =MinimaxRemainsCollector= (=minimax.remains=) on AL20's
+      keyed =GET=, the key as the bearer, =accept: application/json= only
+      (no group id), the =AH_ACCOUNT_LIMITS_TEST_MINIMAX_BASE_URL= loopback
+      override in =test-support= builds; registered in the daemon's
+      =collectors()=.
+    - *Which accounts.* =account_ref_for= reads OpenCode's =minimax= entry
+      (=OPENCODE_COLLECTOR_KEYS=); a =group_id= beside the key is not sent;
+      =minimax-cn= is not read.
+    - *Coverage, registry, fixtures.* Coverage lists =minimax= (U);
+      =minimax.remains= appended to the breakage registry and its snapshot;
+      corpus paths added; =ah-cred-test-server= serves a fixture body.
+    - *Surfaces.* =no_refresh_source= names the MiniMax reason; the WebUI
+      label is =MiniMax=.
+
+*** Verification
+    - =ah-account-limits= package: =e2e_minimax_remains_collector_states_totals_and_resets_not_a_guessed_share=,
+      =test_minimax_remains_collector_maps_failures_and_drift=, the variant
+      fixtures (=v1= and =unknown=) and the drift-detail table: 156 of 156 pass.
+    - =ah-local-db=: =test_al29_minimax_migration_widens_the_provider_check_on_both_backends=
+      and =migration_policy= under =scripts/with-ephemeral-postgres.sh=: 25 of 25 pass.
+    - =ah-breakage-report=, =ah-cred-test-server=: 89 of 89 pass.
+    - =ah-credentials= =account_ref= (MiniMax key with group id, the bearer only): 7 of 7 pass.
+    - =llm-api-proxy= =al20_usage_bodies_are_unattributable_and_record_nothing=
+      (now with MiniMax): passes.
+    - Not yet run: =ah-cli= (=no_refresh_source= phrase test, scheduler
+      registration) and the WebUI view-model label.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on the macOS workstation, after the account is
+    imported as an OpenCode account holding the MiniMax key):
+
+    1. =ah credentials status --refresh --provider minimax=; compare each
+       model's interval and reset with the MiniMax console's usage bar, and
+       record whether =current_interval_usage_count= is the used or the
+       remaining count (then the parser computes the share and status).
+    2. Record the response shape as an issue with values replaced: it
+       confirms the origin, whether the endpoint needs the =GroupId=, and
+       how a refused key answers (401, or HTTP 200 with a non-zero
+       =base_resp.status_code=, which is drift today).
+    3. Repeat the secret grep of AL12: =ah credentials status --json | grep
+       -ciE 'bearer|sk-|ya29|eyJ|gho_'= prints =0=.
+
+** AL30: User-facing re-authentication and update guidance
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL24 AL28
+   :complexity: small
+   :END:
+
+*** Goal
+    Turn the operator-facing signals (a refused credential, collector drift,
+    no limit source) into one plain, dismissible note on the account's row
+    that tells the user what to do, without replacing the readings. Accepted
+    when drift renders the update note, a refused credential the re-auth note,
+    and a known-good account neither.
+
+*** Status
+    Partially completed (2026-10-31). The view model's =accountGuidance= and
+    the dashboard's =GuidanceRow= are in; the view model and component tests
+    pass under vitest. Pending: the visual check on the operator's dashboard.
+
+*** Deliverables
+    - *View model.* =AccountGuidanceModel= and =accountGuidance= in
+      =webui/shared/src/viewmodel/account-limits-vm.ts=, on the card as
+      =guidance=: =reauth= (signed in =invalid= / =signed_out=, or a collector
+      outcome =invalid= / =signed_out=) with =ah credentials reauth <name>= or,
+      for Kimi, Z.ai and MiniMax, =ah accounts add <provider> --label <name>
+      --replace= and the key dashboard; =update= (a collector outcome =drift=);
+      =no_source= (limit provider =unknown=). Re-authentication outranks an
+      update, which outranks the no-source note.
+    - *Component.* =GuidanceRow= in =AccountLimitsDashboard.tsx=: a row under
+      the account's row, =role=alert= for the error tone, the command as code,
+      the dashboard link, and a dismiss button whose choice is kept per account
+      and kind in =localStorage= (every access guarded).
+
+*** Verification
+    - =webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts= (G3
+      block) and =webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx=
+      (guidance block): 113 of 113 pass.
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's dashboard, check that an account with a
+    refused credential and one with a drifted collector show their notes, and
+    that dismissing one keeps it hidden after a reload.
+
+** AL31: Plans read by the subscription model
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL28
+   :external_prereqs: specs/Subscription-Model.md SM1 (the model crate); SM2 for surfaces
+   :complexity: small
+   :END:
+
+*** Goal
+    Give each account a structured plan beside the free-form =plan_tier=:
+    the subscription family, a known tier by canonical id, an unknown one
+    verbatim, and the surfaces one subscription entitles. Accepted when a
+    known tier renders by name, an unknown one verbatim and marked, and the
+    view survives credential updates.
+
+*** Status
+    Partially completed (2026-10-31). The family, tier and raw tier are
+    served and rendered; the surfaces wait for Subscription-Model SM2 (the
+    Grok =/rest/subscriptions= adapter and its recorded fixtures).
+
+*** Deliverables
+    - =ah_subscriptions::account_plan= (=family_for_limit_provider=,
+      =plan_view=); =AccountSubscriptionView= on =AccountLimits= and
+      =AccountCredentialsUpdated= (optional, additive; OpenAPI regenerated);
+      the server's =subscription_view=.
+    - The WebUI's =toSubscriptionModel= and the row's =Family · Tier= label
+      (an unknown tier marked "unrecognized"), the SSE update replacing or
+      dropping the view.
+
+*** Verification
+    - =ah-subscriptions= (30 of 30), =ah-rest-server=
+      =the_subscription_view_names_known_tiers_and_keeps_unknown_ones=, the
+      view model and dashboard tests (125 of 125 with the page test).
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's dashboard, check the Grok accounts' tiers
+    (SuperGrok Heavy, X Premium+) and that an unrecognized plan shows as
+    stated.
+
+** AL32: the Kimi Code membership as a limit provider: the kimi_code.key_check collector
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL25 AL29
+   :external_prereqs: specs/Account-Onboarding.md OB7 (the onboarding seals the key this collector reads)
+   :complexity: small
+   :END:
+
+*** Goal
+    Moonshot sells two products: the pay-as-you-go Kimi API Platform
+    (=moonshot=, a prepaid balance on =api.moonshot.ai=) and the Kimi Code
+    membership, the coding-plan subscription whose keys are minted in the Kimi
+    Code console and used against the Anthropic-compatible
+    =api.kimi.ai/coding=. Each one's endpoints refuse the other's key, so the
+    membership becomes its own limit provider, =kimi-code=, and an account
+    added by =ah accounts add kimi= names Kimi Code on the dashboard instead
+    of falling into "other providers".
+
+    Moonshot publishes no usage endpoint for the membership, so its only
+    source is its own Messages answer's rate-limit headers.
+
+*** Deliverables
+    - =LimitProvider::KimiCode= and =CredentialFamily::KimiCode=, read from an
+      OpenCode account's =kimi-code= key (not a models.dev id: Moonshot's
+      membership has none), and the migration widening the =limit_provider=
+      CHECK of both account-limit tables on SQLite (table rebuild, every row
+      copied) and PostgreSQL (constraint swap), with a down migration that
+      removes =kimi-code= rows and restores AL29's list.
+    - The =kimi_code.key_check= collector: the Anthropic-compatible key check
+      against =api.kimi.ai/coding= with the plan's own model id, =max_tokens=
+      1, reading the answer's =anthropic-ratelimit-*= or =x-ratelimit-*=
+      family if it sends one. Rank =QuotaProbe=, so the scheduler runs it only
+      within =[credentials.account-limits.probe]='s bounds, like AL25's
+      setup-token probe; it is the second collector that spends model quota.
+    - The seams: the coverage table and the agent's provider list, the
+      breakage registry's provider, =account_ref='s collector key table, the
+      =ah credentials status= phrase, the daemon's collector registration, the
+      subscription family mapping and the WebUI's provider, family and
+      re-authentication labels (=ah accounts add kimi= at the Kimi Code
+      console, never the platform's).
+
+*** Verification
+    - =ah-local-db= =test_al32_kimi_code_migration_widens_the_provider_check_on_both_backends=
+      (SQLite and PostgreSQL: the spelling is refused before and accepted
+      after, MiniMax's and the platform's rows survive the rebuild, and the
+      rollback restores AL29's list rather than AL1's), and the migration
+      checksum manifest.
+    - =ah-account-limits=
+      =e2e_kimi_code_key_check_reads_the_membership_answers_limit_headers=
+      (one minimal Messages request, the plan's model, windows from the
+      answer's own headers, no window without a header family, a 401 refusing
+      the credential, and the balance endpoint never called), the coverage and
+      breakage-registry tests, and =ah-credentials='s onboarding tests.
+    - The WebUI page and view-model tests: a membership row renders under
+      "Kimi Code" with its own re-mint command.
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's workstation, add the kimi.ai membership key
+    with =ah accounts add kimi= and record (1) whether =x-api-key= is accepted
+    or the gateway wants =Authorization: Bearer=, (2) which rate-limit header
+    family, if any, =api.kimi.ai/coding/v1/messages= answers with, and (3)
+    whether =kimi-for-coding= is served on the operator's tier.
+
+** AL33: the fleet hub as the account-limits source clients pull from
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL16 AL17
+   :external_prereqs: specs/Self-Hosted-Fleet.md (the hub this reads from is that campaign's)
+   :complexity: large
+   :END:
+
+*** Goal
+    AL16 and AL17 already push every device's, executor's and remote proxy's
+    observations to a self-hosted server, which merges them. What no client
+    does yet is **read** from there: the WebUI, =ah credentials status= and
+    (AL34, AL35) the new CLI verb and TUI page each read the *local* daemon,
+    so a workstation shows what that machine knows rather than what the
+    fleet knows.
+
+    This milestone makes the hub the source a client pulls the merged view
+    from: one account's limits as every reporting device sees them, live,
+    with the local daemon as the fallback when the hub cannot be reached.
+
+    Accepted when a client on a device that has reported nothing itself
+    shows another device's readings from the hub, when a hub outage falls
+    back to local state and says so, and when the same account is not
+    double-counted across devices.
+
+*** Deliverables
+    - [ ] The hub-side read surface: the merged list and its change stream
+      for a client that is not a device daemon, scoped to the caller's
+      organization. The write half (ingest, sync, the executor channel)
+      exists from AL15-AL17; this is the read half and its authorization.
+    - [ ] A client transport seam so every reader has one implementation to
+      switch: =LimitsSource= with a daemon-REST reader (AL34's starting
+      point) and a hub reader, chosen by configuration, with the local
+      daemon as the documented fallback and a reported source in the view.
+    - [ ] Which device a reading came from, surfaced per window, so a
+      fleet view can say where usage was spent.
+
+*** Verification
+    - A three-party test (two device daemons plus the hub) in which a client
+      on neither device sees both devices' windows, and the stated source
+      and freshness match what it pulled.
+    - A hub-outage test: the fallback to local state, the note that says so,
+      and no silent staleness.
+
+*** Hand-off to the account-limits campaign (2026-10-30)
+    This milestone is **handed to the account-limits campaign to implement**.
+    The subscription-model campaign built the two client-side seams it
+    switches and stops there, so the hub side is designed and landed once, by
+    the campaign that owns it.
+
+    **The seams, and the whole of what has to change.**
+
+    1. =ah_tui::account_limits::AccountLimitsApi= (=crates/ah-tui/src/account_limits.rs=):
+       one method, =async fn list(&self) -> Result<AccountLimitsList, String>=.
+       The page holds a =std::sync::Arc<dyn AccountLimitsApi>= and nothing
+       else; it names no URL, no daemon and no transport. Implement the trait
+       against the hub and the page is a hub client. =rows_of= is the only
+       reading of the wire shapes and is pure, so a hub list with windows from
+       several devices renders with no change.
+    2. =ah_cli::credentials::status::DaemonConnection=
+       (=crates/ah-cli/src/credentials/status.rs=): the CLI's one reader,
+       used by =ah credentials status= and =ah account-limits= alike, because
+       the verb delegates to =run_status= rather than reading for itself.
+       Switch that type and both verbs follow.
+
+    **What the hub side still owns, and what this campaign did not presume.**
+    - The read surface and its authorization: the merged list and its change
+      stream for a client that is not a device daemon, scoped to the caller's
+      organization. The write half exists (AL15-AL17).
+    - How a client chooses hub or local daemon, and the documented fallback
+      when the hub cannot be reached. Both client seams can express either;
+      neither hard-codes a choice.
+    - Per-window device provenance, if the merged view is to say where usage
+      was spent. =AccountLimitWindow= already carries =device_id=; nothing
+      client-side reads it yet.
+
+    **Deliberately absent.** No =LimitsSource= trait, no second reader, no
+    second renderer, no configuration key. With one implementation an
+    abstraction over the transport would hide where a reading came from and
+    buy nothing; the second implementation and the choice between them belong
+    to the same change, which is this milestone.
+
+    The =AccountLimitsList= contract is unchanged by the client work, so the
+    hub can serve exactly what the daemon serves today and widen it
+    afterwards.
+
+*** Manual steps required
+    None known yet; the hub side is the Self-Hosted-Fleet campaign's, so the
+    milestone is wired with that campaign rather than owned here.
+
+** AL34: `ah account-limits`, the top-level CLI verb for the merged view
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL4 AL4b
+   :external_prereqs: AL33 (the hub source this switches to)
+   :complexity: small
+   :END:
+
+*** Goal
+    A top-level verb for "what are my limits", rather than reaching for
+    =ah credentials status=, whose subject is a credential's health and
+    which grew the limits table as a second job. The verb renders the same
+    view model and the same =--json= shape, so nothing is reimplemented, and
+    it reads through AL33's transport seam: the local daemon today, the hub
+    once AL33 lands, with no change to its own code.
+
+    NOTE: the verb's name and its relationship to =ah credentials status=
+    (alias, promotion, or eventual deprecation of the limits half) are the
+    operator's call and are recorded here as proposed, not settled.
+
+*** Deliverables
+    - [ ] =ah account-limits [ACCOUNT] [--json] [--watch]=, rendering
+      =ah_cli::credentials::status='s existing table, single-account view
+      and JSON through one shared renderer, so the two verbs cannot drift.
+    - [ ] The reader behind the =LimitsSource= seam, so AL33 switches the
+      transport in one place.
+    - [ ] =specs/CLI/= documentation, and a note in
+      =specs/Account-Limits-Dashboard.md= § CLI.
+
+*** Verification
+    - The verb and =ah credentials status= produce byte-identical =--json=
+      for the same stored state, which is what holds them to one renderer.
+    - The offline fallback and the sync note behave as AL4's do.
+
+*** Status
+    Implemented (2026-10-30): =ah account-limits [ACCOUNT]= with the options
+    of =ah credentials status=, mapping onto the same =StatusOptions= and
+    calling the same =run_status=, so the table, the single-account view and
+    the =--json= shape are one implementation. Verified on a temp credentials
+    root: the two verbs' =--json= is byte-identical but for =now_ms=. Tests
+    pin the argument mapping, so an option added to one verb and forgotten in
+    the other fails rather than being ignored.
+
+    The verb name is the operator's (2026-10-30): =ah account-limits=.
+
+*** Coordination
+    This milestone is implemented by the subscription-model campaign against
+    the **current daemon REST**, deliberately behind the one seam AL33
+    replaces (=credentials::status='s =DaemonConnection=). It adds no second
+    reader, no second renderer and no transport of its own, so AL33 remains
+    the account-limits campaign's to design and land: nothing here forks the
+    hub model. The account-limits campaign owns AL33; this is a consumer of
+    it.
+
+*** Manual steps required
+    Operator decision on whether =ah credentials status= keeps its limits
+    table now that the verb exists.
+
+** AL35: the `ah tui` native limits page
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL34
+   :external_prereqs: AL33 (the hub source this switches to)
+   :complexity: medium
+   :END:
+
+*** Goal
+    =ah tui= gets a native limits page: the dashboard's account rows, their
+    5-hour and weekly meters, resets and availability, updating live rather
+    than on a keypress. It reads through the same =LimitsSource= seam as
+    AL34, so it moves to hub-pull with AL33 and shows the fleet's view
+    instead of one machine's.
+
+*** Deliverables
+    - [ ] A limits page in =ah-tui= reachable from the dashboard, built on
+      the shared view model (=ah_account_limits= plus the renderer AL34
+      factors out), not a second reading of the REST shapes.
+    - [ ] Live updates over the source's change stream, with the same
+      freshness and sync-status line the other clients show.
+    - [ ] Golden-frame tests, as the TUI's other pages have.
+
+*** Verification
+    - Golden frames for a populated view, an empty one, a stale one and an
+      unreachable source.
+    - A live-update test that redraws on a change event without re-reading
+      the whole list.
+
+*** Status
+    Started (2026-10-30). The view module =ah_tui::account_limits= is in:
+    the =AccountLimitsApi= seam (one =list()=, which AL33 re-implements
+    against the hub), the display-shaped =AccountLimitRow= / =MeterCell= /
+    =AccountLimitsView= projections, =rows_of= as the single pure reading of
+    the REST shapes, the =key_to_action= / =dispatch_action= pair, the pure
+    =render_list= and =render_help=, and an in-memory mock. Eight tests
+    (=tests/account_limits_view_tests.rs=) cover the projection, an unstated
+    used share staying unknown (AL-AREQ9), a =no_limit_source= account saying
+    why instead of showing dashes, the four sync-status source lines, the key
+    map, a refusal from the source, and the render.
+
+    **Not yet reachable.** Two pieces remain: the modal plumbing that opens it
+    (=ModalState=/=ModalType= in =view/modals.rs=, =agents_selector_model.rs=
+    and =dashboard_model.rs=, as =scheduled_tasks= has it) and the production
+    =AccountLimitsApi= over the daemon REST. The house's own scheduled-tasks
+    page has the first and not the second, so the view module is at parity
+    with it today.
+
+*** Coordination
+    As AL34: implemented against the current daemon REST, behind the seam
+    AL33 replaces. The page names no transport, URL or daemon, so the
+    account-limits campaign's hub model lands without touching it.
+
+*** Manual steps required
+    A look at the page on the operator's terminal, for column widths and
+    colour under their theme, once it is reachable.
+
+** AL36: AL-AREQ9 live check: what MiniMax's usage count means
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL29
+   :complexity: small
+   :END:
+
+*** Goal
+    =minimax.remains= states each metered model's total and reset but an
+    **unknown** used share, because the community sources disagree on
+    whether =current_interval_usage_count= counts requests used or requests
+    remaining (AL-AREQ9). Until a live response settles it, neither reading
+    is stored: a guessed share would be reported as fact.
+
+    This milestone is that live check, and the one-line change behind it.
+
+*** Deliverables
+    - [ ] The operator's recorded response from
+      =/v1/api/openplatform/coding_plan/remains= on a Token Plan account
+      with known recent usage, enough to tell the two meanings apart.
+    - [ ] =parse_minimax_remains= storing the used share and status once the
+      meaning is known, with the fixture updated from the recording and the
+      =unknown= expectation in its tests replaced.
+    - [ ] The same question for the Kimi Code membership (AL32): which
+      rate-limit header family, if any, =api.kimi.ai/coding= answers with,
+      and whether its key is presented as =x-api-key= or a bearer.
+
+*** Verification
+    - The AL29 collector test asserting a known share against the recorded
+      fixture, and the drift cases unchanged.
+
+*** Manual steps required
+    NEEDS-LIVE, the operator's: spend a known number of requests on the
+    MiniMax Token Plan, read the endpoint, and record the body; then add the
+    Kimi Code membership key and record its answer's headers.
+
+** AL37: browser-profiles catalog entries for MiniMax, Kimi and Z.ai
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL13
+   :complexity: small
+   :END:
+
+*** Goal
+    Recorded so it is not dropped. The three coding-plan providers have no
+    =BrowserService= entry, so no rank-4 browser page is read for them; what
+    the dashboard shows comes from their key-based endpoints alone
+    (=specs/Account-Limits-Dashboard.md= § "Coding-plan usage sources, for
+    an operator-side sweeper").
+
+    Their vendor consoles do show plan usage, so a browser page could read
+    what the key endpoints do not — notably the Kimi Code membership, which
+    publishes no usage endpoint at all.
+
+    **May be superseded by AL33.** If the hub becomes the source of the
+    merged view and the usage a device actually spends is reported from the
+    proxy, a browser page per vendor console is a second, weaker reading of
+    the same thing. Decide against AL33 before building it.
+
+*** Deliverables
+    - [ ] A decision, recorded here: build the pages, or close this as
+      superseded by AL33 and the key endpoints.
+    - [ ] If built: =BrowserService= entries and page surfaces for
+      =minimax=, =kimi-code= and =zai=, their variants registered in the
+      breakage registry, and the coverage table's browser sources, by the
+      pattern AL13 and AL24 set.
+
+*** Verification
+    - If built: the page-capture fixtures and variant tests the other
+      services have, and the coverage table's own test.
+
+*** Manual steps required
+    The pages are unconfirmed on the wire: each needs one recorded capture
+    from the operator's browser profile before a variant is written.
+
+** AL38: `ah accounts rotate`, a low-level rotation of a config dir's active Claude login
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL9 AL29
+   :external_prereqs: specs/Credentials-Management.md § Multi-Account Selection Policy (the credential-acquisition campaign owns =selection.rs=); Credential-Automation.milestones.org M15 (Claude/Cursor rotation, live)
+   :complexity: medium
+   :END:
+
+*** Goal
+    One command that points a Claude Code configuration directory at the
+    least-spent account the operator already holds, so a session that has
+    burnt its five-hour window continues on another account without a login.
+
+    It is **low-level on purpose**: =--home <dir>= is required and has no
+    default, because the command rewrites the active login of whatever
+    directory it is given. Nothing infers the directory from the environment.
+
+    It **re-models nothing**. The pick is the existing scored policy; the
+    write is the existing credential store's own format; the pickup is Claude
+    Code's own documented cross-instance adoption. The command is the three
+    joined together.
+
+*** Deliverables
+    - [ ] =ah accounts rotate --home <dir> [--account <label>] [--dry-run]
+      [--json]=, =--home= required.
+    - [ ] =--account <label>= overrides the pick: rotate to exactly that
+      account, skipping the policy. A registry name, an alias or
+      =claude:<name>=. **The explicit choice wins**: an account the policy
+      would have passed over, or one the store says is out of quota right
+      now, is still written, each with a warning saying which. Only an
+      impossible rotation is refused — not in the registry, not a Claude
+      account, encrypted, or holding no claude.ai login — because there would
+      be nothing to write. Auto-pick stays the default.
+    - [ ] **The pick**: =ah_credentials::selection::candidates_with_live_counts=
+      then =score_account= (=crates/ah-credentials/src/selection.rs=), with the
+      live session counts and the account-limits store as the
+      =LimitSnapshotSource= (AL9). The highest-scoring eligible Claude account
+      wins; the hard exclusions (inactive, expired, in back-off, at the
+      concurrency cap) are =score_account='s own. The weekly-pressure and
+      five-hour-risk terms are what make it "least spent", and the
+      underutilization reading of AL28 is the same input. **No selection
+      logic is written here**: the command calls the policy and reports what
+      it returned.
+    - [ ] **The write**, per OS, into the store Claude Code reads for that
+      directory (=specs/Remote-LLM-Proxy-Placeholder-Logins.md= § Store):
+      - macOS: the login Keychain item =Claude Code-credentials=, suffixed
+        =-<8 hex of the SHA-256 of the directory>= when the directory is not
+        the default =~/.claude=, through =ah_macos_keychain= (which =ah-cli=
+        already depends on). Its file is the documented fallback
+        (=keychain-with-plaintext-fallback=), which is also the path over SSH
+        where the login Keychain cannot be unlocked.
+      - Linux and the macOS fallback: =<dir>/.credentials.json=, mode 0600,
+        replaced atomically, with =claudeAiOauth= set and every other member
+        (notably =mcpOAuth=) preserved.
+    - [ ] **The credential** comes from the operator's own store: the
+      selected account's sealed =claudeAiOauth=
+      (=ah_credentials::storage::read_account_credentials=, the shape
+      =provider_headers::claude_credential_info= reads). **No login
+      automation and no browser OAuth**: the command moves a credential the
+      operator already holds and mints nothing.
+    - [ ] **The override warning.** A set =CLAUDE_CODE_OAUTH_TOKEN=,
+      =ANTHROPIC_AUTH_TOKEN= or =ANTHROPIC_API_KEY= outranks the stored login
+      (the precedence of =specs/Remote-LLM-Proxy-Placeholder-Logins.md=
+      § Precedence), so the rotation would be written and ignored. The command
+      detects any of the three and says so; =--json= carries it as a field,
+      not only as prose.
+    - [ ] **Output**: the account chosen and *why* — its score's standing,
+      its five-hour and weekly readings and its availability — and the
+      account that was active before, so the rotation is reviewable. =--json=
+      prints the same as one object.
+
+*** Verification
+    - The pick: against a temp registry and a stubbed =LimitSnapshotSource=,
+      the least-spent of several Claude accounts is chosen, an inactive or
+      expired one is never chosen, and the chosen account is the one
+      =score_account= ranks first — asserted by calling the policy directly in
+      the test, so a divergence between the command and the policy fails.
+    - The write: on a temp directory, =claudeAiOauth= is replaced,
+      =mcpOAuth= and every other member survive, the file is 0600, and the
+      replacement is atomic (no truncated file at any point).
+    - The override: with each of the three variables set, the command still
+      writes but reports the override; with none set, it does not.
+    - Idempotence: rotating to the account that is already active is a no-op
+      that says so.
+    - The override: a name, an alias and =claude:<name>= all resolve; an
+      account that is not in the registry is refused and the error names what
+      is; an inactive account and an out-of-quota account are each rotated to
+      with their warning, and an eligible one warns about nothing. =--json=
+      carries =selection= (=auto= or =override=), =requestedAccount= and
+      =selectionWarnings=.
+    - The macOS Keychain leg is **NEEDS-LIVE**: it needs the operator's login
+      Keychain. The file leg covers both OSes hermetically.
+
+*** Status
+    Implemented (2026-10-30). The decidable half is
+    =ah_credentials::claude_rotation= (the store of a configuration
+    directory, the environment overrides, the login merge, and the pick as an
+    ordering of =score_account='s own results); the command is
+    =ah accounts rotate=. The file leg, the pick, the override, the
+    idempotent no-op and the reporting are tested and were exercised with the
+    built binary against a two-account registry. The Keychain leg is written
+    but unexercised (see Manual steps).
+
+*** Open question, to settle before the Keychain leg
+    =ah_macos_keychain::Keychain::add_generic_password= requires a non-empty
+    trusted-application access list, and the item this command rewrites was
+    created by **Claude Code**, with Claude Code's own list. Creating it anew
+    with =ah= as the trusted application would make Claude Code prompt, or
+    fail, on its next read — the opposite of the point.
+
+    So the Keychain leg must **update the existing item's value** and leave
+    its access list alone, which is what =security add-generic-password -U=
+    does and what the crate's current surface does not express. Either the
+    crate gains an update that preserves the access list, or the leg shells
+    out to =security= as =ah-local-db='s chat-history keys already do. The
+    file fallback has no such question and is implemented first.
+
+*** Coordination
+    The pick calls =crates/ah-credentials/src/selection.rs=, which the
+    **credential-acquisition campaign owns**, and that campaign's own plan
+    already carries Claude/Cursor rotation as a follow-up
+    (=Credential-Automation.milestones.org= =next_steps=, "Claude/Cursor
+    rotation (→M15 live)"). This command is deliberately the *low-level*
+    operator verb underneath that: it adds no selection logic, changes no
+    weight and no policy, and leaves M15's automatic rotation — when to
+    rotate, and on whose trigger — to that campaign. If M15 wants a
+    programmatic entry point, this command's pick-and-write pair is it.
+
+*** Manual steps required
+    NEEDS-LIVE, and **not against the operator's own =~/.claude=**: they
+    rotate that by hand, and a command still proving itself has no business
+    rewriting the login they work from. When the Keychain leg is exercised it
+    should be against a throwaway configuration directory with its own
+    signed-in accounts, confirming that a running instance adopts the new
+    login (the cross-instance adoption of Claude Code 2.1.286+) and that the
+    Keychain item is updated rather than replaced — no new prompt from Claude
+    Code afterwards, which is what the in-place update is for.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

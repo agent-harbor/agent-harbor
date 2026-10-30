@@ -577,11 +577,16 @@ enum StandInTraffic<'a> {
     Host(&'a Path),
     /// One inference request, to a backend it runs itself
     /// ([`write_in_sandbox_request_stand_in`]).
+    // Constructed only by `sandboxed_capture_reaches_the_recorder_through_the_notification_sink`,
+    // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     InSandbox(InSandboxBackend<'a>),
 }
 
 /// The inference backend a sandboxed stand-in runs on its own loopback: the
-/// sandbox's network namespace cannot reach one on the host's.
+/// sandbox's network namespace cannot reach one on the host's. Built only
+/// with [`StandInTraffic::InSandbox`], so off Linux its fields are unread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct InSandboxBackend<'a> {
     client: &'a Path,
     backend: &'a Path,

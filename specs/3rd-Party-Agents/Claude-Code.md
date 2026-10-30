@@ -136,12 +136,23 @@ tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
 built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
 Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
 the process `--settings` document with `"defaultMode": "dontAsk"`,
-`--permission-mode dontAsk` and `--setting-sources ""`. The last one matters: allow
-rules from every settings source are merged, so without it a user-level
-`permissions.allow` of `Write` let a session bounded to `Edit(./report/**)` write
-outside `report/` (measured with Claude Code 2.1.310). Passthrough options that
-could widen the list are refused (`ClaudeToolAllowList` in
+`--permission-mode dontAsk`, `--setting-sources ""` and `--strict-mcp-config`.
+`--setting-sources ""` matters: allow rules from every settings source are
+merged, so without it a user-level `permissions.allow` of `Write` let a session
+bounded to `Edit(./report/**)` write outside `report/` (measured with Claude
+Code 2.1.310). `--strict-mcp-config` keeps every MCP server but the session's own
+`--mcp-config` out. Measured with Claude Code 2.1.310, with the caller's own home
+(`--home-isolation host`): a server in its `~/.claude.json` user scope and one in
+the repository's `.mcp.json` reached a session launched with neither
+`--setting-sources ""` nor `--strict-mcp-config`, and neither reached it with
+either flag alone, so the two are independent layers for MCP servers. Passthrough options that could
+widen the list are refused (`ClaudeToolAllowList` in
 `crates/ah-agents/src/claude.rs`).
+
+**MCP servers of a task's Extensions** reach Claude Code through the session's
+own `--mcp-config` file under its home, never through a `.mcp.json` written into
+the workspace (`extras_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
+"Per-Agent Translation").
 
 ### Checkpointing (point-in-time restore of chat + filesystem)
 

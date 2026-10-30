@@ -67,7 +67,17 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "962ef2a3dd9d774d76c5aa243bedc69fea9da44e434ad1c9eb9a698773b7731d";
+  # Moved by c80c7fd3ad, which relicenced `@agent-harbor/embed` and
+  # `@agent-harbor/embed-protocol` to Apache-2.0: the fingerprint hashes every
+  # workspace member's package.json, so two `license` fields moved it. The
+  # review this assertion exists to force: the dependency SET is unchanged --
+  # yarn.lock and .yarnrc.yml are untouched, and platform/package.json has not
+  # changed since its initial commit and declares no dependencies -- so the
+  # offline cache's CONTENT, and therefore the fixed-output hash below, is the
+  # same. Only this pin moves. Computed identically on aarch64-darwin and
+  # x86_64-linux, which is the cross-check that matters for a cache shared by
+  # all four flake systems.
+  expectedDependencyManifestFingerprint = "ad032f923cc383e0784a042609c61e28643e2b619a6ffc3d79019309818d8c5e";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

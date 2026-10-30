@@ -9,8 +9,11 @@
 //! Keys typed into the terminal of an `ah <agent> --no-sandbox --working-copy
 //! in-place --fs-snapshots disable --home-isolation host` launch reach the
 //! agent: the composition the fleet's `ai --ah-lite --no-tmux <agent>` runs
-//! (FC4 UXFIX, HL15 and HL7 of
+//! (FC4 UXFIX, HL15, HL7 and HL22 of
 //! `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`).
+//! Esc is the agent's on every press while the agent runs; the recorder
+//! closes on `keys:close-session-to-dashboard` (F10) instead
+//! (`specs/ah-agent-record.md` § "Keys in the live recorder").
 //!
 //! The launch runs in a real pseudo-terminal: a pane of a private tmux server
 //! (`tmux -L <unique> -f /dev/null` under its own `TMUX_TMPDIR`, killed when
@@ -21,9 +24,10 @@
 //!
 //! * `recorder_delivers_keys_to_the_agent_pty`: a stand-in agent (a shell
 //!   script in raw mode that logs every byte it reads, and enables bracketed
-//!   paste) receives Enter and C-m as CR, Down, a single Esc, Ctrl-C and a
-//!   bracketed multi-line paste; a single Esc does not end the session and a
-//!   double Esc does.
+//!   paste) receives Esc as the session's first key and a second Esc right
+//!   after it (neither ends the session nor shows a prompt of the
+//!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
+//!   multi-line paste; F10 ends the session and is not written to the agent.
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -35,6 +39,13 @@
 //!   endpoint without a key, the same carrier as remote LLM proxy mode's
 //!   `ah-proxy-managed`) starts without "Do you want to use this API key?",
 //!   with the caller's HOME and with an isolated one.
+//! * `real_codex_first_esc_closes_the_hooks_review`: the operator's report
+//!   (HL22): Codex's startup "Hooks need review" screen, for a hook the
+//!   scratch HOME's `config.toml` declares and never trusted, closes on the
+//!   first Esc, pressed once.
+//! * `real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes`: the first
+//!   Esc interrupts a running Claude Code turn; Claude Code's own double Esc
+//!   (clear the input) reaches it and the session stays; F10 closes it.
 //!
 //! The real-TUI tests need the binaries (`AH_CLAUDE_BINARY` /
 //! `AH_CODEX_BINARY`, else `claude` / `codex` on `PATH`) and skip with a
@@ -42,8 +53,15 @@
 //! `_AH_TEST_HOME`, `AH_HOME`, `XDG_RUNTIME_DIR`) are temporary directories
 //! with no real credential; Claude Code gets an onboarding-complete
 //! `.claude.json` and no login, Codex a dummy API key in its `auth.json`. No
-//! prompt is ever submitted, so no model request is made; the placeholder
-//! test's endpoint is a local listener. Every test needs `tmux` and skips
+//! prompt is submitted except in the turn-interrupt test, whose endpoint is a
+//! local listener; the placeholder test's endpoint is one too.
+//!
+//! Stand-ins, and why: the byte-logging agent observes the exact bytes the
+//! recorder writes, which no real TUI exposes. The turn-interrupt test's
+//! `--llm-api` endpoint accepts connections and never answers: Esc can only
+//! interrupt a turn that is in flight, and a real provider would need a
+//! credential and could finish the turn first. Claude Code itself, the
+//! recorder and the terminal are real. Every test needs `tmux` and skips
 //! without it.
 
 use std::{
@@ -352,7 +370,9 @@ impl World {
             command.join(" "),
             quote(&self.root.path().join("ah.stderr").display().to_string())
         ));
-        script.push_str("echo \"AH-EXITED $?\"\nsleep 600\n");
+        // On a line of its own: an agent that ends mid-line (Claude Code's
+        // footer) would otherwise wrap the marker across two screen lines.
+        script.push_str("status=$?\nprintf '\\r\\nAH-EXITED %s\\n' \"$status\"\nsleep 600\n");
         let path = self.root.path().join("launch.sh");
         std::fs::write(&path, script).expect("write launch script");
         format!("bash {}", quote(&path.display().to_string()))
@@ -443,12 +463,34 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         assert!(now.len() > seen, "{what}: no new bytes");
         seen = now.len();
     };
-    expect(&mut log, "Down", &|| tmux.keys(&["Down"]), "1b 5b 42 ");
+    // The first key of the session is Esc, and it reaches the agent; so does
+    // a second one right after it (HL22: Esc is the agent's on every press,
+    // the recorder arms nothing and closes nothing).
+    expect(&mut log, "first Esc", &|| tmux.keys(&["Escape"]), "1b ");
+    std::thread::sleep(Duration::from_millis(300));
+    expect(&mut log, "second Esc", &|| tmux.keys(&["Escape"]), "1b 1b ");
+    std::thread::sleep(AFTER_ESC);
+    let screen = tmux.screen();
+    assert!(
+        !screen.contains("AH-EXITED") && !screen.contains("Press ESC again"),
+        "a double Esc must stay the agent's, with no prompt of the recorder's; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("F10 Close session"),
+        "the status row names the key that closes the session; screen:\n{screen}"
+    );
+    expect(
+        &mut log,
+        "Down",
+        &|| tmux.keys(&["Down"]),
+        "1b 1b 1b 5b 42 ",
+    );
     expect(&mut log, "Enter", &|| tmux.keys(&["Enter"]), "1b 5b 42 0d ");
     expect(&mut log, "C-m", &|| tmux.keys(&["C-m"]), "1b 5b 42 0d 0d ");
-    expect(&mut log, "Esc", &|| tmux.keys(&["Escape"]), "0d 0d 1b ");
-    std::thread::sleep(AFTER_ESC);
-    expect(&mut log, "Ctrl-C", &|| tmux.keys(&["C-c"]), "0d 0d 1b 03 ");
+    // Alt+x: ESC followed by the key, in one piece.
+    expect(&mut log, "Alt+x", &|| tmux.keys(&["M-x"]), "0d 0d 1b 78 ");
+    expect(&mut log, "Esc", &|| tmux.keys(&["Escape"]), "1b 78 1b ");
+    expect(&mut log, "Ctrl-C", &|| tmux.keys(&["C-c"]), "1b 78 1b 03 ");
     // A bracketed paste: the agent enabled ESC[?2004h, so the text arrives
     // wrapped in ESC[200~ … ESC[201~ in one piece, its line breaks inside.
     expect(
@@ -467,17 +509,22 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         log.path.display()
     );
 
-    // One Esc never ends the session; two within the confirmation window do.
+    // `keys:close-session-to-dashboard` (F10) closes the recorder and is not
+    // written to the agent.
     assert!(
         !tmux.screen().contains("AH-EXITED"),
-        "a single Esc ended the session"
+        "the session ended before F10"
     );
-    tmux.keys(&["Escape"]);
-    std::thread::sleep(Duration::from_millis(300));
-    tmux.keys(&["Escape"]);
-    tmux.wait_for(&mut log, "a double Esc closes the recorder", |screen| {
+    tmux.keys(&["F10"]);
+    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
     });
+    assert_eq!(
+        read_bytes(&bytes),
+        after_paste,
+        "F10 is the recorder's, never the agent's; log: {}",
+        log.path.display()
+    );
 }
 
 /// Claude Code's own record of a user who has run it before: onboarding done,
@@ -699,4 +746,231 @@ fn real_claude_placeholder_launch_asks_no_api_key_question() {
             log.path.display()
         );
     }
+}
+
+/// A `config.toml` declaring one `UserPromptSubmit` hook the user never
+/// trusted, so Codex opens its startup hooks review
+/// (`codex-rs/tui/src/startup_hooks_review.rs`). No analytics or update
+/// check: nothing leaves the host.
+const CODEX_UNTRUSTED_HOOK_CONFIG: &str = "check_for_update_on_startup = false\n\n\
+     [analytics]\nenabled = false\n\n\
+     [[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\n\
+     type = \"command\"\ncommand = \"true\"\n";
+
+/// Codex's startup hooks review.
+const CODEX_HOOKS_REVIEW: &str = "Hooks need review";
+
+/// The prompt the recorder showed under the double-Esc close it no longer
+/// has (HL7, replaced by HL22).
+const OLD_ESC_PROMPT: &str = "Press ESC again";
+
+#[test]
+fn real_codex_first_esc_closes_the_hooks_review() {
+    let name = "real_codex_first_esc_closes_the_hooks_review";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(codex) = agent_binary("AH_CODEX_BINARY", "codex") else {
+        eprintln!("SKIP {name}: Codex is not installed (AH_CODEX_BINARY or codex on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("codex: {}", codex.display()));
+    let world = World::new();
+    let codex_dir = world.home().join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("mkdir .codex");
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-uxfix-dummy-not-a-key"}"#,
+    )
+    .expect("seed auth.json");
+    std::fs::write(codex_dir.join("config.toml"), CODEX_UNTRUSTED_HOOK_CONFIG)
+        .expect("seed config.toml");
+    // The operator's command line: no agent arguments.
+    let script = world.launch_script(
+        "codex",
+        HOST_HOME,
+        &[],
+        &[("AH_CODEX_BINARY", codex.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "hooks", &script);
+
+    let trust =
+        |screen: &str| screen.contains("Trust and continue") || screen.contains("Yes, continue");
+    let first = tmux.wait_for(&mut log, "the trust dialog or the review", |screen| {
+        trust(screen) || screen.contains(CODEX_HOOKS_REVIEW) || screen.contains("AH-EXITED")
+    });
+    if trust(&first) {
+        tmux.press_until(
+            &mut log,
+            "Enter confirms the trust dialog",
+            "Enter",
+            |screen| !trust(screen),
+        );
+    }
+    tmux.wait_for(&mut log, "the hooks review", |screen| {
+        screen.contains(CODEX_HOOKS_REVIEW) || screen.contains("AH-EXITED")
+    });
+    // Give the review a moment to read keys, then press Esc exactly once.
+    std::thread::sleep(Duration::from_millis(1500));
+    tmux.keys(&["Escape"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let screen = loop {
+        let screen = tmux.screen();
+        if !screen.contains(CODEX_HOOKS_REVIEW) || Instant::now() > deadline {
+            break screen;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    log.line(format!("== after one Esc\n{screen}"));
+    assert!(
+        !screen.contains(CODEX_HOOKS_REVIEW)
+            && screen.contains("OpenAI Codex")
+            && !screen.contains("AH-EXITED"),
+        "one Esc must close Codex's hooks review and leave Codex running; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        !screen.contains(OLD_ESC_PROMPT),
+        "the recorder must not claim Esc; screen:\n{screen}"
+    );
+}
+
+/// Claude Code's record of a user who has run it before and trusts `work`:
+/// onboarding done, no login.
+fn seed_trusting_claude_home(home: &Path, work: &Path) {
+    let work = std::fs::canonicalize(work).expect("canonical work dir");
+    let config = serde_json::json!({
+        "numStartups": 3,
+        "hasCompletedOnboarding": true,
+        "lastOnboardingVersion": "2.1.300",
+        "theme": "dark",
+        "bypassPermissionsModeAccepted": true,
+        "autoUpdates": false,
+        "fullscreenUpsellSeenCount": 3,
+        "fullscreenDownsellSeenCount": 5,
+        "projects": { work.display().to_string(): { "hasTrustDialogAccepted": true } },
+    });
+    std::fs::write(home.join(".claude.json"), config.to_string()).expect("seed .claude.json");
+}
+
+/// A model endpoint that accepts every connection and never answers, so a
+/// submitted turn stays in flight. The thread and its connections live until
+/// the test process ends.
+fn silent_endpoint() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the silent endpoint");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+/// The text on Claude Code's input line (after its `❯` prompt), if shown.
+fn claude_input_line(screen: &str) -> Option<String> {
+    screen
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix('❯'))
+        .map(|rest| rest.trim().to_string())
+}
+
+#[test]
+fn real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes() {
+    let name = "real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(claude) = agent_binary("AH_CLAUDE_BINARY", "claude") else {
+        eprintln!("SKIP {name}: Claude Code is not installed (AH_CLAUDE_BINARY or claude on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {}", claude.display()));
+    let world = World::new();
+    seed_trusting_claude_home(&world.home(), &world.work());
+    let url = silent_endpoint();
+    let script = world.launch_script(
+        "claude",
+        &["--home-isolation", "host", "--llm-api", &url],
+        &["--dangerously-skip-permissions"],
+        &[("AH_CLAUDE_BINARY", claude.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "turn", &script);
+    tmux.wait_for(&mut log, "the composer", |screen| {
+        screen.contains("bypass permissions on") || screen.contains("AH-EXITED")
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+
+    // A turn in flight: the endpoint never answers.
+    tmux.type_text("uxfix turn");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.press_until(&mut log, "Enter submits the turn", "Enter", |screen| {
+        screen.contains("esc to interrupt")
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+
+    // The first Esc of the session, pressed once, interrupts the turn and
+    // gives the prompt back to the input line.
+    tmux.keys(&["Escape"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let screen = loop {
+        let screen = tmux.screen();
+        if !screen.contains("esc to interrupt") || Instant::now() > deadline {
+            break screen;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    log.line(format!("== after the first Esc\n{screen}"));
+    assert!(
+        !screen.contains("esc to interrupt") && !screen.contains("AH-EXITED"),
+        "the first Esc must interrupt Claude Code's turn; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        !screen.contains(OLD_ESC_PROMPT),
+        "the recorder must not claim Esc; screen:\n{screen}"
+    );
+    let screen = tmux.wait_for(&mut log, "the prompt is back on the input line", |screen| {
+        claude_input_line(screen).as_deref() == Some("uxfix turn")
+    });
+    assert!(!screen.contains("AH-EXITED"));
+    std::thread::sleep(AFTER_ESC);
+
+    // Claude Code's own double Esc clears the input: both presses reach it
+    // and the session stays.
+    tmux.keys(&["Escape"]);
+    std::thread::sleep(Duration::from_millis(300));
+    tmux.keys(&["Escape"]);
+    tmux.wait_for(
+        &mut log,
+        "a double Esc clears Claude Code's input",
+        |screen| {
+            claude_input_line(screen).is_some_and(|line| line.is_empty())
+                || screen.contains("AH-EXITED")
+        },
+    );
+    std::thread::sleep(AFTER_ESC);
+    let screen = tmux.screen();
+    log.line(format!("== after the double Esc\n{screen}"));
+    assert!(
+        !screen.contains("AH-EXITED") && !screen.contains(OLD_ESC_PROMPT),
+        "a double Esc is Claude Code's and must not close the recorder; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.contains("F10 Close session"),
+        "the status row names the key that closes the session; screen:\n{screen}"
+    );
+
+    // F10 closes the session and returns to the dashboard.
+    tmux.keys(&["F10"]);
+    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
 }

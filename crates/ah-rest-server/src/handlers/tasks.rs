@@ -183,6 +183,9 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -519,6 +522,9 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -2304,17 +2310,10 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: stash the structured `ExtrasRequest` for each created session so
-    // the executor CONSUMES it (resolve + per-task option threading + per-role
-    // materialization) when it provisions the workspace. The request is not
-    // persisted with the session row, so this in-process registry bridges the
-    // create-task handler and the async executor pickup. A default (empty) request
-    // registers nothing.
-    if let Some(extras) = request.extras.clone() {
-        for session_id in &session_ids {
-            crate::extras_consume::register_task_extras(session_id, extras.clone());
-        }
-    }
+    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
+    // session (`InternalSession::extras_request`, set by the session store from
+    // the request), and the executor consumes it from there on every launch of
+    // the session, a relaunch included.
 
     // Create database records for each session:
     // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord

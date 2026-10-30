@@ -10,7 +10,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
-EXPECTED_FINGERPRINT = "962ef2a3dd9d774d76c5aa243bedc69fea9da44e434ad1c9eb9a698773b7731d"
+# Hard-coded on purpose: this oracle exists to notice an UNANNOUNCED change
+# to the pin, so it cannot read the pin it is checking. The cost is that a
+# deliberate repin has to move BOTH -- `nix/webui-csr.nix` and this line --
+# in the same commit. 2026-10-30: `4179bbe584` moved only the Nix side, and
+# `lint` kept failing in `Verify executable Nix flake outputs` on this file
+# rather than on the one that had been repinned.
+EXPECTED_FINGERPRINT = "ad032f923cc383e0784a042609c61e28643e2b619a6ffc3d79019309818d8c5e"
 EXPECTED_CACHE_HASH = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU="
 
 

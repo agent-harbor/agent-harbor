@@ -604,6 +604,38 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
+### ah account-limits
+
+`ah account-limits` is the same view as `ah credentials status` under a verb of its own
+(`specs/Account-Limits-Dashboard.md` § CLI; milestone AL34). "What are my
+limits" is its own question, and `ah credentials status` answers it as a second
+job beside a credential's health.
+
+```text
+ah account-limits [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Every account's usage-limit windows, reset times and availability. Takes
+  exactly the options `ah credentials status` takes, with the same defaults,
+  and renders through the same code, so the table, the single-account view and
+  the --json shape are identical. Never prints a secret.
+
+  Reads the local daemon's account-limits REST API, with the same
+  daemon-start, GUI-token and offline-fallback behaviour as
+  `ah credentials status` (below). Milestone AL33 makes the fleet hub the
+  source this pulls from, so that the view is every reporting device's
+  readings rather than this machine's; the verb itself does not change.
+
+OPTIONS
+  The options of `ah credentials status`: [ACCOUNT], --provider, --agent,
+  --sort, --json, --watch, --refresh, --timeout-seconds, and --history with
+  --since, --scope and --limit.
+```
+
+Whether `ah credentials status` keeps its limits table once this verb exists is
+open (AL34's manual step); until it is settled both are served, from one
+implementation.
+
 ### ah credentials status
 
 ```text

@@ -2,54 +2,90 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The system trust settings (RLP-AREQ2): read, and changed only by the
-//! repair command under administrator rights.
+//! repair command, through an authorization macOS itself presents to the
+//! user at the Mac's screen.
 //!
-//! On macOS a proxy CA is trusted as a root for SSL only, in the admin trust
-//! domain, with the certificate in the System keychain:
+//! On macOS a proxy CA is trusted as a root for SSL only, in the **admin**
+//! trust domain, with the certificate in the user's **login keychain**, by
+//! `security` run as the user `ah` runs as (decision Q107):
 //!
 //! ```text
-//! security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain ca.pem
+//! security add-trusted-cert -d -r trustRoot -p ssl -k <login keychain> ca.pem
 //! ```
 //!
-//! (`man security`, "add-trusted-cert"). Removing a stale CA Agent Harbor
-//! added is `security remove-trusted-cert -d` followed by `security
-//! delete-certificate -Z <SHA-1>` on the System keychain. Both need
-//! administrator rights: in a graphical session that is not an SSH session
-//! they are obtained through the macOS authorization prompt (`osascript …
-//! with administrator privileges`), otherwise through `sudo`, which asks for
-//! the password itself ([`choose_elevation`]). This module never reads,
-//! stores or passes a password.
+//! Removing the trust of a stale CA is `security remove-trusted-cert -d
+//! ca.pem`, and then, when the login keychain holds it, `security
+//! delete-certificate -Z <SHA-1> <login keychain>` (`man security`,
+//! "add-trusted-cert", "remove-trusted-cert", "delete-certificate"). Nothing
+//! runs as root, and nothing goes through a shell: each command is one argv
+//! ([`CommandRunner`]). This module never reads, stores or passes a password.
 //!
-//! 🚧 **The mechanism is being replaced** (decision Q102,
-//! `specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "A session
-//! that cannot answer the authorization prompt"). Since macOS 11 a change of
-//! the admin trust settings needs an interactive authorization even when it
-//! runs as root (<https://developer.apple.com/forums/thread/686068>,
-//! <https://developer.apple.com/forums/thread/671582>). On a fleet Mac the
-//! `osascript` path failed with "The authorization was denied since no user
-//! interaction was possible" (`-60007`) on every attempt, with the operator
-//! at the Mac's screen, while `sudo security add-trusted-cert` from a
-//! terminal in the graphical session at the screen succeeded. The root
-//! context of `do shell script … with administrator privileges` evidently
-//! cannot present that second authorization. `sudo` over SSH with nobody at
-//! the screen fails the same way.
+//! **Why this works where `osascript … with administrator privileges` did
+//! not** (decision Q102 recorded the failure, Q107 the replacement):
+//!
+//! - `security add-trusted-cert` adds the certificate to the keychain named
+//!   by `-k` (and to none without it), then calls
+//!   `SecTrustSettingsSetTrustSettings`
+//!   (`SecurityTool/macOS/trusted_cert_add.c`,
+//!   <https://github.com/apple-oss-distributions/Security/blob/main/SecurityTool/macOS/trusted_cert_add.c>).
+//! - That call asks for the right `com.apple.trust-settings.admin` (the user
+//!   domain: `com.apple.trust-settings.user`) with
+//!   `kAuthorizationFlagInteractionAllowed`, *in the calling process*, "so
+//!   prompt occurs in caller's UI context"; root is exempt only while SIP is
+//!   disabled (`TrustSettings::flushToDisk` and `canAddTrustSettingsAsRoot`,
+//!   <https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/TrustSettings.cpp>).
+//!   The admin right's rule is `authenticate-admin` (an administrator's name
+//!   and password); the user right's is the session owner's own password
+//!   (<https://github.com/apple-oss-distributions/Security/blob/main/OSX/authd/authorization.plist>).
+//!   Running as root therefore buys nothing for the trust settings since
+//!   macOS 11 ("Running as the root user alone is no longer sufficient to
+//!   modify certificate trust", macOS Big Sur 11.0.1 release notes, quoted in
+//!   <https://github.com/FiloSottile/mkcert/issues/415>).
+//! - A process of the user's graphical (Aqua) login session, such as a shell
+//!   in Terminal or iTerm2 at the Mac's screen, gets the authorization dialog
+//!   from macOS. The root context of `do shell script … with administrator
+//!   privileges` did not: on a fleet Mac it failed with "The authorization
+//!   was denied since no user interaction was possible" with the operator at
+//!   the screen, as reported elsewhere for AppleScript-launched scripts
+//!   (<https://github.com/arduino/arduino-create-agent/issues/637>,
+//!   <https://developer.apple.com/forums/thread/671582>). A process outside
+//!   that session (an SSH login) cannot get the dialog either
+//!   (<https://developer.apple.com/forums/thread/686068>).
+//! - Root *is* needed to write `/Library/Keychains/System.keychain`
+//!   (`errSecWrPerm`, "Write permissions error",
+//!   <https://developer.apple.com/forums/thread/769573>). The certificate
+//!   therefore goes into the user's login keychain; the admin trust
+//!   setting, looked up by the certificate's hash, is what makes it a
+//!   trusted root. That this holds for the user's processes is inferred
+//!   from Apple's source, not documented: trustd searches the user's
+//!   keychains for issuers and accepts one whose hash has an admin or user
+//!   trust setting (`SecLegacyAnchorSourceContains`,
+//!   <https://github.com/apple-oss-distributions/Security/blob/main/trust/trustd/SecCertificateSource.c>),
+//!   and both proxies send their CA after the leaf anyway. `security
+//!   dump-trust-settings -d` does not list such a CA: it enumerates the
+//!   admin domain only from the System keychain. A copy an earlier
+//!   version put into the System keychain is left there once its trust is
+//!   removed: without a trust setting it confers nothing, and deleting it
+//!   would be the one step that needs root.
 //!
 //! Before a change the repair reads [`SessionSignals`] and refuses up front,
 //! with a message naming the Mac's own screen, when nobody can answer
 //! ([`PromptReach::Unreachable`]); after a failed change it explains the
-//! failure from the error code of the call ([`diagnose`]), using the session
-//! to choose wording that is true for what is known.
+//! failure from `security`'s message ([`diagnose`]), using the session to
+//! choose wording that is true for what is known.
 //!
-//! The command lines, the session assessment and the diagnosis are pure
-//! functions, tested on every host; only [`macos::MacSystemTrust`] runs
-//! commands and probes the session.
+//! 🚧 Not yet run on a Mac (decision Q107): the command lines, the session
+//! assessment and the diagnosis are pure functions, and [`SecurityCli`] runs
+//! against a recording [`CommandRunner`], tested on every host; only
+//! [`macos::MacSystemTrust`] runs the real `security` and probes the session.
 
 use serde::Serialize;
 use sha1::Digest as _;
 
 use ah_proxy_ca_custody::FIX_PROXY_TRUST_COMMAND;
 
-/// The System keychain, where trusted proxy CAs go.
+/// The System keychain, where earlier versions put the trusted proxy CAs
+/// (named only in the message about such a leftover copy; nothing writes it).
 pub const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
 /// The `security` tool.
@@ -72,11 +108,11 @@ pub trait SystemTrust: Send + Sync {
     fn state(&self, cert_der: &[u8]) -> Result<TrustState, String>;
 
     /// Trust the PEM certificate `cert_pem` (fingerprint `sha256`) for SSL,
-    /// obtaining administrator rights.
+    /// through the authorization macOS presents to the user at the screen.
     fn trust(&self, cert_pem: &str, sha256: &str) -> Result<(), TrustCallError>;
 
-    /// Remove the trust of `cert_pem` and the certificate itself, obtaining
-    /// administrator rights.
+    /// Remove the trust of `cert_pem`, through the same authorization, and
+    /// the certificate itself from the login keychain.
     fn untrust(&self, cert_pem: &str, sha256: &str) -> Result<(), TrustCallError>;
 
     /// What this process's session offers for answering the authorization
@@ -208,14 +244,16 @@ pub fn tmux_environment_has_ssh(output: &str) -> bool {
 
 // ---- Failures of a change ----------------------------------------------
 
-/// A failed privileged trust change: the OSStatus or AppleScript error code
-/// when the output carries one, and the output itself.
+/// A failed trust change: the OSStatus when the output carries one, and the
+/// output itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustCallError {
-    /// The error code (`(-60007)` at the end of `osascript`'s message).
+    /// The error code, when the output ends with one in parentheses (such as
+    /// `(-60007)`). `security` itself prints the Security framework's message
+    /// without the code (`cssmPerror`), so this is usually `None` and the
+    /// message decides ([`diagnose`]).
     pub code: Option<i32>,
-    /// What the call reported (`osascript`'s and `security`'s stderr), or
-    /// why it could not run.
+    /// What the call reported (`security`'s stderr), or why it could not run.
     pub output: String,
 }
 
@@ -229,8 +267,7 @@ impl TrustCallError {
     }
 
     /// The error of a call that printed `stderr`: the code is the number in
-    /// the parentheses that end `osascript`'s "execution error" message
-    /// (such as `User canceled. (-128)`), when there is one.
+    /// the parentheses that end the message, when there is one.
     pub fn from_output(stderr: &str) -> Self {
         let output = stderr.trim().to_string();
         Self {
@@ -267,10 +304,32 @@ pub const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 /// `errSecAuthFailed`
 /// (<https://developer.apple.com/documentation/security/errsecauthfailed>).
 pub const ERR_SEC_AUTH_FAILED: i32 = -25293;
-/// AppleScript's `userCanceledErr`, what `osascript` reports when the
-/// prompt is cancelled
-/// (<https://developer.apple.com/library/archive/documentation/AppleScript/Conceptual/AppleScriptLangGuide/reference/ASLR_error_codes.html>).
-pub const APPLESCRIPT_USER_CANCELED: i32 = -128;
+
+/// The messages `security` prints (through `cssmPerror`) for the
+/// authorization failures, lowercased: the comments of
+/// `Authorization.h` and `SecBase.h`
+/// (<https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_authorization/lib/Authorization.h>,
+/// <https://github.com/apple-oss-distributions/Security/blob/main/base/SecBase.h>).
+mod message {
+    /// `errAuthorizationInteractionNotAllowed` (-60007), as the fleet Mac
+    /// printed it.
+    pub const INTERACTION_NOT_POSSIBLE: &str = "no user interaction was possible";
+    /// `errSecInteractionNotAllowed` (-25308).
+    pub const INTERACTION_NOT_ALLOWED: &str = "user interaction is not allowed";
+    /// `errAuthorizationCanceled` (-60006).
+    pub const CANCELED: &str = "canceled by the user";
+    /// `errAuthorizationDenied` (-60005): "The authorization was denied.",
+    /// which -60007's message extends with "since …", hence the period.
+    pub const DENIED: &str = "the authorization was denied.";
+    /// `errSecAuthFailed` (-25293).
+    pub const AUTH_FAILED: &str = "passphrase you entered is not correct";
+    /// `errSecItemNotFound` (-25300): `remove-trusted-cert` for a certificate
+    /// that has no trust setting in the domain.
+    pub const ITEM_NOT_FOUND: &str = "could not be found";
+    /// `errSecNoTrustSettings` (-25263), "No Trust Settings were found.":
+    /// `remove-trusted-cert` in a domain that holds no trust settings at all.
+    pub const NO_TRUST_SETTINGS: &str = "no trust settings were found";
+}
 
 /// Why a trust change failed, when it is one of the known causes (`reason`
 /// of a change in `fix-proxy-trust --json`).
@@ -282,15 +341,15 @@ pub enum FailureReason {
     /// user at the Mac's screen). It needs the user at the Mac's own screen
     /// or over Screen Sharing.
     NeedsConsoleUser,
-    /// The privileged call ran and macOS answered that it could not present
+    /// The `security` call ran and macOS answered that it could not present
     /// the trust-settings authorization ("no user interaction was
-    /// possible"). That happens with nobody at the screen, and it has also
-    /// happened with the user at the screen (decision Q102), so this reason
-    /// does not say which.
+    /// possible"). That happens with nobody at the screen; the replaced
+    /// `osascript` mechanism also produced it with the user at the screen
+    /// (decision Q102), so this reason does not say which.
     InteractionNotPossible,
-    /// The prompt was cancelled.
+    /// The authorization dialog was cancelled.
     AuthorizationCanceled,
-    /// The prompt was answered with credentials that are not an
+    /// The dialog was answered with credentials that are not an
     /// administrator's.
     AuthorizationDenied,
 }
@@ -308,28 +367,26 @@ pub struct Diagnosis {
 /// because `why` (refused up front, [`FailureReason::NeedsConsoleUser`]).
 pub fn needs_console_user_message(why: &str) -> String {
     format!(
-        "The macOS trust settings change only after an administrator authorization is approved \
-         on the Mac's own screen, and {why}. Nothing was changed. Run \
-         `{FIX_PROXY_TRUST_COMMAND}` again from a terminal on the Mac itself (at its screen, or \
-         over Screen Sharing), logged in as this user. Running it with sudo over SSH while nobody \
-         is at the Mac's screen does not help: since macOS 11 the change needs that \
-         authorization even for root."
+        "The macOS trust settings change only after an administrator approves macOS's \
+         authorization dialog on the Mac's own screen, and {why}. Nothing was changed. Run \
+         `{FIX_PROXY_TRUST_COMMAND}` again, without sudo, from a terminal on the Mac itself (at \
+         its screen, or over Screen Sharing), logged in as this user. Running it over SSH while \
+         nobody is at the Mac's screen does not help, with or without sudo: since macOS 11 the \
+         change needs that authorization even for root."
     )
 }
 
-/// The message of a privileged call macOS could not present the
+/// The message of a `security` call macOS could not present the
 /// trust-settings authorization for ([`FailureReason::InteractionNotPossible`]).
 ///
-/// Nobody at the screen is one cause; on a fleet Mac the same failure came
-/// with the operator at the screen, from the root context of the
-/// authorization prompt (decision Q102). So the message blames the absence
-/// of a user only as one possibility, and when the session shows its own
-/// user at the screen in the graphical session, it says that this was not
-/// the cause.
+/// Nobody at the screen is the usual cause. When the session shows its own
+/// user at the screen in the graphical session, that is not the cause, and
+/// the message says so and names what else keeps the dialog from this
+/// process: a terminal multiplexer server started outside the graphical
+/// session, whose shells inherit that server's session (decision Q107).
 pub fn interaction_not_possible_message(session: &SessionSignals) -> String {
-    let lead = "The privileged `security` call could not present the macOS trust-settings \
-                authorization (macOS: \"no user interaction was possible\"), so nothing was \
-                changed.";
+    let lead = "The `security` call could not present the macOS trust-settings authorization \
+                (macOS: \"no user interaction was possible\"), so nothing was changed.";
     let reach = session.reach();
     let user_at_screen = reach == PromptReach::Here
         && session.gui_session == Some(true)
@@ -338,10 +395,10 @@ pub fn interaction_not_possible_message(session: &SessionSignals) -> String {
     if user_at_screen {
         return format!(
             "{lead} This session is in the graphical login session of the user at the Mac's \
-             screen, so nobody being at the screen is not the cause: the way this command obtains \
-             administrator rights could not show that authorization from here (a known problem \
-             that is being fixed). Run `{FIX_PROXY_TRUST_COMMAND}` from a terminal on the Mac \
-             itself, logged in as this user."
+             screen, so nobody being at the screen is not the cause. Run \
+             `{FIX_PROXY_TRUST_COMMAND}` from a new window of a terminal app on the Mac itself \
+             (Terminal or iTerm2), logged in as this user, without sudo and outside tmux or \
+             screen, so that macOS shows its dialog there."
         );
     }
     let context = match &reach {
@@ -351,47 +408,45 @@ pub fn interaction_not_possible_message(session: &SessionSignals) -> String {
         PromptReach::Here => String::new(),
     };
     format!(
-        "{lead} That happens when nobody is at the Mac's screen to answer it{context}, and it has \
-         also been seen with the user at the screen. Run `{FIX_PROXY_TRUST_COMMAND}` again from a \
-         terminal on the Mac itself (at its screen, or over Screen Sharing), logged in as this \
-         user. Running it with sudo over SSH while nobody is at the Mac's screen does not help."
+        "{lead} That happens when nobody is at the Mac's screen to answer it{context}. Run \
+         `{FIX_PROXY_TRUST_COMMAND}` again, without sudo, from a terminal on the Mac itself (at \
+         its screen, or over Screen Sharing), logged in as this user. Running it over SSH while \
+         nobody is at the Mac's screen does not help."
     )
 }
 
 /// Explain the failure `error` of a trust change made in `session`. The
-/// error code (or, without one, the message) decides the cause; the session
-/// only chooses the wording.
+/// error code (or, without one, `security`'s message) decides the cause; the
+/// session only chooses the wording.
 pub fn diagnose(error: &TrustCallError, session: &SessionSignals) -> Diagnosis {
     let text = error.output.to_ascii_lowercase();
     let reason = match error.code {
         Some(ERR_AUTHORIZATION_INTERACTION_NOT_ALLOWED | ERR_SEC_INTERACTION_NOT_ALLOWED) => {
             Some(FailureReason::InteractionNotPossible)
         }
-        Some(ERR_AUTHORIZATION_CANCELED | APPLESCRIPT_USER_CANCELED) => {
-            Some(FailureReason::AuthorizationCanceled)
-        }
+        Some(ERR_AUTHORIZATION_CANCELED) => Some(FailureReason::AuthorizationCanceled),
         Some(ERR_AUTHORIZATION_DENIED | ERR_SEC_AUTH_FAILED) => {
             Some(FailureReason::AuthorizationDenied)
         }
-        // `security` itself prints the Security framework's message without
-        // the code (`cssmPerror`), and `osascript` then ends with the exit
-        // status of the shell script, such as `… no user interaction was
-        // possible. (1)`.
-        _ if text.contains("no user interaction was possible")
-            || text.contains("user interaction is not allowed") =>
+        // `security` prints the Security framework's message without the
+        // code, such as `SecTrustSettingsSetTrustSettings: The authorization
+        // was denied since no user interaction was possible.`
+        _ if text.contains(message::INTERACTION_NOT_POSSIBLE)
+            || text.contains(message::INTERACTION_NOT_ALLOWED) =>
         {
             Some(FailureReason::InteractionNotPossible)
         }
-        _ if text.contains("canceled by the user") || text.contains("user canceled") => {
-            Some(FailureReason::AuthorizationCanceled)
+        _ if text.contains(message::CANCELED) => Some(FailureReason::AuthorizationCanceled),
+        _ if text.contains(message::DENIED) || text.contains(message::AUTH_FAILED) => {
+            Some(FailureReason::AuthorizationDenied)
         }
         _ => None,
     };
     let reach = session.reach();
     let remote_hint = |why: &str| {
         format!(
-            " The authorization appears on the Mac's own screen and {why}, so it must be answered \
-             there or over Screen Sharing."
+            " The authorization dialog appears on the Mac's own screen and {why}, so it must be \
+             answered there or over Screen Sharing."
         )
     };
     let message = match reason {
@@ -403,8 +458,8 @@ pub fn diagnose(error: &TrustCallError, session: &SessionSignals) -> Diagnosis {
         }),
         Some(FailureReason::AuthorizationCanceled) => {
             let mut message = format!(
-                "The macOS authorization prompt was cancelled, so nothing was changed. Run \
-                 `{FIX_PROXY_TRUST_COMMAND}` again and approve the prompt."
+                "The macOS authorization dialog was cancelled, so nothing was changed. Run \
+                 `{FIX_PROXY_TRUST_COMMAND}` again and approve the dialog."
             );
             if let PromptReach::OnTheMacsScreen { why } = &reach {
                 message.push_str(&remote_hint(why));
@@ -417,7 +472,7 @@ pub fn diagnose(error: &TrustCallError, session: &SessionSignals) -> Diagnosis {
              authenticate as an administrator."
         ),
         None => {
-            let mut message = format!("the privileged `security` call failed: {}", error.output);
+            let mut message = format!("the trust change failed: {}", error.output);
             if let PromptReach::OnTheMacsScreen { why } = &reach {
                 message.push('.');
                 message.push_str(&remote_hint(why));
@@ -430,44 +485,117 @@ pub fn diagnose(error: &TrustCallError, session: &SessionSignals) -> Diagnosis {
 
 // ---- The command lines --------------------------------------------------
 
-/// The commands that trust the certificate file `cert_path` for SSL.
-pub fn trust_commands(cert_path: &str) -> Vec<Vec<String>> {
-    vec![
-        [
-            SECURITY_TOOL,
-            "add-trusted-cert",
-            "-d",
-            "-r",
-            "trustRoot",
-            "-p",
-            "ssl",
-            "-k",
-            SYSTEM_KEYCHAIN,
-            cert_path,
-        ]
-        .map(str::to_string)
-        .to_vec(),
-    ]
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_string()).collect()
 }
 
-/// The commands that remove the trust of the certificate file `cert_path`
-/// and delete the certificate (by its SHA-1, `sha1_hex`) from the System
-/// keychain.
-pub fn untrust_commands(cert_path: &str, sha1_hex: &str) -> Vec<Vec<String>> {
-    vec![
-        [SECURITY_TOOL, "remove-trusted-cert", "-d", cert_path]
-            .map(str::to_string)
-            .to_vec(),
-        [
-            SECURITY_TOOL,
-            "delete-certificate",
-            "-Z",
-            sha1_hex,
-            SYSTEM_KEYCHAIN,
-        ]
-        .map(str::to_string)
-        .to_vec(),
-    ]
+/// `security login-keychain`: prints the path of this user's login keychain
+/// (`man security`, "login-keychain").
+pub fn login_keychain_command() -> Vec<String> {
+    argv(&[SECURITY_TOOL, "login-keychain"])
+}
+
+/// The path `security login-keychain` printed (`    "/Users/…/login.keychain-db"`).
+/// Only the indentation and the surrounding quotes are removed, so a path
+/// with spaces or quotes inside it is kept whole.
+pub fn parse_keychain_path(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let path = line.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(line);
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// Accept `path` as the login keychain of the user whose home is `home`
+/// only when it is a keychain file (`.keychain-db`, or `.keychain` before
+/// macOS 10.12) at an absolute path inside that home, with no `.` or `..`
+/// component. A trust change adds the CA to this keychain, so anything else
+/// `security login-keychain` might print (another user's keychain, the
+/// System keychain, a relative path) is refused rather than written.
+pub fn check_login_keychain(path: &str, home: &std::path::Path) -> Result<(), String> {
+    use std::path::{Component, Path};
+    let candidate = Path::new(path);
+    // `Path::components` drops interior `.` components and repeated
+    // separators, so the text itself is checked: every segment after the
+    // leading `/` is a plain name.
+    let plain_text = |text: &str| {
+        text.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        })
+    };
+    let plain = |p: &Path| {
+        p.is_absolute()
+            && p.components()
+                .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+    };
+    let is_keychain = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".keychain-db") || name.ends_with(".keychain"));
+    if plain_text(path)
+        && plain(candidate)
+        && plain(home)
+        && candidate.starts_with(home)
+        && candidate != home
+        && is_keychain
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "`security login-keychain` named {path:?}, which is not a keychain inside this user's \
+             home ({}); nothing was changed",
+            home.display()
+        ))
+    }
+}
+
+/// Trust the certificate file `cert_path` as a root for SSL only, in the
+/// admin trust domain (`-d`), adding the certificate to `keychain` (the
+/// login keychain).
+pub fn trust_command(cert_path: &str, keychain: &str) -> Vec<String> {
+    argv(&[
+        SECURITY_TOOL,
+        "add-trusted-cert",
+        "-d",
+        "-r",
+        "trustRoot",
+        "-p",
+        "ssl",
+        "-k",
+        keychain,
+        cert_path,
+    ])
+}
+
+/// Remove the admin-domain trust setting of the certificate file
+/// `cert_path`, wherever the certificate is kept.
+pub fn remove_trust_command(cert_path: &str) -> Vec<String> {
+    argv(&[SECURITY_TOOL, "remove-trusted-cert", "-d", cert_path])
+}
+
+/// List the SHA-1 hashes of every certificate in `keychain`.
+pub fn find_certificates_command(keychain: &str) -> Vec<String> {
+    argv(&[SECURITY_TOOL, "find-certificate", "-a", "-Z", keychain])
+}
+
+/// Delete the certificate whose SHA-1 is `sha1_hex` from `keychain`.
+pub fn delete_certificate_command(sha1_hex: &str, keychain: &str) -> Vec<String> {
+    argv(&[
+        SECURITY_TOOL,
+        "delete-certificate",
+        "-Z",
+        sha1_hex,
+        keychain,
+    ])
+}
+
+/// Whether `security find-certificate -a -Z` printed a certificate whose
+/// SHA-1 is `sha1_hex` (a `SHA-1 hash: <HEX>` line per certificate).
+pub fn listing_has_sha1(stdout: &str, sha1_hex: &str) -> bool {
+    stdout.lines().any(|line| {
+        line.trim()
+            .strip_prefix("SHA-1 hash:")
+            .is_some_and(|hash| hash.trim().eq_ignore_ascii_case(sha1_hex))
+    })
 }
 
 /// The SHA-1 of a DER certificate, uppercase hex (what `security
@@ -476,78 +604,155 @@ pub fn sha1_hex(cert_der: &[u8]) -> String {
     hex::encode_upper(sha1::Sha1::digest(cert_der))
 }
 
-/// Quote `arg` for a POSIX shell.
-fn shell_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', r"'\''"))
+/// The command that deletes a copy of a certificate (SHA-1 `sha1_hex`) an
+/// earlier version put into the System keychain: the one step that needs
+/// root, which the repair only names.
+pub fn delete_from_system_keychain_hint(sha1_hex: &str) -> String {
+    format!("sudo {SECURITY_TOOL} delete-certificate -Z {sha1_hex} {SYSTEM_KEYCHAIN}")
 }
 
-/// One shell script running `commands` in order, stopping at the first
-/// failure.
-pub fn shell_script(commands: &[Vec<String>]) -> String {
-    commands
-        .iter()
-        .map(|command| command.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join(" && ")
+// ---- Running `security` -------------------------------------------------
+
+/// What a command printed, and whether it succeeded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// It exited with status 0.
+    pub success: bool,
+    /// Its stdout.
+    pub stdout: String,
+    /// Its stderr.
+    pub stderr: String,
 }
 
-/// How administrator rights are obtained (🚧 decision Q102: this selection
-/// is being replaced, see the module documentation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Elevation {
-    /// The macOS authorization prompt (a graphical session).
-    AuthorizationPrompt,
-    /// `sudo` on the terminal (no graphical session, such as over SSH).
-    Sudo,
+/// Runs one command as this process's own user: `argv[0]` with the rest as
+/// separate arguments, never through a shell, so a path cannot be read as
+/// anything but one argument.
+pub trait CommandRunner: Send + Sync {
+    /// Run `argv` to completion. `Err` when it could not be started.
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, String>;
 }
 
-/// Choose the elevation: the authorization prompt in a graphical session
-/// (`launchctl managername` answers `Aqua`) that is not an SSH session,
-/// `sudo` otherwise.
-pub const fn choose_elevation(aqua_session: bool, ssh_session: bool) -> Elevation {
-    if aqua_session && !ssh_session {
-        Elevation::AuthorizationPrompt
-    } else {
-        Elevation::Sudo
+/// The real runner. stdin is `/dev/null`: the authorization is macOS's own
+/// dialog, never the terminal, and `security` reads nothing else.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessRunner;
+
+impl CommandRunner for ProcessRunner {
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, String> {
+        let (program, args) = argv.split_first().ok_or("an empty command")?;
+        let output = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run {program}: {error}"))?;
+        Ok(CommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
-impl SessionSignals {
-    /// The elevation for this session ([`choose_elevation`]): a session
-    /// whose graphical state could not be read counts as non-graphical.
-    pub const fn elevation(&self) -> Elevation {
-        choose_elevation(matches!(self.gui_session, Some(true)), self.ssh_env)
-    }
+/// The trust changes, made with `security` run as this user (decision
+/// Q107): the module documentation has the reasons.
+pub struct SecurityCli<R> {
+    runner: R,
+    /// The home directory of the user `security` runs as: the login
+    /// keychain must be inside it ([`check_login_keychain`]).
+    home: std::path::PathBuf,
 }
 
-/// The argv that runs `commands` with administrator rights, explaining
-/// `why` in the authorization prompt (`do shell script … with administrator
-/// privileges`,
-/// <https://developer.apple.com/library/archive/technotes/tn2065/_index.html>).
-pub fn elevated_argv(commands: &[Vec<String>], elevation: Elevation, why: &str) -> Vec<String> {
-    let script = shell_script(commands);
-    match elevation {
-        Elevation::AuthorizationPrompt => {
-            // AppleScript string literals escape `\` and `"`
-            // (https://developer.apple.com/library/archive/documentation/AppleScript/Conceptual/AppleScriptLangGuide/reference/ASLR_classes.html#//apple_ref/doc/uid/TP40000983-CH1g-SW6).
-            let escape = |text: &str| text.replace('\\', r"\\").replace('"', "\\\"");
-            vec![
-                "/usr/bin/osascript".to_string(),
-                "-e".to_string(),
-                format!(
-                    "do shell script \"{}\" with prompt \"{}\" with administrator privileges",
-                    escape(&script),
-                    escape(why)
-                ),
-            ]
+impl<R: CommandRunner> SecurityCli<R> {
+    /// Changes made through `runner`, for the user whose home is `home`.
+    pub fn new(runner: R, home: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            runner,
+            home: home.into(),
         }
-        Elevation::Sudo => vec![
-            "/usr/bin/sudo".to_string(),
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            script,
-        ],
     }
+
+    /// Run `argv`; a failure carries `security`'s stderr.
+    fn run(&self, argv: &[String]) -> Result<String, TrustCallError> {
+        let output = self.runner.run(argv).map_err(TrustCallError::other)?;
+        if output.success {
+            return Ok(output.stdout);
+        }
+        let mut error = TrustCallError::from_output(&output.stderr);
+        if error.output.is_empty() {
+            error.output = format!("`{}` failed", argv.join(" "));
+        }
+        Err(error)
+    }
+
+    /// This user's login keychain, refused unless it is inside the user's
+    /// home ([`check_login_keychain`]).
+    pub fn login_keychain(&self) -> Result<String, TrustCallError> {
+        let stdout = self.run(&login_keychain_command())?;
+        let path = parse_keychain_path(&stdout).ok_or_else(|| {
+            TrustCallError::other("`security login-keychain` printed no keychain".to_string())
+        })?;
+        check_login_keychain(&path, &self.home).map_err(TrustCallError::other)?;
+        Ok(path)
+    }
+
+    /// Trust `cert_pem` for SSL (macOS shows its authorization dialog).
+    pub fn trust(&self, cert_pem: &str) -> Result<(), TrustCallError> {
+        let keychain = self.login_keychain()?;
+        let (_dir, path) = cert_file(cert_pem)?;
+        self.run(&trust_command(&path, &keychain)).map(drop)
+    }
+
+    /// Remove the trust of `cert_pem` (macOS shows its authorization
+    /// dialog), then delete it from the login keychain if it is there. A
+    /// certificate whose trust setting is already gone counts as removed.
+    pub fn untrust(&self, cert_pem: &str, cert_der: &[u8]) -> Result<(), TrustCallError> {
+        let (_dir, path) = cert_file(cert_pem)?;
+        match self.run(&remove_trust_command(&path)) {
+            Ok(_) => {}
+            Err(error) if already_removed(&error) => {}
+            Err(error) => return Err(error),
+        }
+        let keychain = self.login_keychain()?;
+        let sha1 = sha1_hex(cert_der);
+        if listing_has_sha1(&self.run(&find_certificates_command(&keychain))?, &sha1) {
+            self.run(&delete_certificate_command(&sha1, &keychain))?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a failed `remove-trusted-cert` means the trust setting is already
+/// gone: the certificate has none in the domain (`errSecItemNotFound`), or
+/// the domain holds no trust settings at all (`errSecNoTrustSettings`).
+fn already_removed(error: &TrustCallError) -> bool {
+    let text = error.output.to_ascii_lowercase();
+    text.contains(message::ITEM_NOT_FOUND) || text.contains(message::NO_TRUST_SETTINGS)
+}
+
+/// Write `cert_pem` to a fresh file in a directory only this process
+/// created (mode `0700`, removed with the returned guard), for `security`
+/// to read.
+fn cert_file(cert_pem: &str) -> Result<(tempfile::TempDir, String), TrustCallError> {
+    let dir = tempfile::tempdir()
+        .map_err(|error| TrustCallError::other(format!("temporary directory: {error}")))?;
+    let path = dir.path().join("proxy-ca.pem");
+    std::fs::write(&path, cert_pem)
+        .map_err(|error| TrustCallError::other(format!("write {}: {error}", path.display())))?;
+    Ok((dir, path.to_string_lossy().into_owned()))
+}
+
+/// Refuse a trust change made as root through `sudo`: the certificate would
+/// go into root's login keychain, out of reach of the user's agents, and the
+/// authorization needs no root (decision Q107).
+pub fn refuse_sudo(euid: u32, sudo_uid: Option<&str>) -> Result<(), TrustCallError> {
+    if euid == 0 && sudo_uid.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(TrustCallError::other(format!(
+            "this command runs as root through sudo, and the proxy CAs must be trusted for the \
+             user the agents run as. Run `{FIX_PROXY_TRUST_COMMAND}` without sudo: macOS asks \
+             for an administrator's password in its own dialog."
+        )));
+    }
+    Ok(())
 }
 
 /// How long a session probe ([`probe_stdout`]) may take.
@@ -598,7 +803,7 @@ pub fn probe_stdout(program: &str, args: &[&str], timeout: std::time::Duration) 
 pub fn production() -> Option<std::sync::Arc<dyn SystemTrust>> {
     #[cfg(target_os = "macos")]
     {
-        Some(std::sync::Arc::new(macos::MacSystemTrust))
+        Some(std::sync::Arc::new(macos::MacSystemTrust::new()))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -611,64 +816,54 @@ pub mod macos {
     //! The macOS trust settings.
 
     use std::os::unix::fs::MetadataExt as _;
-    use std::process::{Command, Stdio};
 
     use ah_macos_keychain::{SslTrust, TrustDomain, ssl_trust};
 
+    #[cfg(test)]
+    use super::{CommandRunner as _, login_keychain_command, parse_keychain_path};
     use super::{
-        Elevation, PROBE_TIMEOUT, SessionSignals, SystemTrust, TrustCallError, TrustState,
-        acting_uid, elevated_argv, probe_stdout, sha1_hex, tmux_environment_has_ssh,
-        trust_commands, untrust_commands,
+        PROBE_TIMEOUT, ProcessRunner, SecurityCli, SessionSignals, SystemTrust, TrustCallError,
+        TrustState, acting_uid, probe_stdout, refuse_sudo, tmux_environment_has_ssh,
     };
 
     /// The macOS trust settings, read through Security.framework and changed
-    /// with `security` under administrator rights ([`elevated_argv`]).
-    pub struct MacSystemTrust;
+    /// with `security` run as this user ([`SecurityCli`]).
+    pub struct MacSystemTrust {
+        cli: SecurityCli<ProcessRunner>,
+    }
 
     impl MacSystemTrust {
-        fn run(&self, commands: &[Vec<String>], why: &str) -> Result<(), TrustCallError> {
-            let elevation = self.session().elevation();
-            let argv = elevated_argv(commands, elevation, why);
-            // `sudo` asks for the password on the terminal (it opens
-            // `/dev/tty`, or falls back to stdin), so stdin stays the
-            // terminal's; the authorization prompt needs none.
-            let stdin = match elevation {
-                Elevation::Sudo => Stdio::inherit(),
-                Elevation::AuthorizationPrompt => Stdio::null(),
-            };
-            // stderr is captured: it carries the error code the failure is
-            // diagnosed from.
-            let output = Command::new(&argv[0])
-                .args(&argv[1..])
-                .stdin(stdin)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| {
-                    TrustCallError::other(format!("could not run {}: {error}", argv[0]))
-                })?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let mut error = TrustCallError::from_output(&stderr);
-                if error.output.is_empty() {
-                    error.output = format!("{} exited with {}", argv[0], output.status);
-                }
-                Err(error)
+        /// The trust settings of this Mac.
+        pub fn new() -> Self {
+            Self {
+                cli: SecurityCli::new(ProcessRunner, user_home()),
             }
         }
 
-        /// Write `cert_pem` to a fresh file only this process created, for
-        /// `security`.
-        fn cert_file(cert_pem: &str) -> Result<(tempfile::TempDir, String), TrustCallError> {
-            let dir = tempfile::tempdir()
-                .map_err(|error| TrustCallError::other(format!("temporary directory: {error}")))?;
-            let path = dir.path().join("proxy-ca.pem");
-            std::fs::write(&path, cert_pem).map_err(|error| {
-                TrustCallError::other(format!("write {}: {error}", path.display()))
-            })?;
-            Ok((dir, path.to_string_lossy().into_owned()))
+        /// The trust changes never run as root through sudo.
+        fn not_under_sudo() -> Result<(), TrustCallError> {
+            refuse_sudo(
+                nix::unistd::geteuid().as_raw(),
+                std::env::var("SUDO_UID").ok().as_deref(),
+            )
+        }
+    }
+
+    /// The home directory of the user this process runs as, from the user
+    /// database rather than `$HOME`, which the environment can point
+    /// anywhere. Empty when unknown, which makes every login keychain
+    /// refused ([`super::check_login_keychain`]).
+    fn user_home() -> std::path::PathBuf {
+        nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten()
+            .map(|user| user.dir)
+            .unwrap_or_default()
+    }
+
+    impl Default for MacSystemTrust {
+        fn default() -> Self {
+            Self::new()
         }
     }
 
@@ -684,27 +879,15 @@ pub mod macos {
             Ok(TrustState::NotTrusted)
         }
 
-        fn trust(&self, cert_pem: &str, sha256: &str) -> Result<(), TrustCallError> {
-            let (_dir, path) = Self::cert_file(cert_pem)?;
-            self.run(
-                &trust_commands(&path),
-                &format!(
-                    "Agent Harbor wants to trust its LLM proxy CA {} for SSL.",
-                    &sha256[..16.min(sha256.len())]
-                ),
-            )
+        fn trust(&self, cert_pem: &str, _sha256: &str) -> Result<(), TrustCallError> {
+            Self::not_under_sudo()?;
+            self.cli.trust(cert_pem)
         }
 
-        fn untrust(&self, cert_pem: &str, sha256: &str) -> Result<(), TrustCallError> {
+        fn untrust(&self, cert_pem: &str, _sha256: &str) -> Result<(), TrustCallError> {
+            Self::not_under_sudo()?;
             let der = super::super::pem_to_der(cert_pem).map_err(TrustCallError::other)?;
-            let (_dir, path) = Self::cert_file(cert_pem)?;
-            self.run(
-                &untrust_commands(&path, &sha1_hex(&der)),
-                &format!(
-                    "Agent Harbor wants to remove the trust of its replaced LLM proxy CA {}.",
-                    &sha256[..16.min(sha256.len())]
-                ),
-            )
+            self.cli.untrust(cert_pem, &der)
         }
 
         fn session(&self) -> SessionSignals {
@@ -745,9 +928,65 @@ pub mod macos {
         /// (it reads only; it runs no privileged command).
         #[test]
         fn the_session_probe_reads_the_users() {
-            let signals = MacSystemTrust.session();
+            let signals = MacSystemTrust::new().session();
             assert!(signals.user_uid.is_some(), "{signals:?}");
             assert!(signals.console_uid.is_some(), "{signals:?}");
+        }
+
+        /// The real `security login-keychain` names this user's login
+        /// keychain, the keychain the trust change adds the CA to (decision
+        /// Q107). Read-only: no keychain or trust setting is changed.
+        ///
+        /// A per-user login keychain is created by a GUI login, so an account
+        /// that has never had one -- a CI runner's service account -- has no
+        /// login keychain at all, and `security login-keychain` answers with
+        /// `/Library/Keychains/System.keychain` instead. Refusing that is
+        /// exactly what [`check_login_keychain`] is for, and the refusal is
+        /// what this host produces; there is no login keychain here for the
+        /// test to be about, so it records a skip rather than asserting that
+        /// the host has a desktop user (2026-10-30, `Rust tests |
+        /// aarch64-darwin`: home `/var/lib/github-runners`, named keychain
+        /// `/Library/Keychains/System.keychain`).
+        #[test]
+        fn the_login_keychain_is_this_users() {
+            let home = user_home();
+            let named = ProcessRunner
+                .run(&login_keychain_command())
+                .ok()
+                .filter(|output| output.success)
+                .and_then(|output| parse_keychain_path(&output.stdout));
+            let under_home = named
+                .as_deref()
+                .is_some_and(|path: &str| home.to_str().is_some_and(|home| path.starts_with(home)));
+            if !under_home {
+                let reason = match named.as_deref() {
+                    Some(path) => format!(
+                        "`security login-keychain` named {path}, which is not inside this \
+                         user's home ({}): this account has no login keychain of its own",
+                        home.display()
+                    ),
+                    None => "`security login-keychain` named no keychain".to_string(),
+                };
+                ci_skip_tracker::record_skipped_test("the_login_keychain_is_this_users", &reason);
+                #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+                {
+                    eprintln!("[skip the_login_keychain_is_this_users] {reason}");
+                }
+                return;
+            }
+
+            let keychain = SecurityCli::new(ProcessRunner, home)
+                .login_keychain()
+                .expect("security login-keychain");
+            assert_eq!(
+                Some(keychain.as_str()),
+                named.as_deref(),
+                "the accepted keychain is the one `security` named"
+            );
+            assert!(
+                keychain.ends_with(".keychain-db") || keychain.ends_with(".keychain"),
+                "{keychain}"
+            );
         }
     }
 }

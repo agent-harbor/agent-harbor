@@ -1896,6 +1896,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-local-db",
+ "ah-subscriptions",
  "ah-vault-crypto",
  "anyhow",
  "argon2",
@@ -1915,6 +1916,7 @@ dependencies = [
  "libc",
  "mail-parser",
  "password-hash",
+ "proptest",
  "rand 0.8.6",
  "regex",
  "reqwest 0.12.28",
@@ -3274,8 +3276,12 @@ version = "0.6.16"
 dependencies = [
  "ah-macos-keychain",
  "ah-vault",
+ "hex",
  "keyring-core",
  "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -3619,6 +3625,7 @@ dependencies = [
  "ah-semantic-index",
  "ah-snapshot-service",
  "ah-starting-point",
+ "ah-subscriptions",
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-test-process-tree",
@@ -4128,6 +4135,15 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "ah-subscriptions"
+version = "0.6.16"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7190,6 +7206,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serial_test",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",

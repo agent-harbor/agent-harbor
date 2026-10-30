@@ -308,6 +308,7 @@ members = [
   "crates/ah-stall-detector",
   "crates/ah-starting-point",
   "crates/ah-static-inject",
+  "crates/ah-subscriptions",
   # Configurable sudo broker — policy engine + transport (Sudo-Broker spec)
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
@@ -609,6 +610,7 @@ ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
+ah-subscriptions = { path = "./crates/ah-subscriptions" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
@@ -1040,6 +1042,17 @@ opt-level = 3
 
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
+
+# `cargo-test-catalog`'s nextest-config guards scan every Rust source in the
+# repository (~5 300 files, 160 MB) for PTY and PostgreSQL markers. `str::contains`
+# is generic, so it is compiled into this crate: at opt-level 0 one marker scan
+# over the tree took 4.7s and the whole PTY scan 45-59s of CPU, which timed the
+# two PTY guards out at nextest's 60s on a loaded host (hms, 2026-10-28). At
+# opt-level 2 the scan takes 2.0s and the crate's test build 41s instead of
+# 25s; opt-level 1 did not help (4.6s per marker). Only this crate is affected:
+# nothing depends on it.
+[profile.dev.package.cargo-test-catalog]
+opt-level = 2
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

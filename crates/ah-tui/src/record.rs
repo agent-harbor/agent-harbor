@@ -4162,8 +4162,9 @@ fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: 
 enum EscAction {
     DismissTaskEntryOverlay,
     ExitSearch,
-    /// Write ESC to the agent's PTY and arm the exit confirmation.
+    /// Write ESC to the agent's PTY. The recorder keeps nothing of it.
     ForwardToAgent,
+    /// The agent has exited: close the recorder and return to the dashboard.
     ExitRecorder,
 }
 
@@ -4258,46 +4259,55 @@ impl DirectChildTracker {
     }
 }
 
-/// How long after an ESC that reached the agent a second ESC closes the
-/// recorder (`specs/ah-agent-record.md` § "Key interactions": double-press to
-/// exit).
-const ESC_EXIT_CONFIRMATION_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
-
-/// Whether an ESC forwarded at `armed_at` still arms the exit confirmation at
-/// `now`.
-fn esc_exit_confirmation_armed(
-    armed_at: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    armed_at.is_some_and(|at| now.saturating_duration_since(at) <= ESC_EXIT_CONFIRMATION_WINDOW)
-}
-
-/// Determine how an ESC keypress should be handled in the live recorder viewer.
+/// Determine how an ESC keypress is handled in the live recorder viewer
+/// (`specs/ah-agent-record.md` § "Keys in the live recorder"; the operator's
+/// decision of 2026-10-30, HL22 of the Host-Home Launch Composition
+/// milestones).
 ///
-/// The order matters:
-/// 1. Dismiss instruction overlay first.
-/// 2. Exit search mode second.
-/// 3. Exit recorder when the child has already exited, or when the previous
-///    ESC reached the agent within [`ESC_EXIT_CONFIRMATION_WINDOW`] (the
-///    double press).
-/// 4. Otherwise the ESC is the agent's: it is written to the PTY, so the
-///    agent's own ESC behaviour (cancel a dialog, interrupt a turn) applies,
-///    busy or idle. A single ESC never kills the agent.
-fn resolve_esc_action(
-    task_entry_visible: bool,
-    search_active: bool,
-    exit_confirmation_armed: bool,
-    exited: bool,
-) -> EscAction {
+/// While the agent's TUI is in the foreground ESC is the agent's: every press,
+/// the first and a second one alike, is written to its PTY, so the agent's own
+/// ESC behaviour applies (interrupt a turn, close a dialog, Claude Code's and
+/// Codex's own double-ESC gestures). The recorder keeps ESC only for its own
+/// overlays while one is open, in this order:
+/// 1. Dismiss the instruction overlay.
+/// 2. End a search.
+///
+/// Once the agent has exited there is no agent to give it to, and ESC closes
+/// the recorder. Closing a running session is
+/// `keys:close-session-to-dashboard` ([`closes_session_to_dashboard`]).
+fn resolve_esc_action(task_entry_visible: bool, search_active: bool, exited: bool) -> EscAction {
     if task_entry_visible {
         EscAction::DismissTaskEntryOverlay
     } else if search_active {
         EscAction::ExitSearch
-    } else if exit_confirmation_armed || exited {
+    } else if exited {
         EscAction::ExitRecorder
     } else {
         EscAction::ForwardToAgent
     }
+}
+
+/// Whether `key` is `keys:close-session-to-dashboard` (default `F10`): close
+/// the live recorder, stopping the agent, and return to the dashboard. The
+/// recorder's own key for what a double ESC used to do, so ESC can stay the
+/// agent's. Only a press counts: a terminal reporting key releases must not
+/// close the session twice or on the release of a key pressed elsewhere.
+fn closes_session_to_dashboard(key: &crossterm::event::KeyEvent) -> bool {
+    key.kind == crossterm::event::KeyEventKind::Press
+        && crate::Settings::default().keymap().matches(
+            crate::settings::KeyboardOperation::CloseSessionToDashboard,
+            key,
+        )
+}
+
+/// The status row's hint for `keys:close-session-to-dashboard`, e.g.
+/// `" F10 Close session "`; `None` when the operation has no binding.
+fn close_session_hint() -> Option<String> {
+    crate::Settings::default()
+        .keymap()
+        .get_matchers(crate::settings::KeyboardOperation::CloseSessionToDashboard)
+        .first()
+        .map(|key| format!(" {key} Close session "))
 }
 
 /// Whether this recording is non-interactive, logged once with the reason.
@@ -9552,7 +9562,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         };
         activity_viewer_config = Some(viewer_config.clone());
 
-        let view_model = build_session_viewer_view_model(
+        let mut view_model = build_session_viewer_view_model(
             recording_terminal_state.clone(),
             &viewer_config,
             Some(autocomplete_dependencies.clone()),
@@ -9586,6 +9596,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // session shutdown. We handle terminal cleanup ourselves via
         // cleanup_terminal() which uses `let _ =` to silently ignore I/O errors.
         let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend)?);
+        // The status row names the key that closes the session; ESC is the
+        // agent's (HL22).
+        view_model.close_session_hint = close_session_hint();
 
         Some((view_model, viewer_config, terminal))
     } else {
@@ -9683,13 +9696,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
     let mut process_exit_code: Option<u32> = None;
-    // Tracks whether a previous ESC reached the agent. Next ESC within
-    // ESC_EXIT_CONFIRMATION_WINDOW (or after the agent exited) kills + exits +
-    // switches to dashboard. Reset on any non-ESC key so the user can interact
-    // normally after one ESC.
-    let mut exit_confirmation_armed = false;
-    let mut exit_confirmation_armed_at: Option<std::time::Instant> = None;
-    // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
+    // Set when the user explicitly closes the recorder (ESC after the agent
+    // exited, or `keys:close-session-to-dashboard`). Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
     // A task-manager Stop is an explicit cancellation request. The recorded
@@ -9726,14 +9734,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         update_row_metadata_with_autofollow(view_model, viewer_config);
         let recorded_dims = view_model.recording_dims();
         if let Err(e) = terminal.draw(|f| {
-            render_view_frame(
-                f,
-                view_model,
-                viewer_config,
-                exit_confirmation_armed,
-                recorded_dims,
-                &theme,
-            );
+            render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
         }) {
             error!("Failed to render initial viewer frame: {}", e);
         }
@@ -9861,40 +9862,41 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     "Key event received in recorder"
                                 );
 
-                                // Clear exit confirmation on any non-ESC key so the
-                                // two-press sequence resets when the user interacts normally.
-                                if !matches!(key.code, crossterm::event::KeyCode::Esc) {
-                                    exit_confirmation_armed = false;
-                                    exit_confirmation_armed_at = None;
-                                    view_model.exit_confirmation_armed = false;
-                                    view_model.status_bar.exit_confirmation_message = None;
-                                }
-
                                 // Whether the key should be forwarded to the agent PTY (interactive input).
                                 // Viewer/navigation keys (scroll, search, etc.) should NOT be forwarded.
                                 let mut forward_to_pty = true;
                                 let mut call_view_model_update = true;
 
+                                // `keys:close-session-to-dashboard` (default F10): the
+                                // recorder's own key for closing a running session, so
+                                // that ESC stays the agent's (HL22 of the Host-Home
+                                // Launch Composition milestones).
+                                if !view_model.task_entry_visible && closes_session_to_dashboard(&key) {
+                                    info!(
+                                        "close-session-to-dashboard pressed, switching focus to dashboard and exiting recorder"
+                                    );
+                                    switch_to_dashboard_window_sync();
+                                    if !exited {
+                                        if let Err(e) = session.kill_child() {
+                                            error!("Failed to kill child process: {}", e);
+                                        }
+                                    }
+                                    esc_exit_requested = true;
+                                    exited = true;
+                                    break;
+                                }
+
                                 if key.code == crossterm::event::KeyCode::Esc {
-                                    // ESC behaviour (HL7 of the Host-Home Launch
-                                    // Composition milestones):
-                                    //   1. Dismiss overlay / exit search (if active)
-                                    //   2. Agent exited, or a second ESC within the
-                                    //      confirmation window → switch to dashboard,
-                                    //      kill + exit
-                                    //   3. Otherwise the ESC is written to the agent
-                                    //      (cancel a dialog, interrupt a turn), idle or
-                                    //      busy, and arms the confirmation.
+                                    // ESC (`specs/ah-agent-record.md` § "Keys in the live
+                                    // recorder"; HL22): it dismisses the recorder's own
+                                    // overlay or search when one is open, closes the
+                                    // recorder once the agent has exited, and is
+                                    // otherwise written to the agent, every press.
                                     forward_to_pty = false;
                                     call_view_model_update = false;
-                                    exit_confirmation_armed = esc_exit_confirmation_armed(
-                                        exit_confirmation_armed_at,
-                                        std::time::Instant::now(),
-                                    );
                                     match resolve_esc_action(
                                         view_model.task_entry_visible,
                                         view_model.search_state.is_some(),
-                                        exit_confirmation_armed,
                                         exited,
                                     ) {
                                         EscAction::DismissTaskEntryOverlay => {
@@ -9904,33 +9906,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             view_model.exit_search();
                                         }
                                         EscAction::ExitRecorder => {
-                                            // Second ESC within the confirmation window, or the agent already exited.
-                                            // Return focus to dashboard first, then terminate this recorder pane.
+                                            // The agent already exited: return focus to the
+                                            // dashboard, then end this recorder pane.
                                             info!(
-                                                "ESC pressed, switching focus to dashboard and exiting recorder"
+                                                "ESC pressed after the agent exited, switching focus to dashboard and exiting recorder"
                                             );
                                             switch_to_dashboard_window_sync();
-                                            if !exited {
-                                                if let Err(e) = session.kill_child() {
-                                                    error!("Failed to kill child process: {}", e);
-                                                }
-                                            }
                                             esc_exit_requested = true;
-                                            exited = true;
                                             break;
                                         }
                                         EscAction::ForwardToAgent => {
-                                            // The agent's own ESC handling applies; stay in pane.
                                             debug!("ESC pressed, forwarding ESC to agent");
                                             view_model.refocus_on_agent_input();
                                             write_operator_input(&mut session, &mut tui_injection, &[0x1b]);
-                                            exit_confirmation_armed = true;
-                                            exit_confirmation_armed_at = Some(std::time::Instant::now());
-                                            view_model.exit_confirmation_armed = true;
-                                            view_model.status_bar.exit_confirmation_message = Some(
-                                                "Press ESC again to close and return to dashboard"
-                                                    .to_string(),
-                                            );
                                         }
                                     }
                                 }
@@ -11364,14 +11352,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 update_row_metadata_with_autofollow(view_model, viewer_config);
                 let recorded_dims = view_model.recording_dims();
                 if let Err(e) = terminal.draw(|f| {
-                    render_view_frame(
-                        f,
-                        view_model,
-                        viewer_config,
-                        exit_confirmation_armed,
-                        recorded_dims,
-                        &theme,
-                    );
+                    render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
                 }) {
                     error!("Failed to render viewer: {}", e);
                 }
@@ -12859,11 +12840,10 @@ mod runner_manifest_tests {
 
 #[cfg(test)]
 mod esc_action_tests {
-    use super::{
-        ESC_EXIT_CONFIRMATION_WINDOW, EscAction, esc_exit_confirmation_armed, resolve_esc_action,
-    };
+    use super::{EscAction, close_session_hint, closes_session_to_dashboard, resolve_esc_action};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use std::io::Write;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::SystemTime;
 
     struct TestLog {
         file: std::fs::File,
@@ -12908,7 +12888,7 @@ mod esc_action_tests {
     #[test]
     fn esc_prioritizes_dismissing_task_overlay() {
         let mut log = TestLog::new("esc_prioritizes_dismissing_task_overlay");
-        let action = resolve_esc_action(true, true, true, true);
+        let action = resolve_esc_action(true, true, true);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::DismissTaskEntryOverlay);
     }
@@ -12916,7 +12896,7 @@ mod esc_action_tests {
     #[test]
     fn esc_exits_search_before_forwarding_or_exit() {
         let mut log = TestLog::new("esc_exits_search_before_forwarding_or_exit");
-        let action = resolve_esc_action(false, true, true, false);
+        let action = resolve_esc_action(false, true, true);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitSearch);
     }
@@ -12925,65 +12905,47 @@ mod esc_action_tests {
     #[test]
     fn esc_exits_recorder_when_agent_already_exited() {
         let mut log = TestLog::new("esc_exits_recorder_when_agent_already_exited");
-        let action = resolve_esc_action(false, false, false, true);
+        let action = resolve_esc_action(false, false, true);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitRecorder);
     }
 
-    /// HL7 of the Host-Home Launch Composition milestones: a single ESC is
-    /// written to the agent PTY, whether the agent is idle or busy (the
-    /// decision no longer depends on recent output, so an idle agent is
-    /// never killed by one ESC); a second ESC within
-    /// `ESC_EXIT_CONFIRMATION_WINDOW` exits the recorder, one after it is
-    /// forwarded again. The real-PTY half (the byte reaches the agent's
-    /// terminal) is `recorder_delivers_keys_to_the_agent_pty` in
+    /// HL22 of the Host-Home Launch Composition milestones (the operator's
+    /// decision of 2026-10-30): while the agent runs, ESC is the agent's on
+    /// every press. `resolve_esc_action` keeps no state between presses, so a
+    /// first, a second and a third ESC in quick succession all resolve to
+    /// `ForwardToAgent`: nothing in the recorder arms on a forwarded ESC and
+    /// no double press closes it. The real-PTY half is
+    /// `recorder_delivers_keys_to_the_agent_pty` and the real-TUI tests in
     /// `crates/ah-cli/tests/recorder_terminal_input_e2e.rs`.
     #[test]
-    fn esc_is_forwarded_to_agent_and_double_esc_exits() {
-        let mut log = TestLog::new("esc_is_forwarded_to_agent_and_double_esc_exits");
-        let start = Instant::now();
-
-        // First press: nothing armed yet.
-        let armed = esc_exit_confirmation_armed(None, start);
-        let first = resolve_esc_action(false, false, armed, false);
-        let _ = writeln!(log.file, "first armed={armed} -> {first:?}");
-        assert!(!armed);
-        assert_eq!(first, EscAction::ForwardToAgent);
-
-        // Second press inside the window: exit.
-        let inside = start + ESC_EXIT_CONFIRMATION_WINDOW / 2;
-        let armed = esc_exit_confirmation_armed(Some(start), inside);
-        let second = resolve_esc_action(false, false, armed, false);
-        let _ = writeln!(log.file, "second (inside) armed={armed} -> {second:?}");
-        assert!(armed);
-        assert_eq!(second, EscAction::ExitRecorder);
-
-        // Second press after the window: forwarded again, never an exit.
-        let outside = start + ESC_EXIT_CONFIRMATION_WINDOW + Duration::from_millis(1);
-        let armed = esc_exit_confirmation_armed(Some(start), outside);
-        let late = resolve_esc_action(false, false, armed, false);
-        let _ = writeln!(log.file, "second (late) armed={armed} -> {late:?}");
-        assert!(!armed);
-        assert_eq!(late, EscAction::ForwardToAgent);
+    fn every_esc_reaches_a_running_agent() {
+        let mut log = TestLog::new("every_esc_reaches_a_running_agent");
+        for press in 1..=3 {
+            let action = resolve_esc_action(false, false, false);
+            let _ = writeln!(log.file, "press {press} -> {action:?}");
+            assert_eq!(action, EscAction::ForwardToAgent, "press {press}");
+        }
     }
 
-    /// Exhaustive test: all 16 combinations of the 4 boolean inputs.
+    /// Exhaustive test: all 8 combinations of the 3 boolean inputs. ESC
+    /// leaves the agent only for the recorder's own overlay or search, or
+    /// when there is no agent left.
     #[test]
     fn esc_action_exhaustive_truth_table() {
         let mut log = TestLog::new("esc_action_exhaustive_truth_table");
 
-        for bits in 0u8..16 {
-            let overlay = bits & 0b1000 != 0;
-            let search = bits & 0b0100 != 0;
-            let armed = bits & 0b0010 != 0;
-            let exited = bits & 0b0001 != 0;
+        for bits in 0u8..8 {
+            let overlay = bits & 0b100 != 0;
+            let search = bits & 0b010 != 0;
+            let exited = bits & 0b001 != 0;
 
-            let action = resolve_esc_action(overlay, search, armed, exited);
+            let action = resolve_esc_action(overlay, search, exited);
             let expected = if overlay {
                 EscAction::DismissTaskEntryOverlay
             } else if search {
                 EscAction::ExitSearch
-            } else if armed || exited {
+            } else if exited {
                 EscAction::ExitRecorder
             } else {
                 EscAction::ForwardToAgent
@@ -12991,15 +12953,50 @@ mod esc_action_tests {
 
             let _ = writeln!(
                 log.file,
-                "overlay={overlay}, search={search}, armed={armed}, \
-                 exited={exited} → {action:?} (expected {expected:?})"
+                "overlay={overlay}, search={search}, exited={exited} → {action:?} \
+                 (expected {expected:?})"
             );
             assert_eq!(
                 action, expected,
-                "mismatch at bits={bits:04b}: overlay={overlay}, search={search}, \
-                 armed={armed}, exited={exited}"
+                "mismatch at bits={bits:03b}: overlay={overlay}, search={search}, exited={exited}"
             );
         }
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    /// `keys:close-session-to-dashboard` is F10 by default, a press only; ESC,
+    /// other function keys, modified F10 and the release of F10 are not it.
+    /// The status row names it.
+    #[test]
+    fn f10_closes_the_session_and_esc_does_not() {
+        let mut log = TestLog::new("f10_closes_the_session_and_esc_does_not");
+        let press = KeyEventKind::Press;
+        let none = KeyModifiers::NONE;
+        let cases = [
+            (key(KeyCode::F(10), none, press), true),
+            (key(KeyCode::F(10), none, KeyEventKind::Release), false),
+            (key(KeyCode::Esc, none, press), false),
+            (key(KeyCode::F(1), none, press), false),
+            (key(KeyCode::F(9), none, press), false),
+            (key(KeyCode::Char('q'), none, press), false),
+            (key(KeyCode::F(10), KeyModifiers::SHIFT, press), false),
+        ];
+        for (event, expected) in cases {
+            let closes = closes_session_to_dashboard(&event);
+            let _ = writeln!(log.file, "{event:?} -> {closes}");
+            assert_eq!(closes, expected, "{event:?}");
+        }
+        let hint = close_session_hint();
+        let _ = writeln!(log.file, "hint={hint:?}");
+        assert_eq!(hint.as_deref(), Some(" F10 Close session "));
     }
 }
 

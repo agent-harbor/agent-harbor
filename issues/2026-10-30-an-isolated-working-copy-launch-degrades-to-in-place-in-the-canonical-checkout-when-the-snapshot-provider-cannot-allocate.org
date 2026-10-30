@@ -1,0 +1,104 @@
+#+TITLE: An isolated working-copy launch degrades to in-place in the canonical checkout when the snapshot provider cannot allocate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ 004b4c9f5c7 (agents); launcher =ah 0.6.16-dev= (=~/ah-bin/ah-fixed-004b4c9f5c7=, checkout dd58b402a338)
+  :area: the local task manager's workspace allocation on the detached/non-interactive launch path (=crates/ah-cli/src/task.rs= =plan_workspace= and the `ah branch create` prepare-session allocation it defers to), and the =--working-copy= isolation contract
+  :END:
+
+* Observed
+
+  On a host whose =ah= fs-snapshots daemon was restricted to test datasets (it
+  could not snapshot =zfs_root/root/home=), a detached non-interactive launch that
+  EXPLICITLY requested an isolated working copy ran the agent IN-PLACE in the
+  operator's canonical checkout, with no warning.
+
+  #+begin_example
+  $ ah claude --no-sandbox --home-isolation host \
+      --working-copy cow-overlay --fs-snapshots zfs \
+      --detach --non-interactive --prompt-file <task>
+  session   9b31dfde-014e-425a-87bf-7f36565bf733
+  $ ah session show 9b31dfde-014e-425a-87bf-7f36565bf733
+  Status:    running
+  Workspace: /home/zahary/ah/dev/agent-harbor (provider: in_place)
+  #+end_example
+
+  =/home/zahary/ah/dev/agent-harbor= is the launcher's own checkout. The agent
+  was editing the operator's working tree directly. =--working-copy auto= behaved
+  identically (=provider: in_place=). Two concurrently launched sessions were both
+  placed in that one checkout, so they would have interleaved edits with each other
+  and with the operator.
+
+  The same provisioning failure is sometimes FATAL instead of silent: an earlier
+  launch against the restricted daemon died at branch-create rather than degrading —
+
+  #+begin_example
+  Error: `ah branch create` command failed: Error: Failed to prepare branch workspace
+  Caused by:
+    1: Provider error: ZFS daemon cannot perform owned operations on dataset
+       'zfs_root/root/home': ... is not within any allowed dataset.
+  #+end_example
+
+  so one unavailable-provider condition produces two different outcomes — a hard
+  error that aborts the run, or a silent in-place degrade — and neither is the
+  documented behaviour.
+
+* Expected
+
+  The agent must never run in the operator's checkout when an isolated working copy
+  was requested. Grounded in the tool's own contract and specs:
+
+  - =ah <agent> --help=, =--working-copy=: "=auto= and =isolated= name the same mode
+    (a CoW overlay, else a worktree, *never in place*)", and the =isolated= value's
+    own help: "Guarantee source repo isolation: try CoW overlay, fall back to
+    worktree. *Never falls back to in-place*." =cow-overlay= is an explicit isolated
+    mode; it has no in-place meaning at all.
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= §"Provider Selection (Auto)": when
+    a CoW overlay is requested but only Git qualifies, "the orchestrator falls back
+    to a worktree and emits a diagnostic." The fallback target is a worktree, and it
+    is announced — not in-place, not silent.
+
+  So when the configured provider cannot allocate, the launch must either (a) fall
+  back to a worktree (isolated, announced), or (b) fail with the provider error the
+  operator can act on — the same way the fatal variant above already does. It must
+  not silently place the agent in the canonical checkout, and the two outcomes for
+  one condition should be unified.
+
+* Evidence
+
+  Measured 2026-10-30, launcher =~/ah-bin/ah-fixed-004b4c9f5c7= (=ah 0.6.16-dev=),
+  against the =agents= checkout at =004b4c9f5c7=. The fs-snapshots daemon the
+  serving =ah server= used was started restricted
+  (=--allowed-zfs-dataset zfs_root/AH_test_zfs/test_dataset= only; the unrestricted
+  system daemon on =/run/agentharborfsd/ah-fs-snapshots-daemon= allows
+  =zfs_root/root/home= but the launch did not route through it). Both sessions were
+  stopped before they modified the checkout (confirmed clean at =004b4c9f5c7=).
+
+  Code, cited by symbol (the degrade site itself is inferred, not yet read):
+
+  - =crates/ah-cli/src/task.rs= =plan_workspace= (:2506) plans correctly: it returns
+    =InPlace= only when =self.working_copy == TaskWorkingCopyMode::InPlace= (:2511);
+    every other mode plans =WorkingCopyMode::Isolated= (=planned_working_copy_mode=,
+    :2561-2567). So planning is NOT where in-place is chosen for =cow-overlay=/=auto=.
+  - The comment at :2528-2538 states the local task manager "performs the sole
+    durable allocation before agent launch" via =ah branch create= during
+    =prepare_session=. The degrade to in-place therefore happens in that allocation
+    path when the provider cannot snapshot — read that path to confirm and fix.
+
+* Related
+
+  - =issues/2026-10-13-a-failed-zfs-branch-falls-back-to-a-git-worktree-silently-and-defeats-path-preservation.org=:
+    the SAME silent-fallback family, but the less severe variant — a failed ZFS
+    snapshot degrades to a git WORKTREE (isolated, wrong path, defeats path
+    preservation). This issue is the worse variant: the degrade target is the
+    canonical checkout itself (no isolation at all). A single fix for "provider
+    cannot allocate → announced worktree or hard error, never silent, never
+    in-place" closes both.
+  - =issues/2026-09-26-review-working-copy-default-documented-three-ways.org=: the
+    =--working-copy= default is documented inconsistently; this issue is the
+    behaviour, not the docs.
+  - =issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-...-builds-cold.org=:
+    the other half of the warm-cache goal failing (path preserved, environment
+    wrong); here isolation itself is lost.

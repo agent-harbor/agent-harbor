@@ -186,6 +186,9 @@ import type {
   LoginSurfaceResponse,
   LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
+  LoginProvidersResponse,
+  CreateAccountRequest,
+  CreateAccountResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
   ListSuggestionsResponse,
@@ -5869,6 +5872,18 @@ export class ApiClient {
   }
 
   /**
+   * Lists every provider an account can be added for, in display order.
+   *
+   * Backed by `GET /api/v1/login-capabilities` (specs/Account-Onboarding.md
+   * OB6), so the Add-account picker is data rather than a hard-coded list.
+   *
+   * @returns The providers with their preferred onboarding method
+   */
+  async getLoginProviders(): Promise<LoginProvidersResponse> {
+    return this.request(`/login-capabilities`);
+  }
+
+  /**
    * Fetches the per-provider login capabilities that drive the Add-account
    * consent step (benefit headline + hard-credential grant options).
    *
@@ -5881,6 +5896,25 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Adds an account with a key-shaped onboarding method: the server checks the
+   * key with the provider and stores it only if accepted.
+   *
+   * Backed by `POST /api/v1/accounts` (specs/Account-Onboarding.md OB5). The
+   * response never contains a submitted field; refusals answer 400 (a missing
+   * or unknown field), 409 (label taken), 422 (key refused) or 503 (provider
+   * unreachable), each naming the dashboard to act on.
+   *
+   * @param request - The provider, method, label and fields
+   * @returns What was stored and how the key was checked
+   */
+  async createAccount(request: CreateAccountRequest): Promise<CreateAccountResponse> {
+    return this.request(`/accounts`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

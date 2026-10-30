@@ -208,9 +208,15 @@ fn collectors(
         Arc::new(ah_account_limits::DeepSeekBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::MoonshotBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::ZaiQuotaLimitCollector::for_daemon()),
-        // The setup-token probe (milestone AL25): its own rank, run only
-        // within `[credentials.account-limits.probe]`'s bounds.
+        // MiniMax's Token Plan windows (milestone AL29): OpenCode's `minimax` key.
+        Arc::new(ah_account_limits::MinimaxRemainsCollector::for_daemon()),
+        // The quota probes: their own rank, run only within
+        // `[credentials.account-limits.probe]`'s bounds. The setup-token
+        // probe (milestone AL25), and the Kimi Code membership's key check
+        // (AL32), whose Messages answer's rate-limit headers are the only
+        // usage that plan states.
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
+        Arc::new(ah_account_limits::KimiCodeKeyCheckCollector::for_daemon()),
     ];
     #[cfg(unix)]
     collectors.push(Arc::new(
@@ -405,7 +411,13 @@ mod tests {
             "deepseek.balance",
             "moonshot.balance",
             "zai.quota_limit",
+            // Milestone AL29: MiniMax's Token Plan windows. (This entry was
+            // missing, so the test did not hold the list it claims to.)
+            "minimax.remains",
+            // The quota probes, in registration order: AL25's setup-token
+            // probe and AL32's Kimi Code key check.
             "anthropic.unified_probe",
+            "kimi_code.key_check",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

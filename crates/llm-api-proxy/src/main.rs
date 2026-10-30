@@ -1097,15 +1097,30 @@ enum Commands {
         /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
         /// When the CA loads and permits every routed host, the listener signs
         /// with it, so agents that verify only against the system trust settings
-        /// (Go agents) accept the interception; otherwise the launch uses a
-        /// per-session CA as without the flag. The device CA is never created
-        /// or modified here.
+        /// (Go agents) accept the interception. A CA that does not permit every
+        /// routed host gives way to a per-session CA, and so does one whose key
+        /// this process cannot read; one whose handed-over key
+        /// (`--device-ca-key-fifo`) does not load refuses the launch before the
+        /// agent starts (decision Q108). The device CA is never created or
+        /// modified here.
         #[arg(
             long = "device-ca-dir",
             value_name = "DIR",
             conflicts_with = "remote_proxy"
         )]
         device_ca_dir: Option<PathBuf>,
+
+        /// The pipe on which `ah` hands over the device CA's key, read from
+        /// the Keychain by `ah` itself (decision Q108,
+        /// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an
+        /// upgrade). Without it the key is read from the OS secret store by
+        /// this process.
+        #[arg(
+            long = "device-ca-key-fifo",
+            value_name = "PATH",
+            requires = "device_ca_dir"
+        )]
+        device_ca_key_fifo: Option<PathBuf>,
 
         #[command(flatten)]
         overload: OverloadArgs,
@@ -1385,6 +1400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_credential_shim_agent,
             remote_proxy_credential_shim_version,
             device_ca_dir,
+            device_ca_key_fifo,
             command,
             overload,
             llm_traffic,
@@ -1473,7 +1489,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 proxy_note,
-                device_ca_dir,
+                DeviceCaCliArgs {
+                    dir: device_ca_dir,
+                    key_fifo: device_ca_key_fifo,
+                },
                 collection_mode,
                 overload.policy(),
                 llm_traffic,
@@ -2480,6 +2499,56 @@ fn build_note_injector(
     }
 }
 
+/// The `--device-ca-*` options of `raw-tls-mitm-launch`.
+struct DeviceCaCliArgs {
+    dir: Option<PathBuf>,
+    key_fifo: Option<PathBuf>,
+}
+
+/// The exit status of a `raw-tls-mitm-launch` refused because its device CA
+/// cannot be used (`EX_CONFIG` of sysexits(3)); the child never started.
+const DEVICE_CA_UNUSABLE_EXIT: i32 = 78;
+
+/// The listener's device CA (decision Q108): `Ok(None)` without
+/// `--device-ca-dir` or when the CA does not permit every routed host (a
+/// per-session CA then), and the CA when it loads. With
+/// `--device-ca-key-fifo` its key is the one `ah` read and handed over, and
+/// a key that does not arrive or does not load refuses the launch: `ah`
+/// hands one over only after loading the CA itself. Without it (an `ah` from
+/// before Q108) this process reads the key from the OS store with no dialog
+/// and falls back to a per-session CA, with a warning, when it cannot.
+async fn load_device_ca(
+    device_ca: DeviceCaCliArgs,
+    route_hosts: &[String],
+) -> Result<Option<llm_api_proxy::remote::ProxyCa>, String> {
+    let Some(dir) = device_ca.dir else {
+        return Ok(None);
+    };
+    let Some(fifo) = device_ca.key_fifo else {
+        return Ok(llm_api_proxy::device_ca::load_for_launch(&dir, route_hosts));
+    };
+    #[cfg(unix)]
+    {
+        let handed = llm_api_proxy::device_ca::read_key_fifo(&fifo).await.map_err(|reason| {
+            format!(
+                "the local LLM proxy's device CA cannot be used: {reason}. Run `{}` to repair \
+                 it",
+                ah_proxy_ca_custody::FIX_PROXY_TRUST_COMMAND
+            )
+        })?;
+        llm_api_proxy::device_ca::load_for_launch_with(
+            &dir,
+            std::sync::Arc::new(handed),
+            route_hosts,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fifo, route_hosts);
+        Err("--device-ca-key-fifo is supported on Unix only".to_string())
+    }
+}
+
 /// The `--remote-proxy*` options of `raw-tls-mitm-launch`.
 struct RemoteRelayCliArgs {
     remote_proxy: String,
@@ -2682,7 +2751,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     proxy_note_json: Option<String>,
-    device_ca_dir: Option<PathBuf>,
+    device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
@@ -3026,9 +3095,20 @@ async fn run_raw_tls_mitm_launch(
     // environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key
     // custody).
     let route_hosts: Vec<String> = routes.keys().cloned().collect();
-    let listener_ca = match device_ca_dir.as_deref() {
-        Some(dir) => llm_api_proxy::device_ca::load_for_launch(dir, &route_hosts),
-        None => None,
+    let listener_ca = match load_device_ca(device_ca, &route_hosts).await {
+        Ok(ca) => ca,
+        Err(refusal) => {
+            // Refused before the child starts (decision Q108): on stderr,
+            // which `ah` and the person at the terminal see, never in the
+            // agent's own output on stdout.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "llm-api-proxy: {refusal}. The launch is refused before the agent starts."
+            );
+            tracing::error!(%refusal, "the device CA cannot be used; the launch is refused");
+            return Ok(DEVICE_CA_UNUSABLE_EXIT);
+        }
     };
     let (ca_cert_pem, ca_key_pem) = match listener_ca {
         Some(device) => (

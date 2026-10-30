@@ -112,6 +112,26 @@ const TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// Per-request timeout towards the proxy.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long `ah health fix-proxy-trust` waits for the server's CA report
+/// ([`RemoteProxyClient::ca_report`]) before it counts as unavailable.
+pub const CA_REPORT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Why [`RemoteProxyClient::ca_report`] has no report to give (decision
+/// Q105).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaReportError {
+    /// No valid report was obtained: why.
+    Unavailable(String),
+    /// A valid report naming `reported`, which the configured `ca-sha256`
+    /// pin `pinned` refuses (Q14).
+    PinRefused {
+        /// The configured pin.
+        pinned: String,
+        /// The fingerprint the server reports.
+        reported: String,
+    },
+}
+
 /// Why the token step failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRefusal {
@@ -1074,19 +1094,58 @@ impl RemoteProxyClient {
         if !status.is_success() {
             return Err(server_refused(&self.server_url, status, text));
         }
-        let mut registration: LlmProxyRegistration =
-            serde_json::from_str(&text).map_err(|error| {
-                RemoteProxyClientError::InvalidResponse {
-                    from: self.server_url.clone(),
-                    detail: format!("the proxy registration does not parse: {error}"),
-                }
-            })?;
-        registration.sha256 = parse_ca_sha256(&registration.sha256).map_err(|_| {
-            RemoteProxyClientError::InvalidResponse {
-                from: self.server_url.clone(),
-                detail: "the reported CA fingerprint is not a SHA-256 hex digest".to_string(),
+        parse_registration(&text).map_err(|detail| RemoteProxyClientError::InvalidResponse {
+            from: self.server_url.clone(),
+            detail,
+        })
+    }
+
+    /// The server's CA report (`GET /api/v1/llm-proxy/registration`), read
+    /// to decide whether a remote proxy CA this device trusted earlier has
+    /// been replaced (`specs/Remote-LLM-Proxy-Trust.md` § The server's CA
+    /// report is unavailable, decision Q105).
+    ///
+    /// `Ok` only for a valid report ([`classify_ca_report`]) that agrees with
+    /// a configured `ca-sha256` pin. [`CaReportError::Unavailable`] says why
+    /// there is no report: no answer within `timeout`, no answer at all, or
+    /// an answer [`classify_ca_report`] refuses.
+    /// [`CaReportError::PinRefused`] is a valid report the pin disagrees
+    /// with, which the caller reports as a problem rather than an absence.
+    /// Unlike [`Self::verified_ca`], it contacts only the server, never the
+    /// proxy, and writes nothing.
+    pub async fn ca_report(
+        &self,
+        timeout: Duration,
+    ) -> Result<LlmProxyRegistration, CaReportError> {
+        let path = format!("{API}/registration");
+        let call = self.server.send_json_typed(Method::GET, &path, None::<&()>);
+        let (status, content_type, text) = match tokio::time::timeout(timeout, call).await {
+            Err(_) => {
+                return Err(CaReportError::Unavailable(format!(
+                    "the server {} did not answer within {timeout:?}",
+                    self.server_url
+                )));
             }
-        })?;
+            Ok(Err(error)) => {
+                return Err(CaReportError::Unavailable(format!(
+                    "the server {} could not be reached: {error:#}",
+                    self.server_url
+                )));
+            }
+            Ok(Ok(answer)) => answer,
+        };
+        let registration = classify_ca_report(status, content_type.as_deref(), &text)
+            .map_err(CaReportError::Unavailable)?;
+        if let Some(pinned) = &self.proxy.ca_sha256 {
+            // Q14: a pin only adds a refusal; a report it disagrees with
+            // cannot say which CA is current, and a launch would refuse it.
+            if *pinned != registration.sha256 {
+                return Err(CaReportError::PinRefused {
+                    pinned: pinned.clone(),
+                    reported: registration.sha256,
+                });
+            }
+        }
         Ok(registration)
     }
 
@@ -1267,6 +1326,82 @@ fn declared_public_names(report: &LlmProxyNameConstraints) -> Vec<PublicName> {
         excluded_ip: Vec::new(),
     };
     ca::declared_public_names(&constraints)
+}
+
+/// Classify the server's answer to `GET /api/v1/llm-proxy/registration` as
+/// a CA report (decision Q105): the registration, its fingerprint normalised
+/// to lowercase hex, when the answer is a `200` with a JSON media type whose
+/// body is a registration; otherwise why it is not a report.
+///
+/// The media type is checked because a server that serves the WebUI from the
+/// same listener has answered unknown paths with the SPA's `index.html`
+/// (`200 text/html`): such a page must read as "unavailable", never as a
+/// report that names no CA or a different one.
+pub fn classify_ca_report(
+    status: StatusCode,
+    content_type: Option<&str>,
+    body: &str,
+) -> Result<LlmProxyRegistration, String> {
+    if status == StatusCode::NOT_FOUND {
+        return Err(
+            "the server answered 404 Not Found: no proxy CA is registered with it, or it does \
+             not serve the report"
+                .to_string(),
+        );
+    }
+    if status != StatusCode::OK {
+        return Err(format!("the server answered {status}"));
+    }
+    match content_type {
+        None => return Err("the server's answer has no content type, so it is not JSON".into()),
+        Some(media_type) if !is_json_media_type(media_type) => {
+            let media_type = bounded(media_type, MAX_ECHOED_MEDIA_TYPE);
+            return Err(format!(
+                "the server answered with {media_type}, not JSON (a web page served in place \
+                 of the report?)"
+            ));
+        }
+        Some(_) => {}
+    }
+    parse_registration(body)
+}
+
+/// Whether `content_type` is `application/json` or an `application/*+json`
+/// type (RFC 6839 § 3.1, <https://www.rfc-editor.org/rfc/rfc6839#section-3.1>),
+/// parameters aside.
+fn is_json_media_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    essence == "application/json"
+        || (essence.starts_with("application/") && essence.ends_with("+json"))
+}
+
+/// How much of the server's `Content-Type` a message repeats.
+const MAX_ECHOED_MEDIA_TYPE: usize = 64;
+
+/// How much of a JSON parse error a message repeats: `serde_json` quotes
+/// string values from the body in some errors, and a message must not carry
+/// a server's body.
+const MAX_ECHOED_PARSE_ERROR: usize = 160;
+
+/// `text` cut to at most `max` characters, marked with `…` when cut.
+fn bounded(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        None => text.to_string(),
+        Some((end, _)) => format!("{}…", &text[..end]),
+    }
+}
+
+/// Parse a proxy registration, normalising its fingerprint.
+fn parse_registration(text: &str) -> Result<LlmProxyRegistration, String> {
+    let mut registration: LlmProxyRegistration = serde_json::from_str(text).map_err(|error| {
+        format!(
+            "the proxy registration does not parse: {}",
+            bounded(&error.to_string(), MAX_ECHOED_PARSE_ERROR)
+        )
+    })?;
+    registration.sha256 = parse_ca_sha256(&registration.sha256)
+        .map_err(|_| "the reported CA fingerprint is not a SHA-256 hex digest".to_string())?;
+    Ok(registration)
 }
 
 /// `llm-proxy.allow-plain-http` from the merged configuration (decision Q29;
@@ -1476,5 +1611,246 @@ mod tests {
     fn default_state_dir_follows_xdg_state_home() {
         let dir = default_state_dir().expect("state dir");
         assert!(dir.ends_with("agent-harbor/llm-proxy"), "{}", dir.display());
+    }
+
+    // ---- The server's CA report (decision Q105) ----------------------------
+
+    const SHA: &str = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    /// A registration as the server serialises it.
+    fn registration_json(sha256: &str) -> String {
+        serde_json::json!({
+            "url": "https://proxy.example.com:18443",
+            "sha256": sha256,
+            "not_after": "2027-10-29T00:00:00Z",
+            "rotated_at": "2026-10-01T00:00:00Z",
+            "name_constraints": { "permitted_dns": ["proxy.example.com"] },
+            "updated_at": "2026-10-01T00:00:00Z",
+        })
+        .to_string()
+    }
+
+    const SPA: &str = "<!doctype html><html><body><div id=\"app\"></div></body></html>";
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_json_registration_is_a_valid_report() {
+        for media_type in ["application/json", "application/json; charset=utf-8"] {
+            let report =
+                classify_ca_report(StatusCode::OK, Some(media_type), &registration_json(SHA))
+                    .expect("a valid report");
+            assert_eq!(report.sha256, SHA.to_ascii_lowercase(), "{media_type}");
+        }
+    }
+
+    /// Every way the report is unavailable, with the reason named.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_unusable_answer_is_an_unavailable_report() {
+        let cases: [(&str, StatusCode, Option<&str>, String, &str); 7] = [
+            (
+                "the WebUI's page",
+                StatusCode::OK,
+                Some("text/html"),
+                SPA.to_string(),
+                "text/html, not JSON",
+            ),
+            (
+                "not found",
+                StatusCode::NOT_FOUND,
+                Some("application/problem+json"),
+                "{}".to_string(),
+                "404 Not Found",
+            ),
+            (
+                "server error",
+                StatusCode::BAD_GATEWAY,
+                Some("text/plain"),
+                "upstream down".to_string(),
+                "502 Bad Gateway",
+            ),
+            (
+                "no content type",
+                StatusCode::OK,
+                None,
+                registration_json(SHA),
+                "no content type",
+            ),
+            (
+                "malformed JSON",
+                StatusCode::OK,
+                Some("application/json"),
+                "{\"sha256\": ".to_string(),
+                "does not parse",
+            ),
+            (
+                "schema mismatch",
+                StatusCode::OK,
+                Some("application/json"),
+                serde_json::json!({ "sha256": SHA, "ca": "elsewhere" }).to_string(),
+                "does not parse",
+            ),
+            (
+                "not a fingerprint",
+                StatusCode::OK,
+                Some("application/json"),
+                registration_json("not-a-digest"),
+                "not a SHA-256",
+            ),
+        ];
+        for (label, status, media_type, body, reason) in cases {
+            let error = classify_ca_report(status, media_type, &body)
+                .expect_err(&format!("{label}: not a report"));
+            assert!(error.contains(reason), "{label}: {error}");
+        }
+    }
+
+    /// A one-endpoint stand-in for the server: answers every request with
+    /// `answer` (`None`: accepts the connection and never answers). Returns
+    /// its base URL.
+    async fn stub_server(answer: Option<String>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0_u8; 8192];
+                    let _ = stream.read(&mut request).await;
+                    match answer {
+                        Some(answer) => {
+                            let _ = stream.write_all(answer.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        // Hold the connection open and say nothing.
+                        None => tokio::time::sleep(Duration::from_secs(600)).await,
+                    }
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    fn http_answer(status: &str, media_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn client_for(server_url: &str, pin: Option<&str>, state: &Path) -> RemoteProxyClient {
+        let proxy = RemoteLlmProxy {
+            url: ah_config_types::llm_proxy::LlmProxyUrl::parse("https://proxy.example.com:18443")
+                .expect("proxy URL"),
+            server: Some(server_url.to_string()),
+            ca_sha256: pin.map(str::to_string),
+        };
+        let target = RestTarget::from_base_url(server_url, ah_rest_client::AuthConfig::default())
+            .expect("REST target");
+        RemoteProxyClient::new(
+            proxy,
+            server_url.to_string(),
+            target,
+            "device-1".to_string(),
+            state,
+        )
+    }
+
+    /// The reason of an unavailable report.
+    fn unavailable(error: CaReportError) -> String {
+        match error {
+            CaReportError::Unavailable(reason) => reason,
+            other => panic!("expected an unavailable report, got {other:?}"),
+        }
+    }
+
+    /// A message repeats only a bounded part of what the server sent: a
+    /// long `Content-Type`, or a long string quoted by a parse error.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn messages_repeat_little_of_the_answer() {
+        let long = "x".repeat(4096);
+        let media_type = format!("text/{long}");
+        let error =
+            classify_ca_report(StatusCode::OK, Some(&media_type), SPA).expect_err("not JSON");
+        assert!(error.len() < 256 && !error.contains(&long), "{error}");
+        let body = serde_json::json!({ "sha256": 1, "url": long }).to_string();
+        let error = classify_ca_report(StatusCode::OK, Some("application/json"), &body)
+            .expect_err("not a registration");
+        assert!(error.len() < 256 && !error.contains(&long), "{error}");
+        let body = serde_json::json!({ "sha256": long }).to_string();
+        let error = classify_ca_report(StatusCode::OK, Some("application/json"), &body)
+            .expect_err("not a registration");
+        assert!(error.len() < 256 && !error.contains(&long), "{error}");
+    }
+
+    /// [`RemoteProxyClient::ca_report`] over a real connection: a valid
+    /// report, the WebUI's page in its place, a server that never answers, a
+    /// server that is down, and a report the configured pin disagrees with.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn ca_report_classifies_what_the_server_answers() {
+        let state = tempfile::tempdir().expect("state dir");
+        let timeout = Duration::from_millis(500);
+
+        let valid = stub_server(Some(http_answer(
+            "200 OK",
+            "application/json",
+            &registration_json(SHA),
+        )))
+        .await;
+        let report = client_for(&valid, None, state.path()).ca_report(timeout).await;
+        assert_eq!(
+            report.expect("a valid report").sha256,
+            SHA.to_ascii_lowercase()
+        );
+
+        let html = stub_server(Some(http_answer("200 OK", "text/html", SPA))).await;
+        let error = client_for(&html, None, state.path())
+            .ca_report(timeout)
+            .await
+            .expect_err("the WebUI's page is no report");
+        let error = unavailable(error);
+        assert!(error.contains("text/html"), "{error}");
+
+        let silent = stub_server(None).await;
+        let error = client_for(&silent, None, state.path())
+            .ca_report(timeout)
+            .await
+            .expect_err("no answer is no report");
+        let error = unavailable(error);
+        assert!(error.contains("did not answer within"), "{error}");
+
+        // A port nothing listens on any more.
+        let down = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("address"))
+        };
+        let error = client_for(&down, None, state.path())
+            .ca_report(timeout)
+            .await
+            .expect_err("a server that is down gives no report");
+        let error = unavailable(error);
+        assert!(error.contains("could not be reached"), "{error}");
+
+        let other_pin = "1".repeat(64);
+        let error = client_for(&valid, Some(&other_pin), state.path())
+            .ca_report(timeout)
+            .await
+            .expect_err("a report the pin disagrees with names no current CA");
+        assert_eq!(
+            error,
+            CaReportError::PinRefused {
+                pinned: other_pin.clone(),
+                reported: SHA.to_ascii_lowercase(),
+            },
+            "a pin that disagrees is told apart from an absent report"
+        );
+        assert!(
+            std::fs::read_dir(state.path()).expect("state dir").next().is_none(),
+            "the report writes nothing"
+        );
     }
 }

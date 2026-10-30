@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: PARTLY resolved -- one of the two tests in this family still takes both graces (see 2026-10-30)
   :recorded: 2026-10-13
   :observed_in: code inspection after moving ProcessTree::stop onto Retirement (branch fix/unsandboxed-stop-reaps-agent-tree)
   :area: crates/ah-proc-contain/src/retirement.rs; crates/ah-proc-contain/src/linux/process_tree/mod.rs
@@ -33,3 +33,142 @@
 
   A namespace test with a =hidepid=2= =/proc= (the walk tests already build
   one) timing a stop of an already-exited selection.
+
+* 2026-10-30: measured in CI, and fixed -- but the defect was worse than this
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: run 40853255413, `Sandbox isolation | x86_64-linux`, agent-harbor-001 (`/proc` restricted: true)
+  :resolved_by: f7ec3cee9f, f1cc292b27
+  :END:
+
+  The verification this asked for, with instrumentation printing the probe and
+  the restriction, on the runner rather than in a namespace test:
+
+  #+begin_example
+  probe before the stop: Live(Stat { ppid: 2298270, start: 674909, zombie: false }),
+  /proc restricted: true
+  elapsed: 25.001242198s     (budget: 15 s SIGTERM + 10 s SIGKILL)
+  #+end_example
+
+  So the prediction held exactly: both graces, every time, on a host whose
+  =/proc= answers nothing about another process.
+
+** It was not only slow -- it reported already-exited processes as survivors
+
+  This issue says "correctness is kept (nothing hidden is ever reported
+  dead)". The converse was not kept. =Probe::exited= read =Hidden= and
+  =Unknown= as "possibly alive", so under =hidepid=:
+
+  - =Guard::members_have_exited()= could never hold;
+  - =Retirement= therefore ran to =abandon_at= rather than completing;
+  - and =Guard::survivors= listed members that *had* exited.
+
+  A caller that acts on the survivor list -- =ah branch rm= refusing a clone
+  as busy, say (see
+  =issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org=)
+  -- was therefore being handed names of dead processes on exactly the hosts
+  where this is hardest to see.
+
+** The fix is not the one proposed above
+
+  "Expected" proposed finishing on ECHILD, which is the subreaper's proof.
+  That only works where the launcher is the parent. The remembered members of
+  a =Guard= need not be its children, so the rule used instead asks the kernel
+  about the PID directly:
+
+  #+begin_src rust
+  Self::Hidden | Self::Unknown => pid_is_absent(pid),
+  #+end_src
+
+  with =pid_is_absent= sending signal 0: =ESRCH= proves absence, =EPERM=
+  proves presence, and =pid <= 0= is refused because =kill(0, 0)= signals the
+  caller's own process group. =/proc= being unreadable and a PID not existing
+  are now distinct, which they were not before.
+
+  =Probe::exited= became the single rule for both halves -- it is what
+  =Guard::members_have_exited=, =Guard::survivors= and
+  =linux::process_tree= all consult, replacing a five-arm match in the last
+  of those. The earlier half-fix taught =wait_for_exit= to keep watching a
+  =Hidden= member but left =Probe::exited= unchanged, so the guard still could
+  not conclude; one rule in one place is what stops that recurring.
+
+  =tests/safety-harness='s two independent copies of =process_is_alive= had
+  the same bug in a simpler form -- =Path::new("/proc").join(pid).is_dir()= --
+  and are fixed identically (f1cc292b27).
+
+** Why it never reproduced on a workstation
+
+  home-pc's =/proc= is not restricted: no =hidepid=, so every probe returns
+  =Live= or =Gone= and both the old and the new rule agree. The new unit test
+  (=an_unreadable_state_is_an_exit_only_when_the_pid_is_gone=) covers both
+  branches deterministically on any host, by asserting =Hidden=/=Unknown= for
+  the test's own PID is not an exit and for an absent PID is.
+
+* 2026-10-30: I closed this too early -- the sibling test still takes both graces
+
+  `Rust tests | x86_64-linux` on run 41006370744, the first run on which that
+  gate ever finished its test step:
+
+  #+begin_example
+  FAIL [25.099s] ah-proc-contain
+    linux::process_tree::tests::a_stopped_leftover_is_continued_so_it_can_act_on_sigterm
+  25.002995342s (term_grace 15s + kill_grace 10s = 25s);
+  probe before the stop: Live(Stat { ppid: 69279, start: 7834109, zombie: false }),
+  /proc restricted: true
+  #+end_example
+
+  That is this issue's signature exactly: the stall is `term_grace +
+  kill_grace` to the millisecond, and `/proc` is restricted.
+
+** What I verified, and what I did not
+
+   The fix recorded above was verified against
+   `an_unreadable_state_is_an_exit_only_when_the_pid_is_gone`, which is the
+   test this issue was written from, and I ran the whole crate on home-pc:
+   `152 tests run: 152 passed, 10 skipped`. Both are true and neither was
+   enough.
+
+   `a_stopped_leftover_is_continued_so_it_can_act_on_sigterm` was among those
+   152 passes. It passes on home-pc because home-pc's `/proc` is not
+   restricted, so the scenario this issue is about never arises there. The
+   suite is the same size in both places (161 filtered + 1 run = 162 = 152 +
+   10), so nothing was added between: the test was simply green for a reason
+   unrelated to the fix, and I read a green crate as a closed issue.
+
+   The honest statement of what the earlier fix established is narrower than
+   what I wrote: it fixed the unreadable-state case, on a host where the
+   unreadable-state case can be provoked, and said nothing about the stopped
+   case under a restricted `/proc`.
+
+** What the new evidence says about where the remaining stall is
+
+   Worth writing down, because it narrows it without my guessing at a fix.
+
+   Three assertions in that test PASSED: `report.killed.is_empty()`,
+   `report.remaining.is_empty()` and `marker.exists()`. So the shell received
+   its `SIGCONT`, ran its `SIGTERM` trap, wrote its marker and exited, and
+   nothing ever had to `SIGKILL` it. The stop did the right thing. Only the
+   NOTICING took 25 seconds, which is the distinction the test's own comment
+   was added to draw -- "the elapsed time alone cannot distinguish 'the exit
+   was noticed late' from 'the shell was slow to die', and the two want
+   opposite fixes". It is the former.
+
+   `wait_for_exit` already carries a long comment about precisely this, and
+   the rule it settled on -- watch a member unless `Probe::exited` says it is
+   KNOWN to have exited, so a `Hidden` member is still watched -- is in force.
+   So the remaining stall is somewhere other than the decision to watch: with
+   `killed` empty the loop never escalated, which does not fit a plain "waited
+   out term_grace then kill_grace" reading and needs the code in front of
+   someone, not a hypothesis from a log.
+
+** Why it is not fixed here
+
+   It cannot be reproduced on any host this campaign has: home-pc's `/proc` is
+   not restricted, and the two gpu-server guests that restrict it are CI
+   runners. Writing a fix against a 25-second log line, for a path whose last
+   fix I over-claimed, is how this issue got closed early the first time. It
+   needs either a host with `hidepid` to iterate on or a test that fakes the
+   restriction, and the second is probably the better artefact: this family
+   has now cost two debugging sessions for want of a way to provoke it off a
+   CI runner.

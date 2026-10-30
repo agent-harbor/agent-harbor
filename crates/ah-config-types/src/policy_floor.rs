@@ -879,6 +879,46 @@ security_critical_keys! {
         // absent floor: no default tags.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-classifications`
+    /// (`specs/Fleet-Account-Repo-Policy.md`, P1; FP3): the repository classes
+    /// an account may see. The account token is a template (`*`):
+    /// [`classify_key`] maps every `credentials.account-policy.<token>.<field>`
+    /// spelling onto these keys, and [`crate::account_policy`] folds their
+    /// layers. Layers intersect, every layer narrowing: account policy only
+    /// ever removes an account from repositories (P2's deny-elsewhere), so no
+    /// layer, trusted or not, can lift what another restricts.
+    CredentialsAccountPolicyAllowedClassifications =>
+        "credentials.account-policy.*.allowed-classifications",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: an account without a policy is unrestricted (P1).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-organizations` (FP3).
+    CredentialsAccountPolicyAllowedOrganizations =>
+        "credentials.account-policy.*.allowed-organizations",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-tags` (FP3).
+    CredentialsAccountPolicyAllowedTags => "credentials.account-policy.*.allowed-tags",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-repos` (FP3).
+    CredentialsAccountPolicyAllowedRepos => "credentials.account-policy.*.allowed-repos",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] denied-repos` (FP3): repository
+    /// ids the account may never see. Adding an entry tightens; layers union.
+    CredentialsAccountPolicyDeniedRepos => "credentials.account-policy.*.denied-repos",
+        Monotonicity::GrowIsTightening,
+        // absent floor: an absent deny list is empty (P2).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[data-sources.<source>] agent-access` (SDS7, `SDS-AREQ2`): whether a
     /// session may be granted the source at all. The source name is a
     /// template (`*`): [`classify_key`] maps every
@@ -1182,6 +1222,43 @@ pub fn data_source_key(dotted: &str) -> Option<SecurityCriticalKey> {
     })
 }
 
+/// The account-policy keys by field suffix (FP3).
+const ACCOUNT_POLICY_FIELD_KEYS: &[(&str, SecurityCriticalKey)] = &[
+    (
+        ".allowed-classifications",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedClassifications,
+    ),
+    (
+        ".allowed-organizations",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedOrganizations,
+    ),
+    (
+        ".allowed-tags",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedTags,
+    ),
+    (
+        ".allowed-repos",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedRepos,
+    ),
+    (
+        ".denied-repos",
+        SecurityCriticalKey::CredentialsAccountPolicyDeniedRepos,
+    ),
+];
+
+/// The templated account-policy key a concrete dotted path names
+/// (`credentials.account-policy.work.allowed-classifications`), if any. The
+/// account token is the segment between the prefix and the field; it is not
+/// empty and holds no further `.` (labels are dot-free; the CLI refuses one).
+pub fn account_policy_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    let rest = dotted.strip_prefix("credentials.account-policy.")?;
+    ACCOUNT_POLICY_FIELD_KEYS.iter().find_map(|(suffix, key)| {
+        rest.strip_suffix(suffix)
+            .filter(|token| !token.is_empty() && !token.contains('.'))
+            .map(|_| *key)
+    })
+}
+
 /// Scope tags of the **repository and workspace** configuration layers: the
 /// in-tree `.agents/config.toml` and `config.user.toml`, the workspace file,
 /// and the database repository and workspace layers (`config_core::Scope`'s
@@ -1347,9 +1424,14 @@ pub fn narrow_layer(
 /// Total over all strings: a key not in the security-critical set is an ordinary
 /// preference, which is the deliverable's two-class split stated as a function.
 pub fn classify_key(dotted: &str) -> KeyClass {
-    // A data-source path names its source, so it is matched against the
-    // templated `data-sources.*.<field>` keys rather than spelled literally.
-    match SecurityCriticalKey::from_dotted(dotted).or_else(|| data_source_key(dotted)) {
+    // A data-source path names its source, and an account-policy path its
+    // account, so both are matched against their templated keys
+    // (`data-sources.*.<field>`, `credentials.account-policy.*.<field>`)
+    // rather than spelled literally.
+    match SecurityCriticalKey::from_dotted(dotted)
+        .or_else(|| data_source_key(dotted))
+        .or_else(|| account_policy_key(dotted))
+    {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
     }
@@ -2482,13 +2564,16 @@ mod tests {
         // BI5), 2 account-limits fallback exercise keys (device-class,
         // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
         // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
-        // AL25) and 3 screen-activity capture keys (paused,
-        // exclusions.deny-apps, exclusions.deny-urls — SDS15).
+        // AL25), 3 screen-activity capture keys (paused,
+        // exclusions.deny-apps, exclusions.deny-urls — SDS15) and 5
+        // account-policy keys (allowed-classifications, allowed-organizations,
+        // allowed-tags, allowed-repos, denied-repos — Fleet-Account-Repo-Policy
+        // FP3).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3,
-            63
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5,
+            68
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 63);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 68);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2954,6 +3039,28 @@ mod tests {
             ),
             (K::RepoLlmPolicyOrganization, AbsentFloor::LowerScopeStands),
             (K::RepoLlmPolicyTags, AbsentFloor::LowerScopeStands),
+            // FP3: an account without a policy is unrestricted, and an absent
+            // deny list is empty, so none of the five has a default to clamp to.
+            (
+                K::CredentialsAccountPolicyAllowedClassifications,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedOrganizations,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedTags,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyDeniedRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
             // SDS7: `agent-access` defaults to `never`, masking to on and a
             // directory to read-only, each its own safe value; the rest have a
             // default the lattice does not know (a number, every method, `open`)

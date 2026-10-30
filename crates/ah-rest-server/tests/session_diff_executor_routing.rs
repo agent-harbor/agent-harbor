@@ -353,6 +353,7 @@ async fn insert_vm_session(
         .session_store
         .insert_session(
             InternalSession {
+                extras_request: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),

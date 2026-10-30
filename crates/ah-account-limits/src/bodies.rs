@@ -94,6 +94,19 @@
 //!   (five-hour `unit` 3, weekly `unit` 6, resets in epoch milliseconds).
 //!   That the Coding Plan has five-hour and weekly windows is documented
 //!   (docs.z.ai). AL20's live step confirms the shape.
+//! * **MiniMax** `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+//!   ([`parse_minimax_remains`]; milestone AL29): `{model_remains:
+//!   [{model_name, start_time, end_time, remains_time,
+//!   current_interval_total_count, current_interval_usage_count}],
+//!   base_resp: {status_code, status_msg}}`. **Unconfirmed on the wire**:
+//!   MiniMax documents the Token Plan (<https://platform.minimax.io/docs/token-plan/intro>)
+//!   but not this body; the layout is the community scripts' reading
+//!   (cc-switch's extractor, the OpenClaw `minimax-usage` skills). They
+//!   **disagree** on whether `current_interval_usage_count` counts the
+//!   requests used or the requests remaining, so the parser states each
+//!   window's length, total and reset and leaves its used share unknown
+//!   until AL29's live step settles the member's meaning (AL-AREQ9: never a
+//!   guessed reading).
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
@@ -177,6 +190,10 @@ pub enum UsageEndpoint {
     /// `GET https://api.z.ai/api/monitor/usage/quota/limit` (the GLM Coding
     /// Plan's quota windows; milestone AL20, unconfirmed on the wire).
     ZaiQuotaLimit,
+    /// `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+    /// (the MiniMax Token Plan's per-model request windows; milestone AL29,
+    /// unconfirmed on the wire).
+    MinimaxRemains,
 }
 
 impl UsageEndpoint {
@@ -190,6 +207,7 @@ impl UsageEndpoint {
         UsageEndpoint::DeepSeekBalance,
         UsageEndpoint::MoonshotBalance,
         UsageEndpoint::ZaiQuotaLimit,
+        UsageEndpoint::MinimaxRemains,
     ];
 
     /// The request path, without a query string. It is the window's
@@ -204,6 +222,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "/user/balance",
             UsageEndpoint::MoonshotBalance => "/v1/users/me/balance",
             UsageEndpoint::ZaiQuotaLimit => "/api/monitor/usage/quota/limit",
+            UsageEndpoint::MinimaxRemains => "/v1/api/openplatform/coding_plan/remains",
         }
     }
 
@@ -216,7 +235,8 @@ impl UsageEndpoint {
             | UsageEndpoint::OpenRouterKey
             | UsageEndpoint::DeepSeekBalance
             | UsageEndpoint::MoonshotBalance
-            | UsageEndpoint::ZaiQuotaLimit => "GET",
+            | UsageEndpoint::ZaiQuotaLimit
+            | UsageEndpoint::MinimaxRemains => "GET",
             UsageEndpoint::GeminiRetrieveUserQuota => "POST",
         }
     }
@@ -251,6 +271,10 @@ impl UsageEndpoint {
             // (`open.bigmodel.cn`) serves the same path for its own accounts
             // and is not matched.
             UsageEndpoint::ZaiQuotaLimit => &["api.z.ai"],
+            // The international origin only, as for Kimi and Z.ai: the China
+            // platform (`www.minimaxi.com`) serves the same path for its own,
+            // separate accounts and is not matched.
+            UsageEndpoint::MinimaxRemains => &["www.minimax.io"],
         }
     }
 
@@ -265,6 +289,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => LimitProvider::DeepSeek,
             UsageEndpoint::MoonshotBalance => LimitProvider::Moonshot,
             UsageEndpoint::ZaiQuotaLimit => LimitProvider::Zai,
+            UsageEndpoint::MinimaxRemains => LimitProvider::Minimax,
         }
     }
 
@@ -280,6 +305,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "deepseek.balance",
             UsageEndpoint::MoonshotBalance => "moonshot.balance",
             UsageEndpoint::ZaiQuotaLimit => "zai.quota_limit",
+            UsageEndpoint::MinimaxRemains => "minimax.remains",
         }
     }
 
@@ -324,6 +350,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => DEEPSEEK_VARIANTS,
             UsageEndpoint::MoonshotBalance => MOONSHOT_VARIANTS,
             UsageEndpoint::ZaiQuotaLimit => ZAI_VARIANTS,
+            UsageEndpoint::MinimaxRemains => MINIMAX_VARIANTS,
         }
     }
 
@@ -2576,6 +2603,147 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         return Err(failure(
             FieldClass::MissingField,
             limits.path.clone(),
+            Expected::Object,
+            Observed::Missing,
+        ));
+    }
+    Ok(windows)
+}
+
+// ---------------------------------------------------------------------------
+// MiniMax /v1/api/openplatform/coding_plan/remains (milestone AL29)
+// ---------------------------------------------------------------------------
+
+/// The unit of a MiniMax Token Plan window: model requests (the community
+/// scripts and the console both count requests, "次数").
+pub const MINIMAX_REMAINS_UNIT: &str = "requests";
+
+/// The longest model name the parser keeps as a window scope. A longer one
+/// is not a model id and is drift.
+const MINIMAX_MODEL_SCOPE_MAX: usize = 48;
+
+/// The MiniMax body's variants.
+const MINIMAX_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: minimax_v1_recognise,
+    parse: minimax_v1_parse,
+}];
+
+/// `v1`: an object with a top-level `model_remains` array.
+fn minimax_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("model_remains"))
+        .is_some_and(Value::is_array)
+}
+
+/// A model name as a window scope: lowercased, ASCII letters, digits, `.`,
+/// `_` and `-` only, at most [`MINIMAX_MODEL_SCOPE_MAX`] bytes. `None` for
+/// anything else, which the caller reports as drift rather than storing
+/// arbitrary body text.
+fn minimax_model_scope(name: &str) -> Option<String> {
+    let name = name.trim().to_ascii_lowercase();
+    let valid = !name.is_empty()
+        && name.len() <= MINIMAX_MODEL_SCOPE_MAX
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    valid.then_some(name)
+}
+
+/// Parse a `GET /v1/api/openplatform/coding_plan/remains` body. The body must
+/// be an object with a `model_remains` array; a `base_resp.status_code`
+/// other than 0 is an error envelope answered with HTTP 200, and drift.
+///
+/// Each entry with a positive `current_interval_total_count` is one window,
+/// scoped by its `model_name` ([`minimax_model_scope`]): its length is
+/// `end_time - start_time` (a five-hour interval is `rolling_5h`, a day
+/// `daily`, any other length `other`), its reset is `end_time`, its limit
+/// the total, in [`MINIMAX_REMAINS_UNIT`]. Its used share and status are
+/// **unknown**: whether `current_interval_usage_count` counts used or
+/// remaining requests is unconfirmed (module docs), so neither reading is
+/// stored. The count is still checked: a negative one, or one above the
+/// total (impossible under either reading), is drift. So is an interval
+/// that ends before it starts, two entries for one model, an unusable model
+/// name, and a body with no window at all.
+pub fn parse_minimax_remains(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::MinimaxRemains, body, now_ms)
+}
+
+fn minimax_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::MinimaxRemains;
+    let root = root(body)?;
+    if let Some(base) = root.object("base_resp")? {
+        if base.number("status_code")?.is_some_and(|code| code != 0.0) {
+            return Err(base.out_of_range("status_code"));
+        }
+    }
+    let models = root.required(
+        "model_remains",
+        Expected::Array,
+        root.array("model_remains")?,
+    )?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for item in models.iter() {
+        let model = models.object(item)?;
+        let total = model.required(
+            "current_interval_total_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_total_count")?,
+        )?;
+        if total <= 0.0 {
+            // A model this plan does not meter.
+            continue;
+        }
+        let count = model.required(
+            "current_interval_usage_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_usage_count")?,
+        )?;
+        if count > total {
+            return Err(model.out_of_range("current_interval_usage_count"));
+        }
+        let name = model.required("model_name", Expected::String, model.string("model_name")?)?;
+        let scope = minimax_model_scope(name).ok_or_else(|| model.out_of_range("model_name"))?;
+        let start = model.required(
+            "start_time",
+            Expected::Number,
+            model.reset_time("start_time")?,
+        )?;
+        let end = model.required("end_time", Expected::Number, model.reset_time("end_time")?)?;
+        // `remains_time` (time left in the interval) is read for its type only.
+        model.number("remains_time")?;
+        if end <= start {
+            return Err(model.out_of_range("end_time"));
+        }
+        let seconds = (end - start) / 1_000;
+        let window_kind = match seconds {
+            FIVE_HOURS_SECONDS => WindowKind::Rolling5h,
+            86_400 => WindowKind::Daily,
+            _ => WindowKind::Other,
+        };
+        if windows.iter().any(|window| window.scope == scope) {
+            // Two entries for one model: which one counts is unknown.
+            return Err(model.out_of_range("model_name"));
+        }
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind,
+            scope,
+            label: Some("model_requests".to_string()),
+            used_percent: None,
+            used: None,
+            limit_value: Some(total),
+            unit: Some(MINIMAX_REMAINS_UNIT.to_string()),
+            status: WindowStatus::Unknown,
+            reset_at_ms: Some(end),
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: Some(seconds),
+        });
+    }
+    if windows.is_empty() {
+        return Err(failure(
+            FieldClass::MissingField,
+            models.path.clone(),
             Expected::Object,
             Observed::Missing,
         ));

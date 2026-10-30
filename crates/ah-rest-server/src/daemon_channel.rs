@@ -11,10 +11,11 @@
 //! stream open on its outbound connection: `GET /api/v1/daemon-channel`, named
 //! by its device id. That stream is the only way this server can reach such a
 //! session — the machine holds no inbound port — so attaching to a direct
-//! session and diffing it travel down it as [`DaemonChannelRequest`]s, and the
-//! daemon answers each on `POST /api/v1/daemon-channel/{requestId}`:
+//! session, diffing it and reading its logs travel down it as
+//! [`DaemonChannelRequest`]s, and the daemon answers each on
+//! `POST /api/v1/daemon-channel/{requestId}`:
 //!
-//! * a **diff** with one JSON body ([`DaemonDiffAnswer`]);
+//! * a **diff** or **logs** request with one JSON body ([`DaemonDiffAnswer`]);
 //! * an **attach** with a streamed body: one length-prefixed JSON
 //!   `AttachOk`/`AttachErr` (the enrollment channel's answers), then the
 //!   session's follower-protocol frames, for as long as the attachment lasts.
@@ -34,7 +35,7 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
-use ah_rest_api_contract::DaemonDiffAnswer;
+use ah_rest_api_contract::{DaemonDiffAnswer, LogQuery};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,13 @@ pub enum DaemonChannelRequest {
     AttachClose { id: String },
     /// The session's diff.
     Diff { id: String, session_id: String },
+    /// The session's logs, as its origin's own
+    /// `GET /api/v1/sessions/{id}/logs` answers them for `query`.
+    Logs {
+        id: String,
+        session_id: String,
+        query: LogQuery,
+    },
 }
 
 /// Why a request could not reach its daemon or got no answer.
@@ -97,7 +105,8 @@ pub struct AttachDelivery {
 }
 
 enum Pending {
-    Diff {
+    /// A diff or logs request: one JSON answer.
+    Json {
         origin: OriginKey,
         reply: oneshot::Sender<DaemonDiffAnswer>,
     },
@@ -113,7 +122,7 @@ enum Pending {
 impl Pending {
     fn origin(&self) -> &OriginKey {
         match self {
-            Pending::Diff { origin, .. }
+            Pending::Json { origin, .. }
             | Pending::Attach { origin, .. }
             | Pending::Attached { origin } => origin,
         }
@@ -275,23 +284,48 @@ impl DaemonChannels {
         device_id: &str,
         session_id: &str,
     ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Diff {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the logs of `session_id`, filtered by `query`.
+    pub async fn request_logs(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &LogQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Logs {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Send the request `build` makes for a fresh request id down the stream
+    /// of `device_id`, and wait for its one JSON answer.
+    async fn request_json(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        build: impl FnOnce(String) -> DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
         let origin = (org_id.to_string(), device_id.to_string());
         let id = Self::new_request_id();
         let (reply, answer) = oneshot::channel();
         self.lock().pending.insert(
             id.clone(),
-            Pending::Diff {
+            Pending::Json {
                 origin: origin.clone(),
                 reply,
             },
         );
-        let sent = self.send_to(
-            &origin,
-            DaemonChannelRequest::Diff {
-                id: id.clone(),
-                session_id: session_id.to_string(),
-            },
-        );
+        let sent = self.send_to(&origin, build(id.clone()));
         if !sent {
             self.lock().pending.remove(&id);
             return Err(ChannelError::OriginUnreachable);
@@ -363,9 +397,9 @@ impl DaemonChannels {
         }
     }
 
-    /// Deliver a daemon's diff answer to request `id`. `false` when no request
-    /// of that origin awaits it.
-    pub fn answer_diff(
+    /// Deliver a daemon's diff or logs answer to request `id`. `false` when no
+    /// request of that origin awaits it.
+    pub fn answer_json(
         &self,
         org_id: &str,
         device_id: &str,
@@ -375,12 +409,12 @@ impl DaemonChannels {
         let origin = (org_id.to_string(), device_id.to_string());
         let mut inner = self.lock();
         if !inner.pending.get(id).is_some_and(|pending| {
-            pending.origin() == &origin && matches!(pending, Pending::Diff { .. })
+            pending.origin() == &origin && matches!(pending, Pending::Json { .. })
         }) {
             return false;
         }
         match inner.pending.remove(id) {
-            Some(Pending::Diff { reply, .. }) => reply.send(answer).is_ok(),
+            Some(Pending::Json { reply, .. }) => reply.send(answer).is_ok(),
             _ => false,
         }
     }
@@ -475,6 +509,19 @@ mod tests {
             data: "AA==".into(),
         };
         assert_eq!(serde_json::to_value(&input).unwrap()["kind"], "attachInput");
+        let logs = DaemonChannelRequest::Logs {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: LogQuery {
+                tail: Some(5),
+                level: None,
+                since: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&logs).unwrap(),
+            serde_json::json!({"kind": "logs", "id": "r", "sessionId": "s", "query": {"tail": 5}})
+        );
         let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
     }
@@ -511,8 +558,43 @@ mod tests {
             status: 200,
             body: serde_json::json!({}),
         };
-        assert!(!channels.answer_diff("org", "dev-b", &id, answer.clone()));
-        assert!(channels.answer_diff("org", "dev-a", &id, answer.clone()));
+        assert!(!channels.answer_json("org", "dev-b", &id, answer.clone()));
+        assert!(channels.answer_json("org", "dev-a", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn a_logs_request_carries_its_query_and_gets_its_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = LogQuery {
+            tail: Some(3),
+            level: None,
+            since: None,
+        };
+        assert_eq!(
+            channels.request_logs("org", "dev", "s", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let asker = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(async move { channels.request_logs("org", "dev", "s", &query).await })
+        };
+        let Some(DaemonChannelRequest::Logs {
+            id,
+            session_id,
+            query: sent,
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a logs request");
+        };
+        assert_eq!((session_id.as_str(), &sent), ("s", &query));
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"items": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
         assert_eq!(asker.await.unwrap(), Ok(answer));
     }
 

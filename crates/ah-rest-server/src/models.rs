@@ -221,6 +221,42 @@ pub struct InternalSession {
     /// succeeds. `None` for single-host tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
+    /// The task's Extensions request (`CreateTaskRequest::extras`), stored with
+    /// the session so that every launch of it delivers the same Extensions: the
+    /// first launch, a relaunch after the session was parked (a rate-limit wait
+    /// tears the agent down), and a relaunch after the server restarted. `None`
+    /// when the task named no Extension. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras_request: Option<StoredExtrasRequest>,
+}
+
+/// A session's stored Extensions request ([`InternalSession::extras_request`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StoredExtrasRequest {
+    /// The request as the task sent it.
+    Request {
+        /// The request.
+        request: ah_rest_api_contract::ExtrasRequest,
+    },
+    /// A request was stored but cannot be read back. A launch of the session
+    /// is refused with this reason rather than run without the Extensions the
+    /// task asked for.
+    Unreadable {
+        /// Why it could not be read.
+        error: String,
+    },
+}
+
+impl StoredExtrasRequest {
+    /// What a task's `extras` stores: nothing for an absent or empty request.
+    pub fn from_task_request(extras: Option<&ah_rest_api_contract::ExtrasRequest>) -> Option<Self> {
+        extras
+            .filter(|request| **request != ah_rest_api_contract::ExtrasRequest::default())
+            .map(|request| Self::Request {
+                request: request.clone(),
+            })
+    }
 }
 
 impl InternalSession {
@@ -372,6 +408,8 @@ struct PersistedSessionRuntimeParts {
     starting_point_selection: Option<StartingPointSelection>,
     /// The task's tool allow-list ([`Session::allowed_tools`]).
     allowed_tools: Option<Vec<String>>,
+    /// The task's Extensions request ([`InternalSession::extras_request`]).
+    extras_request: Option<StoredExtrasRequest>,
 }
 
 fn default_runtime_config() -> RuntimeConfig {
@@ -425,6 +463,24 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::json!(allowed_tools),
             );
         }
+        // The request itself, not the wrapper: what was stored is what a later
+        // read checks. An unreadable one is kept as it was read (its raw value is
+        // not known here), so it stays unreadable rather than becoming "none".
+        match internal.extras_request.as_ref() {
+            Some(StoredExtrasRequest::Request { request }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            Some(StoredExtrasRequest::Unreadable { error }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::json!({ "unreadable": error }),
+                );
+            }
+            None => {}
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -466,6 +522,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .get("output")
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
+    let extras_request = persisted_extras_request(value.get("extras_request"));
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -475,6 +532,39 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         project_id,
         starting_point_selection,
         allowed_tools,
+        extras_request,
+    }
+}
+
+/// Read a persisted Extensions request back, failing CLOSED like
+/// [`persisted_allowed_tools`]: absent is no request, and a present value that
+/// is not an `ExtrasRequest` is [`StoredExtrasRequest::Unreadable`], which
+/// refuses the session's launch, never "no Extensions".
+fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtrasRequest> {
+    let value = match raw {
+        None | Some(serde_json::Value::Null) => return None,
+        Some(value) => value,
+    };
+    if let Some(error) = value.get("unreadable").and_then(|e| e.as_str()) {
+        return Some(StoredExtrasRequest::Unreadable {
+            error: error.to_string(),
+        });
+    }
+    // `ExtrasRequest` admits unknown fields and defaults every one, so an
+    // object of the wrong shape would read as the empty request: require an
+    // object whose keys are the request's own.
+    let known = value.as_object().is_some_and(|object| {
+        object.keys().all(|key| matches!(key.as_str(), "with" | "without" | "roles"))
+    });
+    match serde_json::from_value::<ah_rest_api_contract::ExtrasRequest>(value.clone()) {
+        Ok(request) if known => Some(StoredExtrasRequest::Request { request }),
+        Ok(_) => Some(StoredExtrasRequest::Unreadable {
+            error: "the stored Extensions request has fields an Extensions request does not"
+                .to_string(),
+        }),
+        Err(error) => Some(StoredExtrasRequest::Unreadable {
+            error: format!("the stored Extensions request cannot be read: {error}"),
+        }),
     }
 }
 
@@ -1302,6 +1392,9 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session,
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -2643,6 +2736,7 @@ impl DatabaseSessionStore {
             observed_timeline: None, // Timeline is populated when command tracing is enabled
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
+            extras_request: persisted.extras_request,
         }
     }
 
@@ -3728,6 +3822,9 @@ impl SessionStore for DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session: Session {
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
@@ -5057,6 +5154,89 @@ mod tests {
                 .allowed_tools,
             None
         );
+    }
+
+    /// A task's Extensions request is stored with its session and read back
+    /// from the record, and an unreadable one stays unreadable through it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_stored_extensions_request_survives_the_session_record() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        let mut task = test_request(None);
+        task.extras = Some(request.clone());
+        let id = store.create_session(&task).await?.pop().expect("session id");
+        // A fresh store over the same database reads the record, not a cache.
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut internal = reread.get_session(&id).await?.expect("session");
+        assert_eq!(
+            internal.extras_request,
+            Some(StoredExtrasRequest::Request { request })
+        );
+        internal.extras_request = Some(StoredExtrasRequest::Unreadable {
+            error: "lost".to_string(),
+        });
+        reread.update_session(&id, &internal).await?;
+        let again = DatabaseSessionStore::new(Arc::clone(&db));
+        assert_eq!(
+            again.get_session(&id).await?.expect("session").extras_request,
+            Some(StoredExtrasRequest::Unreadable {
+                error: "lost".to_string()
+            })
+        );
+        let plain = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        assert_eq!(
+            DatabaseSessionStore::new(Arc::clone(&db))
+                .get_session(&plain)
+                .await?
+                .expect("session")
+                .extras_request,
+            None
+        );
+        Ok(())
+    }
+
+    /// A stored Extensions request reads back as stored, and fails CLOSED: a
+    /// value that is not an Extensions request, or one marked unreadable, is
+    /// `Unreadable` (the launch is refused), never "no Extensions".
+    #[test]
+    fn a_persisted_extensions_request_reads_back_and_fails_closed() {
+        assert_eq!(persisted_extras_request(None), None);
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::Value::Null)),
+            None
+        );
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::to_value(&request).unwrap())),
+            Some(StoredExtrasRequest::Request {
+                request: request.clone()
+            })
+        );
+        for bad in [
+            serde_json::json!("probe-ext"),
+            serde_json::json!({ "with": 7 }),
+            serde_json::json!({ "extensions": ["probe-ext"] }),
+            serde_json::json!({ "unreadable": "lost" }),
+        ] {
+            assert!(
+                matches!(
+                    persisted_extras_request(Some(&bad)),
+                    Some(StoredExtrasRequest::Unreadable { .. })
+                ),
+                "{bad} must read as unreadable"
+            );
+        }
+
+        // The writer and the reader agree, through the stored session record:
+        // `a_stored_extensions_request_survives_the_session_record`.
     }
 
     /// A persisted tool allow-list reads back as written, an absent one as
@@ -6840,6 +7020,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
+            extras_request: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),

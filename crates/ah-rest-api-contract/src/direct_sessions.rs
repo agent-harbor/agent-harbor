@@ -59,9 +59,9 @@ pub struct DirectSessionRegistered {
     pub origin: String,
 }
 
-/// The answer of a reverse-stream `diff` request
+/// The answer of a reverse-stream `diff` or `logs` request
 /// (`POST /api/v1/daemon-channel/{requestId}`): the status and body the
-/// daemon's own `GET /api/v1/sessions/{id}/diff` answered.
+/// daemon's own `GET /api/v1/sessions/{id}/diff` or `…/logs` answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonDiffAnswer {

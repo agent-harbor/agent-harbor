@@ -416,6 +416,25 @@ mod tests {
                                 // descriptor: credential shapes, not models.
                                 | ("ah-credentials/src/held_placeholder.rs", "gemini-google")
                                 | ("ah-credentials/src/held_placeholder.rs", "qwen-key")
+                                // The Claude subscription-token shape of a held
+                                // placeholder descriptor, beside the two above:
+                                // a `#[serde(rename)]` discriminant naming how
+                                // the credential was obtained, not a model.
+                                | (
+                                    "ah-credentials/src/held_placeholder.rs",
+                                    "claude-oauth-token"
+                                )
+                                // `--remote-proxy-credential-shim-layout`
+                                // values, parsed and printed by `parse_layout`
+                                // and `layout_arg`: they name where on a device
+                                // the shim lays an agent's config out, one
+                                // layout per agent, and this regex matches them
+                                // only on the provider prefix.
+                                | ("llm-api-proxy/src/remote/shim_link.rs", "grok-home")
+                                | (
+                                    "llm-api-proxy/src/remote/shim_link.rs",
+                                    "claude-secure-storage"
+                                )
                     );
                     if !fixture && !non_model && !protocol_identifier {
                         violations.push(format!("{}: {}", path.display(), &found[1]));

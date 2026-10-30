@@ -797,10 +797,15 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
         !finished.contains("no git identity"),
         "only the word: {finished}"
     );
+    // The list prints the short form of the id, a prefix the verbs accept.
     let list = harness.run(&["session", "list"]);
     let row = list
         .lines()
-        .find(|line| line.starts_with(&id))
+        .find(|line| {
+            line.split('\t')
+                .next()
+                .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+        })
         .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
     assert!(row.contains("outcome: blocked"), "{row}");
 }

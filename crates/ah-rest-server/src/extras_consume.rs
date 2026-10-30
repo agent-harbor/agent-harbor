@@ -31,11 +31,12 @@
 //! translate seam are shared crates — no resolution / translation logic is
 //! reimplemented here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
-use ah_agents::extras_translate::{self, MaterializedArtifact};
+use ah_agents::extras_translate::{self, MaterializedArtifact, McpDelivery};
+use ah_agents::mcp_config::McpServerConfig;
 use ah_domain_types::AgentSoftware;
 use ah_extras::enablement::{DisabledExclusion, ExtraFacts, resolve_enablement};
 use ah_extras::entitlement::EntitlementDecision;
@@ -48,29 +49,6 @@ use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, RoleExtrasRequest};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value as Json;
 
-/// The task-creation handler holds the structured [`ExtrasRequest`] while the
-/// executor picks a queued session up asynchronously from the database queue —
-/// the request itself is not persisted with the session row. This in-process
-/// registry bridges the two: the create-task handler registers a session's
-/// [`ExtrasRequest`] here, and the executor's `start_task` consumes (removes) it
-/// when it provisions the workspace. Ephemeral by construction (a per-task
-/// request, meaningful only for the launch it belongs to).
-static PENDING: LazyLock<Mutex<HashMap<String, ExtrasRequest>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Register a created session's structured [`ExtrasRequest`] so the executor can
-/// consume it when it starts the task. A default (empty) request is not stored —
-/// there is nothing for the executor to consume.
-pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
-    if request == ExtrasRequest::default() {
-        return;
-    }
-    PENDING
-        .lock()
-        .expect("pending task extras")
-        .insert(session_id.to_string(), request);
-}
-
 /// Whether `error`, returned by [`consume_task_extras`] or
 /// [`consume_task_extras_with_builtins`], is the **final
 /// enablement-resolution step** refusing the task's Extension set (two
@@ -80,12 +58,6 @@ pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
 /// materialization failure the executor tolerates.
 pub fn is_enablement_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ah_extras::enablement::FinalStepFailures>().is_some()
-}
-
-/// Take (remove) a session's registered [`ExtrasRequest`], if any. Called once by
-/// the executor when it starts the task.
-pub fn take_task_extras(session_id: &str) -> Option<ExtrasRequest> {
-    PENDING.lock().expect("pending task extras").remove(session_id)
 }
 
 /// One resolved, loaded Extra plus the directory it was loaded from (the server
@@ -151,6 +123,12 @@ pub struct ConsumedExtras {
     pub disabled: Vec<DisabledExclusion>,
     /// The root the per-task artifacts were materialized under.
     pub root: PathBuf,
+    /// The per-task set's MCP servers that reach the agent through its launch
+    /// rather than through a file in the workspace
+    /// ([`extras_translate::McpDelivery::SessionLaunchConfig`]; Claude Code). The
+    /// executor writes them into a file of the session's own and passes it to the
+    /// launch as `--mcp-config` (`TaskExecutor::session_extension_mcp_config`).
+    pub launch_mcp_servers: Vec<McpServerConfig>,
 }
 
 /// Load the merged configuration document a session resolves — its `extras`
@@ -324,23 +302,38 @@ fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<Resolved
 /// Translate the resolved Extras (threading the per-Extra option overrides) and
 /// materialize their native artifacts under `root`, reusing the SHARED translate
 /// seam ([`translate_with_options`](extras_translate::translate_with_options)).
+///
+/// With `for_launch` (the task's own session set), MCP servers go the way the
+/// agent's launch takes them ([`extras_translate::launch_mcp_delivery`]): for
+/// Claude Code they are returned for the session's `--mcp-config` and no
+/// `.mcp.json` is written into the workspace. A role's set (materialized under
+/// its own root for the role's sessions) keeps the native file.
 fn translate_and_materialize(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
     version: &str,
     root: &Path,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
-) -> Result<Vec<MaterializedArtifact>> {
+    for_launch: bool,
+) -> Result<(Vec<MaterializedArtifact>, Vec<McpServerConfig>)> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
-    let outcome =
+    let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+    if for_launch {
+        outcome = outcome.for_launch();
+    }
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
-    Ok(artifacts)
+    let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
+        outcome.mcp_servers.clone()
+    } else {
+        Vec::new()
+    };
+    Ok((artifacts, launch_servers))
 }
 
 /// Pre-resolve the paid-SKU entitlement decisions the EX12 resolver would query,
@@ -736,10 +729,10 @@ async fn consume_task_extras_in(
         build_option_overrides(&merged, &resolved, &task_options, secret_ref_resolver)?;
 
     let root = workspace_root.to_path_buf();
-    let artifacts = if resolved.is_empty() {
-        Vec::new()
+    let (artifacts, launch_mcp_servers) = if resolved.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        translate_and_materialize(&resolved, agent, version, &root, &option_overrides)?
+        translate_and_materialize(&resolved, agent, version, &root, &option_overrides, true)?
     };
 
     // EX14: resolve + materialize each per-role effective set against the task's
@@ -780,7 +773,9 @@ async fn consume_task_extras_in(
                 version,
                 &role_root,
                 &role_option_overrides,
+                false,
             )?
+            .0
         };
         roles.insert(
             role,
@@ -799,5 +794,6 @@ async fn consume_task_extras_in(
         roles,
         disabled: enablement.disabled,
         root,
+        launch_mcp_servers,
     }))
 }

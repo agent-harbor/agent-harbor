@@ -184,7 +184,8 @@ fn mac(store: Arc<dyn CaKeyStore>) -> Fixture {
     let trust = Arc::new(FakeTrust::default());
     let ctx = ProxyTrustContext {
         platform: CustodyPlatform::MacOs,
-        key_store: store,
+        key_store: store.clone(),
+        launch_key_store: store,
         system_trust: Some(trust.clone()),
         state_dir: temp.path().join("llm-proxy"),
         remote: None,
@@ -835,6 +836,160 @@ async fn a_wrong_access_list_is_restored() {
     assert_eq!(report.exit_code(), 0, "{:#?}", report.checks);
 }
 
+/// Decision Q108, in-process: the device CA created by build A of `ah`
+/// (the simulated Keychain binds its key to A) is checked and repaired by
+/// build B, at another path with other contents.
+#[cfg(debug_assertions)]
+struct Upgrade {
+    _dir: tempfile::TempDir,
+    keychain: PathBuf,
+    build_a: PathBuf,
+    build_b: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl Upgrade {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build = |store_path: &str, contents: &[u8]| {
+            let path = dir.path().join(store_path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, contents).expect("write the build");
+            path
+        };
+        let build_a = build("nix/store/aaaa-agent-harbor-cli-0.6.15/bin/ah", b"build A");
+        let build_b = build("nix/store/bbbb-agent-harbor-cli-0.6.16/bin/ah", b"build B");
+        Self {
+            keychain: dir.path().join("keychain.json"),
+            _dir: dir,
+            build_a,
+            build_b,
+        }
+    }
+
+    fn store(
+        &self,
+        build: &std::path::Path,
+        interaction: ah_proxy_ca_custody::KeystoreInteraction,
+    ) -> Arc<dyn CaKeyStore> {
+        Arc::new(
+            ah_proxy_ca_custody::simulated_keychain::SimulatedKeychainCaKeyStore::new(
+                &self.keychain,
+                build,
+                vec![build.to_path_buf()],
+                interaction,
+            ),
+        )
+    }
+
+    /// The context of `build` (the repair's: dialogs allowed; the launch
+    /// check's: none).
+    fn context(&self, build: &std::path::Path) -> Fixture {
+        use ah_proxy_ca_custody::KeystoreInteraction;
+        let mut fixture = mac(self.store(build, KeystoreInteraction::Allowed));
+        fixture.ctx.launch_key_store = self.store(build, KeystoreInteraction::NotAllowed);
+        fixture
+    }
+
+    fn approve(&self) {
+        use ah_proxy_ca_custody::simulated_keychain::{Approval, State};
+        let mut state = State::load(&self.keychain).expect("state");
+        state.approval = Approval::Approve;
+        state.save(&self.keychain).expect("save");
+    }
+
+    fn dialogs(&self) -> usize {
+        ah_proxy_ca_custody::simulated_keychain::State::load(&self.keychain)
+            .expect("state")
+            .dialogs()
+    }
+}
+
+/// After an upgrade `ah health` reports that this build cannot read the
+/// device CA's key, with the fix, besides the access list naming the
+/// previous build; it shows no dialog.
+#[cfg(debug_assertions)]
+#[test]
+#[serial_test::parallel(env)]
+fn health_reports_a_key_this_build_cannot_read_after_an_upgrade() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    a.ctx.device_ca().load_or_generate(&[]).expect("build A creates the device CA");
+    // Build B shares A's state directory: one device.
+    let mut b = upgrade.context(&upgrade.build_b);
+    b.ctx.state_dir = a.ctx.state_dir.clone();
+    let report = checks(&b.ctx, &inspect(&b.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert_eq!(local.key_storage, KeyStorage::OsStore);
+    assert!(
+        any_problem(local, "access list is not this installation"),
+        "{local:?}"
+    );
+    assert!(
+        any_problem(local, "cannot read the private key without an approval"),
+        "{local:?}"
+    );
+    assert!(any_problem(local, "Always Allow"), "{local:?}");
+    assert_eq!(upgrade.dialogs(), 0, "health shows no dialog");
+    // Build A itself is fine.
+    let report = checks(&a.ctx, &inspect(&a.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert!(
+        !any_problem(local, "cannot read the private key"),
+        "{local:?}"
+    );
+}
+
+/// The repair re-binds the key with one approval (the read of the old
+/// item), after which build B reads it with no dialog; denied, it fails
+/// and changes nothing.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_repair_rebinds_the_key_to_the_new_build_with_one_approval() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    let (ca, _) = a.ctx.device_ca().load_or_generate(&[]).expect("device CA");
+    let mut b = upgrade.context(&upgrade.build_b);
+    b.ctx.state_dir = a.ctx.state_dir.clone();
+    b.trust.set(ca.cert_pem(), TrustState::Trusted);
+
+    // Denied at the dialog: the change fails, the key stays A's.
+    let report = repair(&b.ctx, &mut Operator::yes_to_all(), Mode::Apply).await;
+    let restore: Vec<_> = report
+        .changes
+        .iter()
+        .filter(|change| change.action == Action::RestrictKeyAccess)
+        .collect();
+    assert_eq!(restore.len(), 1, "{:#?}", report.changes);
+    assert_eq!(restore[0].outcome, Outcome::Failed, "{:#?}", report.changes);
+    assert_ne!(report.exit_code(), 0);
+    assert_eq!(upgrade.dialogs(), 1);
+
+    // Approved: re-bound, and the launch check passes with no dialog.
+    upgrade.approve();
+    let report = repair(&b.ctx, &mut Operator::yes_to_all(), Mode::Apply).await;
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.action == Action::RestrictKeyAccess
+                && change.outcome == Outcome::Done),
+        "{:#?}",
+        report.changes
+    );
+    assert_eq!(report.exit_code(), 0, "{:#?}", report.checks);
+    assert_eq!(upgrade.dialogs(), 2, "one more dialog: the approval");
+    let report = checks(&b.ctx, &inspect(&b.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert!(local.problems.is_empty(), "{local:?}");
+    assert!(
+        b.ctx.launch_key_store.get(&ca.metadata().sha256).expect("read").is_some(),
+        "build B's launch reads the key"
+    );
+    assert_eq!(upgrade.dialogs(), 2, "without a dialog");
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_passing_setup_changes_nothing() {
@@ -848,17 +1003,104 @@ async fn a_passing_setup_changes_nothing() {
     assert!(operator.asked.is_empty());
 }
 
-// ---- The privileged command lines -------------------------------------------
+// ---- The `security` command lines (decision Q107) ------------------------
 
+/// A `security` that records every argv and answers from a script: each
+/// subcommand (`argv[1]`) maps to its output; an unscripted one succeeds
+/// silently.
+#[derive(Default)]
+struct RecordingSecurity {
+    calls: Mutex<Vec<Vec<String>>>,
+    answers: HashMap<&'static str, super::system_trust::CommandOutput>,
+}
+
+impl RecordingSecurity {
+    const HOME: &'static str = "/Users/someone";
+    const KEYCHAIN: &'static str = "/Users/someone/Library/Keychains/login.keychain-db";
+
+    fn new() -> Self {
+        let mut security = Self::default();
+        security.answer(
+            "login-keychain",
+            true,
+            &format!("    \"{}\"\n", Self::KEYCHAIN),
+            "",
+        );
+        security
+    }
+
+    fn answer(&mut self, subcommand: &'static str, success: bool, stdout: &str, stderr: &str) {
+        self.answers.insert(
+            subcommand,
+            super::system_trust::CommandOutput {
+                success,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            },
+        );
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().expect("lock").clone()
+    }
+}
+
+impl super::system_trust::CommandRunner for &RecordingSecurity {
+    fn run(&self, argv: &[String]) -> Result<super::system_trust::CommandOutput, String> {
+        self.calls.lock().expect("lock").push(argv.to_vec());
+        Ok(argv
+            .get(1)
+            .and_then(|subcommand| self.answers.get(subcommand.as_str()))
+            .cloned()
+            .unwrap_or(super::system_trust::CommandOutput {
+                success: true,
+                ..Default::default()
+            }))
+    }
+}
+
+/// Every command is `/usr/bin/security` itself, run as this process's user:
+/// never `sudo`, `osascript` or a shell (decision Q107).
+fn assert_security_as_the_user(calls: &[Vec<String>]) {
+    for call in calls {
+        assert_eq!(call[0], "/usr/bin/security", "{call:?}");
+        for word in call {
+            assert!(
+                ![
+                    "sudo",
+                    "/usr/bin/sudo",
+                    "osascript",
+                    "/usr/bin/osascript",
+                    "/bin/sh",
+                    "-c"
+                ]
+                .contains(&word.as_str())
+                    && !word.contains("with administrator privileges"),
+                "{call:?}"
+            );
+        }
+    }
+}
+
+/// The trust change: the admin-domain SSL trust of the CA, with the
+/// certificate added to the user's login keychain (not the System keychain,
+/// which only root may write), by `security` run as the user, each word one
+/// argv element.
 #[test]
 #[serial_test::parallel(env)]
-fn trust_commands_trust_for_ssl_only_in_the_system_keychain() {
-    use super::system_trust::{
-        Elevation, choose_elevation, elevated_argv, trust_commands, untrust_commands,
-    };
-    let commands = trust_commands("/tmp/x/proxy-ca.pem");
+fn the_trust_change_runs_security_as_the_user_in_the_admin_domain() {
+    use super::system_trust::SecurityCli;
+    let security = RecordingSecurity::new();
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .trust(&remote_ca_pem())
+        .expect("trusted");
+    let calls = security.calls();
+    assert_security_as_the_user(&calls);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], ["/usr/bin/security", "login-keychain"]);
+    let add = &calls[1];
     assert_eq!(
-        commands[0],
+        add[..add.len() - 1],
         [
             "/usr/bin/security",
             "add-trusted-cert",
@@ -868,135 +1110,315 @@ fn trust_commands_trust_for_ssl_only_in_the_system_keychain() {
             "-p",
             "ssl",
             "-k",
-            "/Library/Keychains/System.keychain",
-            "/tmp/x/proxy-ca.pem"
+            RecordingSecurity::KEYCHAIN,
         ]
     );
-    let untrust = untrust_commands("/tmp/x/proxy-ca.pem", "ABCD");
-    assert_eq!(untrust[0][1], "remove-trusted-cert");
-    assert_eq!(untrust[1][1..4], ["delete-certificate", "-Z", "ABCD"]);
-
-    assert_eq!(
-        choose_elevation(true, false),
-        Elevation::AuthorizationPrompt
-    );
-    assert_eq!(choose_elevation(true, true), Elevation::Sudo);
-    assert_eq!(choose_elevation(false, false), Elevation::Sudo);
-
-    let sudo = elevated_argv(&commands, Elevation::Sudo, "why");
-    assert_eq!(sudo[..3], ["/usr/bin/sudo", "/bin/sh", "-c"]);
     assert!(
-        sudo[3].starts_with("'/usr/bin/security' 'add-trusted-cert' '-d'"),
-        "{}",
-        sudo[3]
+        !add.iter().any(|word| word.contains("System.keychain")),
+        "{add:?}"
     );
-    // A path with a quote cannot break out of the shell word.
-    let tricky = elevated_argv(&trust_commands("/tmp/it's.pem"), Elevation::Sudo, "why");
-    assert!(tricky[3].ends_with(r"'/tmp/it'\''s.pem'"), "{}", tricky[3]);
-    let prompt = elevated_argv(
-        &commands,
-        Elevation::AuthorizationPrompt,
-        "Agent \"Harbor\"",
-    );
-    assert_eq!(prompt[0], "/usr/bin/osascript");
-    assert!(
-        prompt[2].contains("with administrator privileges"),
-        "{}",
-        prompt[2]
-    );
-    assert!(prompt[2].contains(r#"Agent \"Harbor\""#), "{}", prompt[2]);
-
-    // The session's elevation (decision Q102 keeps this selection until the
-    // mechanism is replaced): the authorization prompt only in a graphical
-    // session that is not an SSH session; `sudo` otherwise, also when the
-    // graphical state could not be read.
-    let session = |gui_session, ssh_env| SessionSignals {
-        ssh_env,
-        gui_session,
-        ..SessionSignals::default()
-    };
-    assert_eq!(
-        session(Some(true), false).elevation(),
-        Elevation::AuthorizationPrompt
-    );
-    assert_eq!(session(Some(true), true).elevation(), Elevation::Sudo);
-    assert_eq!(session(Some(false), false).elevation(), Elevation::Sudo);
-    assert_eq!(session(None, false).elevation(), Elevation::Sudo);
+    // The last word is the certificate file the mechanism wrote, removed
+    // once the call returns.
+    let cert = std::path::Path::new(add.last().expect("cert path"));
+    assert!(cert.ends_with("proxy-ca.pem"), "{cert:?}");
+    assert!(!cert.exists(), "the temporary certificate file is removed");
 }
 
-/// Undo AppleScript's string-literal escapes (`\\`, `\"`) in `literal`.
-fn applescript_unescape(literal: &str) -> String {
-    let mut out = String::new();
-    let mut chars = literal.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            out.extend(chars.next());
-        } else {
-            out.push(c);
-        }
+/// The removal of a stale CA: its admin-domain trust setting, with the same
+/// mechanism, then the certificate from the login keychain when it is there.
+#[test]
+#[serial_test::parallel(env)]
+fn the_removal_uses_the_same_domain_and_mechanism() {
+    use super::system_trust::{SecurityCli, sha1_hex};
+    let pem = remote_ca_pem();
+    let der = super::pem_to_der(&pem).expect("der");
+    let sha1 = sha1_hex(&der);
+
+    let mut security = RecordingSecurity::new();
+    security.answer(
+        "find-certificate",
+        true,
+        &format!(
+            "keychain: \"{}\"\nSHA-256 hash: 00\nSHA-1 hash: {}\n",
+            RecordingSecurity::KEYCHAIN,
+            sha1.to_lowercase()
+        ),
+        "",
+    );
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .untrust(&pem, &der)
+        .expect("removed");
+    let calls = security.calls();
+    assert_security_as_the_user(&calls);
+    let words: Vec<Vec<&str>> =
+        calls.iter().map(|call| call.iter().map(String::as_str).collect()).collect();
+    assert_eq!(words.len(), 4, "{words:?}");
+    assert_eq!(
+        words[0][..3],
+        ["/usr/bin/security", "remove-trusted-cert", "-d"]
+    );
+    assert!(words[0][3].ends_with("proxy-ca.pem"), "{words:?}");
+    assert_eq!(words[1], ["/usr/bin/security", "login-keychain"]);
+    assert_eq!(
+        words[2],
+        [
+            "/usr/bin/security",
+            "find-certificate",
+            "-a",
+            "-Z",
+            RecordingSecurity::KEYCHAIN
+        ]
+    );
+    assert_eq!(
+        words[3],
+        [
+            "/usr/bin/security",
+            "delete-certificate",
+            "-Z",
+            sha1.as_str(),
+            RecordingSecurity::KEYCHAIN
+        ]
+    );
+
+    // Not in the login keychain (an earlier version's copy in the System
+    // keychain, say): only the trust setting is removed; nothing asks for
+    // root.
+    let mut security = RecordingSecurity::new();
+    security.answer("find-certificate", true, "SHA-1 hash: 0123\n", "");
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .untrust(&pem, &der)
+        .expect("removed");
+    let calls = security.calls();
+    assert_security_as_the_user(&calls);
+    assert!(
+        !calls.iter().any(|call| call[1] == "delete-certificate"),
+        "{calls:?}"
+    );
+
+    // A trust setting already gone counts as removed; the certificate is
+    // still deleted.
+    let mut security = RecordingSecurity::new();
+    security.answer(
+        "remove-trusted-cert",
+        false,
+        "",
+        "SecTrustSettingsRemoveTrustSettings: The specified item could not be found in the \
+         keychain.\n",
+    );
+    security.answer(
+        "find-certificate",
+        true,
+        &format!("SHA-1 hash: {sha1}\n"),
+        "",
+    );
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .untrust(&pem, &der)
+        .expect("already removed");
+    assert!(
+        security.calls().iter().any(|call| call[1] == "delete-certificate"),
+        "{:?}",
+        security.calls()
+    );
+
+    // Any other failure of the trust settings call stops the removal and
+    // carries `security`'s message, which the diagnosis reads.
+    let mut security = RecordingSecurity::new();
+    security.answer(
+        "remove-trusted-cert",
+        false,
+        "",
+        "SecTrustSettingsRemoveTrustSettings: The authorization was canceled by the user.\n",
+    );
+    let error = SecurityCli::new(&security, RecordingSecurity::HOME)
+        .untrust(&pem, &der)
+        .expect_err("cancelled");
+    assert_eq!(
+        super::system_trust::diagnose(&error, &at_the_screen()).reason,
+        Some(FailureReason::AuthorizationCanceled)
+    );
+    assert_eq!(security.calls().len(), 1, "{:?}", security.calls());
+}
+
+/// A failed trust settings call carries `security`'s stderr, from which the
+/// diagnosis reads the fleet Mac's -60007 failure.
+#[test]
+#[serial_test::parallel(env)]
+fn a_failed_trust_change_carries_securitys_message() {
+    use super::system_trust::SecurityCli;
+    let mut security = RecordingSecurity::new();
+    security.answer(
+        "add-trusted-cert",
+        false,
+        "",
+        "SecTrustSettingsSetTrustSettings: The authorization was denied since no user \
+         interaction was possible.\n",
+    );
+    let error = SecurityCli::new(&security, RecordingSecurity::HOME)
+        .trust(&remote_ca_pem())
+        .expect_err("failed");
+    assert!(
+        error.output.contains("no user interaction was possible"),
+        "{error:?}"
+    );
+    assert_eq!(
+        super::system_trust::diagnose(&error, &ssh_with_another_console_user()).reason,
+        Some(FailureReason::InteractionNotPossible)
+    );
+
+    // A login keychain that cannot be named stops before any trust change.
+    let mut security = RecordingSecurity::new();
+    security.answer("login-keychain", true, "\n", "");
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .trust(&remote_ca_pem())
+        .expect_err("no keychain");
+    assert_eq!(security.calls().len(), 1, "{:?}", security.calls());
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn securitys_listings_are_read() {
+    use super::system_trust::{listing_has_sha1, parse_keychain_path};
+    assert_eq!(
+        parse_keychain_path("    \"/Users/a b/Library/Keychains/login.keychain-db\"\n").as_deref(),
+        Some("/Users/a b/Library/Keychains/login.keychain-db")
+    );
+    assert_eq!(
+        parse_keychain_path("/Users/x/login.keychain\n").as_deref(),
+        Some("/Users/x/login.keychain")
+    );
+    assert_eq!(parse_keychain_path("  \n"), None);
+    assert_eq!(parse_keychain_path("\"\""), None);
+
+    let listing = "keychain: \"/k\"\nSHA-256 hash: AA\nSHA-1 hash: 0A1B\nkeychain: \"/k\"\n";
+    assert!(listing_has_sha1(listing, "0a1b"));
+    assert!(
+        !listing_has_sha1(listing, "AA"),
+        "the SHA-256 line is not the SHA-1"
+    );
+    assert!(!listing_has_sha1("", "0A1B"));
+}
+
+/// The login keychain the CA is added to must be a keychain file inside the
+/// user's own home; anything else `security login-keychain` names is refused
+/// before any trust change runs.
+#[test]
+#[serial_test::parallel(env)]
+fn only_a_keychain_inside_the_users_home_is_written() {
+    use super::system_trust::{SecurityCli, check_login_keychain};
+    let home = std::path::Path::new("/Users/a b");
+    for accepted in [
+        "/Users/a b/Library/Keychains/login.keychain-db",
+        "/Users/a b/Library/Keychains/login.keychain",
+        "/Users/a b/Library/Keychains/we\"ird name.keychain-db",
+    ] {
+        assert_eq!(check_login_keychain(accepted, home), Ok(()), "{accepted}");
     }
-    out
+    for refused in [
+        "/Library/Keychains/System.keychain",
+        "/Users/other/Library/Keychains/login.keychain-db",
+        "/Users/a bc/Library/Keychains/login.keychain-db",
+        "/Users/a b/../other/Library/Keychains/login.keychain-db",
+        "/Users/a b/./Library/Keychains/login.keychain-db",
+        "/Users/a b//Library/Keychains/login.keychain-db",
+        "Library/Keychains/login.keychain-db",
+        "/Users/a b/Library/Keychains/login.plist",
+        "/Users/a b",
+        "",
+    ] {
+        assert!(check_login_keychain(refused, home).is_err(), "{refused:?}");
+    }
+    assert!(
+        check_login_keychain("/Users/a b/login.keychain-db", std::path::Path::new("")).is_err(),
+        "an unknown home accepts nothing"
+    );
+
+    for printed in [
+        "    \"/Library/Keychains/System.keychain\"\n",
+        "    \"/Users/someone/../root/login.keychain-db\"\n",
+    ] {
+        let mut security = RecordingSecurity::new();
+        security.answer("login-keychain", true, printed, "");
+        let error = SecurityCli::new(&security, RecordingSecurity::HOME)
+            .trust(&remote_ca_pem())
+            .expect_err("refused");
+        assert!(error.output.contains("not a keychain inside"), "{error:?}");
+        assert_eq!(security.calls().len(), 1, "{:?}", security.calls());
+    }
 }
 
-/// The `osascript` program decodes, as AppleScript and then as `/bin/sh`,
-/// to exactly the argv of each command, even when the certificate path
-/// carries every character that is special to either language: a hostile
-/// `$TMPDIR` can neither end the AppleScript string nor run a command of its
-/// own under administrator rights.
+/// `remove-trusted-cert` in an admin domain that holds no trust settings at
+/// all fails with `errSecNoTrustSettings`: the trust is already gone, so the
+/// removal goes on to the login keychain.
+#[test]
+#[serial_test::parallel(env)]
+fn a_domain_without_trust_settings_counts_as_removed() {
+    use super::system_trust::{SecurityCli, sha1_hex};
+    let pem = remote_ca_pem();
+    let der = super::pem_to_der(&pem).expect("der");
+    let mut security = RecordingSecurity::new();
+    security.answer(
+        "remove-trusted-cert",
+        false,
+        "",
+        "SecTrustSettingsRemoveTrustSettings: No Trust Settings were found.\n",
+    );
+    security.answer(
+        "find-certificate",
+        true,
+        &format!("SHA-1 hash: {}\n", sha1_hex(&der)),
+        "",
+    );
+    SecurityCli::new(&security, RecordingSecurity::HOME)
+        .untrust(&pem, &der)
+        .expect("already removed");
+    assert!(
+        security.calls().iter().any(|call| call[1] == "delete-certificate"),
+        "{:?}",
+        security.calls()
+    );
+}
+
+/// Under `sudo` the change is refused before `security` runs: root's login
+/// keychain is out of reach of the user's agents (decision Q107).
+#[test]
+#[serial_test::parallel(env)]
+fn a_trust_change_under_sudo_is_refused() {
+    use super::system_trust::refuse_sudo;
+    let error = refuse_sudo(0, Some("501")).expect_err("under sudo");
+    assert!(error.output.contains("without sudo"), "{error:?}");
+    assert!(refuse_sudo(501, None).is_ok());
+    assert!(
+        refuse_sudo(501, Some("501")).is_ok(),
+        "SUDO_UID alone, not root"
+    );
+    assert!(refuse_sudo(0, None).is_ok(), "root's own login (no sudo)");
+}
+
+/// A hostile certificate path reaches the program as exactly one argument:
+/// the real runner never goes through a shell. `/bin/sh` here only prints
+/// its arguments; the path is never interpreted.
 #[cfg(unix)]
 #[test]
 #[serial_test::parallel(env)]
-fn the_authorization_prompt_script_quotes_a_hostile_path() {
-    use super::system_trust::{Elevation, elevated_argv, shell_script, untrust_commands};
+fn the_runner_passes_each_word_as_one_argument() {
+    use super::system_trust::{CommandRunner as _, ProcessRunner};
     let hostile = "/tmp/a\"b\\c'd $(touch pwned) `id` ;e\n\" & do shell script \"id\" & \"";
-    let commands = untrust_commands(hostile, "ABCD");
-    let argv = elevated_argv(&commands, Elevation::AuthorizationPrompt, "why");
-    let program = &argv[2];
-
-    // The AppleScript: one string literal, whose closing quote is the one
-    // before ` with prompt`, and nothing unescaped in between.
-    let body = program
-        .strip_prefix("do shell script \"")
-        .and_then(|rest| rest.strip_suffix("\" with prompt \"why\" with administrator privileges"))
-        .unwrap_or_else(|| panic!("unexpected program: {program}"));
-    let mut escaped = false;
-    for c in body.chars() {
-        assert!(
-            escaped || c != '"',
-            "an unescaped quote ends the literal early: {body}"
-        );
-        escaped = !escaped && c == '\\';
-    }
-    let script = applescript_unescape(body);
-    assert_eq!(script, shell_script(&commands));
-    // `sudo` hands the same script to `/bin/sh -c`, with no AppleScript layer.
-    assert_eq!(
-        elevated_argv(&commands, Elevation::Sudo, "why")[3],
-        shell_script(&commands)
-    );
-
-    // The shell: each command's words come back unchanged (`printf` stands
-    // in for `security`, and nothing else runs).
-    for (index, command) in commands.iter().enumerate() {
-        let one = shell_script(std::slice::from_ref(command));
-        let echoed = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!(
-                "printf '%s\\0' {}",
-                one.split_once(' ').map_or("", |(_, words)| words)
-            ))
-            .current_dir(std::env::temp_dir())
-            .output()
-            .expect("run /bin/sh");
-        assert!(echoed.status.success(), "command {index}: {echoed:?}");
-        let words: Vec<String> = echoed
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|word| !word.is_empty())
-            .map(|word| String::from_utf8_lossy(word).into_owned())
-            .collect();
-        assert_eq!(words, command[1..], "command {index}");
-    }
+    let argv: Vec<String> = [
+        "/bin/sh",
+        "-c",
+        "printf '%s\\0' \"$@\"",
+        "sh",
+        "remove-trusted-cert",
+        "-d",
+        hostile,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let output = ProcessRunner.run(&argv).expect("run /bin/sh");
+    assert!(output.success, "{output:?}");
+    let words: Vec<&str> = output.stdout.split('\0').filter(|word| !word.is_empty()).collect();
+    assert_eq!(words, ["remove-trusted-cert", "-d", hostile]);
+    assert!(ProcessRunner.run(&["/nonexistent/security".to_string()]).is_err());
 }
 
 /// A session probe that does not finish in time is abandoned, and killed,
@@ -1214,7 +1636,7 @@ async fn the_key_file_is_deleted_once_the_credential_holds_the_key() {
 
 use super::repair::{Change, RepairReport};
 use super::system_trust::{
-    APPLESCRIPT_USER_CANCELED, ERR_AUTHORIZATION_CANCELED, ERR_AUTHORIZATION_DENIED,
+    ERR_AUTHORIZATION_CANCELED, ERR_AUTHORIZATION_DENIED,
     ERR_AUTHORIZATION_INTERACTION_NOT_ALLOWED, ERR_SEC_INTERACTION_NOT_ALLOWED, PromptReach,
     acting_uid, diagnose, tmux_environment_has_ssh,
 };
@@ -1252,6 +1674,7 @@ fn check(role: CaRole, problems: &[&str]) -> CaCheck {
         key_storage: KeyStorage::OsStore,
         trusted: Some(problems.is_empty()),
         stale: false,
+        report_unavailable: None,
         problems: problems.iter().map(|problem| (*problem).to_string()).collect(),
     }
 }
@@ -1396,29 +1819,26 @@ fn the_session_probe_helpers_read_sudo_and_tmux() {
 #[serial_test::parallel(env)]
 fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
     let needs_screen = [
-        TrustCallError::from_output(
-            "0:180: execution error: The authorization was denied since no user interaction was \
-             possible. (-60007)",
-        ),
+        TrustCallError {
+            code: Some(ERR_AUTHORIZATION_INTERACTION_NOT_ALLOWED),
+            output: String::new(),
+        },
         TrustCallError {
             code: Some(ERR_SEC_INTERACTION_NOT_ALLOWED),
             output: "User interaction is not allowed.".to_string(),
         },
-        // `security` prints the framework's message without the code, and
-        // osascript ends with the shell script's exit status.
+        // `security` prints the framework's message without the code: the
+        // fleet Mac's failure.
         TrustCallError::from_output(
-            "0:180: execution error: SecTrustSettingsSetTrustSettings: The authorization was \
-             denied since no user interaction was possible. (1)",
+            "SecTrustSettingsSetTrustSettings: The authorization was denied since no user \
+             interaction was possible.\n",
         ),
     ];
-    assert_eq!(
-        needs_screen[0].code,
-        Some(ERR_AUTHORIZATION_INTERACTION_NOT_ALLOWED)
-    );
-    assert_eq!(needs_screen[2].code, Some(1));
+    assert_eq!(needs_screen[2].code, None);
     for error in &needs_screen {
-        // The failure the operator met with the user at the screen in the
-        // graphical session (decision Q102): not blamed on an absent user.
+        // With the user at the screen in the graphical session, not blamed
+        // on an absent user; the message names what else keeps the dialog
+        // away (decision Q107).
         let diagnosis = diagnose(error, &at_the_screen());
         assert_eq!(
             diagnosis.reason,
@@ -1430,7 +1850,7 @@ fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
                 .message
                 .contains("could not present the macOS trust-settings authorization")
                 && diagnosis.message.contains("nobody being at the screen is not the cause")
-                && diagnosis.message.contains("from a terminal on the Mac itself")
+                && diagnosis.message.contains("without sudo and outside tmux or screen")
                 && diagnosis.message.contains("ah health fix-proxy-trust"),
             "{}",
             diagnosis.message
@@ -1442,8 +1862,7 @@ fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
             diagnosis.message
         );
 
-        // A remote-looking session, or one whose signals could not be read:
-        // wording true whether or not someone was at the screen.
+        // A remote-looking session, or one whose signals could not be read.
         for session in [
             ssh_with_another_console_user(),
             SessionSignals {
@@ -1463,7 +1882,7 @@ fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
                     .message
                     .contains("could not present the macOS trust-settings authorization")
                     && diagnosis.message.contains("when nobody is at the Mac's screen")
-                    && diagnosis.message.contains("also been seen with the user at the screen")
+                    && diagnosis.message.contains("without sudo")
                     && diagnosis.message.contains("Screen Sharing")
                     && diagnosis.message.contains("ah health fix-proxy-trust"),
                 "{}",
@@ -1482,10 +1901,12 @@ fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
         "interaction-not-possible"
     );
 
-    // Cancelled: a distinct message, which names the Mac's screen only when
-    // the session looks remote.
-    let cancelled = TrustCallError::from_output("0:180: execution error: User canceled. (-128)");
-    assert_eq!(cancelled.code, Some(APPLESCRIPT_USER_CANCELED));
+    // Cancelled (`security`'s message for -60006): a distinct message, which
+    // names the Mac's screen only when the session looks remote.
+    let cancelled = TrustCallError::from_output(
+        "SecTrustSettingsSetTrustSettings: The authorization was canceled by the user.\n",
+    );
+    assert_eq!(cancelled.code, None);
     let here = diagnose(&cancelled, &at_the_screen());
     assert_eq!(here.reason, Some(FailureReason::AuthorizationCanceled));
     assert!(here.message.contains("was cancelled"), "{}", here.message);
@@ -1516,17 +1937,32 @@ fn a_failed_trust_call_is_diagnosed_from_its_error_code() {
         Some(FailureReason::AuthorizationCanceled)
     );
 
-    let denied = TrustCallError {
-        code: Some(ERR_AUTHORIZATION_DENIED),
-        output: "The authorization was denied.".to_string(),
-    };
-    let diagnosis = diagnose(&denied, &at_the_screen());
-    assert_eq!(diagnosis.reason, Some(FailureReason::AuthorizationDenied));
-    assert!(
-        diagnosis.message.contains("administrator"),
-        "{}",
-        diagnosis.message
-    );
+    // Denied: by code, and by `security`'s messages for -60005 and -25293.
+    for denied in [
+        TrustCallError {
+            code: Some(ERR_AUTHORIZATION_DENIED),
+            output: String::new(),
+        },
+        TrustCallError::from_output(
+            "SecTrustSettingsSetTrustSettings: The authorization was denied.\n",
+        ),
+        TrustCallError::from_output(
+            "SecTrustSettingsSetTrustSettings: The user name or passphrase you entered is not \
+             correct.\n",
+        ),
+    ] {
+        let diagnosis = diagnose(&denied, &at_the_screen());
+        assert_eq!(
+            diagnosis.reason,
+            Some(FailureReason::AuthorizationDenied),
+            "{denied:?}"
+        );
+        assert!(
+            diagnosis.message.contains("administrator"),
+            "{}",
+            diagnosis.message
+        );
+    }
 
     let other = TrustCallError::from_output("security: SecCertificateAddToKeychain: disk full");
     assert_eq!(other.code, None);
@@ -1556,8 +1992,8 @@ async fn both_cas_failing_to_be_trusted_exit_non_zero_and_say_why() {
     }));
     *fixture.trust.session.lock().expect("lock") = at_the_screen();
     *fixture.trust.failure.lock().expect("lock") = Some(TrustCallError::from_output(
-        "0:180: execution error: SecTrustSettingsSetTrustSettings: The authorization was denied \
-         since no user interaction was possible. (1)",
+        "SecTrustSettingsSetTrustSettings: The authorization was denied since no user \
+         interaction was possible.",
     ));
 
     let mut operator = Operator::yes_to_all();
@@ -1613,7 +2049,7 @@ async fn a_partly_trusted_device_exits_non_zero() {
     }));
     *fixture.trust.session.lock().expect("lock") = at_the_screen();
     *fixture.trust.failure.lock().expect("lock") = Some(TrustCallError::from_output(
-        "0:180: execution error: User canceled. (-128)",
+        "SecTrustSettingsSetTrustSettings: The authorization was canceled by the user.",
     ));
     let mut operator = Operator::yes_to_all();
     let report = repair(&fixture.ctx, &mut operator, Mode::Apply).await;
@@ -1715,11 +2151,9 @@ async fn a_remote_looking_session_is_told_where_the_prompt_appears() {
     let report = repair(&fixture.ctx, &mut operator, Mode::Apply).await;
     assert_eq!(operator.asked, vec![Action::TrustCa]);
     assert!(
-        operator
-            .said
-            .iter()
-            .any(|line| line.contains("macOS shows on the Mac's own screen")
-                && line.contains("tmux session was last attached over SSH")),
+        operator.said.iter().any(|line| line
+            .contains("macOS shows in its own dialog on the Mac's screen")
+            && line.contains("tmux session was last attached over SSH")),
         "{:?}",
         operator.said
     );

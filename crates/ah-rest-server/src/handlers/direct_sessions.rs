@@ -444,7 +444,7 @@ pub async fn daemon_channel_answer(
     let answer: DaemonDiffAnswer = serde_json::from_slice(&bytes).map_err(|err| {
         ServerError::BadRequest(format!("malformed answer: {err}")).into_response()
     })?;
-    if !state.daemon_channels.answer_diff(&org_id, &origin, &request_id, answer) {
+    if !state.daemon_channels.answer_json(&org_id, &origin, &request_id, answer) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
     Ok(StatusCode::OK.into_response())
