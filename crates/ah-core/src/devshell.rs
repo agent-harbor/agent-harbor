@@ -22,21 +22,50 @@ const NIX_LIVENESS_DEADLINE: Duration = Duration::from_secs(10);
 /// answers if it is not enough.
 const NIX_EVAL_DEADLINE: Duration = Duration::from_secs(120);
 
-/// Run `nix` with the arguments given and return its stdout, or `None` if it
-/// failed, could not be started, or did not finish within `deadline`.
+/// What one bounded `nix` invocation did.
+///
+/// `Failed` and `TimedOut` are kept apart because they justify opposite next
+/// moves: a `nix` that ANSWERED and said no is worth asking a different
+/// question, while a `nix` that ran out of time will run out of time again.
+enum NixOutcome {
+    Answered(String),
+    /// It ran and did not succeed, or could not be started at all.
+    Failed,
+    /// It did not finish within the deadline.
+    TimedOut,
+}
+
+impl NixOutcome {
+    /// The stdout of an invocation that answered, for the callers that do not
+    /// need to tell a refusal from a deadline.
+    fn answered(self) -> Option<String> {
+        match self {
+            NixOutcome::Answered(stdout) => Some(stdout),
+            NixOutcome::Failed | NixOutcome::TimedOut => None,
+        }
+    }
+}
+
+/// Run `nix` with the arguments given, bounded by `deadline`.
 ///
 /// `kill_on_drop` is what makes the deadline real: dropping the future that
 /// `timeout` abandons kills the child, so a `nix` wedged behind something
 /// else does not outlive the call that gave up on it.
-async fn nix_stdout(args: &[&str], deadline: Duration) -> Option<String> {
+async fn nix_stdout(args: &[&str], deadline: Duration) -> NixOutcome {
     let mut command = Command::new("nix");
     command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(deadline, command.output()).await.ok()?.ok()?;
-    output.status.success().then(|| String::from_utf8(output.stdout).ok()).flatten()
+    match tokio::time::timeout(deadline, command.output()).await {
+        Err(_) => NixOutcome::TimedOut,
+        Ok(Err(_)) => NixOutcome::Failed,
+        Ok(Ok(output)) => match String::from_utf8(output.stdout) {
+            Ok(stdout) if output.status.success() => NixOutcome::Answered(stdout),
+            _ => NixOutcome::Failed,
+        },
+    }
 }
 
 /// Extract devshell names from a flake.nix file
@@ -70,13 +99,25 @@ pub async fn devshell_names(root: &Path) -> Result<Vec<String>> {
     // regex fallback -- which is what the deliberately malformed flakes in
     // those tests need anyway -- is what answers.
     if let Some(current_system) = current_system().await {
-        if let Ok(shells) = devshell_names_for_system(&flake_path, current_system.trim()).await {
+        let (shells, timed_out) =
+            devshell_names_for_system(&flake_path, current_system.trim()).await;
+        if let Some(shells) = shells {
             return Ok(shells);
         }
 
-        // Fallback: try to get all devShells regardless of system
-        if let Ok(shells) = devshell_names_all_systems(&flake_path).await {
-            return Ok(shells);
+        // A `nix` that ran out of time on ONE system's `devShells` will run
+        // out of time on every system's, so the second strategy is skipped
+        // rather than paid for. Asking anyway cost each of the five tests
+        // below a second `NIX_EVAL_DEADLINE`: 2026-10-30, `Rust tests |
+        // aarch64-darwin`, they stopped timing out (the bound did that) and
+        // started reporting `SLOW [>240.000s]` instead -- two deadlines back
+        // to back. A `nix` that ANSWERED and said no is a different case, and
+        // still worth the second question.
+        if !timed_out {
+            // Fallback: try to get all devShells regardless of system
+            if let Ok(shells) = devshell_names_all_systems(&flake_path).await {
+                return Ok(shells);
+            }
         }
     }
 
@@ -98,12 +139,16 @@ async fn current_system() -> Option<String> {
         NIX_LIVENESS_DEADLINE,
     )
     .await
+    .answered()
 }
 
 /// Try to get devshell names for `current_system` using nix eval
-async fn devshell_names_for_system(flake_path: &Path, current_system: &str) -> Result<Vec<String>> {
+async fn devshell_names_for_system(
+    flake_path: &Path,
+    current_system: &str,
+) -> (Option<Vec<String>>, bool) {
     let flake_ref = format!("{}#devShells.{}", flake_path.display(), current_system);
-    let json_str = nix_stdout(
+    let outcome = nix_stdout(
         &[
             "eval",
             "--json",
@@ -114,13 +159,12 @@ async fn devshell_names_for_system(flake_path: &Path, current_system: &str) -> R
         ],
         NIX_EVAL_DEADLINE,
     )
-    .await
-    .ok_or_else(|| anyhow::anyhow!("nix eval failed for devShells"))?;
-
-    let names: Vec<String> =
-        serde_json::from_str(&json_str).context("Failed to parse JSON output from nix eval")?;
-
-    Ok(names)
+    .await;
+    match outcome {
+        NixOutcome::Answered(json_str) => (serde_json::from_str(&json_str).ok(), false),
+        NixOutcome::Failed => (None, false),
+        NixOutcome::TimedOut => (None, true),
+    }
 }
 
 /// Try to get devshell names for all systems using nix eval
@@ -143,6 +187,7 @@ else builtins.attrNames (devShells.${builtins.head systems})"#;
         NIX_EVAL_DEADLINE,
     )
     .await
+    .answered()
     .ok_or_else(|| anyhow::anyhow!("nix eval failed for devShells (all systems)"))?;
 
     let names: Vec<String> = serde_json::from_str(&json_str)
