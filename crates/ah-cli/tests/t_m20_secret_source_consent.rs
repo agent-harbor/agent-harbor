@@ -27,6 +27,9 @@
 //! `cargo-nextest` runs one process per test, which is how this repository runs
 //! its suites; the third test needs none of it and uses an in-memory database.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -292,7 +295,9 @@ min-length = 8
 /// this test.
 #[cfg(unix)]
 #[test]
+#[serial_test::serial(env)]
 fn t_a_trusted_scope_secret_source_outside_the_workspace_needs_consent() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let fixture = Fixture::new();
     write_host_key(&fixture.ah_home, "id_rsa", HOST_KEY_SENTINEL);
     write_host_key(&fixture.ah_home, "id_rsa_rotated", HOST_KEY_SENTINEL);
@@ -459,7 +464,9 @@ fn t_a_trusted_scope_secret_source_outside_the_workspace_needs_consent() {
 /// The swap is actually performed here, after the configuration has been loaded
 /// and classified and before the loader opens anything.
 #[test]
+#[serial_test::serial(env)]
 fn t_secret_sources_are_re_checked_at_open_time() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let fixture = Fixture::new();
     write_host_key(&fixture.ah_home, "id_rsa", HOST_KEY_SENTINEL);
     let swapped = fixture.repo.join("ws.env");
@@ -588,6 +595,7 @@ min-length = 8
 /// Uses an in-memory database and no environment at all — the identity under test
 /// is the store's key, not the resolution path.
 #[test]
+#[serial_test::parallel(env)]
 fn t_secret_source_consent_identity_is_exact() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -1238,6 +1238,7 @@ mod tests {
     /// handled by `abort_or_continue` — and a predecessor still holding its PID
     /// file leaves the record in doubt.
     #[test]
+    #[serial_test::parallel(env)]
     fn in_doubt_is_resolved_only_by_the_predecessor_letting_go() {
         let record = |phase| super::super::handover::HandoverRecord {
             successor_pid: 2,

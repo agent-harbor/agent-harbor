@@ -2671,6 +2671,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmTrafficCapReached(_) => {
                             "LlmTrafficCapReached".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxySilence(_) => {
+                            "ProxySilence".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4189,7 +4192,10 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionAccountSwitched(_)
         // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
         | ApiSessionEvent::LlmTraffic(_)
-        | ApiSessionEvent::LlmTrafficCapReached(_) => None,
+        | ApiSessionEvent::LlmTrafficCapReached(_)
+        // A session-silence incident (HD-AREQ2) is an anti-halting fact the
+        // AHR reader and the notification channel carry, not a timeline item.
+        | ApiSessionEvent::ProxySilence(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

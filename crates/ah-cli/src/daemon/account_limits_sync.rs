@@ -320,6 +320,7 @@ mod tests {
     /// Only a `409` whose body is a `local_seq_conflict` asks for renumbering;
     /// any other refusal stays a refusal.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_local_seq_conflict_asks_for_renumbering() {
         let conflict = r#"{"reason":"local_seq_conflict","resume_after_seq":41}"#;
         assert_eq!(
@@ -346,6 +347,7 @@ mod tests {
     /// The sync server is a catalog name from the user configuration: unset,
     /// empty and blank mean no sync; a URL is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_sync_server_is_a_catalog_name_of_the_user_configuration() {
         let (_dir, path) = config("[credentials.account-limits]\nsync-server = \"hub\"\n");
         assert_eq!(

@@ -927,6 +927,7 @@ pub mod macos {
         /// The probe of this Mac's session yields a user and a console owner
         /// (it reads only; it runs no privileged command).
         #[test]
+        #[serial_test::parallel(env)]
         fn the_session_probe_reads_the_users() {
             let signals = MacSystemTrust::new().session();
             assert!(signals.user_uid.is_some(), "{signals:?}");
@@ -948,6 +949,7 @@ pub mod macos {
         /// aarch64-darwin`: home `/var/lib/github-runners`, named keychain
         /// `/Library/Keychains/System.keychain`).
         #[test]
+        #[serial_test::parallel(env)]
         fn the_login_keychain_is_this_users() {
             let home = user_home();
             let named = ProcessRunner

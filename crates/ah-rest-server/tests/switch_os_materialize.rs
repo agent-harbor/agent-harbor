@@ -510,6 +510,7 @@ async fn e2e_switch_os_session_continues_on_target() {
         agent_type: AgentType::MockAgent,
         agent_name: None,
         workspace_path: target_root.clone(),
+        workspace_provider: None,
         history: vec![],
         observed_timeline: Some(timeline),
         queued_messages: vec!["continue on the new OS".to_string()],

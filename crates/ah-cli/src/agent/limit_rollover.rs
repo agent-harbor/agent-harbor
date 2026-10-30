@@ -433,6 +433,7 @@ mod tests {
     /// start; the same refusal after an answered request is not, nor is a
     /// limit known from before the launch, nor a response under the limit.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_weekly_refusal_on_the_first_request_is_a_limit_met_at_start() {
         let started = NOW_MS - 30_000;
 
@@ -491,6 +492,7 @@ mod tests {
     /// older than the period cannot hide an answer, so a refusal after it
     /// still counts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_an_answer_the_store_deduplicated_is_not_a_limit_met_at_start() {
         let started = NOW_MS - 30_000;
 
@@ -516,6 +518,7 @@ mod tests {
     /// Another window of the account seen earlier in the launch is an
     /// earlier answer, even when the window that holds was not part of it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_an_earlier_answer_on_another_window_is_not_a_limit_met_at_start() {
         let started = NOW_MS - 30_000;
         let reset_5h = ((NOW_MS - 25_000) / 1000 + 3_600).to_string();
@@ -539,6 +542,7 @@ mod tests {
     /// `isUsingOverage`: extra usage answered the request, so the agent ran
     /// and a failure after it is not a limit met at start.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_request_extra_usage_answered_is_not_a_limit_met_at_start() {
         let started = NOW_MS - 30_000;
         let at = NOW_MS - 20_000;
@@ -569,6 +573,7 @@ mod tests {
     /// replayable; `/dev/null`, which gives nothing, is.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_only_input_that_gives_nothing_back_can_be_replayed() {
         use std::os::fd::AsFd as _;
         let (reader, _writer) = std::io::pipe().expect("a pipe");
@@ -582,6 +587,7 @@ mod tests {
     /// The kept environment never shows its values when the launch state
     /// holding it is debug-printed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_kept_environment_does_not_debug_print_its_values() {
         let environment = LaunchEnvironment(vec![(
             OsString::from("FC10_FIXTURE_SECRET"),

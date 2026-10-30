@@ -13,6 +13,9 @@
 // which the recorder binds as a named pipe (no filesystem entry) on Windows.
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -75,7 +78,9 @@ fn request(session: &str, epoch: Option<u64>) -> AttachSessionTerminal {
 /// An unknown id and a dead session are refused, differently, and neither
 /// opens a PTY.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_attach_rejects_ended_and_unknown_sessions() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let socket_dir = socket_root("ah-m9-refuse-")?;
     // The executor resolves sessions under this directory, so the test decides
     // exactly which sessions exist.
@@ -126,6 +131,7 @@ async fn test_attach_rejects_ended_and_unknown_sessions() -> Result<()> {
 
 /// A stream answered for a different connection generation is not used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_attach_frames_are_fenced_by_connection_epoch() -> Result<()> {
     let (server_cfg, cert) = server_config();
     let endpoint = Endpoint::server(server_cfg, SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))?;

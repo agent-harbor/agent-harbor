@@ -39,10 +39,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(unix)]
+use ah_proxy_ca_custody::HandedOverCaKey;
 use ah_proxy_ca_custody::{
-    CaKeyStore, CaKeyStoreError, CustodyPlatform, FIX_PROXY_TRUST_COMMAND, HandedOverCaKey,
-    KeystoreInteraction, key_users,
+    CaKeyStore, CaKeyStoreError, CustodyPlatform, FIX_PROXY_TRUST_COMMAND, KeystoreInteraction,
+    key_users,
 };
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 use crate::remote::state::{CaStateError, dns_name_permitted};
@@ -66,7 +69,8 @@ pub const KEY_FIFO_NAME: &str = "key";
 pub const KEY_FIFO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The largest key payload line (a PKCS#8 P-256 or RSA-4096 key in PEM with
-/// its fingerprint fits several times over).
+/// its fingerprint fits several times over). The key pipe is Unix-only.
+#[cfg(unix)]
 const MAX_KEY_PAYLOAD_BYTES: usize = 8000;
 
 /// Whether `platform` uses a persistent device CA for the local proxy.
@@ -190,6 +194,7 @@ pub fn load_for_launch(dir: &Path, hosts: &[String]) -> Option<ProxyCa> {
 /// The key pipe's payload: one JSON line, `{"sha256": …, "key_pem": …}`,
 /// zeroed when dropped. Rendered piece by piece, so no unscrubbed copy of
 /// the key is left behind.
+#[cfg(unix)]
 fn key_payload_line(ca: &ProxyCa) -> Result<Zeroizing<String>, String> {
     let quoted = |value: &str| -> Result<Zeroizing<String>, String> {
         serde_json::to_string(value)

@@ -83,6 +83,8 @@
 //! [`HangEvidenceBundle`]: ah_hang_diag::HangEvidenceBundle
 //! [`BlockedCategory`]: ah_hang_diag::BlockedCategory
 
+use std::time::Duration;
+
 use ah_hang_diag::{
     BehaviourConclusion, BehaviourEvent, LadderEvent, StallConclusion, StallDelivery,
     StallReminder, StallSubject,
@@ -112,6 +114,12 @@ pub const LOOP_DETECTED: &str = "loop.detected";
 /// has made no meaningful progress for the configured timeout
 /// (`specs/Agent-Anti-Halting.md` § "Agent Thinking Stall Detector").
 pub const THINKING_STALL: &str = "thinking.stall";
+
+/// `proxy.silence` — the LLM proxy saw no request from the session for the
+/// configured threshold (`specs/Halt-Discovery.md` § "Session silence
+/// detection", HD-AREQ2). The cause-agnostic detector: every halt eventually
+/// looks like this, including the ones no other detector covers.
+pub const PROXY_SILENCE: &str = "proxy.silence";
 
 /// Set (by the REST executor) on a session's recorder when the session's
 /// server keeps no agent notification queue the recorder could publish to:
@@ -199,6 +207,184 @@ pub fn register_anti_halting_producer(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(process_timeout_kind(), AdmissionClass::HaltingAndStalls);
     allowlist.register(loop_detected_kind(), AdmissionClass::HaltingAndStalls);
     allowlist.register(thinking_stall_kind(), AdmissionClass::HaltingAndStalls);
+}
+
+/// The validated [`EventKind`] for [`PROXY_SILENCE`].
+///
+/// # Panics
+///
+/// Never in practice: the literal is checked by
+/// `the_class_one_kind_is_a_valid_event_kind`.
+#[must_use]
+pub fn proxy_silence_kind() -> EventKind {
+    EventKind::new(PROXY_SILENCE).expect("`proxy.silence` is a valid event kind")
+}
+
+/// Admit `proxy.silence` into class 1.
+///
+/// A registrar of its own, following its own detector: the silence detector
+/// runs in the LLM proxy, so a process that records a session **without** a
+/// proxy watching it has nothing that could raise one. A process that runs
+/// both calls both registrars.
+pub fn register_proxy_silence_producer(allowlist: &mut AdmissionAllowlist) {
+    allowlist.register(proxy_silence_kind(), AdmissionClass::HaltingAndStalls);
+}
+
+/// The coalescing key of a silent period: the session and the incident the
+/// proxy raised for it.
+///
+/// The incident id, not just the session, because "one incident per silent
+/// period" is the spec's unit: the next silent period is a new condition to
+/// read about, not the same one said again. New traffic retracts the
+/// standing line ([`AgentSessionProgress::withdraw_proxy_silence`]) before
+/// the next period can open one.
+#[must_use]
+pub fn proxy_silence_correlation_id(subject_session: &str, incident_id: &str) -> String {
+    format!("silence:{subject_session}:{incident_id}")
+}
+
+/// One silent period, as the recorder hands it to the channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySilence {
+    /// The incident the proxy raised; the coalescing key's second half.
+    pub incident_id: String,
+    /// The silence class: `awaiting_upstream`, `awaiting_tool`,
+    /// `error_returned` or `turn_ended` — a closed vocabulary.
+    pub class: String,
+    /// How long the session had been silent when the incident was raised.
+    pub silent: Duration,
+    /// The session's last exchange, as the proxy described it: its HTTP
+    /// method, the inference endpoint family it called and its status, each
+    /// drawn from a closed vocabulary
+    /// (`llm_api_proxy::traffic_capture::exchange_detail`). Deliberately
+    /// **not** the request path — the agent chooses that, and this string
+    /// ends up in a `trust: substrate` summary that an investigating agent
+    /// reads.
+    pub detail: String,
+}
+
+/// Compose the `summary` of a `proxy.silence` event.
+///
+/// **Reads only substrate-computed fields**: the closed-vocabulary class, the
+/// elapsed time, the session, and the proxy's own description of the exchange
+/// — its method, endpoint family and status, each matched against a fixed
+/// list rather than copied from the request, so not a byte of a body, a
+/// provider message, a request path or anything else the agent wrote can
+/// reach this line. This is the same trust boundary [`behaviour_summary`]
+/// enforces, and for the same reason.
+///
+/// Every silence that reaches this function is one that no open Anti-Halting
+/// Monitor incident explains. A silence that *is* explained is linked to that
+/// incident in the session's AHR file and never published here, because a
+/// second queue line for one condition is exactly the "second alarm"
+/// `specs/Halt-Discovery.md` § "Session silence detection" says not to raise.
+#[must_use]
+pub fn proxy_silence_summary(subject_session: &str, silence: &ProxySilence) -> String {
+    format!(
+        "the LLM proxy has seen no request from session {subject_session} for {}: {} ({}) — no \
+         known halting mechanism explains it",
+        human_duration(silence.silent),
+        silence.class,
+        silence.detail,
+    )
+}
+
+/// The event a silent period publishes: [`Trust::Substrate`], correlated per
+/// session and incident ([`proxy_silence_correlation_id`]).
+///
+/// No `follow_up`: there is no bundle to read and no process to drive. What
+/// the reader needs is the fact, which the summary states in full.
+///
+/// [`Trust::Substrate`]: crate::model::Trust::Substrate
+#[must_use]
+pub fn proxy_silence_event(
+    source: &str,
+    subject_session: &str,
+    silence: &ProxySilence,
+) -> NewEvent {
+    NewEvent::substrate(
+        proxy_silence_kind(),
+        EventSeverity::Warning,
+        source,
+        proxy_silence_summary(subject_session, silence),
+    )
+    .with_correlation_id(proxy_silence_correlation_id(
+        subject_session,
+        &silence.incident_id,
+    ))
+}
+
+/// What [`AgentSessionProgress::publish_proxy_silence`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SilencePublished {
+    /// The incident was published.
+    Published(NotificationEvent),
+    /// The session is waiting out a provider rate limit: it is silent on
+    /// purpose, and a halt alarm would be wrong.
+    SuppressedDuringRateLimitWait,
+}
+
+impl AgentSessionProgress {
+    /// Publish **one** `proxy.silence` for `silence` into
+    /// `recipient_session`'s queue, about the session running in
+    /// `subject_session`.
+    ///
+    /// Suppressed while `subject_session` is waiting out a provider rate
+    /// limit, exactly as a stall conclusion is
+    /// ([`AntiHaltingChannel::observe`]): a session that is deliberately
+    /// idle until its window resets has not halted, and the whole point of
+    /// classifying silence is to avoid the false alarms that made the
+    /// existing `complete_stall` signal unpublishable.
+    ///
+    /// The recipient and the subject session are separate arguments for the
+    /// same reason they are everywhere else here: a silent session the agent
+    /// **spawned** is reported to the spawner. The caller knows which.
+    pub async fn publish_proxy_silence(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        silence: &ProxySilence,
+    ) -> Result<SilencePublished, QueueError> {
+        if self.rate_limit_wait(org_id, subject_session).await.is_some() {
+            return Ok(SilencePublished::SuppressedDuringRateLimitWait);
+        }
+        let event = proxy_silence_event(self.source(), subject_session, silence);
+        self.queue()
+            .append(org_id, recipient_session, event)
+            .await
+            .map(SilencePublished::Published)
+    }
+
+    /// Retract the standing `proxy.silence` entry for `incident_id`, because
+    /// new LLM traffic ended the silent period.
+    ///
+    /// `Ok(None)` when nothing stood — the incident was suppressed, or the
+    /// entry was already retracted. That is the ordinary outcome, not an
+    /// error: a session that starts talking again must not cost the reader a
+    /// line.
+    pub async fn withdraw_proxy_silence(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        incident_id: &str,
+    ) -> Result<Option<Retraction>, QueueError> {
+        let correlation = proxy_silence_correlation_id(subject_session, incident_id);
+        let Some(standing) = self
+            .queue()
+            .find_live_correlated(
+                org_id,
+                recipient_session,
+                &proxy_silence_kind(),
+                &correlation,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.queue().retract(org_id, recipient_session, standing.id).await.map(Some)
+    }
 }
 
 /// The coalescing key of a behavioural detector's conclusion: the detector
@@ -646,6 +832,120 @@ impl AgentSessionProgress {
     }
 }
 
+/// How a silent session's recorder reaches the notification channel.
+///
+/// The recorder is the party that decides whether a silence is a halt — it
+/// owns the session's input stream and its launch arguments — but it is not
+/// the party that knows which database and tenant the session's queue lives
+/// in. That is the launcher's, which builds a
+/// [`ProductionProxySilenceNotifier`] and hands it over; a test stands in
+/// with its own implementation.
+#[async_trait::async_trait]
+pub trait ProxySilenceNotifier: Send + Sync {
+    /// Publish the incident that opened a silent period.
+    async fn publish_silence(&self, silence: &ProxySilence) -> Result<(), String>;
+    /// Retract the standing incident, because new LLM traffic ended it.
+    async fn withdraw_silence(&self, incident_id: &str) -> Result<(), String>;
+}
+
+/// The production [`ProxySilenceNotifier`]: an [`AgentSessionProgress`] and
+/// the three ids its publish needs.
+///
+/// `progress`'s queue must have [`register_proxy_silence_producer`] in its
+/// allowlist; without it every incident is refused at admission, which is the
+/// default-deny posture working as intended.
+#[derive(Clone)]
+pub struct ProductionProxySilenceNotifier {
+    progress: AgentSessionProgress,
+    org_id: String,
+    recipient_session: String,
+    subject_session: String,
+}
+
+impl ProductionProxySilenceNotifier {
+    /// Publish `subject_session`'s silence incidents into
+    /// `recipient_session`'s queue inside `org_id`.
+    #[must_use]
+    pub fn new(
+        progress: AgentSessionProgress,
+        org_id: impl Into<String>,
+        recipient_session: impl Into<String>,
+        subject_session: impl Into<String>,
+    ) -> Self {
+        Self {
+            progress,
+            org_id: org_id.into(),
+            recipient_session: recipient_session.into(),
+            subject_session: subject_session.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxySilenceNotifier for ProductionProxySilenceNotifier {
+    async fn publish_silence(&self, silence: &ProxySilence) -> Result<(), String> {
+        match self
+            .progress
+            .publish_proxy_silence(
+                &self.org_id,
+                &self.recipient_session,
+                &self.subject_session,
+                silence,
+            )
+            .await
+        {
+            Ok(SilencePublished::Published(event)) => {
+                debug!(
+                    component = "ah-notification-routing",
+                    operation = "proxy_silence",
+                    event_id = event.id,
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    incident_id = %silence.incident_id,
+                    class = %silence.class,
+                    "published a session silence incident"
+                );
+                Ok(())
+            }
+            Ok(SilencePublished::SuppressedDuringRateLimitWait) => {
+                debug!(
+                    component = "ah-notification-routing",
+                    operation = "proxy_silence",
+                    subject_session = %self.subject_session,
+                    incident_id = %silence.incident_id,
+                    "the session is waiting out a provider rate limit; its silence is not an \
+                     alarm"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn withdraw_silence(&self, incident_id: &str) -> Result<(), String> {
+        self.progress
+            .withdraw_proxy_silence(
+                &self.org_id,
+                &self.recipient_session,
+                &self.subject_session,
+                incident_id,
+            )
+            .await
+            .map(|retraction| {
+                debug!(
+                    component = "ah-notification-routing",
+                    operation = "proxy_silence",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    incident_id,
+                    retracted = retraction.is_some(),
+                    "a session silence incident ended"
+                );
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// What [`AntiHaltingChannel::observe_behaviour`] did with one behavioural
 /// event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,7 +1203,6 @@ mod tests {
     use super::*;
     use ah_hang_diag::{BlockedCategory, DiagnosticLevel};
     use std::path::PathBuf;
-    use std::time::Duration;
 
     fn conclusion(bundle_path: Option<&str>, diagnosis_id: &str) -> StallConclusion {
         StallConclusion {

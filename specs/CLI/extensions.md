@@ -98,7 +98,10 @@ ah extensions options <NAME> --set KEY=VALUE [OPTIONS]
 DESCRIPTION
   Configure extension options via `extensions.<NAME>.options.<KEY>`. Keys and value types
   are validated against the manifest's `[[options]]` schema; `secret-ref` options resolve
-  to vault credentials rather than plaintext values.
+  to vault credentials rather than plaintext values. The values are stored in the daemon
+  database (`AH_DAEMON_DB_PATH`, else `$AH_HOME/daemon.sqlite`), the database every launch
+  reads its configuration layers from (the REST server's and `ah agent start`'s); before
+  2026-10-30 they went to the CLI's own `state.db`, where no launch read them.
 
 OPTIONS
   --set <KEY=VALUE>            Option key and value (repeatable)

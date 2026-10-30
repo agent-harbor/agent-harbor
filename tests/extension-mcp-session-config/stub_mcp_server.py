@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A stub MCP server over stdio for the session MCP configuration test.
 
     stub_mcp_server.py --marker FILE

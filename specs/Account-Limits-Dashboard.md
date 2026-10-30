@@ -71,9 +71,9 @@ wait-out, which today read the merged snapshot.
 - [CLI/credentials.md](CLI/credentials.md): CLI syntax for
   `ah credentials`.
 - [CLI/account-limits.md](CLI/account-limits.md): CLI syntax for
-  `ah account-limits` (☐ AL42), which reads the fleet view from the hub.
+  `ah account-limits` (AL34; ☐ from AL42 it reads the fleet view from the hub).
 - [TUI-PRD.md](TUI-PRD.md): the `ah tui` dashboard, which gains a limits
-  page (☐ AL43, [TUI limits page](#tui-limits-page)).
+  page (started by AL35, ☐ AL43, [TUI limits page](#tui-limits-page)).
 - [Docs-Site-PRD.md](Docs-Site-PRD.md) (glossary, "Central Hub") and
   [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md): the hub, which this spec
   also calls "the server" (see [The hub](#the-hub)).
@@ -112,8 +112,8 @@ wait-out, which today read the merged snapshot.
 | Hub view completeness (facts, roster, device status)    | ☐      | AL39 (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status`, executor facts, push on every local write, the hub's roster-union listing and `device_id` on device-local fields. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Hub-view reader, daemon relay and the local fallback    | ☐      | AL40: `ah_account_limits_hub` (`HubViewReader`), the daemon's read-through relay of the four read routes, the `view` object and event, `hub-timeout`, `fallback-max-age`, `refresh_pushed`. See [Pull: every display surface from the hub](#pull-every-display-surface-from-the-hub) and [The local fallback copy](#the-local-fallback-copy)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | WebUI and Electron on the hub view                      | ☐      | AL41: the view line and fallback banner (`toViewLine`), `device_status_updated`, notifications from the fleet stream with an origin switch as a baseline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| CLI `ah account-limits` on the hub view                 | ☐      | AL42: [CLI/account-limits.md](CLI/account-limits.md); `ah credentials status` reads through the same reader and gains `--hub`, `--local`, `--no-fallback`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| CLI `ah account-limits` on the hub view                 | ☐      | AL42: [CLI/account-limits.md](CLI/account-limits.md) (the verb itself exists since AL34, reading the local daemon); `ah credentials status` reads through the same reader and gains `--hub`, `--local`, `--no-fallback`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream; AL35 started its view module                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## Goals `[status:proposed]`
 
@@ -3404,6 +3404,14 @@ on each other), implements the pull and the fallback once:
 - every answer carries the [`view`](#the-view-object) object, and no answer
   leaves the reader without one.
 
+It is milestone AL33's hub source (handed to this campaign by the
+subscription-model campaign) and the second implementation behind the two
+client seams that campaign built: `credentials::status::DaemonConnection`,
+which `ah credentials status` and `ah account-limits` share (AL34), and
+`ah_tui::account_limits::AccountLimitsApi`, the TUI page's one `list()`
+(AL35). AL42 and AL43 implement them over `HubViewReader`; neither seam names a
+transport, so the verbs and the page change no rendering code to move.
+
 **The daemon's relay.** While its `sync-server` names a hub, the daemon
 answers `GET /account-limits`, `GET /account-limits/{account_id}`,
 `GET /account-limits/{account_id}/history` and `GET /account-limits/events`
@@ -3883,14 +3891,23 @@ commands, and the naming of `encrypt-status` and `email-forwarding status`.
 A new top-level `ah accounts` would split one domain across two command
 trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md).
 
-☐ The operator decision of 2026-10-30 adds a second, top-level noun for
-the dashboard itself, `ah account-limits` (AL42; see
+**`ah account-limits` (milestone AL34)** serves the same view under a verb of its
+own, because "what are my limits" is its own question and this command
+answers it beside a credential's health. It is not a second implementation:
+it maps its arguments onto the same `StatusOptions` and calls the same
+`run_status`, so the table, the single-account view and the `--json` shape
+are identical by construction, and a test pins the mapping. The reading path
+keeps its one seam — the daemon connection — which milestone AL33 switches to
+the fleet hub, so both verbs move to the merged fleet view together. Whether
+this command keeps its limits table afterwards is open (AL34).
+
+☐ The operator decision of 2026-10-30 makes `ah account-limits` the
+dashboard's own read verb, pulled from the hub (AL42; see
 [`ah account-limits`](#ah-account-limits) below). The reasoning above still
 holds for credential management: `ah account-limits` manages nothing. It
-is the dashboard's read verb, named as its REST path
-(`/api/v1/account-limits`) and its WebUI route (`/portal/account-limits`)
-are, and it shows what the WebUI table shows. `ah credentials status` stays
-the credential-centric view, with `--refresh` and `--history`.
+is named as its REST path (`/api/v1/account-limits`) and its WebUI route
+(`/portal/account-limits`) are. `ah credentials status` stays the
+credential-centric view, with `--refresh` and `--history`.
 `ah accounts` ([Account-Onboarding.md](Account-Onboarding.md)) stays the
 front door for adding accounts.
 
@@ -4117,29 +4134,37 @@ store.
 
 #### `ah account-limits`
 
-☐ Planned (AL42, operator decision of 2026-10-30). The account limits data
-was obtainable from the CLI only as `ah credentials status`, which reads the
-local daemon. `ah account-limits` is the dashboard on the command line: the
-fleet view, pulled from the hub. Its syntax, options and exit codes are in
+⚠ Built by AL34 as the same view as `ah credentials status`, reading the
+local daemon (above). ☐ AL42 (operator decision of 2026-10-30) makes it the
+dashboard on the command line: the fleet view, pulled from the hub. Its
+syntax, options and exit codes are in
 [CLI/account-limits.md](CLI/account-limits.md); this section states its
 design.
 
-- **Subcommands.** `list` (the default), `show <ACCOUNT>` and
-  `history <ACCOUNT> <WINDOW>`. Every one reads the hub through the
-  hub-view reader, with `--hub <NAME>` (a catalog name, never a URL) or
-  else `credentials.account-limits.sync-server`.
-- **The same table as the WebUI.** `list` prints the
+- **The form stays AL34's.** `ah account-limits [ACCOUNT] [OPTIONS]`: no
+  ACCOUNT prints the table, an ACCOUNT the one-account detail, and
+  `ACCOUNT --history <WINDOW>` the window's stored history. Every form
+  reads the hub through the hub-view reader, with `--hub <NAME>` (a catalog
+  name, never a URL) or else `credentials.account-limits.sync-server`. The
+  reader is the hub implementation of the seam AL34 kept,
+  `credentials::status::DaemonConnection`, so `ah credentials status`
+  moves to the hub with it.
+- **The same table as the WebUI.** The table prints the
   [dense table](#webui-dashboard)'s columns in its order (ACCOUNT, 5H,
   WEEKLY, RESETS, BANKABLE, DATA), sorted by default by the
   [5-hour underutilization score](#pacing-and-the-underutilization-score),
   evaluated at the command's clock as the WebUI evaluates it at its render
-  time. `--sort` offers the WebUI's other orders. The ideal-burn marker is
-  printed in words: a 5H or WEEKLY cell reads `42% under` or `61% over`
-  (the used share against `expected_pct`), `100% full` for a depleted
-  window, so the comparison never rests on color.
-- **`show`** prints the row detail: every window with its status, absolute
-  reset, raw numbers, pace, source and device; the banked resets; the
-  availability; every device's collector state and last refresh; the
+  time. `--sort` offers the WebUI's other orders besides AL34's
+  `availability` and `provider`. The ideal-burn marker is printed in words:
+  a 5H or WEEKLY cell reads `42% under` or `61% over` (the used share
+  against `expected_pct`), `100% full` for a depleted window, so the
+  comparison never rests on color. This is where the verb stops being
+  byte-identical to `ah credentials status` in its table (its `--json`
+  stays the shared REST shape, with `view`); whether it should is Open
+  Question 22.
+- **The detail** prints the row detail: every window with its status,
+  absolute reset, raw numbers, pace, source and device; the banked resets;
+  the availability; every device's collector state and last refresh; the
   credential badges of `ah credentials status`.
 - **Real time.** `--watch` subscribes to the hub's event stream and redraws
   on every event and every second (countdowns and the pacing move with the
@@ -4149,10 +4174,13 @@ design.
   a script cannot mistake it for the hub's view. `--local` reads the local
   copy on purpose (exit 0); `--no-fallback` never reads it (exit 4 when the
   hub cannot be read).
-- **No action verbs.** Refreshing is an action of a device's scheduler and
-  stays `ah credentials status --refresh`; `ah account-limits` never
-  writes. It never starts the daemon either: it needs the daemon only as a
-  source of the local copy, which it can also read from the database.
+- **Refresh.** `--refresh` (AL34, from `ah credentials status`) stays an
+  action of this device's scheduler: it asks the **local daemon** (starting
+  it, as today), waits for `refresh_finished` and `refresh_pushed`, and
+  then reads the hub, as `ah credentials status --refresh` does
+  ("Transport from AL42" above). A plain read never starts the daemon: it
+  needs the daemon only as a source of the local copy, which it can also
+  read from the database.
 
 ### WebUI dashboard
 
@@ -4435,7 +4463,11 @@ AL-AREQ4, AL-AREQ5.
 
 The `ah tui` dashboard ([TUI-PRD.md](TUI-PRD.md)) gets a native page for
 the account limits, with live data from the hub. It is a page of
-`ah tui dashboard`, not a separate command.
+`ah tui dashboard`, not a separate command. AL35 started it: the view
+module `ah_tui::account_limits` (the `AccountLimitsApi` seam, the
+`AccountLimitRow` projection, `rows_of`, the key map and the pure render)
+exists, not yet reachable. AL43 makes it reachable, implements its
+`AccountLimitsApi` over the hub-view reader and adds what follows.
 
 - **Reaching it.** A header button "Limits", next to "Analytics" and
   "Settings", and a new action `keys:open-account-limits`
@@ -4818,7 +4850,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
     Storing it would need a column (it is no window value), and Codex shows it only for the
     signed-in account. Proposed: leave it unstored until a surface needs it.
 
-Items 16 to 21 came with the operator decision of 2026-10-30
+Items 16 to 22 came with the operator decision of 2026-10-30
 ([Hub as the source of truth](#hub-as-the-source-of-truth)). The decision
 itself (push to the hub, display from the hub, a marked local fallback) is
 taken; these are the parts it left open.
@@ -4877,6 +4909,15 @@ taken; these are the parts it left open.
     names go churns every configuration; the alternative is `hub` with
     `sync-server` read as an alias, as `credentials.usage-refresh.enabled`
     is for `refresh-enabled`.
+22. **Decision Needed: `ah account-limits` and `ah credentials status`.**
+    AL34 built the verb as `ah credentials status` under another name, one
+    implementation with byte-identical output, and left open whether
+    `ah credentials status` keeps its limits table. AL42 gives the verb the
+    WebUI's dense table and its underutilization order. - Option A (proposed): the verb prints the dense table; `ah credentials
+status` keeps its table and badges as the credential-centric view;
+    both stay one reader and one `--json` shape. - Option B: the two stay byte-identical, and the dense table replaces
+    the table of both. - Option C: `ah credentials status` drops its limits table and keeps
+    the badges, `--refresh` and `--history`.
 
 ## Planned Changes
 

@@ -2010,7 +2010,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "at"}`. `session_completed` covers every terminal status; `status` says which.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session runs on when the frame is sent (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -6257,9 +6257,12 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
-- `executorId` (optional) names the enrolled executor the server routes the
-  session to, by the same routing decision the terminal attach makes; it is
-  absent for a server-resident session. `ah session attach --running
+- `executorId` (optional) names the enrolled executor the session runs on: the
+  executor the server routes it to, by the same routing decision the terminal
+  attach makes, else the executor its placement assigned it to (placement on a
+  hub's enrolled executors records one before the session runs). It is absent
+  for a server-resident or not yet placed session. The session lifecycle feed
+  reports the same value as `executor`. `ah session attach --running
 --executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers

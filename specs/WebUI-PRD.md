@@ -1,6 +1,6 @@
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization -->
+<!-- cspell:words underutilization PLCS -->
 
 ### Product Summary
 
@@ -1199,6 +1199,43 @@ Filters and branch suggestion endpoints (restored technical details):
   - Local mode: Use `git for-each-ref` against the local repo, cached in-memory per repo with debounce refresh.
   - Server mode: Query `/api/v1/repos/{id}/branches?query=<prefix>&limit=<n>` backed by the server's in-memory branch cache populated via standard git protocol.
 
+### Sign-in Gate and Unauthenticated Behavior
+
+> **Status:** ☐ Proposed (2026-10-30). Requirements:
+> [PLCS-AREQ1 and PLCS-AREQ2](Platform-Login-and-Credential-Sync.md#authoritative-requirements-statusproposed).
+> Design, gate matrix and tests:
+> [WebUI Door Gate and App-Brokered Access](Platform-Login-and-Credential-Sync.md#webui-door-gate-and-app-brokered-access).
+> Today a local WebUI renders internal pages without a credential
+> ([cause](Platform-Login-and-Credential-Sync.md#current-behavior-investigated-2026-10-30)).
+
+What a user sees:
+
+- **Unauthenticated means the sign-in page and nothing else.** A visit to any
+  internal route (the dashboard, `/portal/*`, `/admin/*`, a task, a deep link,
+  a bookmark) without a valid session redirects to the sign-in page and keeps
+  the original path as a safe return-to. The server sends no internal page, no
+  internal route code and no internal data before the redirect, and the sign-in
+  page shows no navigation, page title or placeholder of the page that was
+  asked for. There is no in-page "Sign in to see ..." message on an internal
+  page.
+- **The same on every path in.** A typed URL, a deep link, a session that
+  expired or was revoked while a page was open (the page is cleared and the
+  user lands on sign-in), the back button after signing out, and the
+  background connections of the page (data requests, live event streams,
+  terminals) all end at sign-in or a `401` with no data.
+- **The public surface is only** the sign-in page, the files it needs, and a
+  health probe.
+- **Local WebUI is entered through the app.** By default the raw address in a
+  browser reaches the sign-in page only, which offers to open the Agent Harbor
+  app. The app signs itself in with a credential only it can obtain, so no
+  one-time link is needed. If the device's secure store cannot be used, access
+  is refused with a message that names the store problem and the explicit
+  escape hatch.
+- **Developer escape hatch.** `ah webui --open --link` (or the
+  `webui.access = "link"` setting) keeps today's one-time-link sign-in. It
+  warns on every use, and every page shows a persistent banner while it is on.
+  There is no setting that turns sign-in off.
+
 ### Account Menu
 
 The account menu appears in the upper-right corner of the header. Its structure
@@ -1876,7 +1913,11 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   fallback copy ([Account-Limits-Dashboard.md § Hub as the source of truth](Account-Limits-Dashboard.md#hub-as-the-source-of-truth)).
 - **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
   not signed in (`401 data-auth-required`) shows "Sign in to see your account
-  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  limits" naming `ah webui --open`, never an empty list. ☐ Proposed change
+  ([Sign-in Gate](#sign-in-gate-and-unauthenticated-behavior)): an
+  unauthenticated session never reaches this page. The server redirects it to
+  sign-in, and a session that ends while the page is open clears the page and
+  goes to sign-in, so this in-page notice is removed. The Electron app's GUI
   window sends its `AhUiToken` to `/api/v1/account-limits*`
   (`electron-app/src/main/daemon-ui-token.ts`).
 - **Never a secret.** The rows render only the view model's whitelist

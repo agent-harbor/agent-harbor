@@ -621,6 +621,7 @@ mod tests {
     /// The listing the executor images produce for the `agent` account
     /// (`agent ALL=(ALL) NOPASSWD: ALL`) is a path to root.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_passwordless_sudo_rule_for_every_command_is_root() {
         let listing = "Matching Defaults entries for agent on vm:\n    env_reset, \
                        secure_path=/run/wrappers/bin\n\nUser agent may run the following \
@@ -639,6 +640,7 @@ mod tests {
 
     /// `Defaults !authenticate` makes a plain `ALL` rule passwordless.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_defaults_entry_without_authentication_makes_every_rule_passwordless() {
         let listing = "Matching Defaults entries for dev on h:\n    env_reset, !authenticate\n\n\
                        User dev may run the following commands on h:\n    (ALL) ALL\n";
@@ -651,6 +653,7 @@ mod tests {
     /// A rule that asks for a password, a rule to another account, and a
     /// refusal are not a path to root.
     #[test]
+    #[serial_test::parallel(env)]
     fn password_rules_other_targets_and_refusals_are_not_root() {
         let password = "User dev may run the following commands on h:\n    (ALL : ALL) ALL\n";
         assert_eq!(
@@ -676,6 +679,7 @@ mod tests {
     /// A run-as list that negates root (`(ALL, !root)`) does not run as root,
     /// so even a passwordless rule for every command is no path to it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_run_as_list_that_excludes_root_is_not_root() {
         let header = "User dev may run the following commands on h:\n";
         let excluded = format!("{header}    (ALL, !root) NOPASSWD: ALL\n");
@@ -699,6 +703,7 @@ mod tests {
     /// Passwordless rules for specific commands are not claimed either way,
     /// and a tag carries forward until another changes it.
     #[test]
+    #[serial_test::parallel(env)]
     fn passwordless_rules_for_specific_commands_are_unknown() {
         let narrow = "User dev may run the following commands on h:\n    (root) NOPASSWD: \
                       /usr/bin/systemctl restart foo\n";
@@ -718,6 +723,7 @@ mod tests {
     /// A listing sudo refused to give (a non-root daemon asking about another
     /// account) answers nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_refused_listing_is_unknown() {
         let verdict = classify_sudo_listing(
             false,
@@ -728,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn doas_answers_are_classified() {
         assert_eq!(
             classify_doas_check(true, "permit nopass\n", "").access,
@@ -749,6 +756,7 @@ mod tests {
 
     /// `ah health` names the verdict, how, the account and the reason.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_health_section_names_the_verdict_and_its_reason() {
         let text = format_human(&SessionRootReport {
             access: SessionRootAccess::Yes,
@@ -770,6 +778,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn verdicts_combine_to_the_strongest_answer() {
         let yes = Verdict::new(SessionRootAccess::Yes, Some("doas"), "doas: permit nopass");
         let no = Verdict::new(
@@ -796,6 +805,7 @@ mod tests {
     /// never reported as anything but `yes`.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_unix_probe_answers_for_this_host() {
         let report = probe_session_root();
         let own = nix::unistd::User::from_uid(nix::unistd::geteuid())
@@ -852,6 +862,7 @@ mod tests {
     /// also lists (as a deny-only group under User Account Control).
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_windows_probe_matches_the_administrators_membership() {
         let report = probe_session_root();
         let Some(account) = report.account.clone() else {

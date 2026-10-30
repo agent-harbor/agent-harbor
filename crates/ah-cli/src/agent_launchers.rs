@@ -1048,6 +1048,69 @@ pub(crate) fn llm_traffic_capture_args_from(resolved: &crate::config::ConfigResu
     args
 }
 
+/// The capture proxy's flags for `[anti_halting.proxy_silence]` (HD-AREQ2,
+/// `specs/Halt-Discovery.md` § "Session silence detection"), from the
+/// configuration of the directory the launch runs in.
+///
+/// A configuration that will not load watches nothing: the key's default is
+/// off, and a launch is not refused over a layer the floor reports elsewhere.
+fn proxy_silence_launch_args() -> Vec<String> {
+    match crate::config::load_config(None, None, None) {
+        Ok(resolved) => {
+            let mut settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::security_floor::floor_proxy_silence_on_silence(
+                &resolved.clamped_keys,
+                &mut settings.proxy_silence,
+            );
+            proxy_silence_args_from(&settings)
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Failed to load the configuration; the session is not watched for silence"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// [`proxy_silence_launch_args`] for already-resolved settings.
+///
+/// `enabled`, `threshold` and `unattended_only` are read from the merged
+/// document: they decide only whether, and how soon, an incident is
+/// recorded, so a repository may set them. `on_silence` is **not** — it is a
+/// security-critical key, and the caller must have run it through
+/// [`crate::security_floor::floor_proxy_silence_on_silence`] first, because
+/// `investigate` spawns an agent session that files issues into a
+/// repository.
+///
+/// The threshold is passed as configured and the proxy validates it with the
+/// same parser the settings use.
+pub(crate) fn proxy_silence_args_from(
+    settings: &ah_command_trace_server::anti_halting::AntiHaltingSettings,
+) -> Vec<String> {
+    if !settings.enabled || !settings.proxy_silence.enabled {
+        return Vec::new();
+    }
+    let silence = &settings.proxy_silence;
+    let mut args = vec![
+        "--proxy-silence-threshold".to_string(),
+        format!("{}ms", silence.threshold.as_millis()),
+    ];
+    // Only an action this build performs is passed on. An unknown one, and
+    // `investigate` (which is H4's and does nothing yet), are reported by
+    // `settings_notices` and fall back to the default rather than failing
+    // the launch or travelling to a recorder that cannot act on them.
+    if silence.on_silence_is_honoured() {
+        args.push("--proxy-silence-on".to_string());
+        args.push(silence.on_silence.trim().to_string());
+    }
+    args.push("--proxy-silence-unattended-only".to_string());
+    args.push(silence.unattended_only.to_string());
+    args
+}
+
 /// Export the resolved Outbound Secret Shielding config as the
 /// `AH_SECRET_SHIELD_*` environment pairs the recorder session carries and that
 /// [`secret_shielding_launch_args`] reads back to build the proxy launch flags.
@@ -1435,6 +1498,8 @@ impl DeviceCaHandoff {
     /// writing into `out_dir`: `--device-ca-dir` and, on Unix, the
     /// `--device-ca-key-fifo` that carries its key.
     pub(crate) fn wrapper_args(&self, out_dir: &Path) -> anyhow::Result<Vec<String>> {
+        // Only the Unix key pipe is pushed onto it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut args = vec![
             "--device-ca-dir".to_string(),
             self.dir.to_string_lossy().to_string(),
@@ -1866,6 +1931,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // HD-AREQ5: the session's full LLM traffic in its AHR file, when
     // `[monitoring] record-llm-traffic-in-ahr` says so.
     wrapper_args.extend(llm_traffic_capture_launch_args());
+    // HD-AREQ2: watch the session for silence, when
+    // `[anti_halting.proxy_silence] enabled` says so.
+    wrapper_args.extend(proxy_silence_launch_args());
     // Consolidated request-recorder tee (Agent-Request-Fixtures "single
     // request-capture mechanism"): a LIVE transparent-capture session stamps the
     // agent identity + resolved version onto every served inference request and
@@ -3243,6 +3311,13 @@ impl AgentLaunch {
                 .clone()
                 .or_else(ah_tui::record::auto_answer_from_env),
             safety_prompt_notifier: None,
+            proxy_silence_notifier: None,
+            // HD-AREQ2: a direct launcher runs in the foreground with a
+            // person at the terminal. "Started with a task" is carried by
+            // `task_prompt` instead; `--unattended-launch` is for the
+            // launches that have no terminal at all (REST, fleet,
+            // `ah task`), and `ah_core::agent_executor` sets it there.
+            unattended_launch: false,
             // HL11: a one-shot launch is watched for its agent's login prompt
             // and for long silence (`specs/CLI/direct-launchers.md`
             // § "One-shot launches fail fast").
@@ -3267,24 +3342,34 @@ impl AgentLaunch {
         .await
         .map(Box::new);
 
-        // M-S3: the Class 1 publisher a safety prompt the gate refused is
-        // announced through. Resolved here for the same reason the monitor's
-        // channel is: this layer knows the session's notification database and
-        // its tenant, and the recorder's question pipe only needs something it
-        // can call from its settle loop. A session with no channel still parks
-        // such a prompt — it is then visible in the recorder's log and in the
-        // session UI's Input-Required card, and the recorder says so.
-        record_args.safety_prompt_notifier = match record_args.session_id.as_deref() {
-            Some(session_id) => crate::session_progress::ProgressChannel::attach(Some(session_id))
-                .await
-                .and_then(|channel| channel.safety_prompt_notifier(session_id))
-                .map(|notifier| {
-                    ah_tui::session_safety::SafetyPromptNotifierHandle::new(std::sync::Arc::new(
-                        notifier,
-                    ))
-                }),
-            None => None,
-        };
+        // The Class 1 publishers the recorder needs, built from one channel:
+        // this layer is the one that knows the session's notification
+        // database and its tenant, and the recorder only needs something it
+        // can call.
+        //
+        // - M-S3: a safety prompt the gate refused. A session with no channel
+        //   still parks such a prompt — it is then visible in the recorder's
+        //   log and in the session UI's Input-Required card, and the recorder
+        //   says so.
+        // - HD-AREQ2: a session-silence incident. A session with no channel
+        //   still records the incident in its AHR file, which is where the
+        //   investigator reads it.
+        if let Some(session_id) = record_args.session_id.clone() {
+            if let Some(channel) =
+                crate::session_progress::ProgressChannel::attach(Some(&session_id)).await
+            {
+                record_args.safety_prompt_notifier =
+                    channel.safety_prompt_notifier(&session_id).map(|notifier| {
+                        ah_tui::session_safety::SafetyPromptNotifierHandle::new(
+                            std::sync::Arc::new(notifier),
+                        )
+                    });
+                record_args.proxy_silence_notifier =
+                    Some(ah_tui::record::ProxySilenceNotifierHandle::new(
+                        std::sync::Arc::new(channel.proxy_silence_notifier(&session_id)),
+                    ));
+            }
+        }
 
         if recording_backend == RecordingBackend::PassthroughApi {
             // Simple headless mode: use the passthrough API when the
@@ -6793,6 +6878,151 @@ mod tests {
         std::fs::create_dir_all(&agents_dir).expect("create .agents");
         std::fs::write(agents_dir.join("config.toml"), toml_body).expect("write repo config");
         repo
+    }
+
+    /// HD-AREQ2: `[anti_halting.proxy_silence]` reaches the capture proxy as
+    /// the `--proxy-silence-*` flags, with the threshold in the spelling the
+    /// proxy parses, and nothing at all when the detector is off.
+    #[test]
+    #[serial_test::serial(env)]
+    fn proxy_silence_flags_follow_the_anti_halting_config() {
+        let flags = |user: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding("");
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            let mut settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::security_floor::floor_proxy_silence_on_silence(
+                &resolved.clamped_keys,
+                &mut settings.proxy_silence,
+            );
+            proxy_silence_args_from(&settings)
+        };
+
+        assert!(flags("").is_empty(), "absent: the detector is an opt-in");
+        assert!(
+            flags("[anti_halting.proxy_silence]\nthreshold = \"30s\"\n").is_empty(),
+            "a threshold without `enabled` does not turn it on"
+        );
+        // A user scope may ask for `investigate`, and the floor lets it
+        // through — but this build does not perform it (H4 owns it), so it
+        // is reported by `settings_notices` and never reaches the proxy.
+        // The other keys still travel.
+        assert_eq!(
+            flags(
+                "[anti_halting.proxy_silence]\nenabled = true\nthreshold = \"30s\"\non_silence \
+                 = \"investigate\"\nunattended_only = false\n"
+            ),
+            vec![
+                "--proxy-silence-threshold",
+                "30000ms",
+                "--proxy-silence-unattended-only",
+                "false"
+            ],
+        );
+        assert_eq!(
+            flags(
+                "[anti_halting.proxy_silence]\nenabled = true\nthreshold = \"30s\"\non_silence \
+                 = \"notify\"\nunattended_only = false\n"
+            ),
+            vec![
+                "--proxy-silence-threshold",
+                "30000ms",
+                "--proxy-silence-on",
+                "notify",
+                "--proxy-silence-unattended-only",
+                "false"
+            ],
+            "the action this build performs does travel"
+        );
+        assert_eq!(
+            flags("[anti_halting.proxy_silence]\nenabled = true\n"),
+            vec![
+                "--proxy-silence-threshold",
+                "600000ms",
+                "--proxy-silence-on",
+                "notify",
+                "--proxy-silence-unattended-only",
+                "true"
+            ],
+            "the spec's defaults travel explicitly"
+        );
+        assert_eq!(
+            flags(
+                "[anti_halting]\nenabled = false\n\n[anti_halting.proxy_silence]\nenabled = true\n"
+            ),
+            Vec::<String>::new(),
+            "[anti_halting] enabled = false turns the whole subsystem off"
+        );
+        for unperformed in ["page_me", "investigate"] {
+            assert_eq!(
+                flags(&format!(
+                    "[anti_halting.proxy_silence]\nenabled = true\non_silence = \"{unperformed}\"\n"
+                ))
+                .iter()
+                .filter(|arg| arg.as_str() == "--proxy-silence-on")
+                .count(),
+                0,
+                "{unperformed:?} is not an action this build performs, so it is reported by \
+                 settings_notices rather than passed to the proxy"
+            );
+        }
+        assert!(
+            flags("[anti-halting.proxy-silence]\nenabled = true\n").is_empty(),
+            "the kebab spelling is not a spelling of this subsection"
+        );
+    }
+
+    /// HD-AREQ2/HD-AREQ3: `on_silence` is security-critical. A repository's
+    /// `.agents/config.toml` asking for `investigate` — which launches an
+    /// agent session that files issues into a repository — is clamped to
+    /// `notify` by the monotonic policy floor, under either spelling of the
+    /// `[anti_halting]` table.
+    #[test]
+    #[serial_test::serial(env)]
+    fn proxy_silence_investigate_is_floored_away_from_a_repository() {
+        let resolved_on_silence = |user: &str, repo: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            let mut settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::security_floor::floor_proxy_silence_on_silence(
+                &resolved.clamped_keys,
+                &mut settings.proxy_silence,
+            );
+            settings.proxy_silence.on_silence
+        };
+        let investigate = "[anti_halting.proxy_silence]\nenabled = true\non_silence = \
+                           \"investigate\"\n";
+
+        assert_eq!(
+            resolved_on_silence("", investigate),
+            "notify",
+            "a repository cannot make a silence spawn an investigating session"
+        );
+        assert_eq!(
+            resolved_on_silence(
+                "",
+                "[anti-halting.proxy_silence]\nenabled = true\non_silence = \"investigate\"\n"
+            ),
+            "notify",
+            "nor through the kebab spelling of the table"
+        );
+        assert_eq!(
+            resolved_on_silence(investigate, ""),
+            "investigate",
+            "a trusted (user) scope may ask for it"
+        );
+        assert_eq!(
+            resolved_on_silence("", ""),
+            "notify",
+            "the default is the safe rung"
+        );
     }
 
     /// HD-AREQ5: `[monitoring] record-llm-traffic-in-ahr` reaches the capture

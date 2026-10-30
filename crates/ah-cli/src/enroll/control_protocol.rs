@@ -376,6 +376,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_import_token_verb_has_its_spec_wire_form() {
         let named = serde_json::to_value(ControlRequest::ImportToken {
             name: Some("hub".to_string()),

@@ -332,6 +332,7 @@ mod tests {
     /// hidden from every session, granted or not; an API account has no
     /// path to hide.
     #[test]
+    #[serial_test::parallel(env)]
     fn history_account_paths_are_always_hidden() {
         let root = tempfile::tempdir().expect("tempdir");
         let export = root.path().join("wa-export");

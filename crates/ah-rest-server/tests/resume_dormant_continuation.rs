@@ -280,6 +280,7 @@ fn make_context(session_id: &str, workspace: PathBuf) -> ResumeContext {
         // forker still regenerates + injects for real.
         agent_name: None,
         workspace_path: workspace,
+        workspace_provider: None,
         history: vec![],
         observed_timeline: Some(timeline),
         queued_messages: vec!["please continue the task".to_string()],
@@ -581,6 +582,7 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
         agent_type: AgentType::MockAgent,
         agent_name: None,
         workspace_path: workspace,
+        workspace_provider: None,
         history,
         observed_timeline: Some(richer),
         queued_messages: vec!["actual queued continuation".into()],

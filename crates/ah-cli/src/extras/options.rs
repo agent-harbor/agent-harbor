@@ -160,7 +160,11 @@ impl OptionsArgs {
 
         // Read-modify-write the `extensions` fragment at the chosen scope so every
         // other key (enablement, other options) is preserved.
-        let db = Database::open_default().await.context("open local database")?;
+        // The daemon database: the one every launch's database layers read
+        // (the REST server's, and `ah agent start`'s through
+        // `workspace_db_layer`). `state.db` (`Database::open_default`) is the
+        // CLI's own store, which no launch reads options from.
+        let db = Database::open_daemon_default().await.context("open the daemon database")?;
         let store = ConfigFragmentsStore::new(db.pool());
         let scope = self.scope.fragment_scope();
         let existing = store
@@ -231,7 +235,11 @@ impl OptionsArgs {
     async fn show_resolved(&self, manifest: &ExtraManifest, json_output: bool) -> Result<()> {
         // 1. Assemble the stored options across scopes (org < team < workspace <
         //    repo precedence), tracking which scope each value won from.
-        let db = Database::open_default().await.context("open local database")?;
+        // The daemon database: the one every launch's database layers read
+        // (the REST server's, and `ah agent start`'s through
+        // `workspace_db_layer`). `state.db` (`Database::open_default`) is the
+        // CLI's own store, which no launch reads options from.
+        let db = Database::open_daemon_default().await.context("open the daemon database")?;
         let store = ConfigFragmentsStore::new(db.pool());
         let mut stored: BTreeMap<String, (String, String)> = BTreeMap::new(); // key -> (value, scope)
         for scope in OptionsScopeArg::ascending() {

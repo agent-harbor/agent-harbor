@@ -216,15 +216,22 @@ fn recorder_metadata_args_from_env(env_vars: &[(String, String)]) -> Vec<String>
     args
 }
 
-fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
-    let metadata_args = recorder_metadata_args_from_env(env_vars);
-    if metadata_args.is_empty() {
+/// Splice `extra` into the **outer** `ah agent record` portion of a recorded
+/// launch, before the `--` that introduces the inner agent command.
+///
+/// A no-op when there is no separator, which is a launch that is not being
+/// recorded: there is no outer recorder to tell.
+fn insert_outer_recorder_args(args: &mut Vec<String>, extra: Vec<String>) {
+    if extra.is_empty() {
         return;
     }
-
     if let Some(separator) = args.iter().position(|arg| arg == "--") {
-        args.splice(separator..separator, metadata_args);
+        args.splice(separator..separator, extra);
     }
+}
+
+fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
+    insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
 }
 
 /// Native-session location overrides that the outer recorder must see as
@@ -918,6 +925,25 @@ impl AgentExecutor {
                 agent_args.push("--llm-api".to_string());
                 agent_args.push(llm_provider.to_string());
             }
+        }
+
+        // HD-AREQ2: tell the RECORDER, not only the agent, that this launch
+        // is unattended.
+        //
+        // `--non-interactive` above goes to the inner `ah agent start` and
+        // configures the agent. The recorder needs the same fact for a
+        // different decision — whether a `turn_ended` silence is a halt
+        // (`specs/Halt-Discovery.md` § "Session silence detection": "a halt
+        // only in an unattended session") — and nothing else in a REST,
+        // fleet or `ah task` launch gives it to the recorder:
+        // `--task-prompt` is set only by the direct launchers, and the
+        // CI-environment fallback does not fire on a fleet host.
+        //
+        // A flag of its own rather than the recorder's own
+        // `--non-interactive`: that one also drives the PTY child's
+        // environment, and this must change nothing but the silence rule.
+        if params.record() && non_interactive_requested {
+            insert_outer_recorder_args(&mut agent_args, vec!["--unattended-launch".to_string()]);
         }
 
         // Environment variables (passed via --agent-flags as KEY=VALUE)
@@ -2334,6 +2360,127 @@ else:
         assert!(
             !inner.windows(4).any(|w| w == ["agent", "start", "--agent", "grok"]),
             "recorded grok launcher must not fall back to ah agent start, got args={args:?}"
+        );
+    }
+
+    /// Where `--non-interactive` lands in a recorded launch, and therefore
+    /// whether the **recorder** knows the session is unattended.
+    ///
+    /// Settles a disagreement rather than restating the code: HD-AREQ2's
+    /// `turn_ended` rule is "a halt only in an unattended session", and the
+    /// recorder decides that from its own `RecordArgs`. A flag that lands
+    /// after the `--` configures the inner `ah agent start` and is invisible
+    /// to `ah agent record`, so a REST-, fleet- or `ah task`-launched
+    /// session would look attended and have every `turn_ended` silence
+    /// suppressed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_non_interactive_launch_tells_the_outer_recorder_it_is_unattended() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let model = ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("An unattended launch".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-unattended".to_string())
+            .record(true)
+            .record_output(false)
+            .headless(true)
+            // What a delegated `CreateTaskRequest` carries
+            // (`ah_rest_server::executor`'s `OutputConfig { non_interactive:
+            // true, .. }`), and what `ah task --non-interactive` carries.
+            .output_config(ah_domain_types::AgentOutputConfig {
+                non_interactive: true,
+                ..Default::default()
+            })
+            .build()
+            .expect("task launch params");
+
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-unattended",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let outer = &args[..separator];
+        let inner = &args[separator + 1..];
+
+        assert!(
+            inner.iter().any(|arg| arg == "--non-interactive"),
+            "the inner agent is told, as it always was; args={args:?}"
+        );
+        assert!(
+            outer.iter().any(|arg| arg == "--unattended-launch"),
+            "and the OUTER recorder is told too, because the attended/unattended rule for a \
+             `turn_ended` silence (HD-AREQ2) is decided in the recorder and nothing else in a \
+             REST, fleet or `ah task` launch tells it: `--non-interactive` goes to the inner \
+             command and `--task-prompt` is set only by the direct launchers. args={args:?}"
+        );
+
+        // The control: an interactive launch says nothing, so a session a
+        // person is driving is never treated as unattended.
+        let interactive = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("An attended launch".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-attended".to_string())
+            .record(true)
+            .record_output(false)
+            .build()
+            .expect("task launch params");
+        let args = executor
+            .get_agent_command_with_options(
+                &interactive,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-attended",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+        assert!(
+            !args.iter().any(|arg| arg == "--unattended-launch"),
+            "an interactive launch is not unattended; args={args:?}"
         );
     }
 

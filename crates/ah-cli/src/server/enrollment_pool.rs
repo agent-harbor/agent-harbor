@@ -2682,6 +2682,7 @@ mod report_answer_tests {
     /// stops asking it on that connection. An `internal` failure may pass and
     /// is retried; an acknowledgement is an answer.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_gateway_that_takes_no_reports_is_told_apart() {
         assert_eq!(
             decode_report_answer(b"").expect("empty"),

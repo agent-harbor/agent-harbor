@@ -6,9 +6,14 @@
 
 ---
 
-> **Status:** ☐ Planned (operator decision of 2026-10-30; milestone AL42 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)).
-> Nothing here is implemented. Behaviour is specified in
+> **Status:** ⚠ The verb exists (milestone AL34): `ah account-limits [ACCOUNT]`
+> takes the options of `ah credentials status` and is the same view, read from
+> the local daemon ([credentials.md § ah account-limits](credentials.md#ah-account-limits)).
+> ☐ Everything else on this page is planned (operator decision of 2026-10-30;
+> milestone AL42 in
+> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)):
+> the hub as the source, the hub options, the exit statuses 3 and 4, `view`,
+> and the dense table. Behaviour is specified in
 > [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md), § "Hub as the
 > source of truth" and § CLI, "`ah account-limits`"; this page is the command
 > surface.
@@ -18,18 +23,19 @@ account's limit windows, reset times, bankable resets and the age of its newest
 reading, for the operator's whole fleet. It reads the **hub**, the Agent Harbor
 server every collection point pushes its observations to, so it shows the same
 values as the WebUI, the Electron app and the TUI at the same moment. It never
-writes and never prints a secret.
+prints a secret.
 
-It differs from [`ah credentials status`](credentials.md#ah-credentials-status),
-which stays the credential-centric view (the credential and session badges,
-`--refresh`, `--history`) and, from AL42, reads the hub through the same reader.
-`ah account-limits` shows the columns of the WebUI's dense table, in the WebUI's
-default order, and has no action: a refresh is asked with
-`ah credentials status --refresh`.
+It keeps AL34's form, `ah account-limits [ACCOUNT] [OPTIONS]`: no ACCOUNT prints
+the table, an ACCOUNT the one-account detail, and `ACCOUNT --history <WINDOW>`
+one window's history. It differs from
+[`ah credentials status`](credentials.md#ah-credentials-status), which stays
+the credential-centric view and, from AL42, reads the hub through the same
+reader: `ah account-limits` prints the columns of the WebUI's dense table, in
+the WebUI's default order (Account-Limits-Dashboard.md Open Question 22).
 
 ## Hub selection and the local copy
 
-Every subcommand takes these options:
+Every form takes these options:
 
 ```text
 OPTIONS
@@ -48,12 +54,13 @@ OPTIONS
   --hub-timeout <DURATION>      How long to wait for the hub before the fallback
                                 (default: credentials.account-limits.hub-timeout,
                                 3s)
-  --json                        Machine-readable output (per subcommand, below)
+  --json                        Machine-readable output (below)
 ```
 
 The hub is read directly, with the catalog entry's credential
 (`server_access::resolve_server_access`: the stored `ah login` session, else the
-entry's API key); the daemon is not needed and is never started. With no hub
+entry's API key); a read needs no daemon and never starts one (only `--refresh`
+asks the local daemon, starting it). With no hub
 configured and no `--hub`, the command reads the local copy and says "This
 device's data only (no hub configured)".
 
@@ -79,7 +86,7 @@ hub's view.
 | Status | Meaning                                                                                                    |
 | ------ | ---------------------------------------------------------------------------------------------------------- |
 | 0      | The hub's view was printed; or the local copy, asked for with `--local` or because no hub is configured    |
-| 1      | An error: an unknown or ambiguous ACCOUNT, an unreadable answer                                            |
+| 1      | An error: an unknown or ambiguous ACCOUNT, an unreadable answer, a `--refresh` no daemon could make        |
 | 2      | A usage error, a URL given to `--hub`, a `--hub` name the catalog does not have                            |
 | 3      | The hub could not be read, and the local copy was printed in its place, marked                             |
 | 4      | Nothing could be printed: the hub could not be read and `--no-fallback` was given, or no local copy exists |
@@ -107,28 +114,64 @@ configured). `reason` comes from a fixed vocabulary (`unreachable`, `timeout`,
 `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`),
 never from response text. `hub` is the catalog name, never its URL.
 
-## ah account-limits list
+## ah account-limits
 
 ```text
-ah account-limits [list] [OPTIONS]
+ah account-limits [ACCOUNT] [OPTIONS]
 
 DESCRIPTION
-  The fleet's accounts, one row per account, in the columns and the default
-  order of the WebUI dashboard's dense table. Read from the hub.
+  Without ACCOUNT: the fleet's accounts, one row per account, in the columns
+  and the default order of the WebUI dashboard's dense table. With ACCOUNT: that
+  account's detail, what the WebUI shows when its row is opened. With ACCOUNT
+  and --history: one window's stored history. Read from the hub.
+
+ARGUMENTS
+  [ACCOUNT]                     <agent>:<name>, a registry name or an alias (a
+                                name several agents share selects each). No
+                                match is an error (exit 1)
 
 OPTIONS
-  --provider <P>                Only accounts of this limit provider (repeatable)
-  --agent <A>                   Only accounts of this agent (repeatable)
+  --provider <P>                Only accounts of this limit provider
+  --agent <A>                   Only accounts of this agent
   --sort <ORDER>                underutilization (default), nearest-reset,
                                 alphabetical, age, availability, provider
   --watch                       Keep the view live over the hub's event stream
                                 until Ctrl-C; redrawn on every event and every
                                 second. Origin changes are shown as they happen
-  --json                        The list ({now_ms, accounts, view}); with --watch,
-                                NDJSON events {"event": <name>, "data": <payload>},
-                                starting with "snapshot" and including "view"
+  --json                        The list ({now_ms, accounts, view}), or one
+                                account in the REST shape with view; with
+                                --watch, NDJSON events {"event": <name>,
+                                "data": <payload>}, starting with "snapshot" and
+                                including "view"
+  --refresh                     Ask the local daemon to refresh the listed
+                                accounts (starting it when it is not running),
+                                wait for each refresh to finish and to reach the
+                                hub (refresh_pushed), then print the hub's view.
+                                As `ah credentials status --refresh` (AL34)
+  --timeout-seconds <N>         The longest wait for --refresh (default 120,
+                                1-3600)
+  --history <WINDOW>            The hub's stored history of one window of
+                                ACCOUNT (requires ACCOUNT; a name several agents
+                                share is refused). WINDOW is a window kind: 5h
+                                (or rolling_5h), weekly, daily, monthly,
+                                per_minute, credits, overage, other
+  --since <DURATION|RFC3339>    With --history: only readings observed since
+                                then (90m, 36h, 7d, 2w, or an RFC 3339 time)
+  --scope <SCOPE>               With --history: the window's scope (opus,
+                                sonnet, ...); the account-wide window when
+                                omitted
+  --limit <N>                   With --history: at most N rows, the newest
+                                (1-5000, default 1000)
   (and the options of "Hub selection and the local copy")
 ```
+
+`--provider`, `--agent`, `--json`, `--watch`, `--refresh`, `--timeout-seconds`,
+`--history`, `--since`, `--scope` and `--limit` are AL34's, with the spelling
+and defaults of `ah credentials status`. AL42 adds the sort orders other than
+`availability` and `provider`, makes `underutilization` the default (AL34's is
+`provider`), and adds the hub options.
+
+### The table
 
 `underutilization` is the 5-hour underutilization score
 (Account-Limits-Dashboard.md § "Pacing and the underutilization score"):
@@ -171,24 +214,7 @@ then DATA, then the plan; the windows, resets and bankable count stay. Off a
 terminal it is unstyled and never truncated. Color, where used, always comes
 with the words above.
 
-## ah account-limits show
-
-```text
-ah account-limits show <ACCOUNT> [OPTIONS]
-
-DESCRIPTION
-  One account's detail, from the hub: what the WebUI shows when the account's
-  row is opened.
-
-ARGUMENTS
-  ACCOUNT                       <agent>:<name>, a registry name or an alias (a
-                                name several agents share selects each)
-
-OPTIONS
-  --watch                       Keep the view live until Ctrl-C
-  --json                        One account in the REST shape, with view
-  (and the options of "Hub selection and the local copy")
-```
+### One account
 
 The detail lists every window (kind, scope, status, used share and raw numbers,
 absolute reset, source, age and device), the 5-hour pace (`0.40× ideal pace`),
@@ -197,46 +223,24 @@ collector state and last refresh ("dev-desk: last refresh 2m ago via provider
 API"), and the credential and session badges of `ah credentials status`. Times
 are local.
 
-## ah account-limits history
-
-```text
-ah account-limits history <ACCOUNT> <WINDOW> [OPTIONS]
-
-DESCRIPTION
-  The hub's stored history of one window of one account: every device's
-  readings, oldest first.
-
-ARGUMENTS
-  ACCOUNT                       As for show; a name several agents share is
-                                refused (name it as <agent>:<name>)
-  WINDOW                        A window kind: 5h (or rolling_5h), weekly, daily,
-                                monthly, per_minute, credits, overage, other
-
-OPTIONS
-  --since <DURATION|RFC3339>    Only readings observed since then (90m, 36h, 7d,
-                                2w, or an RFC 3339 time)
-  --scope <SCOPE>               The window's scope (opus, sonnet, ...); the
-                                account-wide window when omitted
-  --limit <N>                   At most N rows, the newest (1-5000, default 1000)
-  --json                        The history route's answer, with view
-  (and the options of "Hub selection and the local copy")
-```
+### History
 
 The table and its rules are those of `ah credentials status --history`
 ([credentials.md](credentials.md#ah-credentials-status)), read from the hub's
-`GET /api/v1/account-limits/{account_id}/history`. In the fallback the local
-copy's history holds this device's readings and the other devices' readings it
-pulled while it was in sync, not necessarily all of them; the fallback line
-says so ("… showing this device's local history as of 12:58").
+`GET /api/v1/account-limits/{account_id}/history`, which holds every device's
+readings, oldest first. In the fallback the local copy's history holds this
+device's readings and the other devices' readings it pulled while it was in
+sync, not necessarily all of them; the fallback line says so ("… showing this
+device's local history as of 12:58").
 
 ## Examples
 
 ```sh
 ah account-limits
 ah account-limits --agent claude --watch
-ah account-limits list --sort nearest-reset --json
-ah account-limits show claude:work-a
-ah account-limits history claude:work-a 5h --since 36h
+ah account-limits --sort nearest-reset --json
+ah account-limits claude:work-a
+ah account-limits claude:work-a --history 5h --since 36h
 ah account-limits --hub hub-b --no-fallback --json
 ah account-limits --local
 ```

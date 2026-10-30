@@ -718,6 +718,7 @@ mod tests {
     /// SDS10: an endpoint record shows its kind, the operation's shape, the
     /// approval and the counts.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_audit_listing_renders_endpoint_records() {
         let body = json!({
             "records": [{

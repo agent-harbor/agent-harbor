@@ -770,6 +770,19 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A session-silence incident (HD-AREQ2): a warning line, so a reader
+        // hydrating the session sees that the proxy stopped hearing from it.
+        ah_rest_api_contract::SessionEvent::ProxySilence(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "proxy-silence({} {} after {} ms)",
+                String::from_utf8_lossy(&event.state),
+                String::from_utf8_lossy(&event.class),
+                event.silent_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

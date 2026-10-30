@@ -302,6 +302,7 @@ mod tests {
     /// credentials there. The release and Nix package builds never name the
     /// feature.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_recipes_build_ah_with_the_account_limits_test_support() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest: toml::Value = toml::from_str(

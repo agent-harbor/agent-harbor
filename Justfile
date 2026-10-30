@@ -6299,12 +6299,79 @@ dev-psql:
     @source ./scripts/dev-postgres-setup.sh && \
         psql -h "$AH_DEV_PGHOST" -p "$AH_DEV_PGPORT" -d agent_harbor
 
-# Run the REST server in multi-tenant mode with local PostgreSQL
+# NOTE ON THE NAME of the recipe below: it does NOT boot the real-hosted
+# platform cell, despite `multi-tenant`. `configs/rest-server-test.toml` sets
+# neither `[platform] enabled` nor `[server] deployment_mode`, so
+# `ServerConfig::is_real_hosted` (crates/ah-rest-server/src/config.rs:1021-1025)
+# is false and the server takes the single-user/OSS branch at
+# crates/ah-rest-server/src/server.rs:272 -- `hosted_boot` never runs and the
+# third-party interlock is never armed. The `DATABASE_URL` it exports is itself
+# forbidden in a real-hosted serving process. For the hosted surface use the
+# `*-hosted-local` recipes below.
+
+# Run the REST server in multi-tenant mode with local PostgreSQL (NOT real-hosted)
 start-rest-server-multi-tenant:
     @source ./scripts/dev-postgres-setup.sh && \
         DATABASE_URL="$AH_DEV_DATABASE_URL" \
         cargo run -p ah-rest-server --bin ah-rest-server -- \
             --config configs/rest-server-test.toml
+
+# ----------------------------------------------------------------------------
+# Local REAL-HOSTED bring-up (TPWI M29 Phase A1)
+# ----------------------------------------------------------------------------
+# The only path in this repository that reaches `boot_real_hosted_cell`
+# (crates/ah-rest-server/src/server.rs:273) from a checked-in configuration, and
+# therefore the only one under which the third-party runtime interlock is armed
+# and its `third_party_posture` line is logged. Three recipes, in order:
+#
+#   just hosted-local-bootstrap   # prepare the database (idempotent, once)
+#   just start-rest-server-hosted-local
+#   just smoke-hosted-local       # assert, from the running processes
+#
+# The bootstrap is separate from the serve step because the real-hosted serving
+# path is serving-only by construction: `PreparedHostedServingParams` cannot
+# carry a migration URL, and the serving process refuses to start if a migration
+# credential is even VISIBLE in its environment. Something other than the server
+# has to migrate, and that something is the one-shot `ah-migrate-hosted`.
+
+# Prepare the worktree's dev PostgreSQL for a real-hosted boot (idempotent)
+hosted-local-bootstrap:
+    @just dev-services-start
+    @bash "{{root-dir}}/scripts/hosted-local-bootstrap.sh"
+
+# Run the REST server on the REAL-HOSTED surface against the dev PostgreSQL
+start-rest-server-hosted-local:
+    @bash "{{root-dir}}/scripts/hosted-local-serve.sh"
+
+# The check asserts three things, and the verdict is their AND: Postgres answers
+# a query, the server answers on its bind address, and the running process logged
+# a `third_party_posture` line naming the refusal. Defaults to `--expect-up`;
+# pass `--expect-down` for the negative control, or use the recipe below to run
+# both arms in one command.
+
+# Smoke-check the local real-hosted bring-up from the running processes
+[positional-arguments]
+smoke-hosted-local *args:
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm stops the dev
+# services and requires the check to REPORT the stack as not up; the up arm then
+# restarts them, re-converges the database and requires a pass. A smoke check
+# only ever observed in its passing arm cannot be distinguished from one that
+# asserts nothing, which is precisely the artefact this phase exists to refuse.
+#
+# It leaves the services RUNNING, because the up arm is last. Stop them with
+# `just dev-services-stop`.
+
+# The local real-hosted smoke check AND its negative control, in one command
+smoke-hosted-local-with-negative-control:
+    @echo "=== negative control: dev services DOWN, the check must report NOT up ==="
+    @just dev-services-stop || true
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: dev services UP, the check must report UP ==="
+    @just hosted-local-bootstrap
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres

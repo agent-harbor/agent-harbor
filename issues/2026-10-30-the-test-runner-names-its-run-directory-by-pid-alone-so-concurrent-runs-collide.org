@@ -1,0 +1,40 @@
+#+TITLE: The test runner names its run directory by PID alone, so concurrent runs can collide and one run can delete another's tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ b23fa9be00
+  :area: scripts/run-test-suite.sh (the per-worktree temp root, lines 480-503), scripts/cleanup-test-processes.sh (=test_namespace_for_value=)
+  :END:
+
+* Observed
+
+  =scripts/run-test-suite.sh= gives every run of one worktree the root
+  =$HOME/.aht-<worktree hash>/run-$$= (=/var/tmp/.aht-<hash>/run-$$= when
+  =HOME= is long; =<volume>/ah-temp/<hash>/run-$$= on Windows). It then runs
+  =rm -rf "$AH_TEST_TMPDIR"= before =mkdir -p=, and it sweeps any sibling
+  =run-*= directory older than 240 minutes (=find ... -mmin +240 -exec rm -rf=).
+
+  The name is unique only by PID. Runs of the same checkout in different PID
+  namespaces share =$HOME=, for example inside a sandbox or a private
+  namespace such as =unshare=, so they can draw the same PID. The second run
+  then deletes the first run's live tree at start-up. The age sweep can also
+  delete a live run that has been going for more than four hours. Found while
+  running the focused suites several times in parallel for Self-Healing-Pipeline
+  HS-M4 unit U3; several =~/.aht-<hash>= trees were left behind afterwards and
+  had to be removed by hand.
+
+* Expected
+
+  A run's root is unique to the run, and no run removes another live run's
+  root. Possible fixes:
+  - name the leaf =run-$$-XXXXXX= with =mktemp -d= and drop the
+    =rm -rf= of a pre-existing root (a fresh =mktemp= name never pre-exists);
+  - sweep by liveness (the owner file the script already writes) rather than
+    by age alone.
+
+  =cleanup-test-processes.sh= treats the component after =run-= as opaque,
+  so a longer leaf keeps its attribution. Tests that build such paths by hand
+  (=crates/cargo-test-catalog/tests/cleanup_cached_target_server.rs=,
+  =harness_temp_root.rs=) need to be checked against the new shape.

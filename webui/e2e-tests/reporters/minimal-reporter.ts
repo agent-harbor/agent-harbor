@@ -144,7 +144,13 @@ class MinimalReporter implements Reporter {
     }
   }
 
-  async onEnd(): Promise<void | { status: 'failed' }> {
+  // `undefined`, not `void`: `void` in a union is meaningless to the type
+  // system and `@typescript-eslint/no-invalid-void-type` rejects it. The
+  // one `return` below yields `{ status: 'failed' }` and every other path
+  // falls off the end, which an async function resolves as `undefined` --
+  // so this is what the function already did, spelled correctly, and it is
+  // still assignable to Playwright's `Reporter.onEnd`.
+  async onEnd(): Promise<undefined | { status: 'failed' }> {
     const total =
       this.passedCount +
       this.failedCount +

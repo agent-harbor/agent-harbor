@@ -476,6 +476,7 @@ mod discovery_tests {
     /// The walk goes **up**: a starting directory several levels below the
     /// root resolves to the root, and so does the root itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn discovery_walks_up_to_the_nearest_vcs_root() {
         let (_dir, repo, nested) = repo_tree();
         assert_eq!(discover_repo_root(&nested).as_deref(), Some(repo.as_path()));
@@ -485,6 +486,7 @@ mod discovery_tests {
     /// Every marker `VcsRepo` recognizes makes a root, as a directory or as a
     /// file (a linked worktree's or a submodule's `.git` is a file).
     #[test]
+    #[serial_test::parallel(env)]
     fn every_vcs_marker_makes_a_root_as_a_directory_or_a_file() {
         for marker in VCS_ROOT_MARKERS {
             for as_file in [false, true] {
@@ -511,6 +513,7 @@ mod discovery_tests {
     /// `None` rather than the starting directory — and an `.agents` directory
     /// does not make a repository.
     #[test]
+    #[serial_test::parallel(env)]
     fn discovery_answers_none_outside_any_repository_even_beside_an_agents_directory() {
         let (_dir, root) = temp_root();
         let nested = root.join("a").join("b").join("c");
@@ -526,6 +529,7 @@ mod discovery_tests {
     /// wrote a file `ah task` (which loads the VCS root's layers) never read.
     /// And of two nested repositories the nearest wins.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_nested_repository_without_agents_is_its_own_root() {
         let (_dir, root) = temp_root();
         let outer = root.join("outer");
@@ -543,6 +547,7 @@ mod discovery_tests {
     /// A start that is a file walks from its directory; a start that does not
     /// exist is outside any repository.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_file_start_walks_from_its_directory_and_a_missing_start_is_none() {
         let (_dir, repo, nested) = repo_tree();
         let file = nested.join("lib.rs");
@@ -555,6 +560,7 @@ mod discovery_tests {
     /// the directory it points into, as `VcsRepo`'s canonicalizing walk does.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_symlinked_start_resolves_to_the_repository_it_points_into() {
         let (_dir, repo, nested) = repo_tree();
         let elsewhere = repo.parent().expect("parent").join("elsewhere");
@@ -566,6 +572,7 @@ mod discovery_tests {
 
     /// The walk terminates on the filesystem root rather than looping.
     #[test]
+    #[serial_test::parallel(env)]
     fn discovery_terminates_at_the_filesystem_root() {
         // `/` either is a VCS root (it is not, on any sane host) or the walk
         // ends. Either way this must return, which is the property under test.
@@ -575,6 +582,7 @@ mod discovery_tests {
     /// `discover_paths` joins the repository configuration directory under the
     /// root the walk finds, so the root found is the root whose layers get read.
     #[test]
+    #[serial_test::parallel(env)]
     fn discovered_paths_are_under_the_discovered_root() {
         let (_dir, repo, nested) = repo_tree();
         let found = discover_repo_root(&nested).expect("found");
@@ -596,9 +604,9 @@ mod discovery_tests {
 mod user_config_location_tests {
     use super::*;
 
-    // These mutate process-global environment variables. nextest (the
-    // project's runner, `just test-rust-*`) runs every test in its own
-    // process, so they cannot race each other.
+    // These mutate process-global environment variables, so each is
+    // `serial(env)` and holds a `crate::test_env::EnvSnapshot` (see that
+    // module): a plain `cargo test` runs them as threads of one process.
 
     /// Sets/removes environment variables for the scope of a test and
     /// restores them on drop.
@@ -664,7 +672,9 @@ mod user_config_location_tests {
     /// The environment variable wins over the system key (Configuration.md
     /// resolution step 2 before step 3).
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_env_var_beats_system_key() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (dir, system, _env) = location_fixture(Some("xdg"));
         let explicit = dir.path().join("explicit.toml");
         std::env::set_var("AH_USER_CONFIG_LOCATION", &explicit);
@@ -678,7 +688,9 @@ mod user_config_location_tests {
 
     /// `AH_HOME` wins over both and the key is not consulted (step 1).
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_ah_home_wins() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (dir, system, _env) = location_fixture(Some("xdg"));
         std::env::set_var("AH_USER_CONFIG_LOCATION", "xdg");
         let ah_home = dir.path().join("ah-home");
@@ -690,7 +702,9 @@ mod user_config_location_tests {
 
     /// `~/…` expands to the home directory.
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_tilde_expands_to_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (dir, system, _env) = location_fixture(Some("~/dotfiles/ah.toml"));
         let (path, reason) = resolve_user_config_path_with_reason(&system);
         assert_eq!(
@@ -707,7 +721,9 @@ mod user_config_location_tests {
     /// the user layer is the platform default, the reason records the
     /// rejection, and a valid lower-precedence source is NOT silently promoted.
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_rejects_relative_values() {
+        let _env = crate::test_env::EnvSnapshot::take();
         for rejected in ["relative/config.toml", "~"] {
             // The system key names a valid, distinct file, so promoting it
             // would be observable in the resolved path.
@@ -737,7 +753,9 @@ mod user_config_location_tests {
     /// switch, only when the per-platform file differs from the resolved one,
     /// and only when it holds something.
     #[test]
+    #[serial_test::serial(env)]
     fn test_stranded_platform_user_config_detection() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (dir, system, _env) = location_fixture(None);
         let explicit = dir.path().join("dotfiles").join("config.toml");
         std::env::set_var("AH_USER_CONFIG_LOCATION", &explicit);
@@ -745,15 +763,27 @@ mod user_config_location_tests {
         assert_eq!(resolved, explicit);
 
         let platform = platform_user_config_path();
+        // The guard, re-checked before every write below: the file is this
+        // test's, and the environment still resolves the default to it.
+        let inside = |path: &Path| {
+            assert!(
+                path.starts_with(dir.path()) && platform_user_config_path() == platform,
+                "about to write {} outside the test's directory {}",
+                path.display(),
+                dir.path().display()
+            );
+        };
         // Absent per-platform file: nothing to report.
         assert_eq!(stranded_platform_user_config(&resolved, &reason), None);
 
         // Whitespace only: nothing to report.
+        inside(&platform);
         std::fs::create_dir_all(platform.parent().unwrap()).unwrap();
         std::fs::write(&platform, "\n  \n").unwrap();
         assert_eq!(stranded_platform_user_config(&resolved, &reason), None);
 
         // A value left behind: reported.
+        inside(&platform);
         std::fs::write(&platform, "ui = \"tui\"\n").unwrap();
         assert_eq!(
             stranded_platform_user_config(&resolved, &reason),
@@ -775,6 +805,7 @@ mod user_config_location_tests {
         {
             std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
             std::fs::remove_file(&platform).unwrap();
+            inside(&explicit);
             std::fs::write(&explicit, "ui = \"tui\"\n").unwrap();
             std::os::unix::fs::symlink(&explicit, &platform).unwrap();
             assert_eq!(stranded_platform_user_config(&resolved, &reason), None);

@@ -48,6 +48,9 @@ pub mod scenario;
 /// starts (the remote relay's credential, the device CA key).
 pub mod secret_fifo;
 pub mod secret_shielding;
+/// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
+/// noticed, and the silence is classified by how its last exchange ended.
+pub mod silence;
 pub mod subscription_mode;
 /// Prompt-engineered tool calls of the browser backend. Public so a client of
 /// the proxy can check that the tool calls it reconstructs from a model's text

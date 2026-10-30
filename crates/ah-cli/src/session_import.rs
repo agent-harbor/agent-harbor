@@ -2393,6 +2393,7 @@ mod frame_bound_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_oversized_payload_keeps_its_event_and_the_start_of_its_text() {
         let output = format!("BEGIN-{}-END", "é".repeat(5_000));
         let payload = tool_result_payload(&output);
@@ -2421,6 +2422,7 @@ mod frame_bound_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_payload_of_many_small_values_becomes_a_marked_raw_record() {
         let many: Vec<String> = (0..2_000).map(|n| format!("v{n:05}")).collect();
         let event = SessionEvent::tool_use(

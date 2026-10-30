@@ -1199,7 +1199,51 @@ jobs:
             target: test-vscode-extension
 
     steps:
-      - uses: actions/checkout@v5
+      # Seven of these suites touch no commercial platform code and take the
+      # cheap submodule-less checkout. `embed-protocol` is the exception, and
+      # it was being got away with: its
+      # `t_tool_manifest_parser_differential` opens
+      # `platform/api/third-party-manifest-fold-table.json` and
+      # `...-vectors.json` directly, so it needs the submodule the other seven
+      # do not.
+      #
+      # Without it the leg's verdict is whatever a previous job happened to
+      # leave in a persistent self-hosted workspace. On run 41006370744 that
+      # was `platform` at `1d53feb`, whose `api/` holds only `openapi`,
+      # `redteam-catalog` and `security-contract` -- it predates both manifest
+      # artifacts -- and the suite failed `ENOENT` on them while the checkout
+      # log said `submodules: false` and `+1d53feb3af8d... platform`, the `+`
+      # being git's note that the checkout disagrees with the gitlink. It had
+      # passed on earlier runs for no better reason than a newer leftover.
+      # `commitlint`'s own comment says the same thing about the same
+      # directory: "The Linux jobs only got through because a persistent
+      # self-hosted workspace kept a stale `platform` from an earlier
+      # recursive checkout."
+      - name: Generate token for internal submodules
+        if: matrix.name == 'embed-protocol'
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        if: matrix.name == 'embed-protocol'
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Checkout code
+        if: matrix.name != 'embed-protocol'
+        uses: actions/checkout@v5
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1209,11 +1253,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # None of these suites touch the commercial platform, so this job takes
-      # the cheap submodule-less checkout above. `yarn.lock` still lists the
-      # optional `platform` workspace, and Yarn's immutable mode (the default
-      # once CI is set) refuses to drop it — the same reason
-      # webui-tests.yml's "platform absent" leg spells this out.
+      # `yarn.lock` still lists the optional `platform` workspace, and Yarn's
+      # immutable mode (the default once CI is set) refuses to drop it — the
+      # same reason webui-tests.yml's "platform absent" leg spells this out.
+      # This stays non-immutable for every leg, including the one that now has
+      # the submodule: the point is the lockfile, not the checkout.
       - name: Install JS deps
         run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
@@ -1540,9 +1584,19 @@ jobs:
       # including the upload. A step cap keeps that promise: one slow
       # benchmark costs its own budget and the rest of the job still runs and
       # still publishes what it measured.
+      # 40, measured. Run 41006370744 was the first time this job ever
+      # finished, and it finished because the bound fired: step 8 ran 1813s
+      # against a 30-minute bound, so the SMOKE profile does not fit in 30
+      # minutes either -- the assumption in the commit that introduced this
+      # was wrong. The cold-start benchmark beside it completed naturally in
+      # 600s and the upload took 1s, so with ~4 minutes of setup the hour has
+      # room: 4 + 40 + 10 + 1 = 55. If 40 is also not enough, the next run
+      # says so the same way, and the number to raise then is the job cap --
+      # not this, which must stay small enough to leave the cold-start and the
+      # upload their time.
       - name: Run Rust editor benchmarks
         continue-on-error: true
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: just ide-bench-rust
 
       - name: Run VS Code cold-start benchmark
@@ -2020,16 +2074,37 @@ jobs:
           # that would have printed them does not. `$$` in their names is
           # that shell's pid, so they are matched by glob.
           #
-          # Bounded with `tail -c`: materialization output can carry a single
-          # multi-kilobyte PATH line.
+          # The HEAD of the capture, not the tail. 2026-10-30, run
+          # 41006370744 shard 3/3: the `.err` capture was 379742 bytes and its
+          # last 4000 were 4000 bytes of one progress bar redrawing itself --
+          #
+          #   [........................] checked=1/1 built=0/1 running=1 C:\actions-runner\...
+          #
+          # which says how much work there is (one action) but not which. The
+          # action names, the substituter decisions and the start of the build
+          # are at the beginning of the stream. Both ends are printed now, with
+          # the carriage-return redraws folded to one line per distinct state
+          # so a 379 KB progress bar does not bury them.
           echo "::group::setup-dev-env witness capture (what repro exec printed before the bound)"
           shopt -s nullglob
           witnessed=false
           for f in "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.out \
                    "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.err; do
             witnessed=true
-            echo "-- ${f##*/} ($(wc -c <"$f" 2>/dev/null || echo 0) bytes) --"
-            tail -c 4000 "$f" 2>/dev/null || true
+            size=$(wc -c <"$f" 2>/dev/null || echo 0)
+            echo "-- ${f##*/} ($size bytes) --"
+            # `tr '\r' '\n'` turns each redraw into its own line; `uniq`
+            # collapses the repeats. `cut -c1-400` bounds a line that carries a
+            # multi-kilobyte PATH.
+            tr '\r' '\n' <"$f" 2>/dev/null | cut -c1-400 | uniq > /tmp/witness.folded || true
+            folded=$(wc -l </tmp/witness.folded 2>/dev/null || echo 0)
+            echo "   (${folded} distinct lines after folding carriage-return redraws)"
+            echo "   ---- first 60 ----"
+            head -60 /tmp/witness.folded 2>/dev/null || true
+            if [ "${folded:-0}" -gt 80 ]; then
+              echo "   ---- last 20 ----"
+              tail -20 /tmp/witness.folded 2>/dev/null || true
+            fi
             echo
           done
           if [ "$witnessed" != true ]; then
@@ -2037,11 +2112,13 @@ jobs:
             echo "That means the step failed BEFORE the witness ran, so read the steps above it."
           fi
           echo "::endgroup::"
-          # Whether materialization was substituting or building. A store with
-          # paths but no progress says the cache was reachable; an empty one
-          # says every path was going to be built on this runner.
+          # Whether materialization was substituting or building. The Windows
+          # store is not under $HOME: on run 41006370744 this group printed
+          # nothing at all because every path it tried was a Unix one.
           echo "::group::reprobuild store"
-          for root in "${REPRO_STORE_ROOT:-}" "$HOME/.local/share/reprobuild" "$HOME/.reprobuild"; do
+          for root in "${REPRO_STORE_ROOT:-}" "${LOCALAPPDATA:-}/reprobuild" \
+                      "${ProgramData:-}/reprobuild" "$HOME/.local/share/reprobuild" \
+                      "$HOME/.reprobuild" "$HOME/AppData/Local/reprobuild"; do
             [ -n "$root" ] && [ -d "$root" ] || continue
             echo "-- $root: $(find "$root" -maxdepth 2 2>/dev/null | wc -l) entries at depth<=2 --"
             find "$root" -maxdepth 2 -newermt '40 minutes ago' 2>/dev/null | head -10 || true

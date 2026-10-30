@@ -618,6 +618,7 @@ mod tests {
     /// after `ah onboard` reported it saved. A pinned key is not written and is
     /// reported (scope and pinned path); an unpinned one still is.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_pinned_selection_is_not_written_and_is_reported() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
@@ -655,6 +656,7 @@ mod tests {
     /// A pin on a table covering both keys, or on each key: nothing is written
     /// and the file is not touched.
     #[test]
+    #[serial_test::parallel(env)]
     fn when_every_selection_is_pinned_the_file_is_not_written() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
@@ -678,6 +680,7 @@ mod tests {
 
     /// With no pin, both selections are written, as before.
     #[test]
+    #[serial_test::parallel(env)]
     fn with_no_pin_both_selections_are_written() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
