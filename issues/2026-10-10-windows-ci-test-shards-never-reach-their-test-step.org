@@ -602,3 +602,72 @@
    2. `repro exec` not returning on Windows under a v0.2.3-v0.2.10 CLI. This
       is what now stands between the shards and their test step, and it is
       upstream of this repository in both senses.
+
+* 2026-10-30, later: the hang is an unenrolled runner, and this repo already says so
+
+  The step is not deadlocked. It is building the entire Windows dev
+  environment from source, every run, because the runner trusts no binary
+  cache.
+
+  Run 41002850546, `Cache substitution | windows-x64`, step 5 -- a check this
+  repository already carries for exactly this question:
+
+  #+begin_example
+  ##[error]Runner 'garm-odheunrw6pvn' has no reprobuild caches.conf
+  (REPRO_CACHES_CONFIG, %ProgramData%\repro\caches.conf or
+  ~/.config/repro/caches.conf), so it trusts no cache. It is not enrolled in
+  the shared binary cache; this check cannot run here.
+  #+end_example
+
+  Its own comment states the rule:
+
+  #+begin_quote
+  Substitution trusts only the producers a caches.conf names, and the runner's
+  bootstrap provides that file (REPRO_CACHES_CONFIG) and the endpoint this host
+  can reach. Without it every lookup would miss and the verdict would blame
+  keys for what is an unenrolled runner.
+  #+end_quote
+
+  That resolves the question the previous section left open. `repro exec` in
+  `Set up the Reprobuild dev environment` has no cache to substitute from, so
+  materialisation is a full source build of the Windows toolchain on the
+  runner. 113 minutes, 240 minutes and >200 minutes are what that costs; the
+  silence is the file-capture, not a stall. The 2026-10-23 `runquotad` hang the
+  action's comment records is a different defect that happens to look the same
+  from outside.
+
+** Why this is not fixable here
+
+   Three ways to fix it, and this repository owns none of them.
+
+   1. Enrol the Windows runner image in the shared cache, which is what every
+      other platform's bootstrap does. `garm-odheunrw6pvn` is GARM-provisioned
+      and ephemeral, so the file has to come from the image, not from a job.
+   2. Have the workflow write a `caches.conf` itself. Mechanically possible --
+      the endpoint is `https://repro-cache.metacraft-labs.com` and
+      `REPRO_CACHES_CONFIG` would point at it -- but the file is TRUST
+      configuration: it names the producers whose signatures the runner will
+      accept. Synthesising that in a workflow from values this repository does
+      not already hold is not a thing to guess at, and the repository holds
+      `REPRO_PUBLISH_KEY`/`REPRO_PUBLISH_CERT` for publishing, not a producer
+      set to trust.
+   3. Make the shards not need a materialised environment, i.e. the retired
+      `windows-diy` flavor. `env.ps1` and `windows-devenv/windows-diy-sync.ps1`
+      were deleted and "nothing replaced it" (ci.yml, on the WinFsp step), so
+      that route is gone by decision, not by oversight.
+
+   So the Windows shards' remaining blocker is an operator action on the
+   runner image. What this repository can do it now does: the pin is forwarded
+   and honoured (v0.2.10), the step is bounded at 30 minutes so the failure
+   arrives diagnosably instead of eating a 240-minute cap and a scarce runner,
+   and the diagnostic prints the witness capture that the bound makes
+   reachable.
+
+** The two measurements to expect after enrolment
+
+   Worth writing down so the next run is read correctly. With a trusted cache,
+   `Set up the Reprobuild dev environment` should drop from hours to the
+   minutes a substitution takes, and the 30-minute step bound should stop
+   firing. If it still fires with a reachable cache in place, THEN the
+   `runquotad` hang is the live hypothesis and the witness capture is the
+   evidence for it.
