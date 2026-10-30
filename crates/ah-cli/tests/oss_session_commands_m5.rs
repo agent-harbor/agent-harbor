@@ -285,14 +285,7 @@ async fn test_session_commands_resolve_catalog_server() -> Result<()> {
 
     let list = user.run_ah(&["session", "list", "--server", SERVER_NAME], &mut log)?;
     let listed = String::from_utf8_lossy(&list.stdout);
-    // The id column is the short form of the id: a prefix the verbs accept.
-    let lists = |id: &str| {
-        listed.lines().any(|line| {
-            line.split('\t')
-                .next()
-                .is_some_and(|short| !short.is_empty() && id.starts_with(short))
-        })
-    };
+    let lists = |id: &str| list_shows_session(&listed, id);
     ensure!(
         list.status.success() && lists(&session_id) && lists(&started_id),
         "session list --server must list the catalog server's sessions: {listed} {}; {}",
@@ -453,7 +446,8 @@ async fn test_cli_renews_oss_session_with_refresh_token() -> Result<()> {
     })?;
     let renewed = list(&mut log)?;
     ensure!(
-        renewed.status.success() && String::from_utf8_lossy(&renewed.stdout).contains(&session_id),
+        renewed.status.success()
+            && list_shows_session(&String::from_utf8_lossy(&renewed.stdout), &session_id),
         "a session command with an expired access token must renew it and succeed: {}; {}",
         stderr_of(&renewed),
         log.context()
@@ -625,4 +619,16 @@ async fn test_session_view_terminal_upgrade_carries_credential() -> Result<()> {
 
     log.record("passed");
     Ok(())
+}
+
+/// Whether `ah session list` text output lists the session `id`. The id
+/// column prints the short form of the id (a prefix the session verbs
+/// accept, `specs/CLI/session.md` § "Session id prefixes"), so a line matches
+/// when its first column is a non-empty prefix of `id`.
+fn list_shows_session(listed: &str, id: &str) -> bool {
+    listed.lines().any(|line| {
+        line.split('\t')
+            .next()
+            .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+    })
 }
