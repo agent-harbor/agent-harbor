@@ -2,9 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: the six are FIXED; run 40975859051 then exposed nine more defects,
-           all fixed except sandbox-isolation; the structural half is still an
-           operator decision
+  :status: the six are FIXED; run 40975859051 then exposed eleven more defects,
+           all fixed; the Windows shards need a runner-image change (see the
+           2026-10-10 issue) and the structural half is still an operator
+           decision
   :recorded: 2026-10-29
   :observed_in: PR #663, run 40825415863 (Rust tests | aarch64-darwin, job 123294055866)
   :area: branch policy (`agents` has no CI), six crates
@@ -173,7 +174,7 @@
   | TypeScript tests \vert milestones | Run milestones-file tests            | a 120s constant outgrown by a corpus that has nearly doubled                  | 8e52c67206 |
   | TypeScript tests \vert milestones | Run milestones-file tests            | orga runs an unclosed `~` across ten headlines; this parser is right          | 8e52c67206 |
   | TypeScript tests \vert embed      | Run embed tests                      | `embed-protocol`'s dist was not built where CI builds the siblings            | 4f72affe33 |
-  | Sandbox isolation \vert x86_64    | Run sandboxed session suites         | a log lock on a read-only FS, static mode only -- NOT YET DIAGNOSED           | open       |
+  | Sandbox isolation \vert x86_64    | Run sandboxed session suites         | an inherited `AH_LOG_FILE` under the `$HOME` that static mode seals           | f8cff2cee1 |
 
 ** The darwin gate went from six failures to two and five timeouts
 
@@ -214,3 +215,46 @@
    question in the section above it: either the promotion PR stays the gate
    and triage happens in batches this size, or a cheap always-on subset runs
    on `agents`. This run is now the best available estimate of the batch size.
+
+* 2026-10-30, later: the last undiagnosed gate, reproduced and fixed
+
+  `Sandbox isolation | x86_64-linux` was the one failure in the table above
+  without a cause. It has one, it is deterministic, and the product is right on
+  both sides of it.
+
+  The test's script already exports `AH_HOME="$PWD/.ah-home"` so the sandboxed
+  `ah` keeps its state inside the one directory the sandbox binds writable. It
+  did not do the same for `AH_LOG_FILE`, which is absolute and therefore wins:
+  `scripts/run-test-suite.sh` exports a run-wide
+  `$AH_TEST_TMPDIR/ah-logs/agent-harbor.log`, and `AH_TEST_TMPDIR` is
+  `$HOME/.aht-<hash>/run-<pid>`. Every `ah` the test ran inside the sandbox was
+  pointed at a host path under `$HOME`.
+
+  Which half of the loop that breaks is the whole story. The dynamic posture
+  does not seal `$HOME`, so the writes landed in the log shared by every test
+  of the run -- the contamination `daemon_hot_upgrade_handover`'s module note
+  warns about, silently, for however long this has been true. The static
+  posture seals `$HOME` read-only on purpose (spec §5.4.1; `create_sandbox`
+  overlays only well-known tool-cache directories, and a harness temp root is
+  not one), so there the logger cannot create its lock, `ah history search`
+  exits non-zero, and the script prints `search-failed`.
+
+  Reproduced and fixed on home-pc, through the recipe CI uses
+  (`just test-sandboxed-session-suites-linux`, which supplies the resource
+  guard, ephemeral postgres and the delegated cgroup the test needs at
+  `sandbox_repository_boundary.rs:214`):
+
+  | revision      | result                                                      |
+  |---------------+-------------------------------------------------------------|
+  | `f8cff2cee1^` | FAIL 34.449s, panic at :2674, `Read-only file system (os error 30)` |
+  | `f8cff2cee1`  | `1 test run: 1 passed, 57 skipped`, 126.899s                |
+
+  The failing run is byte-for-byte the CI failure -- same line, same
+  `static=true` token list ending in `search-failed`, same cause -- so the
+  before/after is a measurement of this defect and not of the host.
+
+  Worth noting against the earlier reading of this job: three of the last five
+  runs were green and the failures named different steps, which looked like
+  flakiness. It was not. The green runs were green for an unrelated reason and
+  this failure is deterministic on any host whose `$HOME` contains the harness
+  temp root.
