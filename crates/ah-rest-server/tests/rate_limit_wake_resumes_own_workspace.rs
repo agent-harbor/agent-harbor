@@ -36,6 +36,8 @@
 //! @tag integration
 //! @spec specs/Session-Lifecycle.md
 
+#![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};

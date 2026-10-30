@@ -83,7 +83,9 @@ pub struct RotateArgs {
 /// Where the rotation was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteTarget {
-    /// The macOS login Keychain item named in [`ClaudeLoginStore`].
+    /// The macOS login Keychain item named in [`ClaudeLoginStore`]. Only the
+    /// macOS store writes it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Keychain,
     /// The `.credentials.json` of the directory.
     File,
