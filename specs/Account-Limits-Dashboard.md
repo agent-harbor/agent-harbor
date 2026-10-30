@@ -3432,6 +3432,16 @@ commands, and the naming of `encrypt-status` and `email-forwarding status`.
 A new top-level `ah accounts` would split one domain across two command
 trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md):
 
+**`ah limits` (milestone AL34)** serves the same view under a verb of its
+own, because "what are my limits" is its own question and this command
+answers it beside a credential's health. It is not a second implementation:
+it maps its arguments onto the same `StatusOptions` and calls the same
+`run_status`, so the table, the single-account view and the `--json` shape
+are identical by construction, and a test pins the mapping. The reading path
+keeps its one seam — the daemon connection — which milestone AL33 switches to
+the fleet hub, so both verbs move to the merged fleet view together. Whether
+this command keeps its limits table afterwards is open (AL34).
+
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]
 
