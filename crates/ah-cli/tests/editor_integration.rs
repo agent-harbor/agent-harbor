@@ -7,6 +7,9 @@
 // to keep the Windows workspace build green.
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use ah_cli::editor::{
     EditorInstallEmacsArgs, EditorInstallVimArgs, EditorInstallVscodeArgs, EmacsInstallMethod,
     EmacsMelpaChannel, VimPluginManager, VscodeMarketplace, build_emacs_install_plan,
@@ -17,6 +20,7 @@ use serial_test::serial;
 use url::Url;
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vscode_builds_marketplace_plan() {
     let args = EditorInstallVscodeArgs {
         extension_version: Some("0.1.0".to_string()),
@@ -45,6 +49,7 @@ fn editor_install_vscode_builds_marketplace_plan() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vscode_cli_parses_fixture_url() {
     let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
@@ -82,6 +87,7 @@ fn editor_install_vscode_cli_parses_fixture_url() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_builds_melpa_plan() {
     let args = EditorInstallEmacsArgs {
         method: Some(EmacsInstallMethod::Melpa),
@@ -113,6 +119,7 @@ fn editor_install_emacs_builds_melpa_plan() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_melpa_stable_uses_stable_archive_by_default() {
     let args = EditorInstallEmacsArgs {
         method: Some(EmacsInstallMethod::Melpa),
@@ -140,6 +147,7 @@ fn editor_install_emacs_melpa_stable_uses_stable_archive_by_default() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_builds_direct_clone_plan() {
     let args = EditorInstallEmacsArgs {
         method: Some(EmacsInstallMethod::DirectClone),
@@ -172,6 +180,7 @@ fn editor_install_emacs_builds_direct_clone_plan() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_cli_parses_modes() {
     let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
@@ -205,6 +214,7 @@ fn editor_install_emacs_cli_parses_modes() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_direct_clone_writes_files_and_init() {
     let temp = tempfile::tempdir().expect("tempdir");
     let args = EditorInstallEmacsArgs {
@@ -234,6 +244,7 @@ fn editor_install_emacs_direct_clone_writes_files_and_init() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_refuses_nix_store_config_symlink() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config_path = temp.path().join("init.el");
@@ -266,8 +277,9 @@ fn editor_install_emacs_refuses_nix_store_config_symlink() {
 
 #[cfg(unix)]
 #[test]
-#[serial]
+#[serial(env)]
 fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use std::ffi::OsString;
     use std::time::{Duration, Instant};
 
@@ -334,6 +346,7 @@ fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_emacs_framework_modes_copy_artifacts() {
     let temp = tempfile::tempdir().expect("tempdir");
     let melpa_url = Url::parse("https://melpa.org/packages/").expect("MELPA URL");
@@ -388,6 +401,7 @@ fn editor_install_emacs_framework_modes_copy_artifacts() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_detects_lazy_and_writes_managed_block() {
     let temp = tempfile::tempdir().expect("tempdir");
     let init = temp.path().join("init.lua");
@@ -425,6 +439,7 @@ require("lazy").setup({})
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
     let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
@@ -466,6 +481,7 @@ fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_detects_packer_and_vim_plug_configs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let plugin_dir = repo_root().join("ide-plugins").join("nvim");
@@ -514,6 +530,7 @@ call plug#end()
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_wraps_lua_manager_snippet_for_init_vim() {
     let temp = tempfile::tempdir().expect("tempdir");
     let init = temp.path().join("init.vim");
@@ -548,6 +565,7 @@ lua require("lazy").setup({})
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_native_pack_copies_plugin_when_no_manager_detected() {
     let temp = tempfile::tempdir().expect("tempdir");
     let init = temp.path().join("init.lua");
@@ -574,6 +592,7 @@ fn editor_install_vim_native_pack_copies_plugin_when_no_manager_detected() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn editor_install_vim_refuses_nix_store_config_symlink() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config_path = temp.path().join("init.lua");

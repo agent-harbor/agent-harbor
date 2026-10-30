@@ -16905,6 +16905,7 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
 /// `--allowed-tools` takes one JSON array; anything else is a usage error and
 /// never "no list" (which would launch the agent with every tool).
 #[test]
+#[serial_test::parallel(env)]
 fn allowed_tools_parse_as_one_json_array_or_are_refused() {
     assert_eq!(
         parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
@@ -16936,6 +16937,7 @@ fn allowed_tools_parse_as_one_json_array_or_are_refused() {
 /// host address; any other endpoint is unchanged.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
     let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
     assert_eq!(

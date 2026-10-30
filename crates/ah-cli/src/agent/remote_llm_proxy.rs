@@ -2369,6 +2369,7 @@ mod tests {
     /// none for a session on another proxy, without a descriptor (a provider
     /// API key) or with one OpenCode cannot use.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_provider_follows_the_sessions_placeholder_login() {
         let url = "https://proxy.example.com:18443";
         let session = |url: &str, placeholder: Option<serde_json::Value>| {
@@ -2643,6 +2644,7 @@ mod tests {
     /// naming the bridge and `ah <agent>`; other guests are left to the guest
     /// checks.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_acp_client_is_refused_in_a_guest() {
         let bridge = acp_bridge::resolve(Some("codex-acp")).expect("bridge");
         let refusal = refuse_bridge_in_guest(true, Some(&bridge)).expect_err("guest").to_string();
@@ -2658,6 +2660,7 @@ mod tests {
     /// ACP client's environment with the session home as `HOME`, as
     /// `ah tui acp-client --session-home` runs it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_bridged_agent_view_has_the_session_home() {
         let mut prepared = std::process::Command::new("ah");
         prepared
@@ -3506,6 +3509,7 @@ mod tests {
         /// share the agent's view of its files) the shim runs, rooted at
         /// the session's `GOOSE_PATH_ROOT`.
         #[test]
+        #[serial_test::parallel(env)]
         fn goose_on_a_chatgpt_login_runs_a_shim_where_its_relay_runs() {
             let descriptor = chatgpt();
             for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
@@ -3531,6 +3535,7 @@ mod tests {
         /// either (Q2 of the shim spec is open for Windows as a whole); the
         /// agent whose shim would run on Linux is substituted.
         #[test]
+        #[serial_test::parallel(env)]
         fn a_windows_host_falls_back_to_substitution() {
             let descriptor = chatgpt();
             let goose = login(
@@ -3560,6 +3565,7 @@ mod tests {
         /// the session is substituted, before the agent is even asked its
         /// version.
         #[test]
+        #[serial_test::parallel(env)]
         fn another_sandbox_falls_back_to_substitution() {
             let descriptor = chatgpt();
             let goose = login(
@@ -3589,6 +3595,7 @@ mod tests {
         /// to a rewritten `auth.json`, so it runs no shim (M6) and no `503`
         /// is spent on a switch it would not see.
         #[test]
+        #[serial_test::parallel(env)]
         fn opencode_with_its_login_in_the_environment_is_substituted() {
             let descriptor = chatgpt();
             let delivered = shim_login(
@@ -3612,6 +3619,7 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn agents_and_versions_without_a_native_login_plan_are_substituted() {
             let descriptor = chatgpt();
             let file = || login(&descriptor, LoginDelivery::NativeFile, ConfigRoot::Home);
@@ -3733,6 +3741,7 @@ mod tests {
         /// placeholder into (Claude Code's secure-storage directory, grok's
         /// `GROK_HOME`), for their measured versions.
         #[test]
+        #[serial_test::parallel(env)]
         fn claude_code_and_grok_run_a_shim_for_m1_prime_on_linux() {
             for (agent, descriptor, version, layout) in [
                 (
@@ -3798,6 +3807,7 @@ mod tests {
         /// sandbox whose shim placement is not settled, and for versions
         /// outside the measured ranges: those sessions are substituted.
         #[test]
+        #[serial_test::parallel(env)]
         fn m1_prime_is_substituted_off_linux_and_outside_the_measured_versions() {
             for (agent, descriptor, version, layout) in [
                 (
@@ -3873,6 +3883,7 @@ mod tests {
         /// Goose's login lives in the session `GOOSE_PATH_ROOT` the launch
         /// wrote; without one there is no root to write.
         #[test]
+        #[serial_test::parallel(env)]
         fn goose_is_rooted_at_its_session_path_root() {
             let descriptor = chatgpt();
             let home = held_placeholder::PlaceholderHome {

@@ -342,6 +342,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn refused_connection_is_transient() {
         let error = client()
             .post(format!("http://127.0.0.1:{}/x", closed_port()))
@@ -354,6 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unresolvable_name_is_transient() {
         // `.invalid` never resolves (RFC 6761 § 6.4).
         let error = client()
@@ -371,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn busy_resolver_is_transient() {
         // The fleet's `.local` failure: `dns error: Device or resource busy
         // (os error 16)`, an `EBUSY` from the resolver under a context.
@@ -381,6 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn tls_failure_is_not_transient() {
         // A listener that answers the ClientHello with bytes that are not
         // TLS: a TLS failure at the connect stage.
@@ -408,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn answers_and_other_failures_are_not_transient() {
         let refused = anyhow::anyhow!("REST request failed with HTTP 403 Forbidden");
         assert_eq!(transient_connect_failure_anyhow(&refused), None);
@@ -446,6 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recovers_within_the_budget() {
         let retry = ConnectRetry::with_schedule([ms(1), ms(2), ms(3), ms(4)]);
         let (result, calls) = flaky(&retry, 2).await;
@@ -455,6 +461,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn gives_up_when_the_budget_is_spent() {
         let retry = ConnectRetry::with_schedule([ms(1), ms(2)]);
         let (result, calls) = flaky(&retry, 10).await;
@@ -470,6 +477,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn clones_share_one_budget() {
         let retry = ConnectRetry::with_schedule([ms(1), ms(1), ms(1)]);
         let (first, _) = flaky(&retry.clone(), 2).await;
@@ -482,6 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn non_transient_failure_is_not_retried() {
         let retry = ConnectRetry::new();
         let calls = AtomicU32::new(0);
@@ -507,6 +516,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_budget_is_a_few_seconds() {
         let total: Duration = DEFAULT_SCHEDULE.iter().sum();
         assert_eq!(total, ms(3750));

@@ -9261,6 +9261,7 @@ mod tests {
     /// Each `;`-separated call of a `batch` is one invocation's arguments,
     /// in order, its subcommand first.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_batch_is_split_into_its_calls_at_each_separator() {
         let args = words("rmdir K1 a ; list K2 b ; open K3 c CREATE_NEW");
         let calls = batch_calls(&args);
@@ -9278,6 +9279,7 @@ mod tests {
     /// script that builds the list with a separator after every call runs
     /// exactly its calls.
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_calls_are_dropped() {
         let args = words("; read K1 a ; ; delete K2 b ;");
         assert_eq!(

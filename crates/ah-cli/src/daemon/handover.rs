@@ -472,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn commit_runs_signal_and_records_committed() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -492,6 +493,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn abort_before_commit_prevents_the_signal() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -525,6 +527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn abort_after_commit_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -541,6 +544,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn failed_signal_records_failed_before_commit() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -559,6 +563,7 @@ mod tests {
     /// lock — must not see `committed`, or it would publish the activation
     /// pointer for a predecessor that the failing signal leaves serving.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_record_is_not_committed_until_the_signal_was_delivered() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -591,6 +596,7 @@ mod tests {
     /// as no record, which every decision treats conservatively; and this
     /// build's `signalling` round-trips as written.
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_phase_reads_as_absent_and_signalling_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -614,6 +620,7 @@ mod tests {
     /// not record the outcome) is in doubt: the coordinator must not kill the
     /// successor, nor record an abort over it.
     #[test]
+    #[serial_test::parallel(env)]
     fn abort_of_a_signalling_successor_is_in_doubt() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -636,6 +643,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn records_of_other_successors_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -654,6 +662,7 @@ mod tests {
     /// commit (as an `aborted` record would) nor makes a coordinator treat it
     /// as committed.
     #[test]
+    #[serial_test::parallel(env)]
     fn stale_record_with_a_recycled_successor_pid_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
@@ -672,6 +681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_record_reads_as_absent() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);

@@ -8,6 +8,9 @@
 //! tree, is dispatchable, and resolves the active session context from the
 //! environment (`AH_SESSION_ID`). No daemon required.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use ah_cli::agent::command::{
     AhrFlusher, CommandCommands, SessionContext, SwitchOsArgs, SwitchOsHandoff,
 };
@@ -21,6 +24,7 @@ use std::sync::Mutex;
 /// The `ah agent command switch-os` command is registered in the CLI command
 /// tree and parses its OS argument and `--executor` option.
 #[test]
+#[serial_test::parallel(env)]
 fn test_agent_command_namespace_registered() {
     let args = vec![
         "ah",
@@ -46,6 +50,7 @@ fn test_agent_command_namespace_registered() {
 
 /// `switch-os` without `--executor` parses (server selects the target).
 #[test]
+#[serial_test::parallel(env)]
 fn test_agent_command_switch_os_without_executor() {
     let args = vec!["ah", "agent", "command", "switch-os", "linux"];
     let cli = ah_cli::try_parse_on_ah_main_stack(args).expect("switch-os without executor parses");
@@ -62,6 +67,7 @@ fn test_agent_command_switch_os_without_executor() {
 
 /// An invalid OS is rejected by the value-enum parser.
 #[test]
+#[serial_test::parallel(env)]
 fn test_agent_command_switch_os_rejects_unknown_os() {
     let args = vec!["ah", "agent", "command", "switch-os", "plan9"];
     assert!(ah_cli::try_parse_on_ah_main_stack(args).is_err());
@@ -118,6 +124,7 @@ impl SwitchOsHandoff for SeenHandoff {
 /// against the resolved session, and then requests the handoff carrying the
 /// acknowledged high-water-mark.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_switch_os_resolves_active_session_context() {
     let ctx = SessionContext {
         session_id: "active-session-7".to_string(),
@@ -159,7 +166,9 @@ async fn test_switch_os_resolves_active_session_context() {
 /// Session-context resolution reads `AH_SESSION_ID` from the environment and
 /// fails clearly when it is absent (the command is agent-invoked, in-session).
 #[test]
+#[serial_test::serial(env)]
 fn test_session_context_requires_session_id() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // Serialize env mutation within this test; other tests here don't touch
     // AH_SESSION_ID so a local save/restore is sufficient.
     let saved = std::env::var("AH_SESSION_ID").ok();
@@ -191,6 +200,7 @@ fn test_session_context_requires_session_id() {
 
 /// Legacy `ah agent sandbox` is rejected; canonical `ah sandbox` parses.
 #[test]
+#[serial_test::parallel(env)]
 fn test_agent_sandbox_rejected_canonical_ah_sandbox_accepted() {
     let legacy_args = vec!["ah", "agent", "sandbox", "--", "echo", "hi"];
     let legacy_parse = ah_cli::try_parse_on_ah_main_stack(legacy_args);

@@ -1180,6 +1180,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes() -> anyhow::Result<()>
     {
         use std::io::Write;

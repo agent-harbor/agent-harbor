@@ -383,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_terminal_pty_frames_carry_bytes() {
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"hello\r\n");
         assert_eq!(
@@ -420,6 +421,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn replies_map_to_the_usual_path_a_remote_answer_or_an_error() {
         assert_eq!(
             interpret("s-1", "stop", SessionRouteReply::Local).unwrap(),

@@ -608,6 +608,7 @@ mod tests {
     /// request, and an unresolvable or relative database refuses to open the
     /// manager instead of falling back to a default.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_job_launcher_inherits_the_daemons_identity_and_never_the_request_s() {
         let daemon_env = |key: &str| match key {
             "AH_HOME" => Some(abs("/fixture/daemon/ah-home")),
