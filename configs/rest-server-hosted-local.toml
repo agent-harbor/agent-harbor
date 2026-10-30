@@ -1,0 +1,150 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# REST Server REAL-HOSTED Local Configuration
+#
+# This is the only checked-in configuration that reaches
+# `boot_real_hosted_cell` (crates/ah-rest-server/src/server.rs:273), and
+# therefore the only one under which `ah_platform_api::hosted_boot` runs, the
+# third-party runtime interlock is armed, and the `third_party_posture` line
+# (platform/crates/ah-platform-api/src/hosted_boot.rs:377) is logged.
+#
+# WHY A SECOND FILE RATHER THAN A FLAG ON THE FIRST ONE
+#
+# `configs/rest-server-test.toml` is the integration-test configuration, and its
+# `allowed_workspace_prefixes` restriction is a safety guard other tests depend
+# on. It also selects the single-user/OSS surface: `platform.enabled` defaults
+# to `false` (config.rs:128-132) and nothing in it sets
+# `[server] deployment_mode` (read only at config.rs:2303), so
+# `ServerConfig::is_real_hosted` (config.rs:1021-1025) is false and the hosted
+# branch is never taken. Adding the hosted keys there would change what every
+# test that loads it is testing. So this file sits beside it instead.
+#
+# WHAT SELECTS THE REAL-HOSTED SURFACE
+#
+# All three conjuncts of `is_real_hosted` must hold:
+#
+#     self.platform.enabled                             # [platform] enabled
+#   && self.deployment_mode == DeploymentMode::MultiTenant   # [server] deployment_mode
+#   && !self.platform.local_identity_fixtures_enabled   # [platform] local_identity_fixtures_enabled
+#
+# Miss any one and the server boots the in-memory readiness harness or the
+# single-user surface, serves perfectly well, and logs NO posture line at all.
+# That silence is the failure mode this configuration exists to remove, so each
+# of the three keys below is spelled out explicitly rather than left to a
+# default that happens to be right.
+#
+# WHAT IS DELIBERATELY NOT HERE
+#
+# Every credential. `validate_security_config` (server.rs:3765) additionally
+# demands, before `boot_real_hosted_cell` runs: the three serving DSNs
+# (`AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`,
+# `AH_MAINTENANCE_DATABASE_URL`, all PostgreSQL and all authenticating as
+# DISTINCT logins), a 32-byte `AH_ORG_CONTEXT_HMAC_KEY`, a 32-byte
+# `AH_SDK_TOKEN_HMAC_KEY`, a 32-byte `AH_EXECUTOR_CREDENTIAL_KEY`, a non-empty
+# `AH_JWT_SECRET`, and a 32-byte `SSO_SECRETS_KEK`. None of them may live in
+# TOML:
+#
+#   * `resolve_real_hosted_database_urls` (config.rs:354) REFUSES a real-hosted
+#     boot whose TOML carries any of the three DSNs
+#     ("...must not be stored in TOML; inject them through the serving-only
+#     EnvironmentFile"), and refuses a PostgreSQL `database_path` as well; and
+#   * the key material is `#[serde(skip)]` on `PlatformConfig` (config.rs:160-195)
+#     and read only from the environment by `main.rs:143-196`.
+#
+# `scripts/hosted-local-env.sh` supplies them for a local bring-up from an
+# untracked per-worktree file outside the repository. See its header for where
+# that file lives and why it is not in the tree.
+
+[server]
+# A port of its own, so a hosted bring-up and `just start-rest-server-test`
+# (8080) can be running at the same time without either silently answering for
+# the other -- which is exactly how a smoke check ends up reading a posture line
+# from the wrong process.
+port = 8090
+bind_addr = "127.0.0.1:8090"
+
+# `is_real_hosted` conjunct 2. Accepted spellings are `multi_tenant` and
+# `multi-tenant` (config.rs:2304-2307); an UNRECOGNISED value is silently
+# ignored and the auto-detected mode is kept, so a typo here does not fail --
+# it boots the wrong surface. The smoke check's posture assertion is what
+# catches that.
+deployment_mode = "multi_tenant"
+
+# A non-secret marker, NOT a DSN. On the real-hosted branch `main.rs:124`
+# overwrites this field with `AH_SERVING_DATABASE_URL` before any dependency is
+# constructed, and `validate_security_config` then requires the two to be equal
+# ("the serving process cannot retain a separate owner/migration DSN"). The
+# literal mirrors what the NixOS access-point module renders for the same reason
+# (nix/nixos-modules/ah-access-point.nix:163-167). It must not be a `postgres://`
+# URL: `resolve_real_hosted_database_urls` refuses one outright.
+database_path = "hosted-serving-environment"
+
+# No browser front end is served from this bring-up, and the front-door layer
+# below is the thing under test; leaving CORS off keeps the request path the one
+# a real deployment takes.
+cors = false
+
+[auth]
+# `validate_security_config` requires at least one issuer AND one audience, and
+# `boot_real_hosted_cell` mints/verifies against the FIRST of each
+# (server.rs:3587-3590). These are local-only names; the signing secret itself
+# is `AH_JWT_SECRET` from the environment.
+jwt_issuers = ["https://agent-harbor.local-hosted-smoke"]
+jwt_audiences = ["agent-harbor-local-hosted-smoke"]
+
+[platform]
+# `is_real_hosted` conjunct 1.
+enabled = true
+
+# `is_real_hosted` conjunct 3, inverted. `true` would select the in-memory
+# identity-fixture readiness harness instead of the DB-backed hosted cell --
+# the server would still start and still answer, so this is the key whose wrong
+# value is hardest to notice. Stated explicitly even though `false` is the
+# default (config.rs:134-138).
+local_identity_fixtures_enabled = false
+
+# The M15-G1 front-door layer enforces alias->canonical `308`s and the
+# logged-out redirect against this origin. Pointing it at the bind origin makes
+# `127.0.0.1:8090` the CANONICAL host for this deployment
+# (`classify_host_for_config`, platform/crates/ah-platform-api/src/front_door.rs:515-531),
+# so a local request is not classified as an alias. `/healthz` is public
+# regardless (front_door.rs:576), but only because it is listed there -- every
+# other route would be subject to the host classification, and a bring-up whose
+# canonical origin is the production one answers 308 to everything.
+canonical_origin = "http://127.0.0.1:8090"
+marketing_root = "http://127.0.0.1:8090/"
+
+# BYO execution stays off: `validate_security_config` (server.rs:3912-3949) then
+# additionally demands an executor SVID CA cert + key on disk, a trust domain,
+# and an `https://` gateway URL on a hostname distinct from the browser origin.
+# Those are A2/C-phase concerns, not this unit's.
+byo_executor_enabled = false
+managed_executor_enabled = false
+
+[execution]
+# The same safety guard `rest-server-test.toml` carries, and for the same
+# reason: a hosted bring-up on a developer workstation must not be able to place
+# a workspace anywhere on the real filesystem. `/tmp/` only -- this config never
+# runs tasks, and if something starts one, it is confined.
+allowed_workspace_prefixes = ["/tmp/"]
+
+# No sandbox and no snapshotter: this bring-up exists to observe the BOOT path
+# and the serving surface, and a missing ZFS/Btrfs dataset on a workstation
+# would otherwise fail the boot for a reason that has nothing to do with the
+# hosted cell.
+sandbox_enabled = false
+fs_snapshots_enabled = false
+default_working_copy_mode = "in_place"
+
+[acp]
+# Off, so the bring-up binds exactly one port. A second listener would be a
+# second thing to diagnose when the first one does not answer.
+enabled = false
+
+[rate_limit]
+# Production-shaped rather than the relaxed test values: nothing here drives
+# enough traffic to notice, and a hosted bring-up should not quietly differ
+# from a hosted deployment in a limit that shapes behaviour under load.
+requests_per_second = 20
+burst_size = 40
