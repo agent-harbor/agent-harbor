@@ -901,8 +901,9 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
-        // The private tmux server the real-TUI tests type into; the only
-        // binary that uses it whole is `codex_hook_trust_e2e`.
+        // The private tmux server the real-TUI tests type into. The other
+        // binaries that include it are covered by their own entries, except
+        // `private_tmux_watchdog`, whose one server runs `sleep`.
         path: "crates/ah-cli/tests/common/private_tmux.rs",
         filter_fragments: &["package(ah-cli) & binary(codex_hook_trust_e2e)"],
     },
@@ -6831,6 +6832,162 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
             log.display()
         );
     }
+}
+
+/// `scripts/run-test-suite.sh` stops a test tmux server whose test is gone
+/// and fails the run that left it (`scripts/check-test-tmux-servers.sh`). A
+/// tmux server daemonizes out of its test's process group, so a test that
+/// nextest killed on a timeout ran no `Drop` and its server, with a real
+/// agent in its pane, stayed for a day (HL16 of
+/// milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org).
+///
+/// The servers are real tmux servers on private sockets under a scratch
+/// `TMUX_TMPDIR`, never the developer's. Their names use the prefix `ahtx-`
+/// (`AH_TEST_TMUX_SOCKET_PREFIX`) instead of the helper's `ahtt-`, so the
+/// guard of a concurrent real run on this host never sees this test's
+/// stand-in leftover.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
+    let tmux_ok = Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success());
+    if !tmux_ok {
+        eprintln!("skipping: tmux is not installed");
+        return;
+    }
+    let root = workspace_root();
+    // Short, under /tmp: a tmux socket path must fit `sun_path`.
+    let temp = tempfile::Builder::new().prefix("ahtx").tempdir_in("/tmp").expect("temp root");
+    let fake_repo = temp.path().join("repo");
+    let temp_base = temp.path().join("tb");
+    let tmux_tmpdir = temp.path().join("t");
+    for dir in [&fake_repo, &temp_base, &tmux_tmpdir] {
+        fs::create_dir_all(dir).expect("create scratch directory");
+    }
+    let output = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("git init");
+    assert!(output.status.success(), "git init failed: {output:?}");
+
+    // A process that is alive for the whole test, and one that is gone: the
+    // owners the socket names claim.
+    let live_owner = Command::new("sleep").arg("300").spawn().expect("start a live owner");
+    let mut dead = Command::new("true").spawn().expect("start a short-lived owner");
+    let dead_owner = dead.id();
+    dead.wait().expect("reap the short-lived owner");
+    let live_socket = format!("ahtx-{}-0-live", live_owner.id());
+    let dead_socket = format!("ahtx-{dead_owner}-0-dead");
+
+    fn tmux(tmpdir: &Path, socket: &str) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .env("TMUX_TMPDIR", tmpdir)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", socket, "-f", "/dev/null"]);
+        command
+    }
+    let answers = |socket: &str| {
+        tmux(&tmux_tmpdir, socket)
+            .arg("list-sessions")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    /// Stops both servers and the live owner on every exit, a failed
+    /// assertion included.
+    struct Cleanup(PathBuf, [String; 2], std::process::Child);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for socket in &self.1 {
+                let _ = tmux(&self.0, socket).arg("kill-server").output();
+            }
+            let _ = self.2.kill();
+            let _ = self.2.wait();
+        }
+    }
+    let _cleanup = Cleanup(
+        tmux_tmpdir.clone(),
+        [live_socket.clone(), dead_socket.clone()],
+        live_owner,
+    );
+
+    let run = |label: &str, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("TMUX_TMPDIR", &tmux_tmpdir)
+            .env("AH_TEST_TMUX_SOCKET_PREFIX", "ahtx-")
+            .env("AH_TEST_TMUX_GRACE_SECONDS", "1")
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-test-tmux-servers-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let start =
+        |socket: &str| format!("tmux -L {socket} -f /dev/null new-session -d -s t 'sleep 300'");
+
+    // A server whose test is still alive is neither reported nor stopped.
+    let (output, log) = run("live", &start(&live_socket));
+    assert!(
+        output.status.success(),
+        "a run whose test tmux server has a live owner must pass; log={}",
+        log.display()
+    );
+    assert!(
+        answers(&live_socket),
+        "the server of a live test must keep running; log={}",
+        log.display()
+    );
+
+    // A server whose test is gone fails the run, named, and is stopped,
+    // although the command itself succeeded; the live one stays.
+    let (output, log) = run("leaked", &start(&dead_socket));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a run that left a test tmux server must fail; log={}",
+        log.display()
+    );
+    assert!(
+        stderr.contains("ERROR: test tmux servers outlived the tests that started them")
+            && stderr.contains(&dead_socket)
+            && !stderr.contains(&live_socket),
+        "the failure must name the leftover server and only it; log={}",
+        log.display()
+    );
+    let mut stopped = false;
+    for _ in 0..50 {
+        if !answers(&dead_socket) {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        stopped,
+        "the leftover server must be stopped; log={}",
+        log.display()
+    );
+    assert!(
+        answers(&live_socket),
+        "the server of a live test must keep running; log={}",
+        log.display()
+    );
 }
 
 #[cfg(unix)]

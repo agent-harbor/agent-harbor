@@ -6,12 +6,69 @@
 //! server, and killed when dropped whatever the outcome. Keys are typed with
 //! `tmux send-keys` exactly as a terminal delivers them, and the screen is
 //! read with `capture-pane`.
+//!
+//! Drop is not enough on its own. A tmux server daemonizes (it forks, calls
+//! `setsid` and is reparented to init), so it is neither a child nor in the
+//! process group of the test that started it, and a test that is killed
+//! (a nextest timeout sends the test's process group SIGTERM, then SIGKILL)
+//! runs no destructor. Its server, and the agent in the pane, would outlive
+//! it indefinitely. Every server started here therefore also runs an
+//! owner watchdog ([`owner_watchdog_args`]) as one of its own jobs, which
+//! kills the server once the test process is gone, and is named
+//! [`test_socket_name`] so `scripts/check-test-tmux-servers.sh` can find any
+//! server whose owner died and that is still alive.
 
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+/// The prefix of every test tmux socket name. The full name is
+/// `ahtt-<owner pid>-<n>-<label>` ([`test_socket_name`]);
+/// `scripts/check-test-tmux-servers.sh` parses the owner PID back out of it,
+/// so the two must change together.
+pub const TEST_SOCKET_PREFIX: &str = "ahtt-";
+
+/// A socket name (for `tmux -L`, or the file name of a `tmux -S` path) for a
+/// private test server owned by this process: `ahtt-<pid>-<n>-<label>`,
+/// unique within the process. Keep `label` short and free of whitespace and
+/// `/`: the socket path is limited to about 100 bytes.
+pub fn test_socket_name(label: &str) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{TEST_SOCKET_PREFIX}{}-{n}-{label}", std::process::id())
+}
+
+/// tmux arguments to append to the `new-session` command line that starts a
+/// private server: `; run-shell -b <watchdog>`. The watchdog is a job of the
+/// server itself (so it is outside the test's process group and survives
+/// the test being killed), polls the test process every second with
+/// `kill -0`, and once it is gone runs `kill-server` on the server's own
+/// socket (`#{socket_path}`), falling back to SIGTERM on the server's PID
+/// (`#{pid}`) when no `tmux` is on its PATH. Both values are tmux formats,
+/// expanded by `run-shell` when the job starts
+/// (<https://man.openbsd.org/tmux.1#run-shell>). tmux kills its jobs when the
+/// server exits, so a server that ends first takes its watchdog with it and
+/// the PID fallback never names a reused process.
+///
+/// Sending it in the same client invocation as `new-session` leaves no
+/// window in which the server runs unwatched.
+pub fn owner_watchdog_args() -> [String; 4] {
+    [
+        ";".into(),
+        "run-shell".into(),
+        "-b".into(),
+        format!(
+            "exec sh -c 'while kill -0 \"$1\" 2>/dev/null; do sleep 1; done; \
+             tmux -S \"$2\" kill-server 2>/dev/null || kill \"$3\"' \
+             ahtt-watchdog {} '#{{socket_path}}' '#{{pid}}'",
+            std::process::id()
+        ),
+    ]
+}
 
 /// Whether `tmux` can be run.
 pub fn tmux_available() -> bool {
@@ -21,6 +78,19 @@ pub fn tmux_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// A `tmux` command addressed only at the private server `socket` under
+/// `tmpdir` (`TMUX_TMPDIR`), never at the one of the session the test runs
+/// in (`TMUX`, `TMUX_PANE` removed), and with no configuration file.
+pub fn server_command(tmpdir: &Path, socket: &str) -> Command {
+    let mut command = Command::new("tmux");
+    command
+        .env("TMUX_TMPDIR", tmpdir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(["-L", socket, "-f", "/dev/null"]);
+    command
+}
+
 /// One private tmux server with one session, `t`.
 pub struct PrivateTmux {
     socket: String,
@@ -28,14 +98,14 @@ pub struct PrivateTmux {
 }
 
 impl PrivateTmux {
-    fn command(&self) -> Command {
-        let mut command = Command::new("tmux");
-        command
-            .env("TMUX_TMPDIR", &self.tmpdir)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .args(["-L", &self.socket, "-f", "/dev/null"]);
-        command
+    /// A `tmux` command addressed at this server only.
+    pub fn command(&self) -> Command {
+        server_command(&self.tmpdir, &self.socket)
+    }
+
+    /// The server's socket name (`tmux -L`).
+    pub fn socket(&self) -> &str {
+        &self.socket
     }
 
     /// Start a server whose socket lives under `tmpdir` (keep it short: a
@@ -45,25 +115,51 @@ impl PrivateTmux {
     /// line as long as a launch with its whole environment.
     pub fn start(tmpdir: &Path, label: &str, script: &str, width: u16, height: u16) -> Self {
         std::fs::create_dir_all(tmpdir).expect("tmux dir");
-        let server = Self {
-            socket: format!("ahux-{label}-{}", std::process::id()),
-            tmpdir: tmpdir.to_path_buf(),
-        };
         let script_path = tmpdir.join(format!("{label}.sh"));
         std::fs::write(&script_path, script).expect("write the pane's script");
-        let status = server
+        Self::start_running(
+            tmpdir,
+            label,
+            &[format!(
+                "sh {}",
+                shell_quote(&script_path.display().to_string())
+            )],
+            width,
+            height,
+        )
+    }
+
+    /// Start a server whose socket lives under `tmpdir`, its pane running
+    /// `pane_command` (one argument: a shell command line; several: a
+    /// program and its arguments, run without a shell), with the owner
+    /// watchdog ([`owner_watchdog_args`]).
+    pub fn start_running(
+        tmpdir: &Path,
+        label: &str,
+        pane_command: &[impl AsRef<OsStr>],
+        width: u16,
+        height: u16,
+    ) -> Self {
+        std::fs::create_dir_all(tmpdir).expect("tmux dir");
+        let server = Self {
+            socket: test_socket_name(label),
+            tmpdir: tmpdir.to_path_buf(),
+        };
+        let output = server
             .command()
             .args(["new-session", "-d", "-s", "t", "-x"])
             .arg(width.to_string())
             .arg("-y")
             .arg(height.to_string())
-            .arg(format!(
-                "sh {}",
-                shell_quote(&script_path.display().to_string())
-            ))
-            .status()
+            .args(pane_command)
+            .args(owner_watchdog_args())
+            .output()
             .expect("run tmux new-session");
-        assert!(status.success(), "start the private tmux server");
+        assert!(
+            output.status.success(),
+            "start the private tmux server: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         server
     }
 

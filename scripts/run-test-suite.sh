@@ -264,6 +264,14 @@ cleanup_test_processes() {
 
 cleanup_test_processes startup
 
+# ── Test tmux servers whose test is gone ──────────────────────────────────
+# A private tmux server daemonizes out of its test's process group, so a test
+# killed by a timeout runs no `Drop` to stop it. Reclaim any such leftover
+# now (from a previous run, or from a test without the owner watchdog);
+# `cleanup_test_suite` fails the run if one is found when it ends. See
+# scripts/check-test-tmux-servers.sh.
+"$(dirname "$0")/check-test-tmux-servers.sh" startup || true
+
 # ── Stale temp-dir sweep: platform temp root only ─────────────────────────
 # cleanup-agent-harbor-test-tempdirs.sh reclaims Agent Harbor-marked directories
 # that a CRASHED run left in the PLATFORM temp root (the AgentHarborFS/sandbox
@@ -319,6 +327,9 @@ cleanup_test_suite() {
   # unmarked legacy children; suite-tagged Linux children remain attributable
   # through their inherited environment and owner start identity.
   cleanup_test_processes exit
+  if ! "$(dirname "$0")/check-test-tmux-servers.sh" exit && [[ "$status" -eq 0 ]]; then
+    status=1
+  fi
   if [[ -n "${_real_agent_homes_state+set}" ]]; then
     if ! printf '%s\n' "$_real_agent_homes_state" |
       "$(dirname "$0")/check-real-agent-homes.sh" verify &&
