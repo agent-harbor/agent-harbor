@@ -1313,6 +1313,7 @@ mod tests {
     /// A plain (non-symlink) path keeps the historical behaviour: created when
     /// missing, replaced in place, no temp files left behind.
     #[test]
+    #[serial_test::parallel(env)]
     fn plain_path_is_created_and_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("config.toml");
@@ -1349,6 +1350,7 @@ mod tests {
     /// link, not replace the link with a regular file.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn write_through_symlink_updates_target_and_keeps_link() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source_dir = dir.path().join("dotfiles");
@@ -1380,6 +1382,7 @@ mod tests {
     /// file. Every hop stays a link; the final file is updated.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn write_through_two_level_chain_with_relative_hop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
@@ -1406,6 +1409,7 @@ mod tests {
     /// paths, and neither the link nor the target changes.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_only_target_errors_and_leaves_link_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = dir.path().join("store");
@@ -1433,6 +1437,7 @@ mod tests {
     /// temporary file) fails the same way and leaves the link alone.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_only_target_directory_errors_and_leaves_link_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = dir.path().join("store");
@@ -1461,6 +1466,7 @@ mod tests {
     /// A link into `/nix/store` is refused before anything is attempted.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_store_target_is_refused_with_actionable_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let link = dir.path().join("config.toml");
@@ -1478,6 +1484,7 @@ mod tests {
     /// only to files that do not exist yet.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn modes_are_preserved_and_narrowed_only_on_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1501,6 +1508,7 @@ mod tests {
     /// A symlink chain that loops is reported, not followed forever.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn symlink_loop_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
         let a = dir.path().join("a.toml");
@@ -1514,6 +1522,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_path_detects_file_and_folded_directory_links() {
         let dir = tempfile::tempdir().expect("tempdir");
         let real = dir.path().join("real");
@@ -1539,6 +1548,7 @@ mod tests {
     /// longer matches the base and a conflict is forced exactly once.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cas_detects_concurrent_writer() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1595,6 +1605,7 @@ mod tests {
     /// to check-then-rename and records that it did.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cas_fallback_without_exchange() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1672,6 +1683,7 @@ mod tests {
     /// Self-Hosted-Fleet M9: a patch write keeps every comment and the keys it
     /// does not touch, and keeps the comments on the key it replaces.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_patch_write_preserves_comments_and_unrelated_keys() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1728,6 +1740,7 @@ mod tests {
     /// equal; new nested tables do not emit empty headers; an inline table on
     /// the way keeps its children inline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_patch_value_types_and_nesting() {
         let mut document =
             parse_config_document("inline = { a = 1 }\n", Path::new("c.toml")).expect("parse");
@@ -1757,6 +1770,7 @@ mod tests {
 
     /// A parse error never quotes the file: a value may be a secret.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_parse_error_does_not_echo_the_source() {
         let error = parse_config_document(
             "api_key = \"sk-INVENTED-SECRET-0001\"\nbroken = [\n",
@@ -1776,6 +1790,7 @@ mod tests {
     /// file's comments intact. This is the seam the per-writer tests of the CLI,
     /// TUI and extension writers use.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cas_hook_external_edit_is_kept_with_comments() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");

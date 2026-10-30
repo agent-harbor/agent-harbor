@@ -57,6 +57,22 @@ fn ah_vm_build_invokes_driver_in_spec_order() {
     );
     write_file(&root.join(".ah").join("beta.sh"), "#!/bin/sh\necho beta\n");
 
+    // `run_vm_build` puts its work dir under `$XDG_CACHE_HOME/agent-harbor/vm-work`
+    // and the driver opens its image cache under
+    // `$XDG_CACHE_HOME/agent-harbor/vm-images` (both falling back to
+    // `$HOME/.cache`). Neither has another override, so without this the build
+    // report and the `index.json` entry land in the developer's real cache:
+    // 51 `ah-macos-tahoe-smoke` entries accumulated in one
+    // `%LOCALAPPDATA%\agent-harbor\vm-images\index.json` that way, through a
+    // user-wide `XDG_CACHE_HOME`. This binary has this one test only, so
+    // setting the process environment cannot race another test.
+    let cache_home = root.join("cache");
+    std::env::set_var("XDG_CACHE_HOME", &cache_home);
+    assert!(
+        std::path::Path::new(&std::env::var_os("XDG_CACHE_HOME").expect("set")).starts_with(root),
+        "the build's cache root must be this test's"
+    );
+
     let mock = Arc::new(MockOrchestrator::new());
     let args = VmBuildArgs {
         recipe: Some(root.join(".ah").join("vm-recipe.toml")),
@@ -86,5 +102,20 @@ fn ah_vm_build_invokes_driver_in_spec_order() {
     assert!(
         pos("stop_vm") < pos("finalize_as_image"),
         "stop_vm < finalize_as_image"
+    );
+
+    // The guard: the build's own artifacts are in this test's cache, which
+    // shows the redirect took effect. Without it they go to the real one.
+    let agent_harbor_cache = cache_home.join("agent-harbor");
+    let index = agent_harbor_cache.join("vm-images").join("index.json");
+    assert!(
+        index.is_file(),
+        "the image cache index must be written under the test's cache, at {}",
+        index.display()
+    );
+    assert!(
+        agent_harbor_cache.join("vm-work").is_dir(),
+        "the build work dir must be under the test's cache, at {}",
+        agent_harbor_cache.join("vm-work").display()
     );
 }

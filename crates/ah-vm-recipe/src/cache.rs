@@ -1239,6 +1239,39 @@ fn timestamp_nanos() -> u128 {
 }
 
 fn default_cache_dir() -> anyhow::Result<PathBuf> {
+    // This crate's unit tests build through `RecipeDriver::new`, which opens
+    // the default cache and records every finalized image in its
+    // `index.json`. Resolved from the environment, that is the developer's
+    // real cache whenever the tests run outside the suite runner (and, on a
+    // host with a user-wide `XDG_CACHE_HOME`, inside it too). A test that
+    // needs a particular cache passes one to `RecipeDriver::with_cache`.
+    #[cfg(test)]
+    {
+        Ok(test_default_cache_dir())
+    }
+    #[cfg(not(test))]
+    {
+        resolve_default_cache_dir()
+    }
+}
+
+/// The default cache of this crate's unit-test process: one directory per
+/// process under the temporary directory, shared by its tests as the real
+/// default would be.
+#[cfg(test)]
+fn test_default_cache_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::temp_dir()
+            .join(format!("ah-vm-recipe-test-cache-{}", std::process::id()))
+            .join("agent-harbor")
+            .join("vm-images")
+    })
+    .clone()
+}
+
+#[cfg(not(test))]
+fn resolve_default_cache_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
         let mut p = PathBuf::from(dir);
         p.push("agent-harbor");
