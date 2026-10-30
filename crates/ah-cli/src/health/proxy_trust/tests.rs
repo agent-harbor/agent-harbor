@@ -845,11 +845,20 @@ struct Upgrade {
     keychain: PathBuf,
     build_a: PathBuf,
     build_b: PathBuf,
+    /// Two later builds signed by [`TEAM`] (decision Q108's signing
+    /// follow-up), at their own store paths.
+    signed_c: PathBuf,
+    signed_d: PathBuf,
 }
+
+/// A made-up Apple team identifier for the modelled team signatures.
+#[cfg(debug_assertions)]
+const TEAM: &str = "TEAM000001";
 
 #[cfg(debug_assertions)]
 impl Upgrade {
     fn new() -> Self {
+        use ah_proxy_ca_custody::simulated_keychain::simulated_team_signature;
         let dir = tempfile::tempdir().expect("tempdir");
         let build = |store_path: &str, contents: &[u8]| {
             let path = dir.path().join(store_path);
@@ -857,14 +866,36 @@ impl Upgrade {
             std::fs::write(&path, contents).expect("write the build");
             path
         };
+        let signed = |contents: &[u8]| {
+            let mut bytes = contents.to_vec();
+            bytes.extend_from_slice(&simulated_team_signature(TEAM, "com.agentharbor.ah"));
+            bytes
+        };
         let build_a = build("nix/store/aaaa-agent-harbor-cli-0.6.15/bin/ah", b"build A");
         let build_b = build("nix/store/bbbb-agent-harbor-cli-0.6.16/bin/ah", b"build B");
+        let signed_c = build(
+            "signed/cccc-agent-harbor-cli-0.6.17/bin/ah",
+            &signed(b"build C"),
+        );
+        let signed_d = build(
+            "signed/dddd-agent-harbor-cli-0.6.18/bin/ah",
+            &signed(b"build D"),
+        );
         Self {
             keychain: dir.path().join("keychain.json"),
             _dir: dir,
             build_a,
             build_b,
+            signed_c,
+            signed_d,
         }
+    }
+
+    fn deny(&self) {
+        use ah_proxy_ca_custody::simulated_keychain::{Approval, State};
+        let mut state = State::load(&self.keychain).expect("state");
+        state.approval = Approval::Deny;
+        state.save(&self.keychain).expect("save");
     }
 
     fn store(
@@ -930,6 +961,13 @@ fn health_reports_a_key_this_build_cannot_read_after_an_upgrade() {
         "{local:?}"
     );
     assert!(any_problem(local, "Always Allow"), "{local:?}");
+    // An ad-hoc build: the approval will be needed again at the next
+    // upgrade, and signing is the way out.
+    assert!(
+        any_problem(local, "the next upgrade needs the approval again"),
+        "{local:?}"
+    );
+    assert!(any_problem(local, "just sign-macos-cli"), "{local:?}");
     assert_eq!(upgrade.dialogs(), 0, "health shows no dialog");
     // Build A itself is fine.
     let report = checks(&a.ctx, &inspect(&a.ctx));
@@ -988,6 +1026,104 @@ async fn the_repair_rebinds_the_key_to_the_new_build_with_one_approval() {
         "build B's launch reads the key"
     );
     assert_eq!(upgrade.dialogs(), 2, "without a dialog");
+}
+
+/// Decision Q108's signing follow-up: the first build signed by the Apple
+/// team meets a device CA key that an ad-hoc build created. `ah health`
+/// says that this build is the team's, that the item is outside the team's
+/// partition, and that one repair ends the per-upgrade approval; it shows
+/// no dialog.
+#[cfg(debug_assertions)]
+#[test]
+#[serial_test::parallel(env)]
+fn health_tells_a_team_signed_build_to_recreate_an_ad_hoc_item_once() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    a.ctx
+        .device_ca()
+        .load_or_generate(&[])
+        .expect("the ad-hoc build creates the device CA");
+    let mut c = upgrade.context(&upgrade.signed_c);
+    c.ctx.state_dir = a.ctx.state_dir.clone();
+    let report = checks(&c.ctx, &inspect(&c.ctx));
+    let local = check_of(&report, CaRole::Local);
+    for needle in [
+        "cannot read the private key without an approval",
+        &format!("signed by the Apple team {TEAM}"),
+        &format!("not in that team's partition (teamid:{TEAM})"),
+        "Run `ah health fix-proxy-trust` once",
+        "Always Allow",
+        "later builds signed by the team read it with no approval",
+    ] {
+        assert!(any_problem(local, needle), "{needle:?} in {local:?}");
+    }
+    assert!(
+        !any_problem(local, "the next upgrade needs the approval again"),
+        "{local:?}"
+    );
+    assert_eq!(upgrade.dialogs(), 0, "health shows no dialog");
+}
+
+/// After the one repair by a team-signed build, the next build signed by the
+/// team, at another store path, reads the key as a launch does, and `ah
+/// health` finds nothing to report: neither the read nor the access list,
+/// which still names the previous build's path but admits this build by its
+/// requirement. The repair proposes nothing and nothing asks again.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn after_one_team_signed_repair_the_next_team_signed_build_needs_nothing() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    let (ca, _) = a.ctx.device_ca().load_or_generate(&[]).expect("device CA");
+    let mut c = upgrade.context(&upgrade.signed_c);
+    c.ctx.state_dir = a.ctx.state_dir.clone();
+    c.trust.set(ca.cert_pem(), TrustState::Trusted);
+    upgrade.approve();
+    let mut operator = Operator::yes_to_all();
+    let report = repair(&c.ctx, &mut operator, Mode::Apply).await;
+    let restore: Vec<_> = report
+        .changes
+        .iter()
+        .filter(|change| change.action == Action::RestrictKeyAccess)
+        .collect();
+    assert_eq!(restore.len(), 1, "{:#?}", report.changes);
+    assert_eq!(restore[0].outcome, Outcome::Done, "{:#?}", report.changes);
+    let team_readers =
+        format!("later builds signed by the Apple team {TEAM} may read it without a prompt");
+    assert!(
+        operator.said.iter().any(|said| said.contains(&team_readers)),
+        "{:#?}",
+        operator.said
+    );
+    assert_eq!(upgrade.dialogs(), 1, "the one approval");
+
+    // The next pin bump: build D, signed by the same team. Nothing may ask.
+    upgrade.deny();
+    let mut d = upgrade.context(&upgrade.signed_d);
+    d.ctx.state_dir = a.ctx.state_dir.clone();
+    d.trust.set(ca.cert_pem(), TrustState::Trusted);
+    assert!(
+        d.ctx.launch_key_store.get(&ca.metadata().sha256).expect("read").is_some(),
+        "build D's launch reads the key"
+    );
+    let report = checks(&d.ctx, &inspect(&d.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert!(local.problems.is_empty(), "{local:?}");
+    let report = repair(&d.ctx, &mut Operator::yes_to_all(), Mode::Apply).await;
+    assert!(report.changes.is_empty(), "{:#?}", report.changes);
+    assert_eq!(report.exit_code(), 0, "{:#?}", report.checks);
+    assert_eq!(upgrade.dialogs(), 1, "no dialog after the one approval");
+    // The ad-hoc build that created the key is now outside it.
+    assert!(
+        upgrade
+            .store(
+                &upgrade.build_b,
+                ah_proxy_ca_custody::KeystoreInteraction::NotAllowed
+            )
+            .get(&ca.metadata().sha256)
+            .is_err()
+    );
 }
 
 #[tokio::test]

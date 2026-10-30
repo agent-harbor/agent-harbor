@@ -4980,6 +4980,28 @@ build-fskit-test-host-release-dev:
     @echo "📋 Provisioning profile: {{ APPLE_PROVISIONING_PROFILE }}"
     @echo "📋 FSKit provisioning profile: {{ APPLE_FSKIT_PROVISIONING_PROFILE }}"
 
+# Sign a Nix-built `ah` package on this Mac with CODESIGN_IDENTITY (the FSKit
+# signing identity) and install the signed copy as
+# ~/.local/share/agent-harbor/signed-cli/current, so the device CA's Keychain
+# item is held in the team's partition and survives upgrades (decision Q108,
+# specs/Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade).
+#   just sign-macos-cli /nix/store/<hash>-agent-harbor-cli-<version>
+#   just sign-macos-cli "$(dirname "$(dirname "$(readlink -f "$(command -v ah)")")")" --dry-run
+[positional-arguments]
+sign-macos-cli source *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source="$1"
+    shift
+    export CODESIGN_IDENTITY="{{ CODESIGN_IDENTITY }}" CODESIGN_KEYCHAIN="{{ CODESIGN_KEYCHAIN }}"
+    export APPLE_DEVELOPMENT_TEAM="{{ APPLE_DEVELOPMENT_TEAM }}"
+    exec ./scripts/sign-macos-cli.sh --source "$source" "$@"
+
+# The decisions of scripts/sign-macos-cli.sh, with stub codesign, security and
+# nix-store (runs on any host).
+test-sign-macos-cli:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_sign_macos_cli
+
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
 # ensuring identical behaviour on CI. Called from the release workflow's

@@ -17,8 +17,9 @@ use ah_macos_keychain::{ItemAccess, Keychain, KeychainError};
 use zeroize::Zeroizing;
 
 use crate::{
-    CA_KEY_LABEL, CA_KEY_SERVICE, CaKeyStore, CaKeyStoreError, CustodyPlatform,
-    FIX_PROXY_TRUST_COMMAND, KeyAccess, KeystoreInteraction, bounded, confirm_read_back,
+    BuildPartition, CA_KEY_LABEL, CA_KEY_SERVICE, CaKeyStore, CaKeyStoreError, CustodyPlatform,
+    FIX_PROXY_TRUST_COMMAND, KeyAccess, KeystoreInteraction, ListedApplication, bounded,
+    confirm_read_back,
 };
 
 /// A [`CaKeyStore`] in the login keychain, or (tests) in a keychain file.
@@ -124,7 +125,7 @@ impl MacKeychainCaKeyStore {
         // be the only copy of the key, and stays.
         let item_there = replaced.is_ok()
             || matches!(
-                keychain.generic_password_access(CA_KEY_SERVICE, fingerprint),
+                keychain.generic_password_access(CA_KEY_SERVICE, fingerprint, &[]),
                 Ok(Some(_))
             );
         if item_there {
@@ -149,12 +150,16 @@ impl MacKeychainCaKeyStore {
     fn access_now(&self, fingerprint: &str) -> Result<Option<ItemAccess>, CaKeyStoreError> {
         let keychain = self.keychain()?;
         match keychain
-            .generic_password_access(CA_KEY_SERVICE, fingerprint)
+            .generic_password_access(CA_KEY_SERVICE, fingerprint, &self.trusted_apps)
             .map_err(|error| map_error(&error))?
         {
             Some(access) => Ok(Some(access)),
             None => keychain
-                .generic_password_access(CA_KEY_SERVICE, &staged_account(fingerprint))
+                .generic_password_access(
+                    CA_KEY_SERVICE,
+                    &staged_account(fingerprint),
+                    &self.trusted_apps,
+                )
                 .map_err(|error| map_error(&error)),
         }
     }
@@ -252,8 +257,26 @@ impl CaKeyStore for MacKeychainCaKeyStore {
             None => Ok(KeyAccess::Restricted),
             Some(ItemAccess::AnyApplication) => Ok(KeyAccess::AnyApplication),
             Some(ItemAccess::TrustedApplications(listed)) => {
-                Ok(KeyAccess::compare(&expected, &listed))
+                // Matched as the Keychain matches: by path, or by the
+                // entry's code requirement (a team-signed build's entry
+                // admits the team's later builds at their new paths).
+                let listed: Vec<ListedApplication> = listed
+                    .into_iter()
+                    .map(|app| ListedApplication {
+                        path: app.path,
+                        admits: app.admits,
+                    })
+                    .collect();
+                Ok(KeyAccess::compare_listed(&expected, &listed))
             }
+        }
+    }
+
+    fn build_partition(&self) -> BuildPartition {
+        match ah_macos_keychain::own_keychain_team() {
+            Ok(Some(team)) => BuildPartition::Team(team),
+            Ok(None) => BuildPartition::ThisBuildOnly,
+            Err(error) => BuildPartition::Unknown(error.to_string()),
         }
     }
 }
@@ -356,7 +379,7 @@ mod tests {
         store.put(&fingerprint, "KEY").expect("finish the replace");
         assert!(
             keychain
-                .generic_password_access(CA_KEY_SERVICE, &staged_account(&fingerprint))
+                .generic_password_access(CA_KEY_SERVICE, &staged_account(&fingerprint), &[])
                 .expect("access")
                 .is_none(),
             "the staged copy is removed"

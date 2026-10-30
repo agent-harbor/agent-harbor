@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use ah_proxy_ca_custody::simulated_keychain::{Approval, Outcome, State};
+use ah_proxy_ca_custody::simulated_keychain::{Approval, Outcome, State, simulated_team_signature};
 use serde_json::Value;
 
 #[path = "common/failure_log.rs"]
@@ -71,6 +71,9 @@ const REFUSAL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long a launch that runs a stand-in may take (a cold debug `ah`).
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(120);
+
+/// A made-up Apple team identifier for the modelled team signatures.
+const TEAM: &str = "TEAM000001";
 
 /// The provider host the `agy` stand-in reaches: one of agy's, permitted by
 /// the device CA's name constraints.
@@ -243,6 +246,19 @@ impl Device {
         file.write_all(&[marker]).expect("mark the build");
         drop(file);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// A build as [`Self::build`] makes it, signed by the Apple team `TEAM`
+    /// (modelled: the simulated Keychain's team signature appended), as
+    /// `scripts/sign-macos-cli.sh` installs it.
+    fn signed_build(&self, path: &str, marker: u8) -> PathBuf {
+        use std::io::Write as _;
+        let path = self.build(path, marker);
+        let mut file =
+            std::fs::OpenOptions::new().append(true).open(&path).expect("open the build");
+        file.write_all(&simulated_team_signature(TEAM, "com.agentharbor.ah"))
+            .expect("sign the build");
         path
     }
 
@@ -665,6 +681,142 @@ async fn a_new_build_at_a_new_store_path_fails_fast_then_one_approval_rebinds_th
     }
     let state = device.keychain_state();
     assert_eq!(state.dialogs(), 1, "no dialog after the approval");
+    assert!(
+        events_of(&state, &device.proxy).is_empty(),
+        "llm-api-proxy never reads the Keychain: {:?}",
+        state.events
+    );
+}
+
+/// Decision Q108's signing follow-up: the fleet installs team-signed builds
+/// (`scripts/sign-macos-cli.sh`). The device CA was created by an ad-hoc
+/// build A. The first signed build C is told by `ah health` to re-create the
+/// item once; after its one approval, the next signed build D, at another
+/// path, launches `agy` through the device CA and `claude` without a notice,
+/// `ah health` reports nothing, and no dialog is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_one_repair_the_next_team_signed_build_needs_no_approval() {
+    let mut log = FailureLog::new(SUITE, "team_signed_pin_bumps");
+    let device = Device::new();
+    device.agy_login();
+    let build_a = device.build(
+        "nix/store/aaaa-agent-harbor-cli-0.6.16/bin/.ah-wrapped",
+        b'A',
+    );
+    let signed_c = device.signed_build(
+        "signed-cli/cccc-agent-harbor-cli-0.6.17/bin/.ah-wrapped",
+        b'C',
+    );
+    let signed_d = device.signed_build(
+        "signed-cli/dddd-agent-harbor-cli-0.6.18/bin/.ah-wrapped",
+        b'D',
+    );
+    let at = |log: &FailureLog| format!("log {}", log.path().display());
+    let local_problems = |checks: &Value, log: &FailureLog| {
+        checks
+            .as_array()
+            .and_then(|checks| checks.iter().find(|check| check["ca"] == "local"))
+            .unwrap_or_else(|| panic!("a local entry in {checks} ({})", at(log)))["problems"]
+            .clone()
+    };
+
+    // ---- the ad-hoc build A creates the device CA ----
+    assert_eq!(
+        device.fix_proxy_trust(&mut log, "A-fix-proxy-trust", &build_a).await,
+        Some(0),
+        "build A's repair ({})",
+        at(&log)
+    );
+
+    // ---- the first signed build: health says to re-create once ----
+    let problems = local_problems(&device.health(&mut log, "C-health", &signed_c).await, &log);
+    let text = problems.to_string();
+    for needle in [
+        "cannot read the private key without an approval",
+        "signed by the Apple team TEAM000001",
+        "Run `ah health fix-proxy-trust` once",
+        "later builds signed by the team read it with no approval",
+    ] {
+        assert!(text.contains(needle), "{needle:?} in {text} ({})", at(&log));
+    }
+    device.set_approval(Approval::Approve);
+    assert_eq!(
+        device.fix_proxy_trust(&mut log, "C-fix-proxy-trust", &signed_c).await,
+        Some(0),
+        "build C's repair ({})",
+        at(&log)
+    );
+    assert_eq!(device.keychain_state().dialogs(), 1, "the one approval");
+    let item = device
+        .keychain_state()
+        .items
+        .into_iter()
+        .find(|(account, _)| !account.ends_with(".staged"))
+        .expect("the device CA's item")
+        .1;
+    assert_eq!(item.partitions, vec![format!("teamid:{TEAM}")]);
+
+    // ---- the next pin bump, signed by the same team: nothing asks ----
+    device.set_approval(Approval::Deny);
+    for label in ["D-agy-1", "D-agy-2"] {
+        let (code, stderr, _, record) =
+            device.launch(&mut log, label, Agent::Agy, &signed_d, LAUNCH_DEADLINE).await;
+        assert_eq!(code, Some(0), "{label}: {stderr} ({})", at(&log));
+        let record = record.expect("agy started");
+        assert_eq!(
+            record["handshake"],
+            "ok",
+            "{label}: signed by the device CA: {record} ({})",
+            at(&log)
+        );
+    }
+    let (code, stderr, _, record) = device
+        .launch(
+            &mut log,
+            "D-claude",
+            Agent::Claude,
+            &signed_d,
+            LAUNCH_DEADLINE,
+        )
+        .await;
+    assert_eq!(code, Some(0), "build D's claude: {stderr} ({})", at(&log));
+    assert_eq!(
+        record.expect("claude started")["handshake"],
+        "ok",
+        "({})",
+        at(&log)
+    );
+    assert!(
+        !stderr.contains("may not read the device CA's private key"),
+        "no notice: {stderr} ({})",
+        at(&log)
+    );
+    // The scripted `security` of the test seam reports no trust setting, so
+    // the trust problem stays; nothing about the key may.
+    let problems = local_problems(&device.health(&mut log, "D-health", &signed_d).await, &log);
+    let key_problems: Vec<&Value> = problems
+        .as_array()
+        .expect("a list of problems")
+        .iter()
+        .filter(|problem| {
+            let text = problem.to_string();
+            text.contains("key") || text.contains("access list") || text.contains("Keychain")
+        })
+        .collect();
+    assert!(
+        key_problems.is_empty(),
+        "no key problem for build D: {problems} ({})",
+        at(&log)
+    );
+    let state = device.keychain_state();
+    assert_eq!(state.dialogs(), 1, "no dialog after the one approval");
+    assert!(
+        events_of(&state, &signed_d)
+            .iter()
+            .all(|(operation, outcome)| operation == "read" && *outcome == Outcome::Granted),
+        "{:?}",
+        events_of(&state, &signed_d)
+    );
     assert!(
         events_of(&state, &device.proxy).is_empty(),
         "llm-api-proxy never reads the Keychain: {:?}",
