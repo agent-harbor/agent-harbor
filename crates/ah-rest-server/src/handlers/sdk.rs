@@ -2037,7 +2037,35 @@ async fn record_result(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))?;
+    persist_session_labels(state, internal).await
+}
+
+/// Make the labels the server wrote on a session after its launch — its
+/// validated result, its failure reason — DURABLE: written to the launch
+/// parameters every replica reads a session's labels from
+/// ([`ah_local_db::TaskLaunchParamsStore::set_labels`]).
+///
+/// The session store's update keeps them only in this replica's cache, so
+/// without this another replica — or this one after a restart — reads a
+/// session that ended with a result as one that ended without it, and a
+/// `session` operation (or a workflow run's session node) bound to it would
+/// settle `output_missing` (Graph-Workflows GW4: a run survives any replica
+/// stopping).
+async fn persist_session_labels(state: &AppState, internal: &InternalSession) -> ServerResult<()> {
+    let tenant = match internal.session.org_id.as_deref() {
+        Some(org_id) => TenantContext::new(ah_local_db::TenantId::new(org_id).map_err(|err| {
+            ServerError::Internal(format!("session organization is unreadable: {err}"))
+        })?),
+        None => TenantContext::default(),
+    };
+    let labels = serde_json::to_string(&internal.session.task.labels)
+        .map_err(|err| ServerError::Internal(format!("failed to encode session labels: {err}")))?;
+    ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant)
+        .set_labels(&internal.session.id, &labels)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to persist session labels: {err}")))?;
+    Ok(())
 }
 
 /// End a session that never produced a conforming result.
@@ -2093,7 +2121,8 @@ async fn terminate_output_schema_unsatisfied(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))?;
+    persist_session_labels(state, internal).await
 }
 
 pub async fn read_loop_state(
@@ -5233,6 +5262,46 @@ mod tests {
                 "role {role} must be able to record its own session's result"
             );
         }
+    }
+
+    /// A submitted result is DURABLE: another replica's session store — or
+    /// this replica's after a restart — reads it from the session's launch
+    /// parameters, not only from the replica that recorded it. Before GW4 the
+    /// result lived only in the recording replica's cache, so a `session`
+    /// operation read anywhere else settled `output_missing`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submitted_result_is_read_back_by_a_fresh_session_store() {
+        let task_id = "sdk-structured-result-durable";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let sdk = sdk_context(task_id, &tenant, "manager");
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(Some(verdict_schema()), "review")),
+        )
+        .await
+        .expect("spawn");
+        submit_result(
+            Extension(tenant.clone()),
+            Extension(sdk),
+            State(state.clone()),
+            Path(child.id.clone()),
+            Json(serde_json::json!({"findings": []})),
+        )
+        .await
+        .expect("submit");
+        // A store with an empty cache, as another replica (or a restart) has.
+        let fresh = DatabaseSessionStore::new(Arc::clone(&state.db));
+        let sessions = task_sessions_in(&fresh, &tenant, task_id).await.expect("list");
+        let observed = observe_task_sessions_in(&fresh, &sessions).await;
+        assert_eq!(
+            observed.get(&child.id).and_then(|session| session.result.clone()),
+            Some(serde_json::json!({"findings": []})),
+            "the result is read back from durable state"
+        );
     }
 
     /// What DOES bound `submitResult`: the session must belong to the token's

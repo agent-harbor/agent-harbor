@@ -3601,6 +3601,33 @@ impl<'a> TaskLaunchParamsStore<'a> {
         Ok(records)
     }
 
+    /// Replace the labels recorded with `session_id`'s launch parameters (a
+    /// JSON object of string values, as [`Self::insert`] records them).
+    ///
+    /// The launch parameters are the durable copy of a session's labels that
+    /// every replica — and this one after a restart — reads a session's
+    /// labels from; a label the server writes after launch (a session's
+    /// validated `sdk.result`, its failure reason) is durable only once it is
+    /// written here. Returns how many rows changed (0 when the session has no
+    /// launch parameters in this tenant).
+    pub async fn set_labels(&self, session_id: &str, labels: &str) -> crate::Result<u64> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE task_launch_params SET labels = ? WHERE session_id = ? \
+             AND CAST(org_id AS TEXT) = ?",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(labels)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskLaunchParamsRecord> {
         Ok(TaskLaunchParamsRecord {
             id: row.try_get(0)?,
