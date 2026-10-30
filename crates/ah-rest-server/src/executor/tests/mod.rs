@@ -5,7 +5,7 @@
 //!
 //! Held in a file of their own, not because any one test needed moving, but
 //! because this module is bigger than the code it covers: ~14.1k lines of
-//! tests against ~11.1k lines of executor. Inline, the pair came to 1072350
+//! tests against ~11.1k lines of executor. Inline, the pair came to 1072724
 //! bytes and `check-added-large-files` refused the whole repository's
 //! `prek run --all-files`, which is the required `lint` gate -- reported
 //! against `executor.rs` rather than against anything a test did.
