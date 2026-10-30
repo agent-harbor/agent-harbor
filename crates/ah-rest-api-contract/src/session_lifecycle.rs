@@ -107,6 +107,17 @@ pub struct SessionLifecycleEvent {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// The enrolled executor the server routes the session to, when it runs
+    /// on one (absent for a server-resident session, and while a session is
+    /// not placed yet). Not recorded in the journal: the feed fills it in when
+    /// it sends the frame, exactly as `GET /api/v1/sessions/{id}/info` reports
+    /// its `executorId` (the session's executor route, else the executor its
+    /// placement assigned it to), so a replayed
+    /// change names where the session runs now. Lets a federated daemon show
+    /// a session's origin (server and executor) from the coarse feed alone
+    /// (Self-Hosted-Fleet.md §3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
     /// When the server recorded the change.
     pub at: DateTime<Utc>,
 }
@@ -131,6 +142,7 @@ impl SessionLifecycleEvent {
             created_at: Some(session.created_at),
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
+            executor: None,
             at,
         }
     }
@@ -282,13 +294,21 @@ mod tests {
             created_at: None,
             updated_at: None,
             ended_at: None,
+            executor: Some("exec-1".to_string()),
             at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         };
         let json = serde_json::to_value(&event).expect("serialize");
         assert_eq!(json["kind"], "session_status_changed");
         assert_eq!(json["sessionId"], "s-1");
         assert_eq!(json["previousStatus"], "queued");
+        assert_eq!(json["executor"], "exec-1");
         assert!(json.get("repo").is_none());
+        // A frame without an executor (an older server, a server-resident
+        // session) still decodes.
+        let mut without = json.clone();
+        without.as_object_mut().expect("object").remove("executor");
+        let decoded: SessionLifecycleEvent = serde_json::from_value(without).expect("decode");
+        assert_eq!(decoded.executor, None);
         let back: SessionLifecycleEvent = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, event);
     }

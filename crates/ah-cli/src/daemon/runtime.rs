@@ -2533,6 +2533,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ah_server::session_router::StoreSessionLookup(store),
         ));
     }
+    // Self-Hosted-Fleet M13: and attach a remote session's terminal for
+    // `ah session attach` with no `--server`, through the same transport an
+    // attach with `--server` uses, with the server's pooled credential.
+    upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();

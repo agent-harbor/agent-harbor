@@ -1865,6 +1865,38 @@ pub(crate) async fn route_verified_session(
     router.route_session(session_id).await
 }
 
+/// The enrolled executor `session_id` runs on, as `tenant` may see it: the
+/// executor the request router routes the session to (a session registered
+/// by its executor, a VM launch), else the executor its placement assigned it
+/// to (`hosted_executor_assignments`: hosted placement, and placement on a
+/// single-user hub's enrolled executors, Self-Hosted-Fleet M4), read in the
+/// tenant's scope. `None` for a server-resident or not yet placed session.
+///
+/// What `GET /api/v1/sessions/{id}/info` reports as `executorId` and the
+/// session lifecycle feed as `executor` (Self-Hosted-Fleet M13), so the two
+/// always agree.
+pub(crate) async fn session_executor_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    if let Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) =
+        route_verified_session(state, tenant_ctx, session_id).await
+    {
+        return Some(executor_id);
+    }
+    match ah_local_db::HostedExecutorAssignmentStore::for_database(&state.db, tenant_ctx)
+        .get(session_id)
+        .await
+    {
+        Ok(assignment) => assignment.map(|assignment| assignment.executor_id),
+        Err(error) => {
+            tracing::debug!(session_id, %error, "could not read the session's executor assignment");
+            None
+        }
+    }
+}
+
 async fn require_tenant_parent_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -12921,14 +12953,9 @@ pub async fn get_session_info(
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
-        // The same routing decision the terminal attach and every pull-RPC
-        // handler make, so "runs on executor X" here is where an attach goes.
-        executor_id: match route_verified_session(&state, &tenant_ctx, &session_id).await {
-            Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) => {
-                Some(executor_id)
-            }
-            _ => None,
-        },
+        // The routing decision the terminal attach and every pull-RPC
+        // handler make, else the executor placement assigned the session to.
+        executor_id: session_executor_id(&state, &tenant_ctx, &session_id).await,
     };
     Ok(Json(response))
 }

@@ -13,8 +13,12 @@
 //!   (streaming both bodies, so the lifecycle feed and the PTY stream pass
 //!   through live). A test reads, on the server side of the wire, which
 //!   requests arrived and over which connection — the daemon's one pooled
-//!   connection or any other. It can cut every connection and refuse new
-//!   ones (an outage), and listen again on the same port.
+//!   connection or any other — and which credential scheme each presented
+//!   (`ApiKey`, `Bearer`; never the credential itself). A connection whose
+//!   first request is a WebSocket upgrade (the terminal attach) is recorded
+//!   the same way and then spliced to the server byte for byte, so the
+//!   attach runs end to end. It can cut every connection and refuse new ones
+//!   (an outage), and listen again on the same port.
 //! - [`RecordingController`]: the server's task controller, recording each
 //!   stop it is asked for and otherwise behaving exactly as the test
 //!   harness's `TestTaskController` (which it delegates to).
@@ -42,6 +46,9 @@ pub struct RecordedRequest {
     pub connection: usize,
     pub method: String,
     pub path: String,
+    /// The scheme of the request's `Authorization` header (`ApiKey`,
+    /// `Bearer`, ...), when it carried one.
+    pub auth_scheme: Option<String>,
 }
 
 #[derive(Clone)]
@@ -106,8 +113,23 @@ impl RecordingProxy {
                     http: http.clone(),
                     requests: requests.clone(),
                 });
-                let service = hyper_util::service::TowerToHyperService::new(app);
+                let requests = requests.clone();
+                let target = target.clone();
                 connections.lock().unwrap().spawn(async move {
+                    // Decided per connection, off the accept loop: a client
+                    // that connects and sends nothing must not hold up the
+                    // next one.
+                    if let Some(head) = upgrade_head(&stream).await {
+                        requests.lock().unwrap().push(RecordedRequest {
+                            connection,
+                            method: head.method,
+                            path: head.path,
+                            auth_scheme: head.auth_scheme,
+                        });
+                        splice(stream, &target).await;
+                        return;
+                    }
+                    let service = hyper_util::service::TowerToHyperService::new(app);
                     let builder = hyper_util::server::conn::auto::Builder::new(
                         hyper_util::rt::TokioExecutor::new(),
                     );
@@ -168,6 +190,75 @@ impl RecordingProxy {
     }
 }
 
+/// The scheme of an `Authorization` header value.
+fn auth_scheme(value: &str) -> Option<String> {
+    value.split_whitespace().next().map(str::to_string)
+}
+
+/// The parts of a WebSocket upgrade request head the proxy records.
+struct UpgradeHead {
+    method: String,
+    path: String,
+    auth_scheme: Option<String>,
+}
+
+/// Whether the first request on a new connection is a WebSocket upgrade
+/// (RFC 6455 §4.1: `Upgrade: websocket` on an HTTP/1.1 GET), read without
+/// consuming anything: the bytes stay in the socket for whoever serves the
+/// connection. An h2c connection (`PRI * HTTP/2.0`), an ordinary HTTP/1.1
+/// request, or a head that does not arrive within two seconds is not one.
+async fn upgrade_head(stream: &tokio::net::TcpStream) -> Option<UpgradeHead> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await.ok()?.ok()?;
+        if n == 0 || buf[..n].starts_with(b"PRI ") {
+            return None;
+        }
+        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split_whitespace();
+            let method = request_line.next()?.to_string();
+            let target = request_line.next()?;
+            let mut upgrade = false;
+            let mut scheme = None;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let (name, value) = (name.trim(), value.trim());
+                if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
+                    upgrade = true;
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    scheme = auth_scheme(value);
+                }
+            }
+            return upgrade.then(|| UpgradeHead {
+                method,
+                path: target.split('?').next().unwrap_or(target).to_string(),
+                auth_scheme: scheme,
+            });
+        }
+        if n == buf.len() || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Splice `client` to a fresh connection to `target` until either side
+/// closes: the upgrade request, the `101` and every WebSocket frame pass
+/// through unchanged.
+async fn splice(mut client: tokio::net::TcpStream, target: &str) {
+    let authority = target.trim_start_matches("http://").trim_end_matches('/');
+    let Ok(mut upstream) = tokio::net::TcpStream::connect(authority).await else {
+        return;
+    };
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+}
+
 /// Hop-by-hop headers (RFC 9110 §7.6.1) and the ones the forwarding client
 /// sets itself.
 fn forwardable(name: &axum::http::HeaderName) -> bool {
@@ -194,6 +285,11 @@ async fn forward(
         connection: state.connection,
         method: parts.method.to_string(),
         path: parts.uri.path().to_string(),
+        auth_scheme: parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(auth_scheme),
     });
     let path_and_query = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let mut upstream = state

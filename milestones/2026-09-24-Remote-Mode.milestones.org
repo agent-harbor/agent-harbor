@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Canonical --api-base-url flag and auto-daemonization bypass
-  :last_updated: 2026-09-24
-  :current_milestone: M0
-  :executive_summary: Remote Mode architecture and milestone tracking scaffolded with M0 committed; M1 planned.
+  :next_steps: Finish M3: alias the legacy [[server]] array into the [servers.<name>] catalog (or retire it from Configuration.md) and add test_legacy_server_array_aliases_to_servers_catalog
+  :last_updated: 2026-10-29
+  :current_milestone: M3
+  :executive_summary: M1 (--api-base-url / AH_API_BASE_URL thin-client bypass), M2 (OSS user attribution through [auth.api_keys] and X-User-Id) and M4 (multi-server tray aggregation, fed since Federated-Remote-Daemon M1 by the daemon's connection pool) are implemented and tested. M3's [servers.<name>] catalog and ah servers add/list/remove with the daemon reload are implemented; its legacy [[server]] aliasing is not. Status recorded on 2026-10-29 from the code, after the milestones had shipped without this file being updated.
   :status: active
   :END:
 
@@ -47,30 +47,38 @@
 
 ** M1: Direct REST API Base URL Flag
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Add api_base_url: Option<String> to RestTargetArgs in crates/ah-cli/src/rest_cli.rs and crates/ah-cli/src/lib.rs.
-    - [ ] Ensure AH_API_BASE_URL is automatically recognized via clap's env attribute.
-    - [ ] In resolve_target_endpoint, return TargetEndpoint::DirectRemote(url) when api_base_url is provided.
-    - [ ] Ensure ensure_daemon_running is never called when TargetEndpoint::DirectRemote is selected.
-    - [ ] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
+    - [x] Add api_base_url: Option<String> to RestTargetArgs in crates/ah-cli/src/rest_cli.rs and crates/ah-cli/src/lib.rs.
+    - [x] Ensure AH_API_BASE_URL is automatically recognized via clap's env attribute.
+    - [x] In resolve_target_endpoint, return TargetEndpoint::DirectRemote(url) when api_base_url is provided.
+    - [x] Ensure ensure_daemon_running is never called when TargetEndpoint::DirectRemote is selected.
+    - [x] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
 
 *** Verification
     - test_name: test_api_base_url_flag_bypasses_autodaemonization
+      file: crates/ah-cli/src/rest_cli.rs
       description: Verifies that invoking ah --api-base-url http://127.0.0.1:9999 list does not spawn a local daemon and sends HTTP requests directly to port 9999
-      status: pending
+      status: passing
 
     - test_name: test_api_base_url_env_var_honored
+      file: crates/ah-cli/src/rest_cli.rs
       description: Verifies that setting AH_API_BASE_URL=http://127.0.0.1:9999 selects direct remote execution when the CLI flag is omitted
-      status: pending
+      status: passing
 
     - test_name: test_api_base_url_session_attach_connects_remotely
+      file: crates/ah-cli/src/rest_cli.rs
       description: Verifies that ah --api-base-url http://... session attach connects its terminal WebSocket directly to the remote server
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - Delivered in commit d56b6b0d0. Cli.api_base_url (crates/ah-cli/src/lib.rs) is the global --api-base-url flag with env AH_API_BASE_URL; main.rs copies it into the environment so RestTargetArgs (whose api_base_url is #[arg(skip)]) and rest_cli::direct_api_base_url_for see it. TargetEndpoint { DirectRemote, Configured, LocalDaemon } with DirectRemote checked first in resolve_target_endpoint; only the LocalDaemon arm reaches ensure_local_daemon_rest_base_url, so a direct target never starts or consults a daemon.
+    - Users: ah session attach (session_cmd.rs attach_server_choice, where --api-base-url wins over --server), ah agent start (agent/start.rs direct_remote_base_url, test_api_base_url_agent_start_dispatches_remotely in agent/start_tests.rs), and every RestTargetArgs command. There is no ah task list command; the session and task listings go through RestTargetArgs.
+    - Federated-Remote-Daemon M3 keeps the direct path: a command naming --api-base-url is never brokered through the daemon.
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/lib.rs - Entry point for global CLI flags, clap definitions
@@ -84,30 +92,38 @@
 
 ** M2: OSS Edition User Attribution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
-    - [ ] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
-    - [ ] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
-    - [ ] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
-    - [ ] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
+    - [x] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
+    - [x] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
+    - [x] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
+    - [x] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
+    - [x] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
 
 *** Verification
     - test_name: test_oss_api_key_maps_to_user_principal
+      file: crates/ah-rest-server/src/middleware/tenant.rs
       description: Verifies an API key configured under [auth.api_keys] resolves AuthenticatedTenantPrincipal.user_id to the associated user name
-      status: pending
+      status: passing
 
     - test_name: test_oss_x_user_id_header_resolves_user_id
-      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal and attributes new tasks to that user
-      status: pending
+      file: crates/ah-rest-server/src/middleware/tenant.rs
+      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal (task attribution reads that principal in handlers/tasks.rs)
+      status: passing
 
     - test_name: test_oss_question_response_attributes_responder_user_id
+      file: crates/ah-rest-server/tests/oss_user_attribution.rs
       description: Verifies that submitting answers to user feedback questions stores the attributed user identity in user_questions.responder_user_id
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - Delivered in commit 20e53feae. auth.rs AuthConfig.api_keys (redacted in Debug) and validate_api_key -> Result<Option<String>, ServerError>; config.rs reads [auth.api_keys]. The tenant middleware's SingleUser branch takes the key's user, else a sanitized X-User-Id (USER_ID_HEADER). handlers/tasks.rs records created_by_user_id from the principal; handlers/feedback.rs records responder_user_id.
+    - The client side is ah_rest_client::AuthConfig.user_id (auth.rs, with_user_id; RestClient::set_user_id), sent as X-User-Id; the [servers.<name>] entry's user_id reaches it through the daemon's pool (Federated-Remote-Daemon M1), and multi_server_subscription_lifecycle.rs asserts the header on the wire.
+    - Later: named API keys (Self-Hosted-Fleet M3, auth/named_api_keys.rs, test_oss_multiple_named_api_keys).
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/auth.rs - validate_api_key() and key mapping
@@ -123,40 +139,49 @@
 
 ** M3: Connected Servers Catalog & CLI Management
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs) with named server entries (url, api_key, auth_token, default), explicitly distinguishing connected REST API servers from [remote] SSH worker targets.
-    - [ ] Support backward-compatible deserialization aliasing legacy [[server]] array-of-tables to [servers.<name>] during config resolution.
-    - [ ] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
-    - [ ] Implement ah servers add, validating URL format and persisting the entry.
-    - [ ] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
-    - [ ] Implement ah servers remove, deleting the table entry cleanly.
-    - [ ] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
+    - [x] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs) with named server entries, explicitly distinguishing connected REST API servers from [remote] SSH worker targets. As built the fields are url, auth_mode (api_key / header / oauth2), api_key, api_key_file, user_id and enabled; there is no auth_token or default field (the stored ah login session replaces a token, and a default server is startup.remote_server).
+    - [ ] Support backward-compatible deserialization aliasing legacy [[server]] array-of-tables to [servers.<name>] during config resolution. Not implemented: the legacy ah_config_types::server::Server type is parsed by nothing, and only Configuration.md mentions the array.
+    - [x] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
+    - [x] Implement ah servers add, validating URL format and persisting the entry.
+    - [x] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
+    - [x] Implement ah servers remove, deleting the table entry cleanly.
+    - [x] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
 
 *** Verification
     - test_name: test_servers_add_persists_server_entry_atomically
-      description: Verifies ah servers add dev https://dev.harbor.corp --api-key secret writes [servers.dev] with 0600 file permissions and preserves existing comments
-      status: pending
+      file: crates/ah-cli/src/server_catalog.rs
+      description: Verifies ah servers add writes the [servers.<name>] entry with 0600 file permissions (comment preservation is test_servers_add_remove_keep_a_concurrent_edit_and_comments, same file)
+      status: passing
 
     - test_name: test_servers_list_displays_all_entries
+      file: crates/ah-cli/src/server_catalog.rs
       description: Verifies ah servers list formats all active server configurations into a structured table
-      status: pending
+      status: passing
 
     - test_name: test_servers_remove_drops_entry
-      description: Verifies ah servers remove dev removes the [servers.dev] section from config.toml
-      status: pending
+      file: crates/ah-cli/src/server_catalog.rs
+      description: Verifies ah servers remove removes the [servers.<name>] section from config.toml
+      status: passing
 
     - test_name: test_legacy_server_array_aliases_to_servers_catalog
       description: Verifies configuration loading aliases legacy [[server]] array entries into the [servers] catalog map without schema rejection
       status: pending
 
     - test_name: test_servers_mutations_signal_daemon_reload
+      file: crates/ah-cli/src/server_catalog.rs
       description: Verifies mutating servers triggers POST /api/v1/config/reload against the local daemon
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - Delivered in commit 9430a3a3f, extended since: api_key_file and ah login from catalog entries (Self-Hosted-Fleet M1), compare-and-swap catalog writes (Self-Hosted-Fleet M9, edit_config_cas), ah servers status (Federated-Remote-Daemon M1) and ah servers proxy.
+    - ServerEntry::validate, resolve_api_key, ServersFile and parse_servers_catalog in ah-config-types; run_add / run_remove / format_servers_table / signal_servers_reload in server_catalog.rs, writing through toml_edit with mode 0600; the daemon side is handlers/config_reload.rs SERVERS_SUBSYSTEM (test_servers_subsystem_reload_reads_catalog, test_servers_subsystem_reload_notifies_the_catalog_observer).
+    - Open: the legacy [[server]] aliasing deliverable and its test.
 
 *** Modules to Study & Entry Points
     - crates/ah-config-types/src/lib.rs - Configuration model definitions
@@ -170,30 +195,37 @@
 
 ** M4: Local Daemon Multi-Server Desktop Tray Aggregator
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] In crates/ah-rest-server/src/tray_metrics.rs, add multi-server subscriber manager that spawns background tasks for configured remote servers.
-    - [ ] Sum activeAgents and tokensPerSec across local sessions and all connected remote servers.
-    - [ ] Populate TrayActivity.executors with local workstation and remote server entries (deviceName, activeAgents, tokensPerSec, online).
-    - [ ] Handle server disconnections gracefully by marking entries offline while keeping local feed uninterrupted.
-    - [ ] Handle "servers" subsystem reload in crates/ah-rest-server/src/handlers/config_reload.rs.
+    - [x] In crates/ah-rest-server/src/tray_metrics.rs, add multi-server subscriber manager that spawns background tasks for configured remote servers.
+    - [x] Sum activeAgents and tokensPerSec across local sessions and all connected remote servers.
+    - [x] Populate TrayActivity.executors with local workstation and remote server entries (deviceName, activeAgents, tokensPerSec, online).
+    - [x] Handle server disconnections gracefully by marking entries offline while keeping local feed uninterrupted.
+    - [x] Handle "servers" subsystem reload in crates/ah-rest-server/src/handlers/config_reload.rs.
 
 *** Verification
     - test_name: test_tray_metrics_aggregates_local_and_remote_token_rates
-      description: Verifies local daemon /api/v1/metrics/tokens SSE stream emits aggregate activeAgents and tokensPerSec summing local sessions and remote server activity
-      status: pending
+      file: crates/ah-rest-server/src/tray_metrics.rs
+      description: Verifies the aggregate activeAgents and tokensPerSec sum local sessions and remote server activity (the aggregator behind the loopback /api/v1/metrics/tokens stream; the stream itself is exercised end to end by ah-cli m13c_tray_feed and daemon_server_pool)
+      status: passing
 
     - test_name: test_tray_metrics_reports_per_server_executor_breakdown
+      file: crates/ah-rest-server/src/tray_metrics.rs
       description: Verifies the executors array in TrayActivity includes status entries for local workstation and each connected remote server
-      status: pending
+      status: passing
 
     - test_name: test_tray_metrics_marks_disconnected_server_offline_without_clearing_local_feed
+      file: crates/ah-rest-server/src/tray_metrics.rs
       description: Verifies that when an upstream server connection drops, its executor entry is marked online: false and the local tray feed continues publishing uninterrupted
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - Delivered in commit ebbb49c89. tray_metrics.rs MultiServerAggregator (configure, record_remote_frame, mark_offline, merge: the workstation first, always online, then one ExecutorActivity per server) and MultiServerSubscriber (the store behind GET /api/v1/metrics/tokens?scope=fleet on the daemon's loopback). config_reload.rs reload_servers reconciles it.
+    - Since Federated-Remote-Daemon M1 the frames arrive on the daemon's connection pool (impl UpstreamObserver for MultiServerAggregator in crates/ah-server/src/server_pool.rs): one stream per server on its one connection; the subscriber opens its own subscription only for an embedder without a pool.
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/tray_metrics.rs - TokenRateAggregator struct and aggregation loops

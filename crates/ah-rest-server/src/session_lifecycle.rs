@@ -231,6 +231,7 @@ impl SessionLifecycleJournal {
                     created_at: None,
                     updated_at: None,
                     ended_at: None,
+                    executor: None,
                     at,
                 }
             }
