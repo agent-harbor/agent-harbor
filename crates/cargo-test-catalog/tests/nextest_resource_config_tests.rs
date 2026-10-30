@@ -313,6 +313,15 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
     },
+    PgcryptoMutationTarget {
+        // Support module for the hosted `workflow_runs` /
+        // `workflow_node_instances` request-login fixture (Graph-Workflows
+        // GW4): included only by hosted_rls_boot.
+        source: "crates/ah-rest-server/tests/support/workflow_runs_signed_request.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PgcryptoMutationTarget {

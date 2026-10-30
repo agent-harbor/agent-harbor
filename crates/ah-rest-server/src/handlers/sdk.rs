@@ -100,6 +100,11 @@ const SDK_CAPABILITIES: &[&str] = &[
     "reconcileOperation",
     "deliverWaitEvent",
     "listWaitEvents",
+    "startWorkflowRun",
+    "readWorkflowRun",
+    "listWorkflowRuns",
+    "waitWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// Capabilities only `{manager, supervisor}` may call
@@ -118,6 +123,8 @@ const ROLE_GATED_CAPABILITIES: &[&str] = &[
     "resumeOperation",
     "reconcileOperation",
     "deliverWaitEvent",
+    "startWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// The roles the gated capabilities are open to.
@@ -171,6 +178,12 @@ pub struct SdkLimits {
     wait_event_payload_bytes: usize,
     /// How many unconsumed wait events this task may buffer.
     wait_event_buffer: usize,
+    /// The most workflow runs one task may hold.
+    workflow_runs: usize,
+    /// The most node instances one run may materialize.
+    workflow_run_instances: usize,
+    /// The longest one `waitWorkflowRun` call holds the request open.
+    workflow_run_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +621,9 @@ pub async fn discover_sdk(
             execution_result_bytes: crate::task_operations::MAX_EXECUTION_RESULT_BYTES,
             wait_event_payload_bytes: ah_rest_api_contract::workflow::MAX_WAIT_EVENT_PAYLOAD_BYTES,
             wait_event_buffer: state.config.operations.wait_event_buffer,
+            workflow_runs: crate::workflow_run::MAX_RUNS_PER_TASK,
+            workflow_run_instances: crate::workflow_run::MAX_INSTANCES_PER_RUN,
+            workflow_run_wait_ms: crate::handlers::workflow_runs::MAX_RUN_WAIT_MILLIS,
         },
     }))
 }
@@ -1391,10 +1407,11 @@ async fn admit_sub_session(
     );
     if let Some((_, stored)) = hosted_execution.as_deref() {
         // Only an executor that runs operation programs — and, for a
-        // registered command, registers exactly the pinned program — may be
-        // handed this session.
+        // registered command, registers exactly the pinned program; for a
+        // script, runs its pinned interpreter — may be handed this session.
         required_features.push(crate::hosted_placement::operation_program_requirement(
             hosted_workflow_pin(stored).as_deref(),
+            hosted_script_interpreter(stored),
         ));
     }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
@@ -3751,6 +3768,15 @@ async fn hosted_execution_operation(
     ))
 }
 
+/// The interpreter a `script` operation's executor must run (its pinned
+/// interpreter); `None` for any other kind.
+fn hosted_script_interpreter(stored: &crate::task_operations::StoredOperation) -> Option<&str> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Script {
+        return None;
+    }
+    stored.record.pinned.as_ref()?.interpreter.as_deref()
+}
+
 /// The `<name>@<digest>` a `workflow` operation's executor must register;
 /// `None` for a script, which any `operations.program` executor runs.
 fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
@@ -5054,6 +5080,7 @@ mod tests {
             active_team_id: Some(team_a.as_str().to_string()),
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
+            origin: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -5171,6 +5198,7 @@ mod tests {
             active_team_id: None,
             subject: format!("session:{role}"),
             role: role.to_string(),
+            origin: None,
         }
     }
 
