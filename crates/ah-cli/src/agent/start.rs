@@ -2783,6 +2783,35 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
     ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
 }
 
+/// Whether an isolated-working-copy launch is about to run with no isolated
+/// workspace, which would execute the agent in place in the operator's source
+/// tree.
+///
+/// `settle_launch_workspace` yields no prepared (and no handed-over) workspace
+/// only for launches that legitimately run where they are: an explicit
+/// `--working-copy in-place`, a remote sandbox that prepares its own workspace,
+/// a launch that entered an inherited branch view, or a cwd that is itself an
+/// Agent Harbor isolated workspace. When none of those hold but an isolated
+/// working copy was requested, running here would silently fall back to
+/// in-place in the canonical checkout — which the `--working-copy` contract
+/// forbids ("isolated / cow-overlay / worktree never fall back to in-place").
+/// This is the last-moment invariant that turns that into a refusal instead.
+fn isolated_launch_lacks_its_workspace(
+    has_prepared_workspace: bool,
+    has_handed_over_workspace: bool,
+    working_copy: WorkingCopyMode,
+    skips_host_prep_for_remote: bool,
+    cwd_is_isolated: bool,
+    cwd_in_entered_branch: bool,
+) -> bool {
+    !has_prepared_workspace
+        && !has_handed_over_workspace
+        && working_copy != WorkingCopyMode::InPlace
+        && !skips_host_prep_for_remote
+        && !cwd_is_isolated
+        && !cwd_in_entered_branch
+}
+
 /// Controls whether Agent Harbor runs third-party agents with an isolated HOME.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum HomeIsolationMode {
@@ -8096,6 +8125,40 @@ impl AgentStartArgs {
         // preparation and the agent's exit. Nothing else would: unlike a ZFS
         // clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+
+        // Invariant: an isolated working-copy request must never silently run in
+        // place in the operator's source tree. If no isolated (or handed-over)
+        // workspace was prepared and this launch is not one of the legitimate
+        // run-here cases, refuse rather than execute the agent against the
+        // canonical checkout. See `isolated_launch_lacks_its_workspace`.
+        {
+            let effective_cwd = match &self.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir().context("Failed to get current directory")?,
+            };
+            let cwd_in_entered_branch = crate::branch_context::inherited_branch_view()
+                .is_some_and(|view| {
+                    path_is_inside_entered_branch(&effective_cwd, view.visible_path())
+                });
+            if isolated_launch_lacks_its_workspace(
+                prepared_workspace.is_some(),
+                handed_over_workspace.is_some(),
+                self.working_copy,
+                self.skips_host_workspace_prep_for_remote_sandbox(),
+                is_already_isolated_workspace(&effective_cwd),
+                cwd_in_entered_branch,
+            ) {
+                anyhow::bail!(
+                    "refusing to run an isolated working copy (--working-copy {}) in place at \
+                     {}: no isolated workspace was prepared and this path is not an Agent Harbor \
+                     isolated view, so the agent would run in the source tree. Fix the snapshot \
+                     provider so a branch can be created (see `ah branch create`), or pass \
+                     --working-copy in-place to run here deliberately.",
+                    self.working_copy.as_str(),
+                    effective_cwd.display(),
+                );
+            }
+        }
 
         // Remote LLM proxy (milestone M5), decided before any account is
         // resolved, a continuation's re-binding below included: in remote
