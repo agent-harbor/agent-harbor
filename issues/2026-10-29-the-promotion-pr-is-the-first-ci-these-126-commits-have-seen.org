@@ -325,3 +325,61 @@
    `e6e3c5e57f` raises it to the 40 minutes the hour has spare (4 setup + 40 +
    10 cold-start + 1 upload = 55) and says what to raise next if 40 is not
    enough: the job cap, not the step bound.
+
+* 2026-10-30: one cause under three gates -- a cold cache is a failed job
+
+  Run 41006370744 is the first run where every required gate executed its real
+  work rather than dying in setup, and with that much visible at once the
+  failures stop looking unrelated. Three of them are the same thing.
+
+  | gate                          | what happened                                              | what it depended on |
+  |-------------------------------+------------------------------------------------------------+---------------------|
+  | `Rust tests \vert windows-x64`  | 30 min in `Set up the Reprobuild dev environment`, x3       | reprobuild binary cache: runner not enrolled |
+  | `lint`                        | clippy: `'stdio.h' file not found` building whisper-rs-sys  | CARGO_TARGET_DIR: whisper-rs-sys already built |
+  | `Sandbox isolation \vert x86_64` | cancelled at 185 min, still inside `Setup Nix`              | Nix store + Attic: ephemeral guest has neither |
+
+  None is a defect in the code under test. Each is a job that works when a
+  cache happens to be warm and exceeds its budget when it is not, which is why
+  all three have a history of passing and failing with nothing in between to
+  explain it: `lint` green twice on gpu-server-001 and red on gpu-server-002;
+  `Sandbox isolation` 63, 106 and 185 minutes on three consecutive runs.
+
+** What was fixable here, and what was not
+
+   `lint`'s was, and is fixed: `8d1fa25a85` gives bindgen the include path it
+   never had, so the whisper-rs-sys build no longer depends on having been
+   done before. That one was only *disguised* as a cache problem -- the build
+   was broken on every Linux host and a warm target directory was hiding it.
+
+   The other two are not, and they differ from each other in who can act.
+
+   The Windows runners need a `caches.conf` in their image; `garm-*` guests
+   are ephemeral, so it cannot come from a job. The 2026-10-10 issue has the
+   detail.
+
+   `Sandbox isolation` deliberately asks for an `ephemeral` runner -- the
+   job's own comment says "fresh guest: lingering for cgroup delegation" --
+   so it will always start with an empty Nix store and always pay the full
+   devshell fetch. Its 180-minute cap has been enough whenever the cache
+   served that fetch (106 minutes end to end on 40518663612) and is not when
+   the cache does not. Raising it is not the fix and this campaign has not
+   raised it: the budget that sufficed on a good run is not what changed, and
+   there is no upper bound to size a new one from, because the step was killed
+   rather than finished. What needs explaining is a devshell fetch that takes
+   three hours on a host whose peers take forty minutes.
+
+** The rule this suggests for the next budget argument
+
+   Two of this campaign's three budget raises were right and one was not, and
+   the difference is whether a measurement bounded the work.
+
+   `test` (x86_64-linux) had 112 minutes of measured setup under a 180-minute
+   cap: the cap was provably smaller than the job, so `adb98e571f` raised it.
+   `commitlint` had a 12.6-minute Nix setup under a 15-minute cap: same.
+   `lint` and `commercial-platform-pg` were raised on 2026-10-29 from
+   cancellations alone, and this run showed both failing on content in 11
+   minutes -- the budgets were never the constraint.
+
+   So: a cancellation says the cap was reached, not that the cap was wrong.
+   Raise a cap when a measurement shows the work exceeds it; when the work is
+   unbounded because a cache missed, the cache is the subject.
