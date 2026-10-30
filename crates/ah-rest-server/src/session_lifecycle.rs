@@ -87,7 +87,16 @@ pub struct SessionLifecycleJournal {
     inner: Arc<JournalInner>,
 }
 
+/// A synchronous observer of every change the journal records
+/// ([`SessionLifecycleJournal::observe`]).
+pub type LifecycleObserver = Arc<dyn Fn(&SessionLifecycleEvent) + Send + Sync>;
+
 struct JournalInner {
+    /// Called with every recorded change, in order, after it is recorded.
+    /// Every status a store writes, by any of its write paths (a full update,
+    /// a recorder's terminal publication, a refresh from the durable row, a
+    /// deletion), is recorded here, so an observer sees each of them.
+    observers: Mutex<Vec<LifecycleObserver>>,
     epoch: String,
     capacity: usize,
     state: Mutex<JournalState>,
@@ -131,12 +140,25 @@ impl SessionLifecycleJournal {
         let epoch = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         Self {
             inner: Arc::new(JournalInner {
+                observers: Mutex::new(Vec::new()),
                 epoch,
                 capacity: capacity.max(1),
                 state: Mutex::new(JournalState::default()),
                 live,
             }),
         }
+    }
+
+    /// Call `observer` with every change recorded from now on, in sequence
+    /// order, synchronously and under the journal's lock: it must not call
+    /// back into the journal and should be quick. Clones of the journal share
+    /// their observers.
+    pub fn observe(&self, observer: LifecycleObserver) {
+        self.inner
+            .observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(observer);
     }
 
     /// This journal's epoch.
@@ -270,6 +292,15 @@ impl SessionLifecycleJournal {
         // Sent under the state lock, so live order is sequence order and a
         // concurrent `subscribe` sees each record either in its replay or on
         // its receiver, never both and never neither. No receiver is fine.
+        let observers = self
+            .inner
+            .observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for observer in &observers {
+            observer(&record.event);
+        }
         let _ = self.inner.live.send(record);
     }
 

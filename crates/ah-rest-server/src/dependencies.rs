@@ -4221,6 +4221,16 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        // Each session's configured LLM credential, at rest in the vault of
+        // the daemon's credential registry (`crate::session_credentials`).
+        let session_credentials = config.session_credentials.clone().or_else(|| {
+            let dir = config.credential_registry.as_ref()?.storage_dir().ok()?;
+            Some(Arc::new(
+                crate::session_credentials::VaultSessionCredentials::from_environment(dir),
+            )
+                as crate::session_credentials::SharedSessionCredentials)
+        });
+        let session_store = session_store.with_session_credentials(session_credentials);
         #[cfg(feature = "test-support")]
         let session_store = match options.insert_probe.clone() {
             Some(probe) => session_store.with_insert_probe(probe),
@@ -4237,6 +4247,22 @@ impl DefaultServerDependencies {
             ),
             None => session_store,
         });
+        // Session LLM credentials whose session ended while the server was
+        // down, or was ended by another process, are forgotten now
+        // (`crate::session_credentials`); while it runs, the lifecycle
+        // journal forgets each as its session ends.
+        {
+            let sweeping = Arc::clone(&session_store);
+            tokio::spawn(async move {
+                let removed = sweeping.sweep_session_credentials().await;
+                if removed > 0 {
+                    tracing::info!(
+                        removed,
+                        "forgot the LLM credentials of sessions that had ended"
+                    );
+                }
+            });
+        }
 
         // Both the maintenance builder and the executor's launch-time Layer-4
         // service can spawn `ah vm starting-point`. Never propagate the

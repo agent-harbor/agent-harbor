@@ -1204,6 +1204,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                // First, a `running` row whose event log says the session
+                // ended (a server stopped between the two writes) takes that
+                // end, so the marking below does not make a finished session
+                // Dormant (`ah_rest_server::startup_reconciliation`).
+                let settled_sessions =
+                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                        db.pool(),
+                        &tenant,
+                    )
+                    .await
+                    .context("settling persisted running sessions whose event logs ended")?;
+                if settled_sessions > 0 {
+                    info!(
+                        settled_sessions,
+                        "settled persisted running sessions whose event logs had ended"
+                    );
+                }
                 let failed_vm_sessions = session_store
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
