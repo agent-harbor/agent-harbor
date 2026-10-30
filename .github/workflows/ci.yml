@@ -1476,7 +1476,26 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     env:
-      AH_IDE_BENCH_FULL: '1'
+      # NOT `AH_IDE_BENCH_FULL`. That selects "the 30-sample cold-start and
+      # 50x100x300s stress profile" (justfile, `ide-bench-*`), which does not
+      # fit in this job's hour and never has: `Run Rust editor benchmarks` was
+      # cancelled at 56.5 minutes by the 60-minute cap on 40853255413,
+      # 40518663612 and 40337148530 -- every run of it on record, none ever
+      # completing. The flag and the budget have disagreed since the job was
+      # written.
+      #
+      # The cost was not just the hour. A job cap kills the whole job, so
+      # `Run VS Code cold-start benchmark` and `Upload editor benchmark
+      # artifacts` never ran either: the job produced NOTHING on every one of
+      # those runs while holding an `x86-64-v3 bare-metal` host, the scarcest
+      # class in the fleet, for an hour. On 40975859051 that was an hour of a
+      # Linux runner during the saturation that left `commitlint` and `Build
+      # Linux packages` to be cancelled unrun.
+      #
+      # So CI takes the smoke profile, which is what makes the numbers
+      # comparable run to run -- the reason this job pins those hosts at all.
+      # The full profile stays a deliberate local or dispatched run:
+      # `AH_IDE_BENCH_FULL=1 just ide-bench-rust`.
       TMPDIR: ${{ github.workspace }}/.tmp/t
       WEBDRIVER_CACHE_DIR: ${{ github.workspace }}/.tmp/t
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
@@ -1501,12 +1520,20 @@ jobs:
       - name: Install JS deps
         run: yarn install
 
+      # Bounded per step, not just per job. Both already carry
+      # `continue-on-error`, which says a benchmark that misbehaves must not
+      # take the job down -- but a JOB cap takes everything after it down,
+      # including the upload. A step cap keeps that promise: one slow
+      # benchmark costs its own budget and the rest of the job still runs and
+      # still publishes what it measured.
       - name: Run Rust editor benchmarks
         continue-on-error: true
+        timeout-minutes: 30
         run: just ide-bench-rust
 
       - name: Run VS Code cold-start benchmark
         continue-on-error: true
+        timeout-minutes: 20
         run: just ide-bench-vscode-cold-start
 
       - name: Upload editor benchmark artifacts
