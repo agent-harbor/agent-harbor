@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A scripted Anthropic Messages API: the model half of an agent session, replaced.
 
     scripted_anthropic_provider.py --port PORT --log LOG.jsonl --script SCRIPT.json
