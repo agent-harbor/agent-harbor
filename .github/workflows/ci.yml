@@ -1318,7 +1318,21 @@ jobs:
 
   commitlint:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 15
+    # This job has never succeeded. It was cancelled by its own cap on every
+    # run on record -- 39966817296 (20m), 40068765958, 40337148530,
+    # 40518663612, 40853255413 and 40975859051 (15m each) -- and nobody saw it,
+    # because linting commit messages is not a required check.
+    #
+    # The cause is not the linting. On 40975859051 `Setup Nix` took 12.6 of the
+    # 15 minutes and the job was killed in `Install JS deps` two minutes later.
+    # A warm store does that step in about a minute, which is why 15 looked
+    # sufficient; a cold one does not, and a cap that only holds when the cache
+    # is warm is a cap that fails whenever it is most needed.
+    #
+    # 40 is the measured cold path with room: 12.6 Nix + ~2 yarn + the lint
+    # itself, times roughly two. It is a cap, not a reservation -- a warm run
+    # still finishes in about three minutes.
+    timeout-minutes: 40
 
     steps:
       # Every job from here on that runs `yarn install` needs the private
