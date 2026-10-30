@@ -2609,8 +2609,34 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
     .collect::<Vec<_>>()
     .join("\n");
     fs::write(ws.join("mcp-input.jsonl"), format!("{mcp_input}\n")).unwrap();
+    // `AH_LOG_FILE` is set for the same reason as `AH_HOME`, and has to be:
+    // `scripts/run-test-suite.sh` exports a run-wide
+    // `$AH_TEST_TMPDIR/ah-logs/agent-harbor.log`, `AH_TEST_TMPDIR` is
+    // `$HOME/.aht-<hash>/run-<pid>`, and an absolute `AH_LOG_FILE` wins over
+    // `AH_HOME`. So every `ah` below was logging to a HOST path under `$HOME`
+    // that the sandbox does not bind.
+    //
+    // That is invisible in the dynamic posture, which does not seal `$HOME` --
+    // the writes simply landed in the run-wide log shared by every test of the
+    // run, which is what `daemon_hot_upgrade_handover`'s module note warns
+    // about. The static posture seals `$HOME` read-only by design (spec
+    // §5.4.1, `create_sandbox`: only well-known tool-cache directories get a
+    // copy-on-write overlay, and a test harness temp root is not one), so
+    // there the same inherited path is a hard failure:
+    //
+    //   Error: opening log lock /home/runner/.aht-14dd3b2f/run-195610/ah-logs/
+    //   agent-harbor.log.lock
+    //   Caused by: Read-only file system (os error 30)
+    //
+    // which made `ah history search` exit non-zero, print `search-failed`, and
+    // fail the `static=true` half of the loop below -- 2026-10-30, `Sandbox
+    // isolation | x86_64-linux`, run 40975859051. Pointing it inside `$PWD`,
+    // where `AH_HOME` already goes, is writable in both postures and private
+    // to this test. It is not in `data_home`, so the `no-content-on-disk`
+    // probe is unaffected.
     let script = format!(
         "set -u; export AH_HOME=\"$PWD/.ah-home\"; \
+         export AH_LOG_FILE=\"$PWD/.ah-home/ah-logs/agent-harbor.log\"; \
          if '{ah}' history search 'indigo bittern' --json > search.json 2> search.err; then echo search-ok; else echo search-failed; fi; \
          if '{ah}' mcp history < mcp-input.jsonl > mcp.jsonl 2> mcp.err; then echo mcp-ok; else echo mcp-failed; fi; \
          if head -c 16 '{db}' 2>/dev/null | grep -q 'SQLite format 3'; then echo db-readable; else echo db-hidden; fi; \
