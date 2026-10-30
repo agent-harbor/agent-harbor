@@ -501,18 +501,23 @@ impl Run<'_> {
         if matches!(
             state.key,
             Some(KeyLocation::OsStore | KeyLocation::OsStoreAndFile)
-        ) && state.access.as_ref().and_then(|access| access.problem()).is_some()
+        ) && (state.access.as_ref().and_then(|access| access.problem()).is_some()
+            || state.key_unreadable.is_some())
         {
             let key_store = self.ctx.key_store.clone();
             let fingerprint = sha.clone().unwrap_or_default();
+            // Decision Q108: the read below is this build's one approval.
+            // "Always Allow" adds it to the item's access list and partition
+            // list; the item is then re-created as this build's, which a
+            // build outside the partition list could not delete.
             self.propose(
                 state.role,
                 sha.as_deref(),
                 Action::RestrictKeyAccess,
                 &format!(
-                    "Re-create the Keychain item of {} {} so that only this installation's ah and \
-                     llm-api-proxy may read it without a prompt. macOS may ask you to allow \
-                     reading the old item first.",
+                    "Re-create the Keychain item of {} {} so that this installation's ah may \
+                     read it without a prompt. macOS first asks you to allow this build of ah to \
+                     read the old item: choose \"Always Allow\".",
                     state.role.describe(),
                     short(sha.as_deref())
                 ),

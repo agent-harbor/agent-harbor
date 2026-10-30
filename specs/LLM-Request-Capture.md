@@ -825,13 +825,16 @@ The first production integration is in place:
   `--no-monitoring` for the degraded profile.
 - The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
   writes only `ca.pem` to `--out-dir` for the child's trust environment
-  (RLP-AREQ3). On macOS, `ah` passes `--device-ca-dir` when the local
-  proxy's persistent device CA exists; the listener then signs with it (its
-  key read from the Keychain without a dialog), so agents that verify only
-  against the system trust settings accept it, and falls back to a
-  per-session CA with a warning naming `ah health fix-proxy-trust` when the
-  device CA is unusable or does not permit a routed host
-  ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
+  (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
+  exists, `ah` reads its key from the Keychain without a dialog and passes
+  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
+  carries the key (decision Q108); the listener then signs with it, so
+  agents that verify only against the system trust settings accept it, and
+  falls back to a per-session CA with a warning when it does not permit a
+  routed host. When `ah` cannot read the key it refuses the launch of such
+  an agent (`agy`) and runs any other with a per-session CA, naming `ah
+health fix-proxy-trust` either way
+  ([Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)).
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL

@@ -104,16 +104,15 @@ pub fn production_context(
 ) -> anyhow::Result<ProxyTrustContext> {
     // The CLI tests' fakes; a release build has no such seam.
     #[cfg(debug_assertions)]
-    if let Some(ctx) = super::test_seam::context_from_env(serve_remote_dir.clone())? {
+    if let Some(ctx) = super::test_seam::context_from_env(interaction, serve_remote_dir.clone())? {
         return Ok(ctx);
     }
-    let proxy_bin: Vec<PathBuf> = crate::agent_launchers::find_llm_api_proxy_bin()
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
     Ok(ProxyTrustContext {
         platform: CustodyPlatform::current(),
-        key_store: llm_api_proxy::device_ca::os_key_store(interaction, "llm-api-proxy", &proxy_bin),
+        key_store: crate::agent_launchers::proxy_ca_key_store(interaction),
+        launch_key_store: crate::agent_launchers::proxy_ca_key_store(
+            KeystoreInteraction::NotAllowed,
+        ),
         system_trust: system_trust::production(),
         state_dir: crate::llm_proxy_client::default_state_dir()?,
         remote: configured_remote(),

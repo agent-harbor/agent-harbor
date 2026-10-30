@@ -12,6 +12,12 @@
 //! a release build has no way to be pointed at fake trust settings. With the
 //! seam, nothing reaches a real keychain, Secret Service or trust store.
 //!
+//! The key store is in memory, unless the harness also names a simulated
+//! Keychain (`AH_TEST_PROXY_CA_SIMULATED_KEYCHAIN`,
+//! `ah_proxy_ca_custody::simulated_keychain`), which binds each item to the
+//! build of `ah` that created or approved it as macOS does, so that two
+//! builds of `ah` can be run against one device (decision Q108).
+//!
 //! The trust changes go through the real mechanism, [`SecurityCli`]
 //! (decision Q107), whose commands reach [`ScriptedSecurity`] instead of
 //! `/usr/bin/security`: it answers `login-keychain`, `add-trusted-cert`,
@@ -45,7 +51,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use ah_proxy_ca_custody::{CustodyPlatform, KeyringCaKeyStore};
+use ah_proxy_ca_custody::{CaKeyStore, CustodyPlatform, KeyringCaKeyStore, KeystoreInteraction};
 use anyhow::Context as _;
 use serde::Deserialize;
 
@@ -254,6 +260,7 @@ impl SystemTrust for ScriptedTrust {
 
 /// The fake macOS context, when [`FAKE_MACOS_ENV`] is set.
 pub fn context_from_env(
+    interaction: KeystoreInteraction,
     serve_remote_dir: Option<PathBuf>,
 ) -> anyhow::Result<Option<ProxyTrustContext>> {
     let Some(path) = std::env::var_os(FAKE_MACOS_ENV) else {
@@ -293,9 +300,25 @@ pub fn context_from_env(
         ),
         session,
     };
+    // The key store: the simulated Keychain when the harness names one
+    // (`AH_TEST_PROXY_CA_SIMULATED_KEYCHAIN`, which binds items to the
+    // binary that created or approved them, as macOS does; decision Q108),
+    // else an in-memory store that binds nothing.
+    let (key_store, launch_key_store): (Arc<dyn CaKeyStore>, Arc<dyn CaKeyStore>) =
+        if ah_proxy_ca_custody::simulated_keychain_active() {
+            (
+                crate::agent_launchers::proxy_ca_key_store(interaction),
+                crate::agent_launchers::proxy_ca_key_store(KeystoreInteraction::NotAllowed),
+            )
+        } else {
+            let store: Arc<dyn CaKeyStore> =
+                Arc::new(KeyringCaKeyStore::in_memory("the test Keychain")?);
+            (store.clone(), store)
+        };
     Ok(Some(ProxyTrustContext {
         platform: CustodyPlatform::MacOs,
-        key_store: Arc::new(KeyringCaKeyStore::in_memory("the test Keychain")?),
+        key_store,
+        launch_key_store,
         system_trust: Some(Arc::new(trust)),
         state_dir: crate::llm_proxy_client::default_state_dir()?,
         // The configured `[llm-proxy]` server, as in production: the CLI

@@ -3276,8 +3276,12 @@ version = "0.6.16"
 dependencies = [
  "ah-macos-keychain",
  "ah-vault",
+ "hex",
  "keyring-core",
  "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",

@@ -161,9 +161,13 @@ as the account:
 - **macOS:** the login Keychain, with a trusted-application access list of
   the signed Agent Harbor binaries that sign with the key (`ah` and
   `llm-api-proxy`), so another same-user binary that asks gets a visible
-  prompt. Updates of ad-hoc-signed builds are asked again, bounded as for the
-  history key
-  ([Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates)).
+  prompt. The Keychain also holds the item in the partition of the binary
+  that created it, so only that binary reads it without a dialog: the
+  device CA key is read by `ah` alone and handed to the proxy (decision
+  Q108). Updates of ad-hoc-signed builds are asked again, once per upgrade,
+  bounded as for the history key
+  ([Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates),
+  [§ Keychain access after an upgrade](#keychain-access-after-an-upgrade)).
   No key file is written.
 - **Linux:** the Secret Service (`keyring_core`,
   `dbus-secret-service-keyring-store`). An owner-only file is used only when
@@ -275,12 +279,18 @@ verification.
   for `ah health`; one that lets any application read the key, or that names
   other binaries (an earlier installation's paths), is a failing check, which
   the repair fixes by storing the key again (action `restrict-key-access`;
-  macOS may first ask to release the old item).
-- **The local proxy.** `ah` passes `--device-ca-dir` to `raw-tls-mitm-launch`
-  on macOS when the device CA exists. The proxy reads the key with the
-  Keychain's dialogs off (a launch shows no prompt) and signs with the device
-  CA when it loads and permits every routed host; otherwise it warns, names
-  the repair command and uses a per-session CA. On every platform the
+  macOS first asks to release the old item to this build: "Always Allow").
+  On macOS `ah health` also reads the device CA's key as a launch does,
+  with no dialog, and reports a build that may not (Q108).
+- **The local proxy.** On macOS, when the device CA exists, `ah` reads its
+  key with the Keychain's dialogs off (a launch shows no prompt) and passes
+  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
+  carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
+  device CA when it permits every routed host, and otherwise warns, names
+  the repair command and uses a per-session CA. When the key cannot be
+  read, `ah` refuses the launch of an agent that verifies only against the
+  system trust settings (`agy`) and runs any other agent with a per-session
+  CA, saying so ([§ Keychain access after an upgrade](#keychain-access-after-an-upgrade)). On every platform the
   listener keeps its CA key in memory and writes only `ca.pem` to the
   launch's output directory.
 - **`serve-remote`.** Always applies the custody above; it has no option
@@ -544,7 +554,7 @@ security add-trusted-cert` there worked. A script run by AppleScript's
   is in that user's login keychain), so user-domain trust would be the
   tighter scope. It is not chosen here, because the admin domain is what
   the specs and the fleet Macs already use, and what the operator verified
-  by hand. Switching domains is an operator question (see Open questions).
+  by hand. The operator kept the admin domain (see "Operator decisions").
 
 **The mechanism.** `ah` runs `/usr/bin/security` as the user it runs as,
 from its own process, with each word one argument and no shell, and with
@@ -667,8 +677,8 @@ tmux. Each step names what it must show.
    refused with "verifies TLS only against the macOS system trust
    settings", and must show no certificate error. This is the step that tests
    the inference above ("The mechanism"). If step 3 passes and this step
-   fails with a certificate error, report it: the user domain (see Open
-   questions) is then the fallback.
+   fails with a certificate error, report it: the user domain (see "Operator
+   decisions") is then the fallback.
 5. **Over SSH with nobody at the screen.** At the screen, remove the trust
    of one CA again with step 1's `security remove-trusted-cert -d "$CA"`
    (keep the file: `ah health fix-proxy-trust` writes its own). Then log
@@ -690,22 +700,74 @@ that differs from the above. On success the 🚧 of this section and of
 [§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)
 can be lifted.
 
-**Open questions.**
+**Operator decisions (2026-10-30).** The two questions this section left
+open were decided by the operator:
 
-- **Admin or user domain.** The user domain needs no administrator and
-  confines the trust to the user whose agents use it. Its cost is that the
-  CA is trusted only for that user, and that a user-domain trust is
-  changed with the user's own password, so any program that can get the
-  user to type it can add a root. The user domain is also the combination
-  Apple's own code enumerates with the login keychain (the user domain's
-  list searches the user's keychains, the admin domain's does not; see
-  "The mechanism"), so it rests on less inference. Decide whether to
-  switch.
-- **MDM.** Apple's supported non-interactive path is a
-  `com.apple.security.root` payload pushed by MDM. A fleet under MDM could
-  trust the remote proxy's CA that way, and only the device CAs, which are
-  created per user, would still need the dialog. Decide whether the fleet
-  uses MDM for this.
+- **Admin or user domain: the admin domain stays.** The operator's words:
+  "Admin domain (current)". The mechanism above is kept as it is. The user
+  domain (needs no administrator, confines the trust to the user whose
+  agents use it, changed with the user's own password, and is the
+  combination Apple's code enumerates with the login keychain) is the
+  fallback only if step 4 of "Verifying on a Mac" (the `agy` turn) fails
+  with a certificate error while step 3 passes.
+- **MDM: coming to the fleet through another campaign.** The operator's
+  words: "It's currently being added by another agent". Apple's supported
+  non-interactive way to trust a root is a `com.apple.security.root`
+  payload in a configuration profile pushed by MDM. This campaign builds no
+  profile, no MDM tooling and no flag; it keeps the remote proxy's CA such
+  that a profile can pre-trust it later:
+  - _What a profile needs from Agent Harbor._ The remote proxy's CA
+    certificate (DER, or the PEM that `GET
+/.well-known/agent-harbor/proxy-ca.pem` serves) and its SHA-256
+    fingerprint (`proxy-ca.json`, `[llm-proxy] ca-sha256`). Both are stable
+    for the CA's lifetime (generated valid for 3650 days,
+    `DEFAULT_CA_VALIDITY_DAYS`). `serve-remote rotate-ca` makes a new CA
+    (Q14: a rotation takes effect at once), so every rotation is also a
+    profile update: the new certificate pushed before or with the rotation,
+    the old one withdrawn after. Agent Harbor never removes the old trust
+    itself, because it did not add it (next point). The device CAs are made
+    per user on each Mac and cannot be in a profile; they keep the dialog
+    of this section.
+  - _How `ah health` sees a profile-trusted CA._ `ah health` and the repair
+    read the SSL trust setting of the certificate in the admin, then the
+    user trust-settings domain (`SecTrustSettingsCopyTrustSettings`,
+    `MacSystemTrust::state`). They never read the system domain, which
+    holds Apple's built-in roots only and is read-only even to root
+    ([`SecTrustSettings.h`](https://opensource.apple.com/source/Security/Security-58286.31.2/trust/SecTrustSettings.h.auto.html)).
+    Whether a profile-installed root's trust appears in the admin domain is
+    **not established**: Keychain Access shows such roots as "trusted for
+    all users", the admin domain's wording, and Apple's support article 102390
+    says certificate payloads installed through MDM are trusted for SSL
+    automatically, but reports since macOS 13 describe profile roots whose
+    SSL setting is "no value specified" until trusted by hand
+    ([Apple forums thread 724327](https://developer.apple.com/forums/thread/724327),
+    [thread 831634](https://developer.apple.com/forums/thread/831634)).
+    Both outcomes are safe for the CA's trust, and neither needs a code
+    change now:
+    - Seen in the admin domain: the CA is reported trusted, the repair
+      proposes nothing for it, and it is never offered for removal, because
+      removal is offered only for a CA in `trusted-cas.json`, the record of
+      the CAs Agent Harbor itself trusted, which a profile-installed CA is
+      not in.
+    - Not seen (the gap): `ah health` reports the CA as not trusted, and
+      `ah health fix-proxy-trust` proposes to trust it once more, which
+      costs one redundant administrator dialog and records the CA as
+      Agent Harbor's. Removing that later, after a rotation, removes only
+      the admin-domain setting and login-keychain copy Agent Harbor added,
+      not the profile's. Closing the gap needs the Mac-side check below; a
+      fix (reading whether the CA is a trusted anchor by evaluating it,
+      rather than reading the two domains) is macOS code that cannot be
+      compiled or tested on the Linux hosts this decision was made on, so
+      it waits for that check.
+  - _The check, once a profile is installed on a test Mac:_
+    `security dump-trust-settings -d` (the admin domain) and
+    `security dump-trust-settings` (the user domain) must list, or not, the
+    proxy CA's common name; `security find-certificate -a -Z
+/Library/Keychains/System.keychain` shows whether the profile put it in
+    the System keychain; and `ah health --json` must report the remote CA
+    with `"trusted": true` and no `trust-ca` change from
+    `ah health fix-proxy-trust --dry-run --json`. A `"trusted": false` there
+    is the gap above.
 
 ### The server's CA report is unavailable
 
@@ -964,6 +1026,329 @@ is stale; the operator then repeats steps 1 to 3 for the new key.
 it from other non-root users but stores it in clear text (on disk, in
 backups). `ah health` reports it as failing, with the cause, and names the
 credential.
+
+### Keychain access after an upgrade
+
+_Decision Q108 (2026-10-30)._ 🚧 Implemented and tested against a model of
+the Keychain on Linux; **nothing in it has run on a Mac yet** (see
+"Verification on a Mac" below).
+
+**The report.** On a fleet Mac, after a pin bump installed `ah` at a new
+`/nix/store` path (`…-agent-harbor-cli-0.6.16/bin/.ah-wrapped`), `ah health`
+reported "the key's Keychain access list is not this installation's" for
+the device CA, and every `ai --ah-lite -p hi <agent>` failed until the
+operator approved access at the Mac's screen: `claude`, `grok` and
+`opencode` ran until the caller's 300-second timeout, `codex` and `agy`
+exited `1`. Every Mac would break this way at every upgrade.
+
+**What binds a Keychain item to a build.** The device CA key is a generic
+password in the login keychain, created through the legacy keychain API
+with an access list (`SecAccessCreate` over
+`SecTrustedApplicationCreateFromPath`). Two checks guard its secret, and
+both name the build, not the path:
+
+- **The access list** records each trusted application by its designated
+  requirement. A Nix build is ad-hoc-signed (the arm64 linker signs every
+  binary), has no team, and its designated requirement is its cdhash, so
+  every rebuild is a new application, whatever its path
+  ([Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates)).
+- **The partition list** (macOS 10.12 and later). `securityd` gives every
+  new item key one partition entry, that of the process that created it
+  ([`LocalKey::setOwner`](https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/localkey.cpp)
+  → `createClientPartitionID`), and checks the caller's partition against
+  the list on every authorization, in addition to the access list
+  ([`SecurityServerAcl::validate` → `validatePartition`](https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/acls.cpp)).
+  A caller's partition is `apple:` or `apple-tool:` for Apple's code,
+  `teamid:<TEAM>` for Developer ID, Mac App Store and TestFlight code,
+  `unsigned:` for unsigned code, and `cdhash:<cdhash>` for anything else
+  signed, ad-hoc and self-signed certificates included
+  ([`ClientIdentification::partitionIdForProcess`](https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/clientid.cpp)).
+  A caller outside the list is refused. Only a _read_ with the user
+  interface allowed may ask the user to extend it (`extendPartition`, the
+  dialog that asks for the keychain password). Changing it otherwise needs
+  the keychain's password (`changeAcl`), which is how
+  `security set-generic-password-partition-list -S … -k <password>` works.
+  Apple's developer forums describe the same consequences: `-T` (an
+  access-list entry) alone does not give silent access, and only a
+  partition list naming the team survives an update
+  ([thread 746931](https://developer.apple.com/forums/thread/746931),
+  [thread 98484](https://developer.apple.com/forums/thread/98484)).
+
+**Root causes.** Two, both in the custody design of § CA trust and key
+custody:
+
+1. _A new build is a new application._ Every pin bump changes `ah`'s cdhash,
+   so it is outside both lists of the item the previous build created. A
+   launch reads with the dialogs off, so it is refused (`errSecAuthFailed`).
+2. _The proxy was never inside the partition._ The item was created by `ah`
+   (`ah health fix-proxy-trust`) for an access list of `ah` and
+   `llm-api-proxy`, and read at launch by `llm-api-proxy` with the dialogs
+   off. The partition list held `ah` alone, so the proxy was refused even
+   when its access-list entry matched. The `llm-api-proxy` entry gave
+   nothing; it only made the access-list comparison of `ah health` look
+   right.
+
+When the proxy could not read the key it warned (in its log, which goes to
+standard output) and signed with a per-session CA, which every agent but
+`agy` trusts through its process environment (Q41). `agy` verifies only
+against the system trust settings, which trust the device CA, so it failed
+against the per-session CA once it had started. The test of this decision
+reproduces that on Linux: before the change, even the build that created
+the device CA had its `agy` launch fail TLS, because the proxy was refused
+the key.
+
+Two more facts bound what the key failure can explain:
+
+- The proxy uses the device CA only when it permits **every** routed host,
+  and two launches never meet that: `claude`'s routes include the loopback
+  host `127.0.0.1` (its `ANTHROPIC_BASE_URL`), and the device CA excludes
+  every IP address; `agy`'s include `antigravity-unleash.goog`, a
+  forward-only host no proxy CA permits. So a local `claude` launch signs
+  with a per-session CA whether or not the key is readable, and so does a
+  local `agy` launch, which therefore cannot succeed on macOS today even
+  with the key approved (see "Known limits").
+- A launch in remote mode (`[llm-proxy]`) runs the device relay, which
+  holds no CA and never reads the device CA.
+
+So why `claude`, `grok` and `opencode` ran until the 300-second timeout is
+**not established** by this code: their local launches do not depend on
+the device CA key, and Q41 found that all three honour the per-process
+trust a per-session CA is given. The operator's logs are needed to tell
+(see "Verification on a Mac"). One candidate with the same trigger is the
+chat-history master key, which is bound to the build in the same way, and
+which the daemon reads with dialogs allowed and a 120-second bound
+([Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates)).
+`ah agent start` does not read that key directly; the daemon (and an
+in-process server such as `ah acp`'s) does, for example when it indexes an
+uploaded recording
+(`ah-rest-server` `session_index::eager_store`, inside the upload
+request). Whether a launch waits for such a request is not established
+either, so this decision does not shorten that bound.
+
+**Options weighed.** The requirement is that an upgrade does not need a
+per-build approval, under RLP-AREQ3: no other application can obtain the
+key, by the chat-history key's mechanism.
+
+1. _A stable signing identity: Developer ID._ The designated requirement
+   names the team, and the partition is `teamid:<TEAM>`, so every later
+   release matches both lists and nothing is asked. Every other binary is
+   still refused. This is the only option that meets the requirement
+   outright. It needs an Apple Developer ID certificate, signing of the
+   fleet's builds outside the Nix sandbox (a sandboxed build has no
+   signing key, [Packaging.md § Same-build CLI](Packaging.md#same-build-cli)),
+   and a decision on where those signed builds come from. **Chosen by the
+   operator** (2026-10-30, below; follow-up).
+2. _A self-signed code-signing identity per device._ The designated
+   requirement becomes `certificate leaf = H"…"`, which survives re-signing.
+   It does not help: a certificate that does not chain to Apple's
+   Developer ID or App Store hierarchy gets a `cdhash:` partition, which
+   still changes with every build. It also fails the threat model for the
+   reasons of option 6 in
+   [Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates).
+   Rejected.
+3. _Re-binding by the previous build._ The old build is still in the store
+   until garbage collection, and it can read the key. Its access-list and
+   partition entries cannot be edited for the new build without the
+   keychain password, but it could hand the key to the new build, which
+   would then create the item as its own. Nothing tells the old build that
+   the new one is Agent Harbor's: a same-user process could run the old
+   build and name itself as the successor, and would then hold the key
+   itself, which is worse than driving `ah` (T4b). It becomes acceptable
+   only with an anchor that a same-user process cannot forge, for example
+   the signature of Agent Harbor's binary cache over the new build's store
+   path (the narinfo signature, checked against a key compiled into `ah`)
+   or a root-owned system profile (nix-darwin's `/run/current-system`)
+   that names it, and only builds released after it can do the re-binding.
+   Not pursued: the operator chose option 1.
+4. _A stable helper._ A small key-holding helper whose cdhash changes only
+   with its code would survive upgrades. Under Nix its bytes change with
+   every toolchain or nixpkgs bump, so it would still change often and
+   unpredictably, and it would be a deputy that signs leaves for any
+   same-user caller. Not adopted.
+5. _Any application of the user_, or _a key wrapped by a secret held
+   elsewhere_. The first fails RLP-AREQ3 and is option 2 of the
+   chat-history decision, rejected there. The second moves the problem to
+   where that secret is kept. Rejected.
+6. _The data-protection keychain with an access group._ It needs the
+   `keychain-access-groups` entitlement, which needs a provisioning
+   profile, which an ad-hoc-signed command-line tool cannot have. Not
+   available.
+
+**Operator decisions (2026-10-30).** Three questions this section raised
+were decided by the operator:
+
+1. **Signing: option 1, Developer ID.** The operator's words: "We already
+   have developer ID signing configured? Otherwise AgentHarborFS cannot
+   work." Developer ID signing already exists for the AgentHarborFS FSKit
+   extension. The binaries that read the device CA key (`ah`) are to be
+   signed with that same Developer ID, so that the item's partition list
+   names the team (`teamid:<TEAM>`) instead of a per-build cdhash, and an
+   upgrade matches it without an approval. Option 3 (a hand-off anchor) is
+   not pursued. **A follow-up change implements the signing**; this
+   change does not.
+2. **Refusal scope: only `agy`.** When the key cannot be read, only an
+   agent that verifies only against the system trust settings (`agy`) is
+   refused; every other agent runs with a per-session CA and a notice, as
+   below. Decided.
+3. **Local `agy` and the device CA: per-host CA selection, planned.** The
+   capture proxy is to choose its signing CA per host, so that the hosts
+   the device CA permits are signed with it and `agy` works locally
+   (`antigravity-unleash.goog` is outside the device CA's name
+   constraints, see "Known limits"). Queued as a follow-up; not part of
+   this change.
+
+**Decision.** Until the follow-up of operator decision 1 ships, the device
+CA stays bound to the build that created or last approved it, and one
+approval per upgrade remains, as for the chat-history key: it is **to be
+removed by Developer ID signing (follow-up)**. **The operator's main
+request (an upgrade that needs no approval) is not met by this change.**
+What changes:
+
+- **One reader: `ah`.** `ah` reads the device CA's key, with the dialogs
+  off, and hands it to `llm-api-proxy raw-tls-mitm-launch` on a pre-filled
+  named pipe in the launch's output directory (`--device-ca-key-fifo`, the
+  mechanism of the relay's device token,
+  `crates/llm-api-proxy/src/secret_fifo.rs`). The proxy no longer opens the
+  Keychain for it. One approval of the new `ah` is then enough, where
+  before the proxy could never be approved at all.
+
+  _The hand-off and what it exposes._ The command line carries only the
+  pipe's path, never the key. `ah` creates a fresh `0700` directory in the
+  launch's output directory and the pipe (`0600`) inside, writes one JSON
+  line (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and
+  keeps its own descriptor open so the line stays in the kernel's pipe
+  buffer; nothing is written to disk. The proxy refuses a path that is not
+  a FIFO, a FIFO or directory not owned by its user or with any group or
+  other permission bit, and a FIFO replaced between the check and the
+  open; it opens it with `O_NOFOLLOW`, unlinks it and its directory at
+  once, and reads the line within 10 seconds. Any refusal is the launch's
+  refusal (exit status 78), so `--device-ca-key-fifo` given by hand with
+  another path does nothing else. Between `ah` creating the pipe and the
+  proxy opening it, **another process of the same user can open the pipe
+  by name and read the key first**; the proxy then finds no key and
+  refuses the launch. This is the exposure of the relay's credential pipe,
+  accepted for the same reason: a same-user process can already drive `ah`
+  itself and read the key through it (`specs/Credential-Threat-Model.md`
+  T4b). Other users cannot reach the pipe. The key buffers of the pipe's
+  reader and of `ah`'s copy of the CA are zeroed when dropped; transient
+  copies inside the JSON encoder and decoder are not, and the proxy keeps
+  the key in memory for its lifetime in any case.
+
+- **Fail fast where it matters, say so everywhere.** When the device CA
+  exists but cannot be loaded (its key is refused without a dialog, is
+  missing, or the directory is inconsistent), `ah` decides before the agent
+  is prepared, in well under a second where the store answers at once and
+  within the 10-second bound of a non-interactive keystore call otherwise:
+  - an agent that verifies only against the system trust settings (`agy`)
+    is refused, before it starts: a per-session CA cannot serve it, and it
+    would only fail after it started;
+  - any other agent runs with a per-session CA, which it trusts through
+    its process environment, and `ah` says so on standard error.
+
+  Both messages name the cause and the fix: run `ah health fix-proxy-trust`
+  in a terminal at the Mac's screen (or over Screen Sharing; an SSH session
+  cannot answer the Keychain's dialog) and choose "Always Allow". Refusing
+  every agent was rejected: a fleet Mac would then run nothing after each
+  upgrade until someone came to its screen, although every agent but `agy`
+  works with a per-session CA. The proxy refuses a launch (exit status 78,
+  on standard error, before the agent starts) whose handed-over key does
+  not arrive or does not load; started without one (an `ah` from before
+  this decision) it reads the key itself and falls back to a per-session CA
+  as before. A device CA that does not permit every routed host still gives
+  way to a per-session CA, with a warning.
+
+- **`ah health`** keeps its access-list check, and also reads the device
+  CA's key as a launch does (no dialog) when the store binds items to
+  applications. A build that cannot read it is a failing check: "this
+  build of Agent Harbor cannot read the private key without an approval …
+  until it is approved, launches sign with a per-session CA and agents that
+  verify only against the system trust settings (agy) are refused". This
+  also catches an upgrade in place, whose access list still names the same
+  path.
+- **`ah health fix-proxy-trust`** proposes `restrict-key-access` for either
+  problem. Its read of the old item is the one approval ("Always Allow"
+  adds the new build to both lists); it then re-creates the item as the new
+  build's, which only a build inside the partition list can do. The new
+  item's access list is this installation's `ah` and `llm-api-proxy`
+  alone, never any application. The Keychain has no atomic replace, so the
+  store first adds a copy under the account `<fingerprint>.staged` with the
+  same access list, then deletes and re-adds the item, and removes the
+  copy once the item reads back; a run interrupted between the delete and
+  the add leaves the copy, which reads fall back to, and the next run
+  finishes the replace.
+
+**Tests.** The Keychain is modelled by the debug-build-only
+`ah_proxy_ca_custody::simulated_keychain` (`AH_TEST_PROXY_CA_SIMULATED_KEYCHAIN`),
+which binds an item to the code identity of the binary that created or
+approved it (access list and partition list, by a digest of the binary's
+contents, not its path) and records every read and dialog. It also makes a
+Linux build use the device CA. `crates/ah-cli/tests/device_ca_key_access_launch.rs`
+runs two copies of `ah` at two store-like paths with different contents,
+with stand-in agents that check only the TLS handshake with the proxy (the
+`agy` one against the device CA alone, as the macOS trust settings would;
+the `claude` one against its `NODE_EXTRA_CA_CERTS`): build A creates the
+device CA and launches `agy` through it; build B's `agy` launch is refused
+within 10 seconds, before the agent starts, with the message above and no
+dialog; B's `claude` launch runs with a per-session CA and the notice;
+`ah health` reports both problems; B's repair takes one approval; B's next
+two `agy` launches sign with the device CA with no further dialog; and
+`llm-api-proxy` never touches the Keychain. Before this decision the same
+test fails at build A's own `agy` launch: the proxy is refused the key
+(outside the partition), signs with a per-session CA, and the stand-in
+waits until the test's 120-second bound.
+
+**Verification on a Mac** (not done). On a Mac with a device CA created by
+the current build:
+
+1. `security dump-keychain -a ~/Library/Keychains/login.keychain-db` and
+   find the `agent-harbor.llm-proxy-ca` item: its `partition_id` entry
+   should list one `cdhash:` value (the `ah` that created it), and its
+   decrypt entry `ah` and `llm-api-proxy`. This checks the partition
+   analysis without changing anything.
+2. Bump the pin (a new store path for `ah`). Keep the old generation (no
+   garbage collection) for comparison.
+3. `ah agy -- -p hi` (local mode, no `[llm-proxy]`): it must exit at once
+   with the refusal, without starting `agy`. `ah claude -- -p hi` must run
+   and print the notice.
+4. `ah health`: the local CA entry must show both problems.
+5. At the Mac's screen, `ah health fix-proxy-trust`: macOS asks once
+   (perhaps twice: the access list, then the partition, with the login
+   password); choose "Always Allow". The command must exit `0`.
+6. Repeat step 3 for `claude`, `codex`, `grok` and `opencode`: no notice,
+   no dialog; `ps` during a run shows `raw-tls-mitm-launch --device-ca-dir
+… --device-ca-key-fifo …`. `agy` is expected to get past the refusal and
+   then fail against the per-session CA (see "Known limits").
+7. Repeat step 1: the `partition_id` entry must now name the new `ah`'s
+   cdhash (`codesign -dvvv "$(readlink -f "$(command -v ah)")"`, the
+   `CDHash=` line).
+8. For the open question: run `ai --ah-lite -p hi claude` with
+   `AH_LOG_LEVEL=debug` right after a pin bump, before any approval, and
+   keep its output, the daemon's log and whether a Keychain dialog appeared
+   on the screen.
+
+The macOS-only tests of `ah-macos-keychain` include one that checks the
+partition analysis on a throwaway keychain: an item that `security`
+created with this test binary on its access list is still refused to the
+test binary without a dialog.
+
+**Known limits.**
+
+- One approval per upgrade remains, at the Mac's screen: to be removed by
+  Developer ID signing (follow-up, operator decision 1).
+- `claude` and `agy` never use the device CA locally (their routes include
+  a host it cannot permit, above). For `agy`, the agent that needs it, the
+  fix is to sign the hosts the device CA permits with it and tunnel or
+  separately sign the others, a change to the capture proxy's leaf
+  issuance that this change does not make: planned as a follow-up
+  (operator decision 3).
+- A `serve-remote` CA key that `ah health fix-proxy-trust` moved into the
+  macOS Keychain is created by `ah` and read by `llm-api-proxy
+serve-remote`, so the partition refuses the proxy. Proxy hosts run Linux
+  (Q62); a macOS proxy host is not addressed.
+- The chat-history master key has the same per-build approval
+  ([Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates));
+  Developer ID signing (operator decision 1) would remove both, if it also
+  covers the binary that reads that key (the daemon).
 
 ### Installation hooks
 

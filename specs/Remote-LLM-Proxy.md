@@ -425,6 +425,7 @@ in the file named.
 | Q105 | A remote CA is stale only on a valid server CA report naming another; an unavailable one keeps its trust; hub misses JSON 404             | [Trust](Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable)                          |
 | Q106 | A remote OpenCode on a placeholder login runs a model of its provider unless an explicit or same-provider one is set                      | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q107 | macOS trust changes run `security` as the user (admin domain, login keychain), so macOS shows its own dialog; no root, no `osascript`     | [Trust](Remote-LLM-Proxy-Trust.md#trusting-a-ca-without-root)                                    |
+| Q108 | The device CA key is read by `ah` alone and piped to the proxy; an unreadable one refuses `agy`, warns others; one approval per upgrade   | [Trust](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)                              |
 
 ## Open Questions
 

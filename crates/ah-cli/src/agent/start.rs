@@ -4918,6 +4918,22 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        // Decision Q108: the local proxy's device CA is read now, before
+        // anything is prepared for the agent. A launch of an agent that needs
+        // it and cannot have it (agy, after an upgrade nobody approved yet)
+        // is refused at once with the cause and the repair, instead of
+        // failing TLS against a per-session CA after it started.
+        let device_ca = if capture_requested {
+            match crate::agent_launchers::DeviceCaHandoff::read_for_launch(agent_software) {
+                Ok(device_ca) => device_ca,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            }
+        } else {
+            None
+        };
         let codex_capture = capture_requested
             && matches!(
                 agent_software,
@@ -5042,6 +5058,18 @@ impl AgentStartArgs {
                  the session runs without request capture"
             );
             return Ok((prepared, false));
+        };
+        // RLP-AREQ2 and decision Q108: the device CA read above, its key
+        // handed to the wrapper on a pipe in the wrapper's output directory.
+        let proxy_args = match &device_ca {
+            Some(device_ca) => crate::agent_launchers::with_device_ca_args(
+                proxy_args,
+                device_ca.wrapper_args(&crate::agent_launchers::request_capture_out_dir(
+                    agent_software,
+                    &session_id,
+                ))?,
+            ),
+            None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
         // session's traffic passes, so it carries the monitor bootstrap.

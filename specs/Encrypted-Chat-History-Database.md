@@ -184,7 +184,11 @@ every later release matches and is not asked. An ad-hoc-signed build (every
 Nix build: the standalone `ah` and the app's bundled daemon) has no team, and
 its designated requirement is its cdhash. Every rebuild, and so every pin
 bump, is a new application to the Keychain, whatever its path, and macOS asks
-the user again.
+the user again. The item is also kept in the partition of the binary that
+created it (`cdhash:<cdhash>` for an ad-hoc build), which only a read that
+may show a dialog can extend; the analysis, with its sources, is in
+[Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)
+(decision Q108).
 
 **No wait is unbounded.** `ChatHistoryMasterKeyLoader` calls the store on a
 worker thread (`ah_vault::keystore_prompt::PendingKeystoreCall`) and waits a
