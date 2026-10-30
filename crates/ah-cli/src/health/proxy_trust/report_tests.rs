@@ -160,6 +160,7 @@ fn device(earlier: &RemoteCa, cached: Option<&RemoteCa>, report: Option<ServerCa
     let ctx = ProxyTrustContext {
         platform: CustodyPlatform::Linux,
         key_store: Arc::new(KeyringCaKeyStore::in_memory("the test store").expect("store")),
+        launch_key_store: Arc::new(KeyringCaKeyStore::in_memory("the test store").expect("store")),
         system_trust: Some(trust.clone()),
         state_dir: temp.path().join("llm-proxy"),
         remote: remote.clone().map(|remote| remote as Arc<dyn RemoteCaSource>),

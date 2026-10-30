@@ -44,6 +44,9 @@ pub mod request_shield;
 pub mod response_rehydrate;
 pub mod routing;
 pub mod scenario;
+/// The pre-filled named pipe that hands a secret from `ah` to the proxy it
+/// starts (the remote relay's credential, the device CA key).
+pub mod secret_fifo;
 pub mod secret_shielding;
 pub mod subscription_mode;
 /// Prompt-engineered tool calls of the browser backend. Public so a client of

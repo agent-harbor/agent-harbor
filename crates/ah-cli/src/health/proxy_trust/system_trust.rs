@@ -819,6 +819,8 @@ pub mod macos {
 
     use ah_macos_keychain::{SslTrust, TrustDomain, ssl_trust};
 
+    #[cfg(test)]
+    use super::{CommandRunner as _, login_keychain_command, parse_keychain_path};
     use super::{
         PROBE_TIMEOUT, ProcessRunner, SecurityCli, SessionSignals, SystemTrust, TrustCallError,
         TrustState, acting_uid, probe_stdout, refuse_sudo, tmux_environment_has_ssh,
@@ -934,19 +936,56 @@ pub mod macos {
         /// The real `security login-keychain` names this user's login
         /// keychain, the keychain the trust change adds the CA to (decision
         /// Q107). Read-only: no keychain or trust setting is changed.
+        ///
+        /// A per-user login keychain is created by a GUI login, so an account
+        /// that has never had one -- a CI runner's service account -- has no
+        /// login keychain at all, and `security login-keychain` answers with
+        /// `/Library/Keychains/System.keychain` instead. Refusing that is
+        /// exactly what [`check_login_keychain`] is for, and the refusal is
+        /// what this host produces; there is no login keychain here for the
+        /// test to be about, so it records a skip rather than asserting that
+        /// the host has a desktop user (2026-10-30, `Rust tests |
+        /// aarch64-darwin`: home `/var/lib/github-runners`, named keychain
+        /// `/Library/Keychains/System.keychain`).
         #[test]
         fn the_login_keychain_is_this_users() {
-            let keychain = SecurityCli::new(ProcessRunner, user_home())
+            let home = user_home();
+            let named = ProcessRunner
+                .run(&login_keychain_command())
+                .ok()
+                .filter(|output| output.success)
+                .and_then(|output| parse_keychain_path(&output.stdout));
+            let under_home = named
+                .as_deref()
+                .is_some_and(|path: &str| home.to_str().is_some_and(|home| path.starts_with(home)));
+            if !under_home {
+                let reason = match named.as_deref() {
+                    Some(path) => format!(
+                        "`security login-keychain` named {path}, which is not inside this \
+                         user's home ({}): this account has no login keychain of its own",
+                        home.display()
+                    ),
+                    None => "`security login-keychain` named no keychain".to_string(),
+                };
+                ci_skip_tracker::record_skipped_test("the_login_keychain_is_this_users", &reason);
+                #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+                {
+                    eprintln!("[skip the_login_keychain_is_this_users] {reason}");
+                }
+                return;
+            }
+
+            let keychain = SecurityCli::new(ProcessRunner, home)
                 .login_keychain()
                 .expect("security login-keychain");
+            assert_eq!(
+                Some(keychain.as_str()),
+                named.as_deref(),
+                "the accepted keychain is the one `security` named"
+            );
             assert!(
                 keychain.ends_with(".keychain-db") || keychain.ends_with(".keychain"),
                 "{keychain}"
-            );
-            let home = std::env::var("HOME").expect("HOME");
-            assert!(
-                keychain.starts_with(&home),
-                "{keychain} is not under {home}"
             );
         }
     }

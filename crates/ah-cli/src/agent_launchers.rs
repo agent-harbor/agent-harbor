@@ -1346,14 +1346,130 @@ fn find_node_connect_shim() -> Option<PathBuf> {
 /// (`llm_api_proxy::device_ca`; `specs/Remote-LLM-Proxy-Trust.md` § CA trust
 /// and key custody).
 fn local_device_ca_dir() -> Option<PathBuf> {
-    if !llm_api_proxy::device_ca::platform_uses_device_ca(
-        ah_proxy_ca_custody::CustodyPlatform::current(),
-    ) {
+    if !llm_api_proxy::device_ca::device_ca_enabled() {
         return None;
     }
     let state_dir = crate::llm_proxy_client::default_state_dir().ok()?;
     let dir = llm_api_proxy::device_ca::device_ca_dir(&state_dir);
     dir.join(llm_api_proxy::remote::state::CA_CERT_FILE).is_file().then_some(dir)
+}
+
+/// The OS store of the proxy CA keys as this `ah` uses it, with `ah` and
+/// its `llm-api-proxy` as the access list of the items it creates: what
+/// `ah health` checks, the repair writes and a launch reads.
+pub(crate) fn proxy_ca_key_store(
+    interaction: ah_proxy_ca_custody::KeystoreInteraction,
+) -> std::sync::Arc<dyn ah_proxy_ca_custody::CaKeyStore> {
+    let proxy_bin: Vec<PathBuf> = find_llm_api_proxy_bin().into_iter().map(PathBuf::from).collect();
+    llm_api_proxy::device_ca::os_key_store(interaction, "llm-api-proxy", &proxy_bin)
+}
+
+/// The local proxy's device CA, read by `ah` for one launch so that the
+/// proxy is handed its key (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade).
+pub(crate) struct DeviceCaHandoff {
+    dir: PathBuf,
+    ca: llm_api_proxy::remote::ProxyCa,
+}
+
+impl std::fmt::Debug for DeviceCaHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `ProxyCa`'s own `Debug` redacts the key.
+        f.debug_struct("DeviceCaHandoff")
+            .field("dir", &self.dir)
+            .field("ca", &self.ca)
+            .finish()
+    }
+}
+
+impl DeviceCaHandoff {
+    /// Read the device CA for a launch of `agent` with request capture,
+    /// before the agent starts: `Ok(None)` where there is none (not macOS,
+    /// or not created yet), and the CA when its key reads without a dialog.
+    ///
+    /// When the CA exists but cannot be used (its key is refused without a
+    /// dialog, as after an upgrade, or is missing), the cause and the repair
+    /// ([`llm_api_proxy::device_ca::unusable_reason`]) are:
+    ///
+    /// - the launch's refusal, for an agent that verifies TLS only against
+    ///   the system trust settings (`agy`): a per-session CA cannot serve it,
+    ///   so it would only fail against one after it started;
+    /// - a notice on standard error for any other agent, whose launch signs
+    ///   with a per-session CA, which it trusts through its environment.
+    ///
+    /// The key is read by `ah`, not by the proxy: a macOS Keychain item is
+    /// released without a dialog only to the binaries in its partition
+    /// list, which holds the binary that created it (`ah`, through `ah
+    /// health fix-proxy-trust`).
+    pub(crate) fn read_for_launch(agent: AgentSoftware) -> anyhow::Result<Option<Self>> {
+        let Some(dir) = local_device_ca_dir() else {
+            return Ok(None);
+        };
+        let store = proxy_ca_key_store(ah_proxy_ca_custody::KeystoreInteraction::NotAllowed);
+        match llm_api_proxy::device_ca::device_ca_state(&dir, store).load(&[]) {
+            Ok(ca) => Ok(Some(Self { dir, ca })),
+            Err(error) => {
+                let reason = llm_api_proxy::device_ca::unusable_reason(&error);
+                if crate::agent::remote_llm_proxy::verifies_only_against_system_trust(agent) {
+                    anyhow::bail!(
+                        "`{agent}` verifies TLS only against the macOS system trust settings, so \
+                         it can be served only through the device CA. The launch is refused \
+                         before the agent starts: {reason}.",
+                        agent = agent.cli_arg()
+                    );
+                }
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "ah: {reason}. This launch signs with a per-session CA, which `{agent}` \
+                     trusts through its process environment.",
+                    agent = agent.cli_arg()
+                );
+                tracing::warn!(%reason, "the device CA cannot be used; a per-session CA signs");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The wrapper options that hand the CA to `raw-tls-mitm-launch`
+    /// writing into `out_dir`: `--device-ca-dir` and, on Unix, the
+    /// `--device-ca-key-fifo` that carries its key.
+    pub(crate) fn wrapper_args(&self, out_dir: &Path) -> anyhow::Result<Vec<String>> {
+        let mut args = vec![
+            "--device-ca-dir".to_string(),
+            self.dir.to_string_lossy().to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            use anyhow::Context as _;
+            let fifo = llm_api_proxy::device_ca::create_key_fifo(out_dir, &self.ca).with_context(
+                || {
+                    format!(
+                        "hand the device CA key to the proxy in {}",
+                        out_dir.display()
+                    )
+                },
+            )?;
+            args.push("--device-ca-key-fifo".to_string());
+            args.push(fifo.to_string_lossy().to_string());
+        }
+        #[cfg(not(unix))]
+        let _ = out_dir;
+        Ok(args)
+    }
+}
+
+/// Add `device_ca_args` ([`DeviceCaHandoff::wrapper_args`]) to a
+/// transparent-capture wrapper command line, before the `--` that starts the
+/// child command; a line without one is returned unchanged.
+pub(crate) fn with_device_ca_args(
+    mut wrapper_args: Vec<String>,
+    device_ca_args: Vec<String>,
+) -> Vec<String> {
+    if let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") {
+        wrapper_args.splice(separator..separator, device_ca_args);
+    }
+    wrapper_args
 }
 
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
@@ -1722,13 +1838,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     }
     // RLP-AREQ2: on macOS the listener signs with the device CA that the
     // installation trusted, so agents that verify only against the system
-    // trust settings (Go agents such as agy) accept it. The proxy falls back
-    // to a per-session CA, with a warning naming `ah health fix-proxy-trust`,
-    // when the device CA is unusable; nothing here changes any trust.
-    if let Some(dir) = local_device_ca_dir() {
-        wrapper_args.push("--device-ca-dir".to_string());
-        wrapper_args.push(dir.to_string_lossy().to_string());
-    }
+    // trust settings (Go agents such as agy) accept it. Its options are added
+    // by the launch, which reads the key itself and refuses to start when it
+    // cannot (`DeviceCaHandoff`, decision Q108); nothing here changes any
+    // trust.
     // TPWI **M20** deliverable 2. The plaintext request/response writer is no
     // longer on by default in the proxy — `monitoring.plaintext-artifacts`'s
     // declared default is off, which the launcher had never honoured — so a

@@ -2788,7 +2788,8 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
 pub enum HomeIsolationMode {
     /// Use an Agent Harbor managed HOME under AH_HOME.
     Isolated,
-    /// Use the caller's normal HOME and skip isolated-home preparation.
+    /// Use the caller's own HOME and the agent's own login there; a stored
+    /// account is projected without writing that HOME.
     Host,
 }
 
@@ -3028,7 +3029,9 @@ pub struct AgentStartArgs {
     /// `isolated` copies/projects credentials into an AH-owned HOME and may
     /// write agent setup files there. `host` preserves the caller's HOME and
     /// skips isolated-home preparation; requested MCP/skill configuration may
-    /// still be applied to the native agent configuration.
+    /// still be applied to the native agent configuration. A stored account
+    /// with `host` is projected without writing that HOME, in unsandboxed
+    /// launches only.
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
@@ -4918,6 +4921,22 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        // Decision Q108: the local proxy's device CA is read now, before
+        // anything is prepared for the agent. A launch of an agent that needs
+        // it and cannot have it (agy, after an upgrade nobody approved yet)
+        // is refused at once with the cause and the repair, instead of
+        // failing TLS against a per-session CA after it started.
+        let device_ca = if capture_requested {
+            match crate::agent_launchers::DeviceCaHandoff::read_for_launch(agent_software) {
+                Ok(device_ca) => device_ca,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            }
+        } else {
+            None
+        };
         let codex_capture = capture_requested
             && matches!(
                 agent_software,
@@ -5042,6 +5061,18 @@ impl AgentStartArgs {
                  the session runs without request capture"
             );
             return Ok((prepared, false));
+        };
+        // RLP-AREQ2 and decision Q108: the device CA read above, its key
+        // handed to the wrapper on a pipe in the wrapper's output directory.
+        let proxy_args = match &device_ca {
+            Some(device_ca) => crate::agent_launchers::with_device_ca_args(
+                proxy_args,
+                device_ca.wrapper_args(&crate::agent_launchers::request_capture_out_dir(
+                    agent_software,
+                    &session_id,
+                ))?,
+            ),
+            None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
         // session's traffic passes, so it carries the monitor bootstrap.

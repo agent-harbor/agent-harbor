@@ -184,7 +184,8 @@ fn mac(store: Arc<dyn CaKeyStore>) -> Fixture {
     let trust = Arc::new(FakeTrust::default());
     let ctx = ProxyTrustContext {
         platform: CustodyPlatform::MacOs,
-        key_store: store,
+        key_store: store.clone(),
+        launch_key_store: store,
         system_trust: Some(trust.clone()),
         state_dir: temp.path().join("llm-proxy"),
         remote: None,
@@ -833,6 +834,160 @@ async fn a_wrong_access_list_is_restored() {
     assert_eq!(report.changes[0].action, Action::RestrictKeyAccess);
     assert_eq!(report.changes[0].outcome, Outcome::Done);
     assert_eq!(report.exit_code(), 0, "{:#?}", report.checks);
+}
+
+/// Decision Q108, in-process: the device CA created by build A of `ah`
+/// (the simulated Keychain binds its key to A) is checked and repaired by
+/// build B, at another path with other contents.
+#[cfg(debug_assertions)]
+struct Upgrade {
+    _dir: tempfile::TempDir,
+    keychain: PathBuf,
+    build_a: PathBuf,
+    build_b: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl Upgrade {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build = |store_path: &str, contents: &[u8]| {
+            let path = dir.path().join(store_path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, contents).expect("write the build");
+            path
+        };
+        let build_a = build("nix/store/aaaa-agent-harbor-cli-0.6.15/bin/ah", b"build A");
+        let build_b = build("nix/store/bbbb-agent-harbor-cli-0.6.16/bin/ah", b"build B");
+        Self {
+            keychain: dir.path().join("keychain.json"),
+            _dir: dir,
+            build_a,
+            build_b,
+        }
+    }
+
+    fn store(
+        &self,
+        build: &std::path::Path,
+        interaction: ah_proxy_ca_custody::KeystoreInteraction,
+    ) -> Arc<dyn CaKeyStore> {
+        Arc::new(
+            ah_proxy_ca_custody::simulated_keychain::SimulatedKeychainCaKeyStore::new(
+                &self.keychain,
+                build,
+                vec![build.to_path_buf()],
+                interaction,
+            ),
+        )
+    }
+
+    /// The context of `build` (the repair's: dialogs allowed; the launch
+    /// check's: none).
+    fn context(&self, build: &std::path::Path) -> Fixture {
+        use ah_proxy_ca_custody::KeystoreInteraction;
+        let mut fixture = mac(self.store(build, KeystoreInteraction::Allowed));
+        fixture.ctx.launch_key_store = self.store(build, KeystoreInteraction::NotAllowed);
+        fixture
+    }
+
+    fn approve(&self) {
+        use ah_proxy_ca_custody::simulated_keychain::{Approval, State};
+        let mut state = State::load(&self.keychain).expect("state");
+        state.approval = Approval::Approve;
+        state.save(&self.keychain).expect("save");
+    }
+
+    fn dialogs(&self) -> usize {
+        ah_proxy_ca_custody::simulated_keychain::State::load(&self.keychain)
+            .expect("state")
+            .dialogs()
+    }
+}
+
+/// After an upgrade `ah health` reports that this build cannot read the
+/// device CA's key, with the fix, besides the access list naming the
+/// previous build; it shows no dialog.
+#[cfg(debug_assertions)]
+#[test]
+#[serial_test::parallel(env)]
+fn health_reports_a_key_this_build_cannot_read_after_an_upgrade() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    a.ctx.device_ca().load_or_generate(&[]).expect("build A creates the device CA");
+    // Build B shares A's state directory: one device.
+    let mut b = upgrade.context(&upgrade.build_b);
+    b.ctx.state_dir = a.ctx.state_dir.clone();
+    let report = checks(&b.ctx, &inspect(&b.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert_eq!(local.key_storage, KeyStorage::OsStore);
+    assert!(
+        any_problem(local, "access list is not this installation"),
+        "{local:?}"
+    );
+    assert!(
+        any_problem(local, "cannot read the private key without an approval"),
+        "{local:?}"
+    );
+    assert!(any_problem(local, "Always Allow"), "{local:?}");
+    assert_eq!(upgrade.dialogs(), 0, "health shows no dialog");
+    // Build A itself is fine.
+    let report = checks(&a.ctx, &inspect(&a.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert!(
+        !any_problem(local, "cannot read the private key"),
+        "{local:?}"
+    );
+}
+
+/// The repair re-binds the key with one approval (the read of the old
+/// item), after which build B reads it with no dialog; denied, it fails
+/// and changes nothing.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_repair_rebinds_the_key_to_the_new_build_with_one_approval() {
+    let upgrade = Upgrade::new();
+    let a = upgrade.context(&upgrade.build_a);
+    let (ca, _) = a.ctx.device_ca().load_or_generate(&[]).expect("device CA");
+    let mut b = upgrade.context(&upgrade.build_b);
+    b.ctx.state_dir = a.ctx.state_dir.clone();
+    b.trust.set(ca.cert_pem(), TrustState::Trusted);
+
+    // Denied at the dialog: the change fails, the key stays A's.
+    let report = repair(&b.ctx, &mut Operator::yes_to_all(), Mode::Apply).await;
+    let restore: Vec<_> = report
+        .changes
+        .iter()
+        .filter(|change| change.action == Action::RestrictKeyAccess)
+        .collect();
+    assert_eq!(restore.len(), 1, "{:#?}", report.changes);
+    assert_eq!(restore[0].outcome, Outcome::Failed, "{:#?}", report.changes);
+    assert_ne!(report.exit_code(), 0);
+    assert_eq!(upgrade.dialogs(), 1);
+
+    // Approved: re-bound, and the launch check passes with no dialog.
+    upgrade.approve();
+    let report = repair(&b.ctx, &mut Operator::yes_to_all(), Mode::Apply).await;
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.action == Action::RestrictKeyAccess
+                && change.outcome == Outcome::Done),
+        "{:#?}",
+        report.changes
+    );
+    assert_eq!(report.exit_code(), 0, "{:#?}", report.checks);
+    assert_eq!(upgrade.dialogs(), 2, "one more dialog: the approval");
+    let report = checks(&b.ctx, &inspect(&b.ctx));
+    let local = check_of(&report, CaRole::Local);
+    assert!(local.problems.is_empty(), "{local:?}");
+    assert!(
+        b.ctx.launch_key_store.get(&ca.metadata().sha256).expect("read").is_some(),
+        "build B's launch reads the key"
+    );
+    assert_eq!(upgrade.dialogs(), 2, "without a dialog");
 }
 
 #[tokio::test]

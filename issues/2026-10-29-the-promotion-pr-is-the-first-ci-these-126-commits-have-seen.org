@@ -2,7 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: the six are FIXED (see 2026-10-30); the structural half is still an operator decision
+  :status: the six are FIXED; run 40975859051 then exposed eleven more defects,
+           all fixed; the Windows shards need a runner-image change (see the
+           2026-10-10 issue) and the structural half is still an operator
+           decision
   :recorded: 2026-10-29
   :observed_in: PR #663, run 40825415863 (Rust tests | aarch64-darwin, job 123294055866)
   :area: branch policy (`agents` has no CI), six crates
@@ -151,3 +154,107 @@
   =agents=-branch CI contract pins it deliberately
   (=tests/agents_branch_ci_contract.py=: "Changing this is an operator
   decision, not a contract edit").
+
+* 2026-10-30: run 40975859051 reached every gate, and every failure has a cause
+
+  This is the first run on which the required gates were not cancelled before
+  reporting, so for the first time the whole surface is visible at once. Seven
+  distinct defects, none of them the six darwin tests, none of them each
+  other.
+
+  | gate                             | failed in                            | cause                                                                        | fix        |
+  |----------------------------------+--------------------------------------+------------------------------------------------------------------------------+------------|
+  | lint                             | Verify executable Nix flake outputs  | the WebUI fingerprint is written TWICE; 4179bbe584 moved one copy            | 9f158077b9 |
+  | Commercial platform Postgres     | Check cross-tree generated artifacts | the `platform` pin was one commit behind its own Apache-2.0 generator fix     | 5c42e64fe1 |
+  | Rust tests \vert aarch64-darwin   | Run library-unit tests               | a 1.6ms overshoot of a 1s budget that conflated a promise with a measurement  | 05e5549232 |
+  | Rust tests \vert aarch64-darwin   | Run library-unit tests               | a test asserting the CI account has a GUI login keychain                      | 63835227c2 |
+  | Rust tests \vert aarch64-darwin   | Run library-unit tests               | five tests x two unbounded `nix eval`s, 300s nextest timeout each             | f86d6e2e73 |
+  | Rust tests \vert x86_64-linux     | Run library-unit tests               | a 180-minute cap on a job whose setup alone is 112 minutes                    | adb98e571f |
+  | Rust tests \vert windows-x64      | Set up the Reprobuild dev environment| `repro exec` does not return; see the 2026-10-10 issue                        | bounded    |
+  | TypeScript tests \vert milestones | Run milestones-file tests            | a 120s constant outgrown by a corpus that has nearly doubled                  | 8e52c67206 |
+  | TypeScript tests \vert milestones | Run milestones-file tests            | orga runs an unclosed `~` across ten headlines; this parser is right          | 8e52c67206 |
+  | TypeScript tests \vert embed      | Run embed tests                      | `embed-protocol`'s dist was not built where CI builds the siblings            | 4f72affe33 |
+  | Sandbox isolation \vert x86_64    | Run sandboxed session suites         | an inherited `AH_LOG_FILE` under the `$HOME` that static mode seals           | f8cff2cee1 |
+
+** The darwin gate went from six failures to two and five timeouts
+
+   #+begin_example
+   Summary [1317.488s] 19571 tests run: 19564 passed (4 slow), 2 failed, 5 timed out, 65 skipped
+   #+end_example
+
+   The six fixes held. What the run then exposed were three defects the six
+   had been hiding, and none of them is a darwin defect either: a budget that
+   measured the wrong quantity, a test that asserted a property of the host,
+   and a function with no deadline on a subprocess. The same pattern as the
+   six: "fails on darwin" kept meaning "is first observed on darwin".
+
+** The two budget raises were not the same kind of thing
+
+   `lint` and `commercial-platform-pg` were raised on 2026-10-29 from
+   measurements. This run says what became of each:
+
+   - `commercial-platform-pg` finished in *11m40s* and failed on a generated
+     artifact. The 180-minute budget was never the constraint; the raise cost
+     nothing and settled nothing. The real blocker was one stale submodule
+     commit.
+   - `lint` failed in *11 minutes* at step 21 of 40, also on content. Same.
+   - `test` (x86_64-linux), which had NOT been raised, was cancelled at
+     180m34s with its test step 67.7 minutes in and still running. Its setup
+     is 112 minutes. That is the one budget a measurement shows to be smaller
+     than its job.
+
+   So of three budgets, two were raised where content was the problem and the
+   third -- the one that genuinely did not fit -- had not been looked at. The
+   lesson is the one the raises themselves recorded: a cancellation tells you
+   the cap was reached, not that the cap was wrong.
+
+** Still an operator decision, unchanged
+
+   Eleven distinct defects on one run, nine of them fixed here, is the cost of
+   126 commits landing without CI. Nothing above changes the structural
+   question in the section above it: either the promotion PR stays the gate
+   and triage happens in batches this size, or a cheap always-on subset runs
+   on `agents`. This run is now the best available estimate of the batch size.
+
+* 2026-10-30, later: the last undiagnosed gate, reproduced and fixed
+
+  `Sandbox isolation | x86_64-linux` was the one failure in the table above
+  without a cause. It has one, it is deterministic, and the product is right on
+  both sides of it.
+
+  The test's script already exports `AH_HOME="$PWD/.ah-home"` so the sandboxed
+  `ah` keeps its state inside the one directory the sandbox binds writable. It
+  did not do the same for `AH_LOG_FILE`, which is absolute and therefore wins:
+  `scripts/run-test-suite.sh` exports a run-wide
+  `$AH_TEST_TMPDIR/ah-logs/agent-harbor.log`, and `AH_TEST_TMPDIR` is
+  `$HOME/.aht-<hash>/run-<pid>`. Every `ah` the test ran inside the sandbox was
+  pointed at a host path under `$HOME`.
+
+  Which half of the loop that breaks is the whole story. The dynamic posture
+  does not seal `$HOME`, so the writes landed in the log shared by every test
+  of the run -- the contamination `daemon_hot_upgrade_handover`'s module note
+  warns about, silently, for however long this has been true. The static
+  posture seals `$HOME` read-only on purpose (spec §5.4.1; `create_sandbox`
+  overlays only well-known tool-cache directories, and a harness temp root is
+  not one), so there the logger cannot create its lock, `ah history search`
+  exits non-zero, and the script prints `search-failed`.
+
+  Reproduced and fixed on home-pc, through the recipe CI uses
+  (`just test-sandboxed-session-suites-linux`, which supplies the resource
+  guard, ephemeral postgres and the delegated cgroup the test needs at
+  `sandbox_repository_boundary.rs:214`):
+
+  | revision      | result                                                      |
+  |---------------+-------------------------------------------------------------|
+  | `f8cff2cee1^` | FAIL 34.449s, panic at :2674, `Read-only file system (os error 30)` |
+  | `f8cff2cee1`  | `1 test run: 1 passed, 57 skipped`, 126.899s                |
+
+  The failing run is byte-for-byte the CI failure -- same line, same
+  `static=true` token list ending in `search-failed`, same cause -- so the
+  before/after is a measurement of this defect and not of the host.
+
+  Worth noting against the earlier reading of this job: three of the last five
+  runs were green and the failures named different steps, which looked like
+  flakiness. It was not. The green runs were green for an unrelated reason and
+  this failure is deterministic on any host whose `$HOME` contains the harness
+  temp root.

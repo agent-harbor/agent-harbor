@@ -155,6 +155,9 @@ pub struct CaState {
     pub store_problem: Option<CaKeyStoreError>,
     /// Who may read the stored key.
     pub access: Option<KeyAccess>,
+    /// Why this build cannot read the stored key without a dialog, as a
+    /// launch reads it (decision Q108); the device CA only.
+    pub key_unreadable: Option<String>,
     /// Why the key is believed to be in the systemd credential (Q62).
     pub credential: Option<CredentialEvidence>,
     /// What is wrong with the systemd credential this process can see.
@@ -185,6 +188,7 @@ impl CaState {
             key: None,
             store_problem: None,
             access: None,
+            key_unreadable: None,
             credential: None,
             credential_problem: None,
             trust: None,
@@ -292,6 +296,15 @@ impl CaState {
             }
             if let Some(problem) = self.access.as_ref().and_then(KeyAccess::problem) {
                 problems.push(problem);
+            }
+            if let Some(error) = &self.key_unreadable {
+                problems.push(format!(
+                    "this build of Agent Harbor cannot read the private key without an approval \
+                     ({error}): until it is approved, launches sign with a per-session CA and \
+                     agents that verify only against the system trust settings (agy) are \
+                     refused; run `{FIX_PROXY_TRUST_COMMAND}` in a terminal at the Mac's screen \
+                     and choose \"Always Allow\" (decision Q108)"
+                ));
             }
             if let (Some(KeyLocation::OsStore), Some(error)) = (self.key, &self.store_problem) {
                 problems.push(format!("the OS secret store could not be asked: {error}"));
@@ -402,6 +415,9 @@ pub struct ProxyTrustContext {
     pub platform: CustodyPlatform,
     /// The OS secret store of proxy CA keys.
     pub key_store: Arc<dyn CaKeyStore>,
+    /// The same store as a launch reads it: never with a dialog (decision
+    /// Q108). The device CA check reads its key through it.
+    pub launch_key_store: Arc<dyn CaKeyStore>,
     /// The system trust settings (macOS); `None` where trust is per process.
     pub system_trust: Option<Arc<dyn SystemTrust>>,
     /// The LLM proxy state directory (`$XDG_STATE_HOME/agent-harbor/llm-proxy`):
@@ -456,10 +472,13 @@ const NO_REMOTE_PROXY: &str = "no remote LLM proxy is configured, or the server 
 /// Read the state of every proxy CA of this device: the device CA (on a
 /// platform that has one), the remote proxy's CA (when `[llm-proxy]` is
 /// configured), the serve-remote CA (with `--proxy-state-dir`) and every
-/// stale CA Agent Harbor trusted earlier. Reads no key, shows no dialog and
-/// asks no server: a remote CA Agent Harbor trusted earlier is judged
-/// against the CA this device last verified against the server's report
-/// (its cache), as [`inspect_with`] describes.
+/// stale CA Agent Harbor trusted earlier. Shows no dialog and asks no
+/// server. The only key it reads is the device CA's, as a launch reads it
+/// (with no dialog, through [`ProxyTrustContext::launch_key_store`],
+/// decision Q108), to tell whether this build may use it. A remote CA Agent
+/// Harbor trusted earlier is judged against the CA this device last
+/// verified against the server's report (its cache), as [`inspect_with`]
+/// describes.
 pub fn inspect(ctx: &ProxyTrustContext) -> Vec<CaState> {
     inspect_with(ctx, None)
 }
@@ -482,6 +501,7 @@ pub fn inspect_with(ctx: &ProxyTrustContext, report: Option<&ServerCaReport>) ->
     let mut states = Vec::new();
     if platform_uses_device_ca(ctx.platform) {
         let mut state = custody_state(CaRole::Local, &ctx.device_ca(), Some(&[]));
+        state.key_unreadable = launch_read_problem(ctx, &state);
         state.trust = trust_of(ctx, state.cert_pem.as_deref());
         states.push(state);
     }
@@ -620,6 +640,30 @@ pub async fn server_report(ctx: &ProxyTrustContext) -> Option<ServerCaReport> {
         None => ServerCaReport::Unavailable(NO_REMOTE_PROXY.to_string()),
         Some(remote) => remote.ca_report().await,
     })
+}
+
+/// Why this build cannot read the device CA's stored key as a launch reads
+/// it, with no dialog (decision Q108), or `None` when it can or the check
+/// does not apply.
+///
+/// Only a store that binds items to applications is asked (the macOS
+/// Keychain): there a new build is refused until it is approved, and its
+/// access list may still name the same paths (an upgrade in place), so the
+/// access-list comparison alone cannot tell. The key read is dropped
+/// (zeroed) at once; nothing shows a dialog.
+fn launch_read_problem(ctx: &ProxyTrustContext, state: &CaState) -> Option<String> {
+    let binds = matches!(
+        state.access,
+        Some(KeyAccess::Restricted | KeyAccess::OtherApplications { .. })
+    );
+    if !binds || state.key != Some(KeyLocation::OsStore) {
+        return None;
+    }
+    let sha256 = state.sha256.as_deref()?;
+    match ctx.launch_key_store.get(sha256) {
+        Ok(_) => None,
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 /// The [`CaState`] of a CA state directory.

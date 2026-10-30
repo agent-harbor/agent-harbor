@@ -14,7 +14,12 @@
 //!   chat-history key uses, with a trusted-application access list of the
 //!   Agent Harbor binaries that use the key (`ah` and `llm-api-proxy`), so
 //!   another same-user binary that asks gets a visible prompt
-//!   ([`macos::MacKeychainCaKeyStore`]).
+//!   ([`macos::MacKeychainCaKeyStore`]). The Keychain also keeps each item
+//!   in the partition of the binary that created it, and releases it
+//!   without a dialog only inside that partition, so the device CA key is
+//!   read by `ah` alone and handed to the proxy ([`HandedOverCaKey`],
+//!   decision Q108). A new ad-hoc-signed build is outside both lists until
+//!   the user approves it once.
 //! - **Linux (and the other Unix systems):** the Secret Service
 //!   (`keyring_core` with `dbus-secret-service-keyring-store`, installed by
 //!   [`ah_vault::ensure_keystore_installed`]). When no Secret Service exists
@@ -34,8 +39,9 @@
 //! The store is a trait ([`CaKeyStore`]) so the state detection and repair
 //! logic of `ah health` and the CA state directory of `llm-api-proxy` are
 //! tested on every host against [`KeyringCaKeyStore`] over the
-//! `keyring_core` mock store; only [`macos`] touches the Keychain, and its
-//! own tests use a throwaway keychain file.
+//! `keyring_core` mock store, and the binding to a build against the
+//! debug-build-only `simulated_keychain`; only [`macos`] touches the
+//! Keychain, and its own tests use a throwaway keychain file.
 //!
 //! No function here formats key material into an error or a log line.
 
@@ -52,7 +58,21 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(debug_assertions)]
+pub mod simulated_keychain;
 pub mod systemd_credential;
+
+/// The variable that points a **debug build**'s proxy CA key store at a
+/// simulated macOS Keychain ([`simulated_keychain`]); a release build has no
+/// such seam and ignores it.
+pub const SIMULATED_KEYCHAIN_ENV: &str = "AH_TEST_PROXY_CA_SIMULATED_KEYCHAIN";
+
+/// Whether this process keeps proxy CA keys in the simulated Keychain
+/// ([`SIMULATED_KEYCHAIN_ENV`]); always `false` in a release build. A test
+/// harness uses it to exercise the macOS-only device CA paths on any host.
+pub fn simulated_keychain_active() -> bool {
+    cfg!(debug_assertions) && std::env::var_os(SIMULATED_KEYCHAIN_ENV).is_some()
+}
 
 pub use systemd_credential::{
     CA_KEY_CREDENTIAL_NAME, CREDENTIALS_DIRECTORY_ENV, CredentialError, SystemdCredential,
@@ -65,6 +85,13 @@ pub const CA_KEY_SERVICE: &str = "agent-harbor.llm-proxy-ca";
 /// The label a proxy CA key carries in the Keychain (what Keychain Access
 /// and its prompts show).
 pub const CA_KEY_LABEL: &str = "Agent Harbor LLM proxy CA private key";
+
+/// The suffix of the account under which the macOS store stages a copy of
+/// a key while it replaces the key's item (`<fingerprint>.staged`). The
+/// Keychain has no atomic replace, so the copy keeps the key readable if
+/// the replacement is interrupted between deleting the old item and adding
+/// the new one; it is read only when the item itself is missing.
+pub const STAGED_ACCOUNT_SUFFIX: &str = ".staged";
 
 /// The repair command every custody and trust diagnostic names
 /// (`specs/CLI/repo.md` § ah health fix-proxy-trust).
@@ -586,6 +613,77 @@ pub fn key_users(this_binary: &Path, sibling_name: &str, extra: &[PathBuf]) -> V
     users
 }
 
+/// One CA key that another Agent Harbor binary read from the OS store and
+/// handed to this process, as a read-only [`CaKeyStore`].
+///
+/// The local proxy's device CA key is read by `ah` alone and handed to
+/// `llm-api-proxy raw-tls-mitm-launch` on a pipe (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade):
+/// on macOS a Keychain item can be read without a dialog only by binaries
+/// in its partition list, which holds the binary that created it, so a
+/// second binary on the access list is not enough. The proxy loads the CA
+/// through this store, which checks nothing itself; the CA state directory
+/// still checks the key is its certificate's.
+pub struct HandedOverCaKey {
+    fingerprint: String,
+    key_pem: Zeroizing<String>,
+}
+
+impl HandedOverCaKey {
+    /// The key of the CA whose fingerprint is `fingerprint`.
+    pub fn new(fingerprint: impl Into<String>, key_pem: Zeroizing<String>) -> Self {
+        Self {
+            fingerprint: fingerprint.into(),
+            key_pem,
+        }
+    }
+
+    const STORE: &'static str = "the key handed over by ah";
+
+    fn read_only() -> CaKeyStoreError {
+        CaKeyStoreError::Failed {
+            store: Self::STORE,
+            reason: "a handed-over key cannot be changed".to_string(),
+        }
+    }
+}
+
+/// The key never reaches a log.
+impl fmt::Debug for HandedOverCaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandedOverCaKey")
+            .field("fingerprint", &self.fingerprint)
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CaKeyStore for HandedOverCaKey {
+    fn store_name(&self) -> &'static str {
+        Self::STORE
+    }
+
+    fn get(&self, fingerprint: &str) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
+        Ok((fingerprint == self.fingerprint).then(|| self.key_pem.clone()))
+    }
+
+    fn contains(&self, fingerprint: &str) -> Result<bool, CaKeyStoreError> {
+        Ok(fingerprint == self.fingerprint)
+    }
+
+    fn put(&self, _fingerprint: &str, _key_pem: &str) -> Result<(), CaKeyStoreError> {
+        Err(Self::read_only())
+    }
+
+    fn remove(&self, _fingerprint: &str) -> Result<bool, CaKeyStoreError> {
+        Err(Self::read_only())
+    }
+
+    fn access(&self, _fingerprint: &str) -> Result<KeyAccess, CaKeyStoreError> {
+        Ok(KeyAccess::NotApplicable)
+    }
+}
+
 /// The OS secret store of this host for proxy CA keys.
 ///
 /// On macOS the login Keychain, with `trusted_apps` as the access list of
@@ -596,6 +694,13 @@ pub fn os_store(
     interaction: KeystoreInteraction,
     trusted_apps: Vec<PathBuf>,
 ) -> Arc<dyn CaKeyStore> {
+    // Test harnesses only (debug builds): the simulated Keychain.
+    #[cfg(debug_assertions)]
+    if let Some(store) =
+        simulated_keychain::SimulatedKeychainCaKeyStore::from_env(&trusted_apps, interaction)
+    {
+        return store;
+    }
     #[cfg(target_os = "macos")]
     {
         Arc::new(macos::MacKeychainCaKeyStore::login(
@@ -718,6 +823,25 @@ mod tests {
         );
         assert!(KeyAccess::AnyApplication.problem().is_some());
         assert!(KeyAccess::Restricted.problem().is_none());
+    }
+
+    #[test]
+    fn a_handed_over_key_serves_its_ca_only_and_cannot_be_changed() {
+        let store = HandedOverCaKey::new("ab", Zeroizing::new("SECRET-KEY".to_string()));
+        assert_eq!(
+            store.get("ab").expect("get").expect("present").as_str(),
+            "SECRET-KEY"
+        );
+        assert!(store.get("cd").expect("get").is_none());
+        assert!(store.contains("ab").expect("contains"));
+        assert!(!store.contains("cd").expect("contains"));
+        assert!(store.put("ab", "OTHER").is_err());
+        assert!(store.remove("ab").is_err());
+        assert_eq!(
+            store.access("ab").expect("access"),
+            KeyAccess::NotApplicable
+        );
+        assert!(!format!("{store:?}").contains("SECRET-KEY"));
     }
 
     #[test]

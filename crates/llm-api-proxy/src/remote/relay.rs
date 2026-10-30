@@ -318,13 +318,12 @@ pub enum CredentialLine {
 /// Classify `payload`, the bytes read from a credential pipe so far: the
 /// framing every platform's reader shares. Only the first line counts.
 pub fn credential_line(payload: &[u8]) -> CredentialLine {
-    if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
-        return CredentialLine::Complete(RelayCredential::parse(&payload[..end]));
+    use crate::secret_fifo::{Frame, first_line};
+    match first_line(payload, MAX_CREDENTIAL_BYTES) {
+        Frame::Complete(line) => CredentialLine::Complete(RelayCredential::parse(line)),
+        Frame::TooLarge => CredentialLine::TooLarge,
+        Frame::Incomplete => CredentialLine::Incomplete,
     }
-    if payload.len() > MAX_CREDENTIAL_BYTES {
-        return CredentialLine::TooLarge;
-    }
-    CredentialLine::Incomplete
 }
 
 /// The prefix of the private directory a credential FIFO is created in.
@@ -340,35 +339,13 @@ pub(crate) const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The launcher's half of the credential hand-off: a named pipe (FIFO),
 /// already holding the payload, that the relay drains and unlinks before it
-/// starts the agent.
+/// starts the agent ([`crate::secret_fifo::create`], which says why a
+/// pre-filled FIFO and how long its writer keeps it filled).
 ///
 /// `parent` is the launch's output directory, which every launch substrate
 /// makes visible to the relay at the same path (the Linux namespace sandbox
-/// bind-mounts it; the macOS sandbox profile allows it). A fresh `0700`
-/// directory is created in it and the FIFO (`0600`) inside, so no other user
-/// can reach it. Returns the FIFO's path, for the relay's
-/// `--remote-proxy-credential-fifo`.
-///
-/// Why a pre-filled FIFO and not an inherited descriptor: the Linux sandbox
-/// marks every descriptor above stderr close-on-exec before it starts the
-/// relay (`sandbox-core`'s `mark_inherited_fds_cloexec`), and the macOS
-/// sandbox launcher applies its profile to the launcher and `exec`s, so no
-/// single descriptor-passing scheme survives every substrate. A pipe's
-/// contents exist only in the kernel's pipe buffer, never on disk.
-///
-/// The payload stays in the pipe buffer only while some descriptor of the
-/// pipe is open, so this function opens the FIFO read-write itself, writes
-/// the payload, and **keeps that descriptor open for the rest of this
-/// process's life** (it is deliberately leaked). On macOS the descriptor is
-/// left inheritable, because the sandbox launcher `exec`s into the relay and
-/// a close-on-exec descriptor would take the payload with it; the relay
-/// drains the pipe before it starts the agent, so an agent that inherits the
-/// descriptor finds the pipe empty and its name unlinked. Elsewhere it is
-/// close-on-exec, so nothing this process spawns inherits it.
-///
-/// The payload is a few hundred bytes, far below any pipe buffer (POSIX
-/// guarantees `PIPE_BUF` >= 512 bytes written atomically; Linux and macOS
-/// buffer at least 16 KiB), so the write never blocks.
+/// bind-mounts it; the macOS sandbox profile allows it). Returns the FIFO's
+/// path, for the relay's `--remote-proxy-credential-fifo`.
 #[cfg(unix)]
 pub fn create_credential_fifo(
     parent: &Path,
@@ -389,133 +366,43 @@ pub fn create_credential_fifo_with_shim_key(
     token: &str,
     shim_key: Option<&ah_credentials::switch_shim::ShimKey>,
 ) -> std::io::Result<PathBuf> {
-    use std::ffi::CString;
-    use std::io::Write as _;
-    use std::os::fd::{FromRawFd as _, IntoRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::DirBuilderExt as _;
-
     // Validated and rendered before anything is created.
     let payload =
         credential_payload_line(capture_session_id, token, shim_key).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
         })?;
-    std::fs::create_dir_all(parent)?;
-    let dir = parent.join(format!(
-        "{CREDENTIAL_FIFO_DIR_PREFIX}{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let fifo = dir.join(CREDENTIAL_FIFO_NAME);
-    let c_path = CString::new(fifo.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    // SAFETY: `mkfifo` reads a NUL-terminated path.
-    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut flags = libc::O_RDWR | libc::O_NOFOLLOW;
-    if !cfg!(target_os = "macos") {
-        flags |= libc::O_CLOEXEC;
-    }
-    // SAFETY: `open` reads a NUL-terminated path; O_RDWR on a FIFO never
-    // blocks (it is its own reader and writer).
-    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `raw` was just opened and is owned here.
-    let mut holder = unsafe { std::fs::File::from_raw_fd(raw) };
     // `payload` is zeroed when it is dropped.
-    holder.write_all(payload.as_bytes())?;
-    // Kept open for this process's lifetime (see above).
-    let _ = holder.into_raw_fd();
-    Ok(fifo)
+    crate::secret_fifo::create(
+        parent,
+        CREDENTIAL_FIFO_DIR_PREFIX,
+        CREDENTIAL_FIFO_NAME,
+        payload.as_bytes(),
+    )
 }
 
 /// Read the credential from the FIFO the launcher created
-/// ([`create_credential_fifo`]), then unlink it and its directory.
-///
-/// The FIFO must be a FIFO (not a symlink) owned by this user with no group
-/// or other permission bits, in a directory owned by this user with none
-/// either; it is opened without following links and must be the same file
-/// after opening. Its name is unlinked as soon as it is open, so nothing
-/// started afterwards — the agent included — can open it. The payload is one
-/// JSON line of at most [`MAX_CREDENTIAL_BYTES`]; a pipe that stays empty for
-/// 30 seconds, or ends before a full line, fails the launch.
+/// ([`create_credential_fifo`]), then unlink it and its directory
+/// ([`crate::secret_fifo::read`], which lists the checks made before it is
+/// read). The payload is one JSON line of at most [`MAX_CREDENTIAL_BYTES`];
+/// a pipe that stays empty for 30 seconds, or ends before a full line, fails
+/// the launch.
 #[cfg(unix)]
 pub async fn read_credential_fifo(path: &Path) -> Result<RelayCredential, RelayError> {
-    use std::ffi::CString;
-    use std::io::Read as _;
-    use std::os::fd::FromRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-
-    let refuse = |detail: &str| RelayError::Credential(format!("{}: {detail}", path.display()));
-    // SAFETY: `geteuid` has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    let meta = std::fs::symlink_metadata(path).map_err(|error| refuse(&error.to_string()))?;
-    if !meta.file_type().is_fifo() {
-        return Err(refuse("not a FIFO"));
-    }
-    if meta.uid() != euid || meta.mode() & 0o077 != 0 {
-        return Err(refuse(
-            "must be owned by this user with no group or other access",
-        ));
-    }
-    let dir = path.parent().ok_or_else(|| refuse("has no parent directory"))?;
-    let dir_meta = std::fs::symlink_metadata(dir).map_err(|error| refuse(&error.to_string()))?;
-    if !dir_meta.is_dir() || dir_meta.uid() != euid || dir_meta.mode() & 0o077 != 0 {
-        return Err(refuse(
-            "its directory must be owned by this user with no group or other access",
-        ));
-    }
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse("NUL in path"))?;
-    // SAFETY: `open` reads a NUL-terminated path. O_NONBLOCK keeps the open
-    // from waiting for a writer.
-    let raw = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(refuse(&std::io::Error::last_os_error().to_string()));
-    }
-    // SAFETY: `raw` was just opened and is owned here.
-    let mut fifo = unsafe { std::fs::File::from_raw_fd(raw) };
-    let opened = fifo.metadata().map_err(|error| refuse(&error.to_string()))?;
-    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-        return Err(refuse("was replaced while it was opened"));
-    }
-    // Unlink at once: from here on nothing can open it by name.
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir(dir);
-
-    let deadline = tokio::time::Instant::now() + CREDENTIAL_READ_TIMEOUT;
-    let mut payload = Vec::new();
-    let mut chunk = [0_u8; 512];
-    let result = loop {
-        match credential_line(&payload) {
-            CredentialLine::Complete(credential) => break credential,
-            CredentialLine::TooLarge => break Err(refuse("the payload is too large")),
-            CredentialLine::Incomplete => {}
+    let read = crate::secret_fifo::read(path, "credential", CREDENTIAL_READ_TIMEOUT, |payload| {
+        match credential_line(payload) {
+            CredentialLine::Complete(credential) => crate::secret_fifo::Frame::Complete(credential),
+            CredentialLine::TooLarge => crate::secret_fifo::Frame::TooLarge,
+            CredentialLine::Incomplete => crate::secret_fifo::Frame::Incomplete,
         }
-        match fifo.read(&mut chunk) {
-            Ok(0) => break Err(refuse("the pipe ended before the credential was complete")),
-            Ok(read) => payload.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if tokio::time::Instant::now() >= deadline {
-                    break Err(refuse("no credential arrived within 30 seconds"));
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => break Err(refuse(&error.to_string())),
-        }
-    };
-    chunk.iter_mut().for_each(|byte| *byte = 0);
-    payload.iter_mut().for_each(|byte| *byte = 0);
-    result
+    })
+    .await;
+    match read {
+        Ok(credential) => credential,
+        Err(detail) => Err(RelayError::Credential(format!(
+            "{}: {detail}",
+            path.display()
+        ))),
+    }
 }
 
 /// Read a CA certificate file, check it is the verified one (`sha256`) and
