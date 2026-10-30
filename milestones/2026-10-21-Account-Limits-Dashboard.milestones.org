@@ -7515,6 +7515,200 @@
     family, if any, =api.kimi.ai/coding/v1/messages= answers with, and (3)
     whether =kimi-for-coding= is served on the operator's tier.
 
+** AL33: the fleet hub as the account-limits source clients pull from
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL16 AL17
+   :external_prereqs: specs/Self-Hosted-Fleet.md (the hub this reads from is that campaign's)
+   :complexity: large
+   :END:
+
+*** Goal
+    AL16 and AL17 already push every device's, executor's and remote proxy's
+    observations to a self-hosted server, which merges them. What no client
+    does yet is **read** from there: the WebUI, =ah credentials status= and
+    (AL34, AL35) the new CLI verb and TUI page each read the *local* daemon,
+    so a workstation shows what that machine knows rather than what the
+    fleet knows.
+
+    This milestone makes the hub the source a client pulls the merged view
+    from: one account's limits as every reporting device sees them, live,
+    with the local daemon as the fallback when the hub cannot be reached.
+
+    Accepted when a client on a device that has reported nothing itself
+    shows another device's readings from the hub, when a hub outage falls
+    back to local state and says so, and when the same account is not
+    double-counted across devices.
+
+*** Deliverables
+    - [ ] The hub-side read surface: the merged list and its change stream
+      for a client that is not a device daemon, scoped to the caller's
+      organization. The write half (ingest, sync, the executor channel)
+      exists from AL15-AL17; this is the read half and its authorization.
+    - [ ] A client transport seam so every reader has one implementation to
+      switch: =LimitsSource= with a daemon-REST reader (AL34's starting
+      point) and a hub reader, chosen by configuration, with the local
+      daemon as the documented fallback and a reported source in the view.
+    - [ ] Which device a reading came from, surfaced per window, so a
+      fleet view can say where usage was spent.
+
+*** Verification
+    - A three-party test (two device daemons plus the hub) in which a client
+      on neither device sees both devices' windows, and the stated source
+      and freshness match what it pulled.
+    - A hub-outage test: the fallback to local state, the note that says so,
+      and no silent staleness.
+
+*** Manual steps required
+    None known yet; the hub side is the Self-Hosted-Fleet campaign's, so the
+    milestone is wired with that campaign rather than owned here.
+
+** AL34: `ah limits`, the top-level CLI verb for the merged view
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL4 AL4b
+   :external_prereqs: AL33 (the hub source this switches to)
+   :complexity: small
+   :END:
+
+*** Goal
+    A top-level verb for "what are my limits", rather than reaching for
+    =ah credentials status=, whose subject is a credential's health and
+    which grew the limits table as a second job. The verb renders the same
+    view model and the same =--json= shape, so nothing is reimplemented, and
+    it reads through AL33's transport seam: the local daemon today, the hub
+    once AL33 lands, with no change to its own code.
+
+    NOTE: the verb's name and its relationship to =ah credentials status=
+    (alias, promotion, or eventual deprecation of the limits half) are the
+    operator's call and are recorded here as proposed, not settled.
+
+*** Deliverables
+    - [ ] =ah limits [ACCOUNT] [--json] [--watch]=, rendering
+      =ah_cli::credentials::status='s existing table, single-account view
+      and JSON through one shared renderer, so the two verbs cannot drift.
+    - [ ] The reader behind the =LimitsSource= seam, so AL33 switches the
+      transport in one place.
+    - [ ] =specs/CLI/= documentation, and a note in
+      =specs/Account-Limits-Dashboard.md= § CLI.
+
+*** Verification
+    - The verb and =ah credentials status= produce byte-identical =--json=
+      for the same stored state, which is what holds them to one renderer.
+    - The offline fallback and the sync note behave as AL4's do.
+
+*** Manual steps required
+    Operator decision on the verb's name and on whether
+    =ah credentials status= keeps its limits table.
+
+** AL35: the `ah tui` native limits page
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL34
+   :external_prereqs: AL33 (the hub source this switches to)
+   :complexity: medium
+   :END:
+
+*** Goal
+    =ah tui= gets a native limits page: the dashboard's account rows, their
+    5-hour and weekly meters, resets and availability, updating live rather
+    than on a keypress. It reads through the same =LimitsSource= seam as
+    AL34, so it moves to hub-pull with AL33 and shows the fleet's view
+    instead of one machine's.
+
+*** Deliverables
+    - [ ] A limits page in =ah-tui= reachable from the dashboard, built on
+      the shared view model (=ah_account_limits= plus the renderer AL34
+      factors out), not a second reading of the REST shapes.
+    - [ ] Live updates over the source's change stream, with the same
+      freshness and sync-status line the other clients show.
+    - [ ] Golden-frame tests, as the TUI's other pages have.
+
+*** Verification
+    - Golden frames for a populated view, an empty one, a stale one and an
+      unreachable source.
+    - A live-update test that redraws on a change event without re-reading
+      the whole list.
+
+*** Manual steps required
+    A look at the page on the operator's terminal, for column widths and
+    colour under their theme.
+
+** AL36: AL-AREQ9 live check: what MiniMax's usage count means
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL29
+   :complexity: small
+   :END:
+
+*** Goal
+    =minimax.remains= states each metered model's total and reset but an
+    **unknown** used share, because the community sources disagree on
+    whether =current_interval_usage_count= counts requests used or requests
+    remaining (AL-AREQ9). Until a live response settles it, neither reading
+    is stored: a guessed share would be reported as fact.
+
+    This milestone is that live check, and the one-line change behind it.
+
+*** Deliverables
+    - [ ] The operator's recorded response from
+      =/v1/api/openplatform/coding_plan/remains= on a Token Plan account
+      with known recent usage, enough to tell the two meanings apart.
+    - [ ] =parse_minimax_remains= storing the used share and status once the
+      meaning is known, with the fixture updated from the recording and the
+      =unknown= expectation in its tests replaced.
+    - [ ] The same question for the Kimi Code membership (AL32): which
+      rate-limit header family, if any, =api.kimi.ai/coding= answers with,
+      and whether its key is presented as =x-api-key= or a bearer.
+
+*** Verification
+    - The AL29 collector test asserting a known share against the recorded
+      fixture, and the drift cases unchanged.
+
+*** Manual steps required
+    NEEDS-LIVE, the operator's: spend a known number of requests on the
+    MiniMax Token Plan, read the endpoint, and record the body; then add the
+    Kimi Code membership key and record its answer's headers.
+
+** AL37: browser-profiles catalog entries for MiniMax, Kimi and Z.ai
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL13
+   :complexity: small
+   :END:
+
+*** Goal
+    Recorded so it is not dropped. The three coding-plan providers have no
+    =BrowserService= entry, so no rank-4 browser page is read for them; what
+    the dashboard shows comes from their key-based endpoints alone
+    (=specs/Account-Limits-Dashboard.md= § "Coding-plan usage sources, for
+    an operator-side sweeper").
+
+    Their vendor consoles do show plan usage, so a browser page could read
+    what the key endpoints do not — notably the Kimi Code membership, which
+    publishes no usage endpoint at all.
+
+    **May be superseded by AL33.** If the hub becomes the source of the
+    merged view and the usage a device actually spends is reported from the
+    proxy, a browser page per vendor console is a second, weaker reading of
+    the same thing. Decide against AL33 before building it.
+
+*** Deliverables
+    - [ ] A decision, recorded here: build the pages, or close this as
+      superseded by AL33 and the key endpoints.
+    - [ ] If built: =BrowserService= entries and page surfaces for
+      =minimax=, =kimi-code= and =zai=, their variants registered in the
+      breakage registry, and the coverage table's browser sources, by the
+      pattern AL13 and AL24 set.
+
+*** Verification
+    - If built: the page-capture fixtures and variant tests the other
+      services have, and the coverage table's own test.
+
+*** Manual steps required
+    The pages are unconfirmed on the wire: each needs one recorded capture
+    from the operator's browser profile before a variant is written.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.
