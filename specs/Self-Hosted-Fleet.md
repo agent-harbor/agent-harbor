@@ -593,6 +593,17 @@ workstation:
 The hub's own WebUI (every `ah server` serves it) remains available for
 browsers without a local daemon, behind a browser sign-in (§3.9).
 
+As implemented (M13): the daemon's connection to the hub authenticates with the
+catalog entry's `ah login` session (renewed through the refresh grant) or, without
+one, its API key (`api_key_file`), through the same resolution as `--server`
+(§3.5). Its index of the hub's sessions carries each session's origin — the
+catalog name and the enrolled executor it runs on — from the hub's lifecycle
+feed, and follows status changes as the hub records them. `ah session attach`,
+`stop`, `prompt`, `diff`, `timeline` and `view` of a fleet session need no
+`--server`: the daemon routes them to the hub, and for an attach opens the hub's
+terminal WebSocket itself and hands the CLI the terminal over its control socket
+([Remote-Mode.md §3.2, §3.5](Remote-Mode.md#35-transparent-cli-brokering)).
+
 Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
 work requested for an enrolled executor runs on the hub because the
 enrolled-executor placement is hosted-only (`handlers/tasks.rs`); the executor

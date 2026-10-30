@@ -17,6 +17,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -279,8 +282,9 @@ async fn open_recorder(socket: &PathBuf, session_id: &str) -> tokio::net::UnixSt
 /// H1: SSE endpoint returns `text/event-stream` and emits a parseable
 /// `TrayActivity` frame within 3 seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn tokens_stream_returns_event_within_3s() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
@@ -337,8 +341,9 @@ async fn tokens_stream_returns_event_within_3s() {
 /// H2: feed 600 tokens across two sessions in the last few seconds.
 /// `tokens_per_sec` should sit in [600/30 * 0.9, 600/30 * 1.1] = [18, 22].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn tokens_per_sec_within_tolerance() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
@@ -425,8 +430,9 @@ async fn tokens_per_sec_within_tolerance() {
 /// phase 2's 8 s wait-out budget — so every behavioral assertion below is
 /// unchanged; only the timing knob is loosened to match real load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn idle_since_ms_set_when_no_active_sessions() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // Scope the env override to this test body. #[serial] keeps env
     // access single-threaded across daemon tests.
     let _guard = scopeguard::guard((), |_| {

@@ -156,6 +156,7 @@ mod tests {
     /// The defaults are the ones `ah credentials status` serves, so running
     /// the verb with no arguments prints the same view.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_bare_verb_asks_for_the_whole_view_in_provider_order() {
         let options = parse(&[]).options(NOW_MS).expect("options");
         assert_eq!(options.account, None);
@@ -171,6 +172,7 @@ mod tests {
     /// verbs from drifting: a flag added to one and not mapped here shows up
     /// as a failure rather than as a silently ignored argument.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_option_is_carried_into_the_shared_options() {
         let options = parse(&[
             "opencode:kimi",
@@ -199,6 +201,7 @@ mod tests {
     /// verb uses, so a window alias (`5h`) and a relative `--since` mean the
     /// same thing in both.
     #[test]
+    #[serial_test::parallel(env)]
     fn history_options_parse_through_the_shared_request() {
         let options = parse(&[
             "claude:work",
@@ -224,6 +227,7 @@ mod tests {
     /// the live views, and `--since` without `--history` is refused rather
     /// than ignored.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_argument_guards_match_the_other_verb() {
         for args in [
             vec!["--history", "weekly"],

@@ -6,6 +6,9 @@
 //! (`image_digest` → `create_vm` → `start_vm` → stage `exec`s → `stop_vm` →
 //! `finalize_as_image`).
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -47,7 +50,9 @@ tags = ["latest"]
 "#;
 
 #[test]
+#[serial_test::serial(env)]
 fn ah_vm_build_invokes_driver_in_spec_order() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     write_file(&root.join(".ah").join("vm-recipe.toml"), RECIPE);

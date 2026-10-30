@@ -1000,6 +1000,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PriorityChanged(_) => "priority_changed",
         SessionEvent::LlmTraffic(_) => "llm_traffic",
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
     }
 }
 
@@ -1139,6 +1140,8 @@ fn envelope_launch(
 #[derive(Debug)]
 struct ResumedLaunchInputs {
     agent_type: String,
+    /// The model the first launch ran with (`rest_launch_model`).
+    model: String,
     /// The launch prompt: the turn a resumed agent takes, or the replayed
     /// turns of a replay restore (`AgentLaunchConfig::launch_prompt`); empty
     /// when there is nothing to deliver.
@@ -3733,6 +3736,76 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// The session's own LLM provider (`llmProvider`), applied to a launch's
+    /// environment and command line: its endpoint and credential in the
+    /// agent's environment (`configure_llm_provider_env_vars`) and `--llm-api`
+    /// so the launcher does not resolve stored credentials instead. Used by the
+    /// first launch (`start_task_inner`) and by every relaunch
+    /// (`resumed_launch_inputs`): before the relaunch used it too, a session
+    /// woken from `Dormant` started its agent without the provider its task
+    /// named, so an agent with no stored login of its own refused to start.
+    fn apply_session_llm_provider(
+        &self,
+        session_id: &str,
+        session: &Session,
+        env_vars: &mut Vec<(String, String)>,
+        extra_cli_args: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
+        let request_capture_active = env_vars.iter().any(|(key, value)| {
+            key == ah_agents::request_capture::REQUEST_CAPTURE_ENV
+                && ah_agents::request_capture::RequestCaptureSetting::from_value(Some(value))
+                    == ah_agents::request_capture::RequestCaptureSetting::Required
+        });
+        let skip_llm_api_base_url_override =
+            request_capture_active && session.agent.agent.software == AgentSoftware::CursorCli;
+        if let Some(ref llm_provider) = session.llm_provider {
+            let released = configure_llm_provider_env_vars(
+                &session.agent.agent.software,
+                llm_provider,
+                env_vars,
+            )?;
+            // A credential is now in the agent's environment.
+            if released {
+                self.side_effects.record(crate::side_effects::SideEffect::TokenRelease);
+            }
+            if skip_llm_api_base_url_override {
+                info!(
+                    session_id = %session_id,
+                    "Cursor + transparent request capture: skipping --llm-api base-URL \
+                     override (agent reaches the backend via connect-redirect MITM, not a \
+                     base URL; --llm-api would set CURSOR_API_ENDPOINT to the mock and break \
+                     cursor's native auth)"
+                );
+            } else {
+                // Pass --llm-api so the launcher skips stored credential resolution
+                // (see `should_skip_stored_credentials_for_custom_llm_api` in
+                // crates/ah-cli/src/agent/start.rs). Without this, `ah <agent>` would
+                // try to load the user's registry account (e.g. ~/Library/Application
+                // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
+                // fail when the user's environment is unrelated to the REST session.
+                // Fallback families do not yet have a complete second-stage
+                // environment contract. Preserve their configured key in argv
+                // instead of silently replacing it with AgentStart's
+                // custom-endpoint placeholder. Complete families keep it out
+                // of argv. Diagnostics redact both supported CLI spellings;
+                // the compatibility branch can disappear as each family gains
+                // an explicit provider contract.
+                append_rest_provider_cli_args(
+                    &session.agent.agent.software,
+                    llm_provider,
+                    extra_cli_args,
+                );
+                info!(
+                    session_id = %session_id,
+                    base_url = %llm_provider.base_url,
+                    "Configured LLM provider environment variables for agent"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     /// The agent, environment and command line a dormant-session relaunch
     /// runs with.
     ///
@@ -3750,7 +3823,7 @@ impl TaskExecutor {
         launch_config: &ah_core::AgentLaunchConfig,
     ) -> anyhow::Result<ResumedLaunchInputs> {
         let agent_type = resumed_agent_cli_name(&launch_config.agent_type)?.to_string();
-        let session = self.session_store.get_session(session_id).await?.with_context(|| {
+        let mut session = self.session_store.get_session(session_id).await?.with_context(|| {
             format!("refusing to relaunch session {session_id}: it has no session record")
         })?;
         let launch_context =
@@ -3786,6 +3859,43 @@ impl TaskExecutor {
                 extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
             }
         }
+        // The task's LLM provider, as on the first launch. Read back after a
+        // server restart, the record holds its endpoint only: the configured
+        // credential is the one kept at rest in the vault for this session
+        // (`crate::session_credentials`). One the vault cannot give refuses the
+        // relaunch with the reason; it never starts without it, and never
+        // with any other credential.
+        if let Some(provider) = session
+            .session
+            .llm_provider
+            .as_mut()
+            .filter(|provider| crate::models::llm_provider_credential_not_retained(provider))
+        {
+            match self.session_store.session_llm_credential(session_id).await {
+                Ok(Some(secret)) => provider.api_key = secret.as_str().to_string(),
+                Ok(None) => anyhow::bail!(
+                    "refusing to relaunch session {session_id}: its task's LLM provider \
+                     credential is not in memory after a server restart and this server keeps \
+                     no vault to hold it"
+                ),
+                Err(reason) => anyhow::bail!(
+                    "refusing to relaunch session {session_id}: its task's LLM provider \
+                     credential could not be read from the vault: {reason}"
+                ),
+            }
+        }
+        self.apply_session_llm_provider(
+            session_id,
+            &session.session,
+            &mut env_vars,
+            &mut extra_cli_args,
+        )?;
+        let model = rest_launch_model(
+            &session.session.agent.agent.software,
+            &session.session.agent.model,
+            session.session.llm_provider.as_ref(),
+            session.session.agent.acp_stdio_launch_command.as_ref(),
+        );
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -3846,6 +3956,7 @@ impl TaskExecutor {
         Ok(ResumedLaunchInputs {
             prompt: prompt.unwrap_or_default(),
             agent_type,
+            model,
             env_vars,
             env_remove: envelope.env_remove,
             extra_cli_args,
@@ -3867,6 +3978,7 @@ impl TaskExecutor {
         // nothing.
         let ResumedLaunchInputs {
             agent_type,
+            model,
             prompt,
             env_vars,
             env_remove,
@@ -3896,7 +4008,7 @@ impl TaskExecutor {
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
-                "",
+                &model,
                 &prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
@@ -5491,57 +5603,12 @@ impl TaskExecutor {
         // Only a task that *requires* capture keeps cursor off the override:
         // by default a launch with its own endpoint is not wrapped
         // (specs/LLM-Request-Capture.md § "When capture runs").
-        let request_capture_active = env_vars.iter().any(|(key, value)| {
-            key == ah_agents::request_capture::REQUEST_CAPTURE_ENV
-                && ah_agents::request_capture::RequestCaptureSetting::from_value(Some(value))
-                    == ah_agents::request_capture::RequestCaptureSetting::Required
-        });
-        let skip_llm_api_base_url_override = request_capture_active
-            && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;
-        if let Some(ref llm_provider) = internal_session.session.llm_provider {
-            let released = configure_llm_provider_env_vars(
-                &internal_session.session.agent.agent.software,
-                llm_provider,
-                &mut env_vars,
-            )?;
-            // A credential is now in the agent's environment.
-            if released {
-                self.side_effects.record(crate::side_effects::SideEffect::TokenRelease);
-            }
-            if skip_llm_api_base_url_override {
-                info!(
-                    session_id = %session_id,
-                    "Cursor + transparent request capture: skipping --llm-api base-URL \
-                     override (agent reaches the backend via connect-redirect MITM, not a \
-                     base URL; --llm-api would set CURSOR_API_ENDPOINT to the mock and break \
-                     cursor's native auth)"
-                );
-            } else {
-                // Pass --llm-api so the launcher skips stored credential resolution
-                // (see `should_skip_stored_credentials_for_custom_llm_api` in
-                // crates/ah-cli/src/agent/start.rs). Without this, `ah <agent>` would
-                // try to load the user's registry account (e.g. ~/Library/Application
-                // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
-                // fail when the user's environment is unrelated to the REST session.
-                // Fallback families do not yet have a complete second-stage
-                // environment contract. Preserve their configured key in argv
-                // instead of silently replacing it with AgentStart's
-                // custom-endpoint placeholder. Complete families keep it out
-                // of argv. Diagnostics redact both supported CLI spellings;
-                // the compatibility branch can disappear as each family gains
-                // an explicit provider contract.
-                append_rest_provider_cli_args(
-                    &internal_session.session.agent.agent.software,
-                    llm_provider,
-                    &mut extra_cli_args,
-                );
-                info!(
-                    session_id = %session_id,
-                    base_url = %llm_provider.base_url,
-                    "Configured LLM provider environment variables for agent"
-                );
-            }
-        }
+        self.apply_session_llm_provider(
+            session_id,
+            &internal_session.session,
+            &mut env_vars,
+            &mut extra_cli_args,
+        )?;
 
         // Configurable Sudo Broker (M6): when the session's sandbox carries an
         // armed `[sudo]` config, export it as `AH_SUDO_CONFIG_JSON` so the
@@ -8011,6 +8078,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
+                            | Ok(ExpectedEventRequest::ProxySilence(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

@@ -398,9 +398,10 @@ pub use terminal_interceptor::{
 pub use command_trace_bridge::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
-    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
-    convert_command_end, convert_request_to_session_event, env_script_launch,
-    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, OpenStallIncident,
+    OpenStallIncidents, agent_shim_incompatibility, convert_command_end,
+    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in, shim_environment_vars,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};

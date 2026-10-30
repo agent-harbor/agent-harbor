@@ -1204,6 +1204,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                // First, a `running` row whose event log says the session
+                // ended (a server stopped between the two writes) takes that
+                // end, so the marking below does not make a finished session
+                // Dormant (`ah_rest_server::startup_reconciliation`).
+                let settled_sessions =
+                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                        db.pool(),
+                        &tenant,
+                    )
+                    .await
+                    .context("settling persisted running sessions whose event logs ended")?;
+                if settled_sessions > 0 {
+                    info!(
+                        settled_sessions,
+                        "settled persisted running sessions whose event logs had ended"
+                    );
+                }
                 let failed_vm_sessions = session_store
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
@@ -2516,6 +2533,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ah_server::session_router::StoreSessionLookup(store),
         ));
     }
+    // Self-Hosted-Fleet M13: and attach a remote session's terminal for
+    // `ah session attach` with no `--server`, through the same transport an
+    // attach with `--server` uses, with the server's pooled credential.
+    upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();

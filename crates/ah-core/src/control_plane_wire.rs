@@ -471,7 +471,31 @@ pub struct GetSessionTimelineRequest {
     pub server: Vec<u8>,
 }
 
-/// Reply to the five routed session requests above.
+/// Self-Hosted-Fleet M13: attach a session's terminal wherever it runs
+/// (`specs/Remote-Mode.md` §3.5, `ah session attach` without `--server`).
+///
+/// Routed like the five requests above and answered with a
+/// [`SessionRouteResponse`]. A `remote` reply means the daemon opened the
+/// session's terminal on its server (`GET /api/v1/sessions/{id}/terminal`,
+/// with the server's credential, which never leaves the daemon) and, exactly
+/// as after a successful [`OpenSessionSocketTunnelRequest`], the stream that
+/// carried this request becomes a raw byte tunnel carrying the session-socket
+/// protocol right after the reply: the client reads and writes the attached
+/// terminal on it and sends no further requests. Every other reply leaves
+/// the stream in SSZ framing mode (`local`: attach this daemon's session
+/// locally; `server_offline`, `not_found`, `remote_failed`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct AttachSessionTerminalRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// JSON-encoded `TerminalAttachOptions` (`ah-server`): read-only,
+    /// backlog, viewport.
+    pub options_json: Vec<u8>,
+}
+
+/// Reply to the routed session requests above.
 ///
 /// `result_json` is a JSON-encoded `Result<SessionRouteReply, String>` (the
 /// type lives in `ah-server`, which owns the routing table): `local`,
@@ -650,6 +674,8 @@ pub enum ControlRequest {
     SendSessionPrompt(SendSessionPromptRequest),
     GetSessionDiff(GetSessionDiffRequest),
     GetSessionTimeline(GetSessionTimelineRequest),
+    // Self-Hosted-Fleet M13: the routed terminal attach. Appended.
+    AttachSessionTerminal(AttachSessionTerminalRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -694,6 +720,8 @@ pub enum ControlResponse {
     SendSessionPrompt(SessionRouteResponse),
     GetSessionDiff(SessionRouteResponse),
     GetSessionTimeline(SessionRouteResponse),
+    // Self-Hosted-Fleet M13: the reply to `AttachSessionTerminal`.
+    AttachSessionTerminal(SessionRouteResponse),
 }
 
 impl ControlRequest {
@@ -727,6 +755,7 @@ impl ControlRequest {
             ControlRequest::SendSessionPrompt(r) => r.request_id,
             ControlRequest::GetSessionDiff(r) => r.request_id,
             ControlRequest::GetSessionTimeline(r) => r.request_id,
+            ControlRequest::AttachSessionTerminal(r) => r.request_id,
         }
     }
 
@@ -1077,6 +1106,40 @@ mod tests {
             assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
             round_trip_response(reply).await;
         }
+    }
+
+    /// Self-Hosted-Fleet M13: the routed terminal attach and its reply
+    /// round-trip and are appended after `GetSessionTimeline`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn attach_session_terminal_round_trips_after_get_session_timeline() {
+        let previous = ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            server: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request = ControlRequest::AttachSessionTerminal(AttachSessionTerminalRequest {
+            request_id: 31,
+            session_id: b"s-1".to_vec(),
+            server: Vec::new(),
+            options_json: br#"{"read_only":false,"cols":80,"rows":24}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 31);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::GetSessionTimeline(SessionRouteResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+            request_id: 31,
+            result_json: br#"{"Ok":{"route":"remote","server":"hub","body":null}}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
     }
 
     #[tokio::test]

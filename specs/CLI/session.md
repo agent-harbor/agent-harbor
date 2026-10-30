@@ -278,6 +278,18 @@ DESCRIPTION
                                           channel and pipes it to you.
     3. A share permalink / token         → `ah session join` semantics.
 
+  With no server named (no `--server`, `--remote-server`, `--api-base-url` or
+  configured `remote-server`), case 2 is the local daemon's: a running daemon
+  that does not hold the session itself is asked to attach it
+  (`AttachSessionTerminal` on its control socket). When the session runs on
+  one of its connected `[servers.<name>]`, the daemon opens that server's
+  terminal WebSocket with the entry's credential (its `ah login` session or
+  API key, which never reaches this command) and the attach reads and writes
+  the terminal over the control connection; a session on an offline server
+  fails with that server's connection state, and a session nobody knows falls
+  through to case 3 with an error naming the servers asked
+  ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
+
   Case 2 requires a server (`ah login`, or `--remote-server`); the machine
   running the session does NOT need a public address, an SSH daemon, or an open
   inbound port. Its executor already holds an outbound connection to the
@@ -1471,7 +1483,7 @@ server unified diffs; split and HTML renderers remain planned UI work.
 
 **Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
 configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
-first ask a running local daemon where the session runs; a session on a
+(and `attach`, see above) first ask a running local daemon where the session runs; a session on a
 connected server is served over the daemon's pooled connection to it and printed
 exactly as a local one, a session on an offline server fails with that server's
 connection state, and everything else takes the path described here

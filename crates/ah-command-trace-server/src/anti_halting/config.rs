@@ -800,6 +800,7 @@ impl AntiHaltingConfig {
 /// | `[redaction] redact_private_ips`, `redact_credentials_in_urls`, `custom_patterns`, `sensitive_paths` | [`ah_hang_diag::RedactionPolicy`] |
 /// | `[output_guard] max_lines`, `max_bytes`, `line_rate_limit`, `preview_head_lines`, `preview_tail_lines` | the output guard the monitor feeds |
 /// | `[process_timeouts] mode`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval` | [`ProcessTimeouts`]: each conclusion's delivery and its reminder schedule |
+/// | `[proxy_silence] enabled`, `threshold`, `on_silence`, `unattended_only` | [`ProxySilenceSettings`]: the LLM proxy's session-silence detector (`specs/Halt-Discovery.md` § "Session silence detection") |
 ///
 /// Every other key is reported by [`settings_notices`] — with the milestone
 /// that will honour it, or why it is refused — never silently accepted.
@@ -830,6 +831,9 @@ pub struct AntiHaltingSettings {
     /// `[anti_halting.thinking_stall]`.
     #[serde(alias = "thinking-stall")]
     pub thinking_stall: ThinkingStallSettings,
+    /// `[anti_halting.proxy_silence]`. Underscores only — see
+    /// [`ProxySilenceSettings`].
+    pub proxy_silence: ProxySilenceSettings,
 }
 
 impl Default for AntiHaltingSettings {
@@ -845,9 +849,100 @@ impl Default for AntiHaltingSettings {
             interactive_background: InteractiveBackgroundSettings::default(),
             loop_detector: LoopDetectorSettings::default(),
             thinking_stall: ThinkingStallSettings::default(),
+            proxy_silence: ProxySilenceSettings::default(),
         }
     }
 }
+
+/// `[anti_halting.proxy_silence]` (`specs/Halt-Discovery.md` § "Session
+/// silence detection" → Configuration, HD-AREQ2), with the spec's defaults.
+///
+/// Unlike the other subsections this one does not configure the in-process
+/// Anti-Halting Monitor: the detector lives in the LLM proxy, which is a
+/// separate process, so the launcher passes these as flags
+/// (`--proxy-silence-threshold`, `--proxy-silence-on`,
+/// `--proxy-silence-unattended-only`) when it starts the proxy.
+///
+/// **`on_silence` is a security-critical key**
+/// (`SecurityCriticalKey::AntiHaltingProxySilenceOnSilence`,
+/// `specs/Configuration.md` § "Security-critical keys and the monotonic
+/// policy floor"): `investigate` launches an agent session that reads the
+/// stalled session's evidence and files issues into a repository, so a
+/// repository's own configuration may only ask for `notify`. The other three
+/// keys carry no floor — they decide only whether, and how soon, an incident
+/// is recorded.
+///
+/// **This subsection takes the underscore spelling only.** The other
+/// `[anti_halting]` subsections accept a kebab alias; this one must not,
+/// because the policy floor matches the **literal** dotted path a layer
+/// wrote, so a second accepted spelling of a floored key would be a bypass.
+/// A kebab spelling is reported by [`settings_notices`] rather than silently
+/// ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySilenceSettings {
+    /// Whether the proxy watches the session for silence. Default `false`:
+    /// the spec makes this an opt-in.
+    pub enabled: bool,
+    /// How long without a new LLM request before the session counts as
+    /// silent. Default 10 minutes; needs a unit, so a bare number is refused.
+    #[serde(with = "duration_text")]
+    pub threshold: Duration,
+    /// What to do with a silence incident: `"notify"` (the default) or
+    /// `"investigate"`. An unknown value, and one this build does not act on
+    /// yet, are reported by [`settings_notices`] and treated as `"notify"`.
+    pub on_silence: String,
+    /// Whether a `turn_ended` silence is suppressed in an attended session —
+    /// one a human has typed into since the turn ended. Default `true`.
+    pub unattended_only: bool,
+}
+
+impl Default for ProxySilenceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: Duration::from_secs(10 * 60),
+            on_silence: "notify".to_string(),
+            unattended_only: true,
+        }
+    }
+}
+
+impl ProxySilenceSettings {
+    /// Whether `on_silence` names an action this build **performs**.
+    ///
+    /// `false` both for a spelling nobody knows and for one this build knows
+    /// but has not implemented (`investigate`, which is H4's). Either way
+    /// [`settings_notices`] says so and the detector falls back to `notify`,
+    /// so the launcher must not pass the action on: an action the proxy
+    /// would carry to a recorder that cannot act on it is the silent no-op
+    /// the notice exists to prevent.
+    #[must_use]
+    pub fn on_silence_is_honoured(&self) -> bool {
+        PROXY_SILENCE_ACTIONS_HONOURED.contains(&self.on_silence.trim())
+    }
+
+    /// Whether `on_silence` names an action this build knows of at all,
+    /// honoured or deferred.
+    #[must_use]
+    pub fn on_silence_is_known(&self) -> bool {
+        PROXY_SILENCE_ACTIONS.contains(&self.on_silence.trim())
+    }
+}
+
+/// The actions `[anti_halting.proxy_silence] on_silence` may name.
+pub const PROXY_SILENCE_ACTIONS: &[&str] = &["notify", "investigate"];
+
+/// The actions this build actually performs.
+pub const PROXY_SILENCE_ACTIONS_HONOURED: &[&str] = &["notify"];
+
+/// The actions this build accepts but does not perform yet, and who owns
+/// them. Reported by [`settings_notices`], never silently ignored.
+pub const PROXY_SILENCE_ACTIONS_DEFERRED: &[(&str, &str)] = &[(
+    "investigate",
+    "launching an investigating session for a silent one is Halt-Discovery H4 \
+     (specs/Halt-Discovery.md § \"Investigation of silent sessions\")",
+)];
 
 /// `[anti_halting.loop_detector]` (`specs/Agent-Anti-Halting.md` § "Agent
 /// Loop Detector" → "Configuration"), with the spec's defaults. Every key is
@@ -1183,6 +1278,16 @@ const DEFERRED_TABLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The keys of `[anti_halting.proxy_silence]` this build honours
+/// (`specs/Halt-Discovery.md` § "Session silence detection").
+const PROXY_SILENCE_KEYS: &[&str] = &["enabled", "threshold", "on_silence", "unattended_only"];
+
+/// Tables of `[anti_halting.proxy_silence]` owned by later milestones.
+const PROXY_SILENCE_DEFERRED_TABLES: &[(&str, &str)] = &[(
+    "investigator",
+    "launching an investigating session for a silent one is Halt-Discovery H4      (specs/Halt-Discovery.md § \"Investigation of silent sessions\")",
+)];
+
 /// The keys of `[anti_halting.interactive_background]`.
 const INTERACTIVE_BACKGROUND_KEYS: &[&str] =
     &["enabled", "timeout", "max_concurrent", "show_alternatives"];
@@ -1386,6 +1491,89 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                     }
                 }
             }
+            "proxy_silence" => {
+                // Underscores only: `on_silence` is floored, and the floor
+                // matches the literal dotted path, so a second accepted
+                // spelling would be a bypass. Reported rather than ignored,
+                // because a table that is silently dropped is the failure
+                // mode these notices exist to prevent.
+                if key.contains('-') {
+                    notices.push(warn(
+                        key.clone(),
+                        "is spelled with dashes; [anti_halting.proxy_silence] takes underscores \
+                         only, and this table is ignored"
+                            .into(),
+                    ));
+                    continue;
+                }
+                for (inner, inner_value) in value.as_object().into_iter().flatten() {
+                    if inner.contains('-') {
+                        notices.push(warn(
+                            format!("proxy_silence.{inner}"),
+                            "is spelled with dashes; [anti_halting.proxy_silence] takes \
+                             underscores only, and this key is ignored"
+                                .into(),
+                        ));
+                        continue;
+                    }
+                    let inner_normalized = inner.replace('-', "_");
+                    if let Some((_, owner)) = PROXY_SILENCE_DEFERRED_TABLES
+                        .iter()
+                        .find(|(table, _)| *table == inner_normalized)
+                    {
+                        notices.push(warn(
+                            format!("proxy_silence.{inner_normalized}"),
+                            format!("is not honoured yet: {owner}"),
+                        ));
+                        continue;
+                    }
+                    if !PROXY_SILENCE_KEYS.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            format!("proxy_silence.{inner_normalized}"),
+                            "is not an [anti_halting] key and is ignored".into(),
+                        ));
+                        continue;
+                    }
+                    // What parses but cannot be used is reported here, with
+                    // what replaces it; a value of the wrong type makes the
+                    // whole table unusable and the loader reports that.
+                    if inner_normalized == "on_silence" {
+                        let action = inner_value.as_str().map(str::trim);
+                        match action {
+                            Some(action) if PROXY_SILENCE_ACTIONS_HONOURED.contains(&action) => {}
+                            // A spelling this build knows but does not act on
+                            // yet. Reported for the same reason a deferred
+                            // table is: a key that is accepted and silently
+                            // does nothing is worse than one that is refused.
+                            Some(action)
+                                if PROXY_SILENCE_ACTIONS_DEFERRED
+                                    .iter()
+                                    .any(|(value, _)| *value == action) =>
+                            {
+                                let owner = PROXY_SILENCE_ACTIONS_DEFERRED
+                                    .iter()
+                                    .find(|(value, _)| *value == action)
+                                    .map(|(_, owner)| *owner)
+                                    .unwrap_or_default();
+                                notices.push(warn(
+                                    "proxy_silence.on_silence".into(),
+                                    format!(
+                                        "= {action:?} is not honoured yet: {owner}; the incident \
+                                         is only notified"
+                                    ),
+                                ));
+                            }
+                            _ => notices.push(warn(
+                                "proxy_silence.on_silence".into(),
+                                format!(
+                                    "{inner_value} is not \"notify\" or \"investigate\"; the \
+                                     incident is only notified"
+                                ),
+                            )),
+                        }
+                    }
+                }
+            }
             "interactive_background" => {
                 for inner in value.as_object().into_iter().flatten().map(|(inner, _)| inner) {
                     let inner_normalized = inner.replace('-', "_");
@@ -1569,12 +1757,41 @@ mod humantime_serde {
     }
 }
 
-/// Durations as `"<n>ms"` text, read from `"250ms"`, `"5s"`, `"2m"` or
-/// `"1h"` — the form `specs/Agent-Anti-Halting.md`'s configuration examples
-/// use. The unit is required (see [`DiagnosticsConfig`]).
+/// Parse a duration in the spelling `[anti_halting]` settings use (`"250ms"`,
+/// `"5s"`, `"2m"`, `"1h"`). `None` when the unit is missing or unknown, which
+/// is how a bare number is refused.
+///
+/// Public so the processes that receive one of these settings as a command
+/// line flag — the LLM proxy's `--proxy-silence-threshold` — read it with the
+/// same parser the configuration does, and refuse the same spellings.
+#[must_use]
+pub fn parse_settings_duration(text: &str) -> Option<Duration> {
+    duration_text::parse(text)
+}
+
+/// Durations in humantime spelling: a sequence of `<integer><unit>` terms,
+/// summed — `"250ms"`, `"5s"`, `"2m"`, `"1h"`, and compound forms such as
+/// `"1h30m"` or `"2m 30s"`.
+///
+/// This is the form `specs/Agent-Anti-Halting.md`'s configuration examples
+/// use and the one `specs/Halt-Discovery.md` § "Session silence detection"
+/// asks for by name ("humantime; a bare number is refused"). **The unit is
+/// required on every term**, which is how a bare number is refused: a
+/// duration without one is ambiguous (see [`DiagnosticsConfig`]), and
+/// refusing it is deliberate.
+///
+/// Hand-rolled rather than the `humantime` crate: the crate is not a
+/// dependency of this workspace, and the grammar a configuration duration
+/// needs is this small. The unit spellings are humantime's, so a value
+/// written for that crate parses here.
 pub(crate) mod duration_text {
     use serde::{Deserialize, Deserializer, Serializer, de};
     use std::time::Duration;
+
+    /// The most terms one duration may have. A bound rather than no bound:
+    /// the parser runs on untrusted configuration text, and nothing legible
+    /// needs more than "1h30m15s250ms".
+    const MAX_TERMS: usize = 8;
 
     pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1583,17 +1800,50 @@ pub(crate) mod duration_text {
         serializer.serialize_str(&format!("{}ms", duration.as_millis()))
     }
 
+    /// One `<unit>` of humantime's vocabulary, as a duration of `value` of
+    /// them. `None` for a unit this parser does not know, which refuses the
+    /// whole duration rather than guessing.
+    fn term(value: u64, unit: &str) -> Option<Duration> {
+        let seconds = match unit {
+            "ms" | "msec" | "msecs" | "millis" | "millisecond" | "milliseconds" => {
+                return Some(Duration::from_millis(value));
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "d" | "day" | "days" => 86_400,
+            _ => return None,
+        };
+        value.checked_mul(seconds).map(Duration::from_secs)
+    }
+
     pub(crate) fn parse(text: &str) -> Option<Duration> {
-        let text = text.trim();
-        let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
-        let value: u64 = text[..digits].parse().ok()?;
-        match text[digits..].trim() {
-            "ms" => Some(Duration::from_millis(value)),
-            "s" => Some(Duration::from_secs(value)),
-            "m" => Some(Duration::from_secs(value.checked_mul(60)?)),
-            "h" => Some(Duration::from_secs(value.checked_mul(3_600)?)),
-            _ => None,
+        let mut rest = text.trim();
+        if rest.is_empty() {
+            return None;
         }
+        let mut total = Duration::ZERO;
+        for _ in 0..MAX_TERMS {
+            // The value.
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            if digits == 0 {
+                return None;
+            }
+            let value: u64 = rest[..digits].parse().ok()?;
+            rest = rest[digits..].trim_start();
+            // The unit, which every term must carry: a trailing value with
+            // none is the bare number this refuses.
+            let unit = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+            if unit == 0 {
+                return None;
+            }
+            total = total.checked_add(term(value, &rest[..unit])?)?;
+            rest = rest[unit..].trim_start();
+            if rest.is_empty() {
+                return Some(total);
+            }
+        }
+        None
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
@@ -1605,7 +1855,7 @@ pub(crate) mod duration_text {
         })?;
         parse(&text).ok_or_else(|| {
             de::Error::custom(format!(
-                "invalid duration {text:?}: expected e.g. \"250ms\", \"5s\", \"2m\""
+                "invalid duration {text:?}: expected e.g. \"250ms\", \"5s\", \"2m\", \"1h30m\""
             ))
         })
     }
@@ -1849,6 +2099,219 @@ mod tests {
         );
         assert_eq!(wild.scoring.ewma_alpha, calibrated.scoring.ewma_alpha);
         assert_eq!(wild.stable_stack_samples, calibrated.stable_stack_samples);
+    }
+
+    /// `[anti_halting.proxy_silence]` follows `specs/Halt-Discovery.md`
+    /// § "Session silence detection" → Configuration: the spec's defaults,
+    /// every key, the dashed spelling, and the bare-number refusal the
+    /// threshold shares with every other duration here.
+    #[test]
+    fn test_proxy_silence_settings_follow_the_spec() {
+        assert_eq!(
+            AntiHaltingSettings::default().proxy_silence,
+            ProxySilenceSettings {
+                enabled: false,
+                threshold: Duration::from_secs(600),
+                on_silence: "notify".to_string(),
+                unattended_only: true,
+            },
+            "the spec's defaults: an opt-in, 10m, notify, unattended only"
+        );
+
+        let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "proxy_silence": {
+                "enabled": true,
+                "threshold": "30s",
+                "on_silence": "investigate",
+                "unattended_only": false
+            }
+        }))
+        .expect("the spec's table loads");
+        assert_eq!(
+            settings.proxy_silence,
+            ProxySilenceSettings {
+                enabled: true,
+                threshold: Duration::from_secs(30),
+                on_silence: "investigate".to_string(),
+                unattended_only: false,
+            }
+        );
+        assert!(
+            settings.proxy_silence.on_silence_is_known(),
+            "`investigate` is a spelling this build knows"
+        );
+        assert!(
+            !settings.proxy_silence.on_silence_is_honoured(),
+            "but it is H4's and this build does not act on it, so it must not be treated as \
+             implemented — `settings_notices` says so and the launcher passes only `notify`"
+        );
+        assert!(
+            ProxySilenceSettings::default().on_silence_is_honoured(),
+            "the default is an action this build performs"
+        );
+
+        // Compound humantime, which the spec's "humantime" wording allows
+        // and a single-term parser refuses.
+        let compound: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "proxy_silence": { "threshold": "1h30m" }
+        }))
+        .expect("a compound duration loads");
+        assert_eq!(compound.proxy_silence.threshold, Duration::from_secs(5_400));
+        assert_eq!(
+            parse_settings_duration("2m 30s"),
+            Some(Duration::from_secs(150))
+        );
+        assert_eq!(
+            parse_settings_duration("1h30m15s250ms"),
+            Some(Duration::from_secs(5_415) + Duration::from_millis(250))
+        );
+        for refused in ["", "600", "5 parsecs", "m", "1h30", "1h 30"] {
+            assert_eq!(
+                parse_settings_duration(refused),
+                None,
+                "{refused:?} has a term without a unit, or a unit nobody knows"
+            );
+        }
+
+        let partial: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "proxy_silence": { "enabled": true }
+        }))
+        .expect("a partial table loads");
+        assert!(partial.proxy_silence.enabled);
+        assert_eq!(
+            partial.proxy_silence.threshold,
+            Duration::from_secs(600),
+            "an unset key keeps its default"
+        );
+        assert!(
+            partial.proxy_silence.unattended_only,
+            "and so does this one"
+        );
+
+        // Underscores only. `on_silence` is a floored key and the policy
+        // floor matches the literal dotted path, so a second accepted
+        // spelling would be a bypass; the kebab form is ignored AND
+        // reported, never silently dropped.
+        let kebab: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "proxy-silence": { "enabled": true },
+            "proxy_silence": { "on_silence": "notify" }
+        }))
+        .expect("the kebab table is ignored, not a parse error");
+        assert!(
+            !kebab.proxy_silence.enabled,
+            "`proxy-silence` is not a spelling of `proxy_silence`"
+        );
+        let said = settings_notices(&serde_json::json!({
+            "proxy-silence": { "enabled": true },
+            "proxy_silence": { "on-silence": "notify" }
+        }));
+        assert!(
+            said.iter().any(|notice| notice.key == "proxy-silence"
+                && notice.message.contains("underscores only")),
+            "the kebab table is reported: {said:#?}"
+        );
+        assert!(
+            said.iter().any(|notice| notice.key == "proxy_silence.on-silence"
+                && notice.message.contains("underscores only")),
+            "and so is a kebab key inside it: {said:#?}"
+        );
+
+        let bare: Result<AntiHaltingSettings, _> = serde_json::from_value(serde_json::json!({
+            "proxy_silence": { "threshold": 600 }
+        }));
+        assert!(
+            bare.is_err(),
+            "a bare-number threshold is ambiguous and refused"
+        );
+        assert!(
+            serde_json::from_value::<AntiHaltingSettings>(serde_json::json!({
+                "proxy_silence": { "threshold": "600" }
+            }))
+            .is_err(),
+            "a unitless string is refused for the same reason"
+        );
+
+        // The launcher and the proxy read the same spelling with the same
+        // parser, so the flag refuses exactly what the key refuses.
+        assert_eq!(
+            parse_settings_duration("10m"),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(parse_settings_duration("600"), None);
+    }
+
+    /// Every unsupported key under `[anti_halting.proxy_silence]` is reported
+    /// rather than silently accepted, including the `investigator` subtable
+    /// H4 owns and an `on_silence` this build cannot act on.
+    #[test]
+    fn test_unhonoured_proxy_silence_keys_are_reported() {
+        let notices = settings_notices(&serde_json::json!({
+            "proxy_silence": {
+                "enabled": true,
+                "threshold": "30s",
+                "on_silence": "page_me",
+                "unattended-only": true,
+                "nonsense": 1,
+                "investigator": { "agent": "claude" }
+            }
+        }));
+        let said = |key: &str, needle: &str| {
+            let notice = notices
+                .iter()
+                .find(|notice| notice.key == key)
+                .unwrap_or_else(|| panic!("{key} is not reported: {notices:#?}"));
+            assert!(
+                notice.message.contains(needle),
+                "{key}: {} does not mention {needle:?}",
+                notice.message
+            );
+            assert_eq!(notice.level, NoticeLevel::Warn);
+        };
+        said("proxy_silence.nonsense", "is not an [anti_halting] key");
+        said("proxy_silence.investigator", "Halt-Discovery H4");
+        said("proxy_silence.on_silence", "notify");
+
+        // The case the unknown-value notice above does NOT cover: a value
+        // this build knows and does not act on. Accepted and silently doing
+        // nothing is the failure mode the notices exist to prevent, so
+        // `investigate` is reported too, naming the milestone that owns it.
+        let deferred = settings_notices(&serde_json::json!({
+            "proxy_silence": { "enabled": true, "on_silence": "investigate" }
+        }));
+        let notice = deferred
+            .iter()
+            .find(|notice| notice.key == "proxy_silence.on_silence")
+            .unwrap_or_else(|| panic!("`investigate` is not reported: {deferred:#?}"));
+        assert!(
+            notice.message.contains("not honoured yet"),
+            "{}",
+            notice.message
+        );
+        assert!(
+            notice.message.contains("Halt-Discovery H4"),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.level, NoticeLevel::Warn);
+        assert!(
+            settings_notices(&serde_json::json!({
+                "proxy_silence": { "on_silence": "notify" }
+            }))
+            .iter()
+            .all(|notice| notice.key != "proxy_silence.on_silence"),
+            "the action this build performs is not reported"
+        );
+        for honoured in ["enabled", "threshold", "unattended_only"] {
+            let key = format!("proxy_silence.{honoured}");
+            assert!(
+                !notices.iter().any(|notice| notice.key == key),
+                "{key} is honoured and must not be reported: {notices:#?}"
+            );
+        }
+        assert!(
+            !notices.iter().any(|notice| notice.key == "proxy_silence"),
+            "the subsection itself is known: {notices:#?}"
+        );
     }
 
     /// `[anti_halting.interactive_background]` loads with the spec's defaults

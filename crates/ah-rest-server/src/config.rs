@@ -513,6 +513,10 @@ pub struct ServerConfig {
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+    /// Where each session's configured LLM credential is kept at rest
+    /// ([`crate::session_credentials`]). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one.
+    pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -1178,6 +1182,7 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            session_credentials: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,

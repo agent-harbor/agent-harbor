@@ -61,6 +61,9 @@
 //! No secret is printed: the per-test log records command lines and exit
 //! statuses, and output only for commands whose output cannot carry a value.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -772,8 +775,9 @@ async fn add_encrypted_account(host: &Host, name: &str, token: &str, registry_pa
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_second_device_enrolls_pulls_and_launches() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("second-device");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -877,8 +881,9 @@ async fn test_second_device_enrolls_pulls_and_launches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_tombstone_prevents_resurrection() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("tombstone");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1062,8 +1067,9 @@ fn local_envelope(host: &Host, object_id: &str) -> Value {
 /// joining host (no vault, no registry entry) and its request does not linger on
 /// the relay; the same grant is accepted by a host that pins the right one (G2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_pinned_to_another_vault_is_refused() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-pin");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1211,8 +1217,9 @@ fn relay_pending(a: &Host, log: &TestLog) -> Vec<Value> {
 /// device is the one that was approved). A wrong passphrase opens nothing and
 /// drops nothing (G2, `specs/Self-Hosted-Fleet.md` § 3.6.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_resumes_after_timeout_and_later_approval() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-resume");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1303,8 +1310,9 @@ async fn test_enroll_resumes_after_timeout_and_later_approval() {
 /// one that expired (the relay keeps a request for an hour) and one that was
 /// removed on the server (an approver withdrawing it). Nothing is joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_drops_a_saved_request_gone_from_the_server() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-gone");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1382,8 +1390,9 @@ fn copy_umk(from: &Host, to: &Host) {
 /// under its own passphrase. A host holding a copy of another vault is
 /// refused when the grant arrives, and keeps its copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_host_with_a_copied_vault_enrolls_as_a_device() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("copied-umk-enroll");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1496,8 +1505,9 @@ async fn registry_labels(host: &Host) -> BTreeSet<String> {
 /// when a later pass can open it), and changes nothing the second time it runs
 /// (G9a, G9c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_background_pass_materializes_retries_and_applies_tombstones() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_cli::credentials::sync::run_background_pass;
     use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
 
@@ -1652,8 +1662,9 @@ async fn test_background_pass_materializes_retries_and_applies_tombstones() {
 /// while the vault is locked is recorded in `pending-removals.json`
 /// (owner-only, no credential) and sealed by the next unlocked push (G9c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_removal_edges_unsealed_account_and_locked_vault() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("removal-edges");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1814,8 +1825,9 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// * the hub's session and session-list answers, and every file under its home,
 ///   carry no `agentHarbor.credentialProjection` label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     use anyhow::Context as _;
     let mut hub_log = HubLog::create(
         "fleet-credentials-m7",
@@ -2280,8 +2292,9 @@ impl Host {
 /// and the host-home launches leave the host's own Claude configuration
 /// without the stored credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_cli::credentials::sync::run_background_pass;
     use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
     use anyhow::Context as _;

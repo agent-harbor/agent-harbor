@@ -294,6 +294,28 @@ impl SessionRoutingTable {
         Ok(reply)
     }
 
+    /// Where `session_id` runs, with its server's pooled client, for an
+    /// operation the table does not carry itself: the terminal attach
+    /// (Self-Hosted-Fleet M13, [`crate::upstream::TerminalOpener`]), which is
+    /// a WebSocket rather than a request.
+    ///
+    /// The resolution is [`Self::route`]'s, in the same order. `Ok(Ok(..))`
+    /// names a remote session's server and client; `Ok(Err(reply))` is
+    /// everything else, as `route` would answer it (`local`,
+    /// `server_offline`, `not_found`); `Err` is a malformed session id.
+    pub async fn remote_target(
+        &self,
+        session_id: &str,
+        server: Option<&str>,
+    ) -> Result<Result<(String, RestClient), SessionRouteReply>, String> {
+        validate_session_id(session_id)?;
+        Ok(match self.resolve(session_id, server).await {
+            Ok(Target::Local) => Err(SessionRouteReply::Local),
+            Ok(Target::Remote { server, client }) => Ok((server, *client)),
+            Err(reply) => Err(reply),
+        })
+    }
+
     /// Resolve `session_id` (or take `server` as given) to a target with the
     /// pooled client to use for this operation. `Err` carries the reply when
     /// there is nothing to proxy to.

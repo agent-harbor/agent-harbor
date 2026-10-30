@@ -16811,6 +16811,29 @@
               }
             ],
             "description": "The session's LLM traffic capture reached its size cap and stopped."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxySilenceEvent",
+                "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_silence"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
           }
         ]
       },
@@ -18541,6 +18564,99 @@
               "minimum": 0
             },
             "description": "The upstream request that was held + retried. UTF-8 encoded. The metric\ndedup key — every retry of one request records the same id."
+          }
+        }
+      },
+      "SessionProxySilenceEvent": {
+        "type": "object",
+        "description": "A session-silence incident the LLM proxy raised or closed (HD-AREQ2,\n`specs/Halt-Discovery.md` § \"Session silence detection\").\n\nThe proxy saw no LLM request from the session for\n`[anti_halting.proxy_silence] threshold` and classified the silence by how\nthe session's last exchange ended. One incident is recorded per silent\nperiod: an `opened` event when the threshold passes, and a `closed` one\nwhen new traffic arrives.",
+        "required": [
+          "incidentId",
+          "state",
+          "class",
+          "exchangeId",
+          "detail",
+          "linkedInterventionId",
+          "silentMs",
+          "thresholdMs",
+          "timestamp"
+        ],
+        "properties": {
+          "class": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The silence class: `awaiting_upstream`, `awaiting_tool`,\n`error_returned` or `turn_ended`. UTF-8."
+          },
+          "detail": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A short description of that exchange (`METHOD path -> status`),\ncomposed by the proxy from its own routing fields. UTF-8."
+          },
+          "exchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session's last exchange when the incident was raised: the\n`exchangeId` of its captured traffic, when the session captures any.\nEmpty when there was none. UTF-8."
+          },
+          "incidentId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The incident; the `opened` and `closed` events share it. UTF-8."
+          },
+          "linkedInterventionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+          },
+          "silentMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the session had been silent when the incident was raised, ms.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`PROXY_SILENCE_STATE_OPENED`] or [`PROXY_SILENCE_STATE_CLOSED`].\nUTF-8."
+          },
+          "thresholdMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`[anti_halting.proxy_silence] threshold`, ms.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "unattended": {
+            "type": "boolean",
+            "description": "Whether the session was unattended: no human had typed into it since\nthe turn ended."
           }
         }
       },

@@ -1670,7 +1670,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionAccountSwitched(_)
         | SessionEvent::PriorityChanged(_)
         | SessionEvent::LlmTraffic(_)
-        | SessionEvent::LlmTrafficCapReached(_) => None,
+        | SessionEvent::LlmTrafficCapReached(_)
+        | SessionEvent::ProxySilence(_) => None,
     }
 }
 

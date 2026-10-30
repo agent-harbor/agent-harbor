@@ -311,6 +311,7 @@ mod tests {
     /// spells it, the SPIFFE id, and the renewal time two thirds into the
     /// certificate's lifetime.
     #[test]
+    #[serial_test::parallel(env)]
     fn renewal_reads_the_serial_spiffe_id_and_due_time_off_the_certificate() {
         // 2027-01-01T00:00:00Z and 2027-01-04T00:00:00Z.
         const NOT_BEFORE: i64 = 1_798_761_600;
@@ -329,6 +330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_certificate_without_a_spiffe_id_is_not_renewable() {
         let mut params =
             rcgen::CertificateParams::new(vec!["host.example".to_string()]).expect("params");

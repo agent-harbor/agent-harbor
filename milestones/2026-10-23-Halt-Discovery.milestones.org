@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: H1 and H2 done (H2: `[monitoring] record-llm-traffic-in-ahr` capture on both proxy paths, `ah agent replay --print-llm-traffic`). Next: H3 (silence detection); H4 depends on H2 and H3.
-  :last_updated: 2026-10-24
-  :current_milestone: H3
+  :next_steps: H1, H2 and H3 done (H3: `[anti_halting.proxy_silence]`, the four silence classes in the proxy, the attended/unattended rule and the AHR + notification-channel incident). Next: H4 (investigation of silent sessions), which depends on H2 and H3.
+  :last_updated: 2026-10-28
+  :current_milestone: H4
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
   :END:
 
@@ -96,7 +96,7 @@
 
 ** H3: Silent sessions are detected and classified
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -105,17 +105,57 @@
     HD-AREQ2, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection]].
 
 *** Deliverables
-    - [ ] Per-session last-exchange tracking in the proxy and the four silence
+    - [x] Per-session last-exchange tracking in the proxy and the four silence
       classes.
-    - [ ] The attended/unattended rule for `turn_ended`.
-    - [ ] Silence incidents in the AHR file and on the notification channel,
+    - [x] The attended/unattended rule for `turn_ended`, with the unattended
+      half reaching the recorder: `ah_core::agent_executor` passes
+      `--unattended-launch` to the outer `ah agent record` for every
+      non-interactive launch (REST, dashboard, fleet, `ah task`), because
+      their `--non-interactive` configures the inner `ah agent start` and
+      nothing else told the recorder.
+    - [x] Silence incidents in the AHR file and on the notification channel,
       linked to an open `AntiHaltingMonitor` incident when one explains the
       silence.
-    - [ ] `[anti_halting.proxy_silence]` configuration, with unsupported keys
+    - [x] `[anti_halting.proxy_silence]` configuration, with unsupported keys
       reported through `settings_notices`.
 
 *** Verification
-    - The silence classification tests in the spec's Testing section.
+    - test_name: just test-rust-package-focused llm-api-proxy silence
+      file: crates/llm-api-proxy/src/silence.rs
+      description: The silence classification tests of the spec's Testing section at the proxy. Per-class unit tests over the observation hook (a normal turn end, a Responses tool call, an Anthropic `tool_use` split across a chunk boundary, an error status, a `response.failed` stream, a request still in flight, a non-streamed tool call), one incident per silent period with new traffic closing it, and `each_scenario_session_ends_in_its_own_silence_class`: four scenario sessions through the real `capture_http_exchanges` middleware over a real socket, with the AHR body capture OFF, each producing exactly one incident with its class
+      status: passing 2026-10-29; 16 passed, including `a_hostile_request_target_reaches_no_incident`, which drives a crafted inference path (`/v1/models/<injected sentence>:generateContent?key=...`) through the real middleware and asserts the incident detail is `POST generateContent -> 200` with none of the agent's bytes
+      allowed_mocks: The provider is an axum route serving each scenario's response; a live provider cannot be made to hang or to overload on demand
+    - test_name: just test-rust-package-focused ah-tui silence
+      file: crates/ah-tui/src/record.rs
+      description: The recorder's half: the attendance seam itself (a human keystroke moves the attended clock, Agent Harbor's own `--initial-input` replay does not, and a frame off the session socket or control link — a WebUI terminal, an `ah attach` follower, a sandboxed stdin — counts as a human because the wire frame cannot say), the attended/unattended rule (`turn_ended` is a halt only in an unattended session, and never when a human typed after the turn ended, whatever `unattended_only` says), the link to an open `AntiHaltingMonitor` incident only where it can explain the class, one AHR incident per silent period, and an unknown class from a newer proxy recording nothing
+      status: passing 2026-10-29; 5 passed. In the ah-tui package run the 12 failures are pre-existing: 11 reproduce on origin/agents under the same filter, and the 12th (snapshot_indicator_gutter_line_correspondence) passed 3/3 alone on this tree, so it is contention-flaky rather than a regression
+    - test_name: just test-rust-package-focused ah-notification-routing proxy_silence
+      file: crates/ah-notification-routing/tests/agent_session_proxy_silence.rs
+      description: Delivery on the notification channel through the production publisher into a real migrated SQLite queue: one line per silent period on its own correlation key, retracted by new traffic, the substrate-only summary, default-deny admission, and suppression during a rate-limit wait-out. (The link to an open `AntiHaltingMonitor` incident is the recorder's decision and is covered in ah-tui: a linked incident is recorded in the AHR with its `interventionId` and publishes nothing, which is the spec's "links to it instead of raising a second alarm".)
+      status: passing 2026-10-29; 4 passed
+    - test_name: just test-rust-package-focused ah-command-trace-server proxy_silence
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: `[anti_halting.proxy_silence]`: the spec's defaults, every key, compound humantime durations (`1h30m`) with the bare-number refusal kept, the underscore-only spelling a floored key needs, and `settings_notices` reporting an unknown key, a kebab spelling, the H4-owned `investigator` subtable and `on_silence = "investigate"` — a value this build knows and does not act on, which is the case an unknown-value test does not cover
+      status: passing 2026-10-29; 2 passed
+    - test_name: just test-rust-package-focused ah-cli proxy_silence
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The configuration reaches the capture proxy as the `--proxy-silence-*` flags, in the spelling the proxy parses, and nothing at all when the detector or `[anti_halting]` is off; an action this build does not perform is never passed; and `on_silence` is clamped to `notify` for a repository scope under either spelling of the `[anti_halting]` table while a user scope may ask for `investigate`
+      status: passing 2026-10-29; 2 passed
+    - test_name: just test-rust-package-focused ah-config-types policy_floor
+      file: crates/ah-config-types/src/policy_floor.rs
+      description: `anti_halting.proxy_silence.on_silence` joins the closed set of security-critical keys with the lattice `investigate` → `notify`; the floor's own table tests prove an untrusted scope's request for the weaker rung is clamped
+      status: passing 2026-10-29; 31 passed (the whole policy_floor set, including the two new keys)
+    - test_name: just test-rust-package-focused ah-core unattended
+      file: crates/ah-core/src/agent_executor.rs
+      description: A non-interactive launch tells the OUTER recorder it is unattended (`--unattended-launch` before the `--`) as well as the inner agent (`--non-interactive` after it), and an interactive launch says neither. Without this the `turn_ended` class is unreachable in production: a REST, fleet or `ah task` session gets `--non-interactive` on the inner command only, `--task-prompt` is set solely by the direct launchers, and the CI-environment fallback does not fire on a fleet host
+      status: passing 2026-10-29; 1 passed
+    - test_name: just test-rust-package-focused ah-tui unattended
+      file: crates/ah-tui/src/record.rs
+      description: Which launches the recorder treats as unattended: `--unattended-launch`, its own `--non-interactive` (or a CI variable), and a direct launcher's task prompt; a plain interactive launch is attended and a blank task prompt is not a task
+      status: passing 2026-10-29; 2 passed. The CI-variable control iterates the authoritative `ah_recorder::non_interactive::CI_ENV_VARS` (all 19), not a copy, so it cannot drift from the detector
+    - test_name: just test-rust-package-focused llm-api-proxy proxy_silence_roundtrip; just test-rust-package-focused ah-core proxy_silence_roundtrip
+      description: The cross-crate wire shape: both `ExpectedEventRequest` enums pin `ProxySilence` to SSZ union selector 9, so an incident decodes in the recorder as itself
+      status: passing 2026-10-29; 1 passed in each crate
 
 ** H4: Silent sessions are investigated, novel halts are filed
    :PROPERTIES:

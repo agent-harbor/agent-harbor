@@ -1136,10 +1136,7 @@ impl AgentExecutor for ClaudeAgent {
         // directory of this launch (`crate::resumed_session`).
         if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
             let source = source.as_path();
-            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
-                .unwrap_or_else(|| {
-                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
-                });
+            let claude_dir = crate::resumed_session::claude_config_dir(&config, using_custom_home);
             let carried = crate::resumed_session::carry_claude_session(
                 source,
                 &claude_dir,
@@ -1166,6 +1163,11 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            // The isolated home's `.claude` is the agent's configuration, not
+            // an inherited `CLAUDE_CONFIG_DIR` (the operator's); a launch that
+            // names one in its own environment still sets it below.
+            // `resumed_session::claude_config_dir` makes the same choice.
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`, because Claude

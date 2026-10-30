@@ -267,6 +267,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn server_urls_compare_without_a_trailing_slash() {
         assert_eq!(
             normalize_url("http://127.0.0.1:8080/"),
