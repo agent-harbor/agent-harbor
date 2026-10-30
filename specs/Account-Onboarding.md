@@ -195,7 +195,7 @@ Non-key methods (`setup_token`, `cli_login`, `browser_session`) dispatch to the 
 ### `ah accounts rotate` (milestone AL38)
 
 ```text
-ah accounts rotate --home <DIR> [--dry-run] [--json]
+ah accounts rotate --home <DIR> [--account <LABEL>] [--dry-run] [--json]
 ```
 
 Point one Claude Code configuration directory at the least-spent account already in the store. A
@@ -220,6 +220,14 @@ It joins three things that exist and re-models none:
 
 It mints nothing: the credential written is the selected account's own sealed `claudeAiOauth`. No
 login automation, no browser OAuth.
+
+`--account <LABEL>` overrides the pick and rotates to exactly that account — a registry name, an
+alias, or `claude:<name>`. **The explicit choice wins**: an account the policy would have passed
+over, or one the store says is out of quota right now, is still written, each with a warning saying
+which. Only an impossible rotation is refused: an account that is not in the registry, is not a
+Claude account, is encrypted, or holds no claude.ai login, because there would be nothing to write.
+Auto-pick is the default. `--json` reports `selection` (`auto` or `override`), `requestedAccount`
+and `selectionWarnings`.
 
 A set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` outranks the written
 login (that spec's § Precedence), so the rotation would be written and ignored; the command reports

@@ -29,7 +29,15 @@
 //! sealed `claudeAiOauth`, already in the operator's store. There is no login
 //! automation and no browser OAuth here.
 //!
-//! **The override.** A set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`
+//! **Overriding the pick.** `--account <LABEL>` skips the policy and rotates
+//! to exactly that account. The operator's explicit choice wins: an account
+//! the policy would have excluded, or one the store says is out of quota
+//! right now, is still written, with a warning that says which. Only an
+//! impossible rotation is refused — an account that is not in the registry,
+//! is not a Claude account, is encrypted, or holds no claude.ai login, since
+//! there would be nothing to write.
+//!
+//! **The environment override.** A set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`
 //! or `ANTHROPIC_API_KEY` outranks the written login, so the rotation would
 //! be written and then ignored. The command reports that rather than letting
 //! it look as though nothing happened.
@@ -57,6 +65,13 @@ pub struct RotateArgs {
     /// so it never guesses one.
     #[arg(long, value_name = "DIR")]
     pub home: PathBuf,
+    /// Rotate to exactly this account instead of letting the selection
+    /// policy choose: a registry account name, an alias, or
+    /// `claude:<name>`. An explicit choice wins — an account the policy
+    /// would have passed over, or one that is out of quota right now, is
+    /// still written, with a warning saying so.
+    #[arg(long, value_name = "LABEL")]
+    pub account: Option<String>,
     /// Choose and report, writing nothing.
     #[arg(long)]
     pub dry_run: bool,
@@ -84,6 +99,126 @@ impl WriteTarget {
             WriteTarget::None => "none",
         }
     }
+}
+
+/// What the command decided to rotate to, from either path.
+#[derive(Debug)]
+struct Selection {
+    /// The ranking, in the shape the report renders. For an override it
+    /// holds the one chosen account, with the runners-up and exclusions the
+    /// policy would have reported left empty: the policy did not decide.
+    pick: RotationPick,
+    /// Set when `--account` chose, and what it asked for.
+    overridden: Option<String>,
+    /// What is true of the choice but did not stop it: the policy would have
+    /// excluded it, or the store says it is out of quota now. An override is
+    /// the operator's call, so these inform rather than refuse.
+    warnings: Vec<String>,
+}
+
+impl Selection {
+    fn from_pick(pick: RotationPick) -> Self {
+        Self {
+            pick,
+            overridden: None,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The account `wanted` names, as the operator's explicit choice.
+///
+/// Refuses only an impossible rotation — not in the registry, not a Claude
+/// account — because there would be nothing to write. Everything the policy
+/// holds against the account becomes a warning: the explicit choice wins,
+/// which is the whole point of the flag.
+fn override_selection(
+    wanted: &str,
+    candidates: &[ah_credentials::AccountCandidate],
+    weights: &ah_credentials::PolicyWeights,
+    limits: &dyn ah_credentials::LimitSnapshotSource,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Selection> {
+    // `claude:work` and `work` both name the Claude account `work`; an alias
+    // does too, as every other account argument accepts.
+    let bare = wanted
+        .strip_prefix(&format!("{}:", AgentSoftware::Claude.cli_arg()))
+        .unwrap_or(wanted);
+    let (index, candidate) = candidates
+        .iter()
+        .enumerate()
+        .find(|(_, candidate)| {
+            candidate.account.name == bare
+                || candidate.account.aliases.iter().any(|alias| alias == bare)
+        })
+        .with_context(|| {
+            let known: Vec<&str> =
+                candidates.iter().map(|candidate| candidate.account.name.as_str()).collect();
+            format!(
+                "no Claude account '{wanted}' is in the registry; it holds {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            )
+        })?;
+
+    let mut warnings = Vec::new();
+    let score = ah_credentials::score_account(candidate, weights, now, None, index);
+    if score.is_none() {
+        warnings.push(format!(
+            "the selection policy would not have chosen '{}': it is inactive, expired, in \
+             back-off, or at its concurrency cap. Rotating to it anyway because --account was \
+             given",
+            candidate.account.name
+        ));
+    }
+    // Out of quota right now is the case the operator asked to be warned
+    // about rather than stopped by.
+    let account_id =
+        ah_account_limits::account_id(candidate.account.agent, &candidate.account.name);
+    if let Some(window) = limits.exhausted_window(&account_id, now.timestamp_millis()) {
+        let until = window
+            .reset_at
+            .map(|reset| format!(" until {}", reset.to_rfc3339()))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "'{}' is itself out of quota{until} by the last reading; rotating to it anyway \
+             because --account was given",
+            candidate.account.name
+        ));
+    }
+
+    Ok(Selection {
+        pick: RotationPick {
+            chosen: ah_credentials::claude_rotation::ScoredAccount {
+                account_name: candidate.account.name.clone(),
+                // The policy's score when it has one; an excluded account has
+                // none, and reporting 0 would read as "scored lowest" rather
+                // than "not scored".
+                score: score.unwrap_or(f64::NAN),
+                readings: ah_credentials::claude_rotation::PickReadings {
+                    five_hour_used_percent: candidate
+                        .limits
+                        .rolling_5h
+                        .as_ref()
+                        .and_then(|info| info.usage_percent),
+                    weekly_used_percent: candidate
+                        .limits
+                        .weekly
+                        .as_ref()
+                        .and_then(|info| info.usage_percent),
+                },
+                concurrent_sessions: candidate.concurrent_sessions,
+            },
+            // The policy did not rank anything here.
+            runners_up: Vec::new(),
+            excluded: Vec::new(),
+        },
+        overridden: Some(wanted.to_string()),
+        warnings,
+    })
 }
 
 impl RotateArgs {
@@ -119,19 +254,25 @@ impl RotateArgs {
             limits.as_ref(),
         );
         let now = chrono::Utc::now();
-        let pick = pick_claude_account(
-            &candidates,
-            &ah_credentials::PolicyWeights::default(),
-            now,
-            None,
-        )
-        .with_context(|| {
-            format!(
-                "every one of the {} Claude account(s) is excluded by the selection policy \
-                 (inactive, expired, in back-off, or at its concurrency cap)",
-                claude.len()
-            )
-        })?;
+        let weights = ah_credentials::PolicyWeights::default();
+        let selection = match self.account.as_deref() {
+            Some(wanted) => {
+                override_selection(wanted, &candidates, &weights, limits.as_ref(), now)?
+            }
+            None => {
+                let pick =
+                    pick_claude_account(&candidates, &weights, now, None).with_context(|| {
+                        format!(
+                            "every one of the {} Claude account(s) is excluded by the selection \
+                             policy (inactive, expired, in back-off, or at its concurrency cap); \
+                             pass --account <LABEL> to rotate to one anyway",
+                            claude.len()
+                        )
+                    })?;
+                Selection::from_pick(pick)
+            }
+        };
+        let pick = &selection.pick;
 
         // 2. What is active now, for the report and for idempotence.
         let existing = read_existing(&store).await;
@@ -175,7 +316,7 @@ impl RotateArgs {
         let overrides = overriding_env_vars(|name| std::env::var(name).ok());
         self.report(
             &store,
-            &pick,
+            &selection,
             prior.as_deref(),
             fresh_identity.as_deref(),
             target,
@@ -204,7 +345,7 @@ impl RotateArgs {
     fn report(
         &self,
         store: &ClaudeLoginStore,
-        pick: &RotationPick,
+        selection: &Selection,
         prior: Option<&str>,
         chosen_identity: Option<&str>,
         target: WriteTarget,
@@ -213,6 +354,7 @@ impl RotateArgs {
         limits_note: Option<&'static str>,
     ) -> Result<()> {
         use std::io::Write as _;
+        let pick = &selection.pick;
         let readings = |account: &ah_credentials::claude_rotation::ScoredAccount| {
             let share = |value: Option<u8>| match value {
                 Some(percent) => format!("{percent}%"),
@@ -230,11 +372,15 @@ impl RotateArgs {
         if self.json {
             let view = json!({
                 "home": store.home,
+                // `auto` when the policy chose, `override` when --account did.
+                "selection": if selection.overridden.is_some() { "override" } else { "auto" },
+                "requestedAccount": selection.overridden,
                 "chosen": readings(&pick.chosen),
                 "chosenIdentity": chosen_identity,
                 "priorIdentity": prior,
                 "runnersUp": pick.runners_up.iter().map(readings).collect::<Vec<_>>(),
                 "excluded": pick.excluded,
+                "selectionWarnings": selection.warnings,
                 "wroteTo": target.as_str(),
                 "changed": target != WriteTarget::None,
                 "alreadyActive": unchanged,
@@ -252,12 +398,20 @@ impl RotateArgs {
         };
         writeln!(
             out,
-            "{}: selected '{}' (5h {}, weekly {})",
+            "{}: {} '{}' (5h {}, weekly {})",
             store.home.display(),
+            if selection.overridden.is_some() {
+                "rotating to"
+            } else {
+                "selected"
+            },
             pick.chosen.account_name,
             share(pick.chosen.readings.five_hour_used_percent),
             share(pick.chosen.readings.weekly_used_percent),
         )?;
+        if selection.overridden.is_some() {
+            writeln!(out, "  chosen by --account, not by the selection policy")?;
+        }
         match prior {
             Some(prior) => writeln!(out, "  was: {prior}")?,
             None => writeln!(out, "  was: no login stored for this directory")?,
@@ -297,6 +451,9 @@ impl RotateArgs {
                  concurrency cap)",
                 pick.excluded.join(", ")
             )?;
+        }
+        for warning in &selection.warnings {
+            writeln!(out, "  WARNING: {warning}")?;
         }
         if let Some(note) = limits_note {
             writeln!(out, "  {note}")?;
@@ -529,6 +686,148 @@ mod tests {
         assert!(leftovers.is_empty(), "no staging file left: {leftovers:?}");
     }
 
+    fn claude(
+        name: &str,
+        aliases: &[&str],
+        five_hour: Option<u8>,
+    ) -> ah_credentials::AccountCandidate {
+        let mut account = ah_credentials::Account::new(name.to_string(), AgentSoftware::Claude);
+        account.status = ah_credentials::AccountStatus::Active;
+        account.aliases = aliases.iter().map(|alias| (*alias).to_string()).collect();
+        ah_credentials::AccountCandidate {
+            account,
+            limits: ah_credentials::AccountLimits {
+                rolling_5h: five_hour.map(|share| ah_credentials::RateLimitInfo {
+                    usage_percent: Some(share),
+                    ..ah_credentials::RateLimitInfo::default()
+                }),
+                ..ah_credentials::AccountLimits::default()
+            },
+            concurrent_sessions: 0,
+        }
+    }
+
+    fn at() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-10-30T12:00:00Z")
+            .expect("a time")
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// `--account` names an account by its registry name, by an alias, or
+    /// with the agent prefix every other account argument accepts.
+    #[test]
+    fn the_override_accepts_a_name_an_alias_or_the_agent_prefix() {
+        let candidates = vec![
+            claude("work", &["main"], Some(10)),
+            claude("spare", &[], Some(90)),
+        ];
+        let weights = ah_credentials::PolicyWeights::default();
+        let limits = ah_credentials::StoreLimitSnapshots::default();
+        for wanted in ["spare", "claude:spare"] {
+            let selection =
+                override_selection(wanted, &candidates, &weights, &limits, at()).expect(wanted);
+            assert_eq!(selection.pick.chosen.account_name, "spare");
+            assert_eq!(selection.overridden.as_deref(), Some(wanted));
+            // The policy ranked nothing: the operator chose.
+            assert!(selection.pick.runners_up.is_empty());
+            assert!(selection.pick.excluded.is_empty());
+        }
+        let by_alias =
+            override_selection("main", &candidates, &weights, &limits, at()).expect("alias");
+        assert_eq!(by_alias.pick.chosen.account_name, "work");
+        // The readings travel, so the report says what it is rotating to.
+        assert_eq!(
+            by_alias.pick.chosen.readings.five_hour_used_percent,
+            Some(10)
+        );
+    }
+
+    /// An account that is not there is refused, and the error names what is:
+    /// a rotation to a nonexistent account has nothing to write.
+    #[test]
+    fn the_override_refuses_an_account_that_is_not_in_the_registry() {
+        let candidates = vec![claude("work", &[], Some(10))];
+        let weights = ah_credentials::PolicyWeights::default();
+        let limits = ah_credentials::StoreLimitSnapshots::default();
+        let error = override_selection("absent", &candidates, &weights, &limits, at())
+            .expect_err("not in the registry");
+        let text = format!("{error:#}");
+        assert!(text.contains("no Claude account 'absent'"), "{text}");
+        assert!(text.contains("work"), "it names what is there: {text}");
+    }
+
+    /// An account the policy would have passed over is still rotated to —
+    /// the explicit choice wins — with a warning that says why it would not
+    /// have been chosen.
+    #[test]
+    fn the_override_warns_about_an_ineligible_account_and_proceeds() {
+        let weights = ah_credentials::PolicyWeights::default();
+        let limits = ah_credentials::StoreLimitSnapshots::default();
+        let mut inactive = claude("paused", &[], Some(0));
+        inactive.account.status = ah_credentials::AccountStatus::Inactive;
+        let candidates = vec![inactive, claude("work", &[], Some(10))];
+
+        let selection =
+            override_selection("paused", &candidates, &weights, &limits, at()).expect("proceeds");
+        assert_eq!(selection.pick.chosen.account_name, "paused");
+        assert_eq!(selection.warnings.len(), 1, "{:?}", selection.warnings);
+        assert!(
+            selection.warnings[0].contains("would not have chosen"),
+            "{:?}",
+            selection.warnings
+        );
+        assert!(
+            selection.pick.chosen.score.is_nan(),
+            "an excluded account has no score"
+        );
+
+        // An eligible account warns about nothing.
+        let fine = override_selection("work", &candidates, &weights, &limits, at()).expect("fine");
+        assert!(fine.warnings.is_empty());
+        assert!(fine.pick.chosen.score.is_finite());
+    }
+
+    /// An account that is itself out of quota warns and proceeds, which is
+    /// the case the flag exists for: the operator knows something the store
+    /// does not.
+    #[test]
+    fn the_override_warns_about_an_exhausted_account_and_proceeds() {
+        let weights = ah_credentials::PolicyWeights::default();
+        let candidates = vec![claude("work", &[], Some(100))];
+        let reset_at = at() + chrono::Duration::hours(2);
+        let limits =
+            ah_credentials::StoreLimitSnapshots::from_windows([ah_account_limits::WindowValues {
+                account_id: ah_account_limits::account_id(
+                    ah_credentials::AgentSoftware::Claude,
+                    "work",
+                ),
+                agent: ah_credentials::AgentSoftware::Claude.cli_arg().to_string(),
+                limit_provider: ah_account_limits::LimitProvider::Anthropic,
+                window_kind: ah_account_limits::WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(100.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: ah_account_limits::WindowStatus::Limited,
+                reset_at_ms: Some(reset_at.timestamp_millis()),
+                window_seconds: Some(18_000),
+                observed_at_ms: at().timestamp_millis() - 60_000,
+                source: ah_account_limits::LimitSource::ProviderApi,
+                source_detail: None,
+                device_id: "device-al38".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(1),
+            }]);
+
+        let selection =
+            override_selection("work", &candidates, &weights, &limits, at()).expect("proceeds");
+        assert_eq!(selection.pick.chosen.account_name, "work");
+        let said: String = selection.warnings.join(" | ");
+        assert!(said.contains("out of quota"), "{said}");
+        assert!(said.contains("--account was given"), "{said}");
+    }
+
     /// A directory that does not exist is refused before anything is read,
     /// and so is a path that is not a directory: this command rewrites the
     /// login of whatever it is given, so it checks first.
@@ -537,6 +836,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = RotateArgs {
             home: dir.path().join("absent"),
+            account: None,
             dry_run: false,
             json: false,
         };
@@ -546,6 +846,7 @@ mod tests {
         std::fs::write(&file, b"x").expect("write");
         let not_a_dir = RotateArgs {
             home: file,
+            account: None,
             dry_run: false,
             json: false,
         };
@@ -554,6 +855,7 @@ mod tests {
 
         let ok = RotateArgs {
             home: dir.path().to_path_buf(),
+            account: None,
             dry_run: false,
             json: false,
         };

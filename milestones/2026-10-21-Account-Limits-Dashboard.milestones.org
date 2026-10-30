@@ -7818,7 +7818,16 @@
     joined together.
 
 *** Deliverables
-    - [ ] =ah accounts rotate --home <dir> [--json]=, =--home= required.
+    - [ ] =ah accounts rotate --home <dir> [--account <label>] [--dry-run]
+      [--json]=, =--home= required.
+    - [ ] =--account <label>= overrides the pick: rotate to exactly that
+      account, skipping the policy. A registry name, an alias or
+      =claude:<name>=. **The explicit choice wins**: an account the policy
+      would have passed over, or one the store says is out of quota right
+      now, is still written, each with a warning saying which. Only an
+      impossible rotation is refused — not in the registry, not a Claude
+      account, encrypted, or holding no claude.ai login — because there would
+      be nothing to write. Auto-pick stays the default.
     - [ ] **The pick**: =ah_credentials::selection::candidates_with_live_counts=
       then =score_account= (=crates/ah-credentials/src/selection.rs=), with the
       live session counts and the account-limits store as the
@@ -7870,8 +7879,24 @@
       writes but reports the override; with none set, it does not.
     - Idempotence: rotating to the account that is already active is a no-op
       that says so.
+    - The override: a name, an alias and =claude:<name>= all resolve; an
+      account that is not in the registry is refused and the error names what
+      is; an inactive account and an out-of-quota account are each rotated to
+      with their warning, and an eligible one warns about nothing. =--json=
+      carries =selection= (=auto= or =override=), =requestedAccount= and
+      =selectionWarnings=.
     - The macOS Keychain leg is **NEEDS-LIVE**: it needs the operator's login
       Keychain. The file leg covers both OSes hermetically.
+
+*** Status
+    Implemented (2026-10-30). The decidable half is
+    =ah_credentials::claude_rotation= (the store of a configuration
+    directory, the environment overrides, the login merge, and the pick as an
+    ordering of =score_account='s own results); the command is
+    =ah accounts rotate=. The file leg, the pick, the override, the
+    idempotent no-op and the reporting are tested and were exercised with the
+    built binary against a two-account registry. The Keychain leg is written
+    but unexercised (see Manual steps).
 
 *** Open question, to settle before the Keychain leg
     =ah_macos_keychain::Keychain::add_generic_password= requires a non-empty
@@ -7899,11 +7924,14 @@
     programmatic entry point, this command's pick-and-write pair is it.
 
 *** Manual steps required
-    NEEDS-LIVE, the operator's: run it against a real Claude Code
-    configuration directory with two signed-in accounts, confirm a running
-    instance adopts the new login (the cross-instance adoption of Claude Code
-    2.1.286+), and confirm the macOS Keychain item is updated rather than
-    replaced (no new prompt from Claude Code afterwards).
+    NEEDS-LIVE, and **not against the operator's own =~/.claude=**: they
+    rotate that by hand, and a command still proving itself has no business
+    rewriting the login they work from. When the Keychain leg is exercised it
+    should be against a throwaway configuration directory with its own
+    signed-in accounts, confirming that a running instance adopts the new
+    login (the cross-instance adoption of Claude Code 2.1.286+) and that the
+    Keychain item is updated rather than replaced — no new prompt from Claude
+    Code afterwards, which is what the in-place update is for.
 
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
