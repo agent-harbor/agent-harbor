@@ -1600,20 +1600,21 @@ jobs:
       # "latest" and which the action documents as not deferring to a CLI
       # already on PATH -- so a pin it is not given is installed and then
       # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1786,20 +1787,21 @@ jobs:
       # "latest" and which the action documents as not deferring to a CLI
       # already on PATH -- so a pin it is not given is installed and then
       # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory

@@ -1584,20 +1584,44 @@ jobs:
       # "latest" and which the action documents as not deferring to a CLI
       # already on PATH -- so a pin it is not given is installed and then
       # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Bounded because this step, not the test run, is what has consumed
+      # every Windows job budget so far. Measured on run 40975859051, where
+      # the pin was honoured for the first time: `Build Electron Windows
+      # packages` sat in it for 113 minutes and was killed by its 120-minute
+      # job cap, and shard 1/3 passed 206 minutes still inside it. Both were
+      # silent the whole time -- the action's last sub-step runs `repro exec`
+      # with its stdout and stderr redirected into files and prints them only
+      # on completion, so a step that never completes prints nothing at all.
+      #
+      # The two runs before the pin reached a verdict in this step in 15 and
+      # 18 minutes (failing on the interface-fingerprint mismatch), so 30
+      # minutes is ~1.7x the longest time it has ever taken to decide
+      # anything. What this buys is not a pass: it is a failure that arrives
+      # in 30 minutes instead of 240, that lets the `if: failure()` diagnostic
+      # below actually run, and that returns a scarce self-hosted Windows
+      # runner instead of holding it -- shards 2/3 and
+      # `cache-substitution-windows` were still queued four hours into that
+      # run, waiting behind two shards stuck here.
+      #
+      # GitHub has not always honoured `timeout-minutes` on a step that calls
+      # a composite action; the job cap above remains the backstop if it does
+      # not take effect here.
       - name: Set up the Reprobuild dev environment
+        timeout-minutes: 30
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1813,20 +1837,64 @@ jobs:
       # CORRECT. That is how all three shards died ~16 minutes in on
       # "interface mismatch: expected f002b7ee, active 31fbc6e0".
       #
-      # v0.2.3 is the first release whose Windows archive ships reprobuild's
-      # sources (`repro_interface_artifacts`); v0.2.0-v0.2.2 broke `dev-exec`
-      # on Windows.
+      # WHICH release: the pin has to be one whose `EnvelopeVersion` is the 20
+      # the catalog's fingerprints were computed at, and the window is wider
+      # than it looks. Read out of
+      # `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at
+      # each tag:
+      #
+      #   v0.2.3  v0.2.5  v0.2.6  v0.2.10 | v0.2.12 | v0.2.15  v0.2.16  v0.2.18
+      #     20      20      20      20    |   28    |   29       29       29
+      #
+      # So v0.2.10 is the NEWEST release that still agrees with the catalog --
+      # seven releases of fixes past the v0.2.3 this was pinned at, and the
+      # same version `cache-substitution-windows` already pins for an
+      # unrelated reason (it needs >= v0.2.7). The lower bound is v0.2.3: it
+      # is the first release whose Windows archive ships reprobuild's sources
+      # (`repro_interface_artifacts`), and v0.2.0-v0.2.2 broke `dev-exec` on
+      # Windows. Nothing newer is reachable either: `cache-substitution-windows`
+      # records that v0.2.11 and v0.2.12 cannot run a build at all.
+      #
+      # v0.2.10 has one recorded defect and it does not reach this job: it
+      # lacks reprobuild 11e79544, so two checkout paths derive different
+      # cache keys. That matters where keys must agree ACROSS runners, which
+      # is `cache-substitution-windows`'s subject and not this job's -- the
+      # shards need the dev environment to materialise and the tests to run,
+      # not a key another runner would reproduce.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Bounded because this step, not the test run, is what has consumed
+      # every Windows job budget so far. Measured on run 40975859051, where
+      # the pin was honoured for the first time: `Build Electron Windows
+      # packages` sat in it for 113 minutes and was killed by its 120-minute
+      # job cap, and shard 1/3 passed 206 minutes still inside it. Both were
+      # silent the whole time -- the action's last sub-step runs `repro exec`
+      # with its stdout and stderr redirected into files and prints them only
+      # on completion, so a step that never completes prints nothing at all.
+      #
+      # The two runs before the pin reached a verdict in this step in 15 and
+      # 18 minutes (failing on the interface-fingerprint mismatch), so 30
+      # minutes is ~1.7x the longest time it has ever taken to decide
+      # anything. What this buys is not a pass: it is a failure that arrives
+      # in 30 minutes instead of 240, that lets the `if: failure()` diagnostic
+      # below actually run, and that returns a scarce self-hosted Windows
+      # runner instead of holding it -- shards 2/3 and
+      # `cache-substitution-windows` were still queued four hours into that
+      # run, waiting behind two shards stuck here.
+      #
+      # GitHub has not always honoured `timeout-minutes` on a step that calls
+      # a composite action; the job cap above remains the backstop if it does
+      # not take effect here.
       - name: Set up the Reprobuild dev environment
+        timeout-minutes: 30
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Assert the POST-condition, not the mechanism. The step this replaces
@@ -1841,7 +1909,7 @@ jobs:
       - name: The pinned repro CLI is the one that will run
         shell: bash
         env:
-          REPRO_PIN: v0.2.3
+          REPRO_PIN: v0.2.10
         run: |
           set -euo pipefail
           active="$(repro --version 2>&1 | head -1)"
