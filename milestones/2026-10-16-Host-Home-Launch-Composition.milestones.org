@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
+  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`).
   :last_updated: 2026-10-30
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). Deferred: HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
   :END:
 
 * Introduction
@@ -1304,28 +1304,33 @@
       (=cli_doc_flag_parity= covers other commands), so nothing was
       regenerated.
 
-** HL10: Credential materialization for synced vault objects and .enc accounts (placeholder)
+** HL10: Credential materialization for synced vault objects and .enc accounts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL5
    :complexity: medium
    :END:
 
-   Placeholder. Do this only if it blocks launches of an account pulled from a
-   server.
+   An account pushed from one device and received on a second launches with
+   an explicit =--account= with the host HOME and in an isolated HOME,
+   including an account encrypted at rest on its origin and one known only
+   through the daemon's background sync.
 
 *** Deliverables
-    - [ ] Re-check the finding below once HL5 lands. If a pulled account still
+    - [X] Re-check the finding below once HL5 lands. If a pulled account still
       cannot be launched, read encrypted registry accounts at launch and
       materialize daemon-synced vault objects into the registry. This is the
       planned "AH-M14" of specs/Credential-Minting-and-Sync.md:57 and :280-281.
       No milestone file currently defines AH-M14.
+      Done 2026-10-30: the reading and the materialization landed in
+      Self-Hosted-Fleet M7; the re-check found nothing more to change
+      (=e2e_pulled_account_launches_with_host_home=).
 
 *** Verification
     - test_name: e2e_pulled_account_launches_with_host_home
-      description: An account pushed from one device and pulled on a second launches with `--account` in host and isolated modes, including an encrypted-at-rest origin.
-      file: crates/ah-cli/tests/vault_sync_e2e.rs
-      status: pending
+      description: Through a real =ah server start= process as the relay, device A pushes a plaintext setup-token account and one encrypted at rest; device B joins with =ah credentials device enroll= (which pulls both), and a third account reaches B only through =sync::run_background_pass= (called directly; see the note of 2026-10-30). With =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= and with =--home-isolation isolated=, a stand-in Claude (=AH_CLAUDE_BINARY=) records what it received: the pulled and the background-synced accounts launch with their tokens with the vault locked, the encrypted account launches with its token with =AH_VAULT_PASSPHRASE= set and, without it, fails before the agent starts with the remedy (=ah credentials unlock=, =AH_VAULT_PASSPHRASE=) named. An ambient =ANTHROPIC_API_KEY= is blanked; only host mode keeps the caller's HOME, and the host-home launches write no token under =~/.claude= or =~/.claude*=.
+      file: crates/ah-cli/tests/fleet_credentials_m7.rs
+      status: passing 2026-10-30 on the first run; no product change was needed
 
 *** Implementation Details
     Survey finding:
@@ -1348,7 +1353,7 @@
       only through background sync gives "Account ... not found" until
       =ah credentials pull= runs.
 
-    Run: =just test-rust-package ah-cli e2e_pulled_account_launches_with_host_home=.
+    Run: =just test-rust-package ah-cli -E 'test(e2e_pulled_account_launches_with_host_home)'=.
 
 *** Key Source Files
     - crates/ah-cli/src/credentials/vault_bridge.rs - Registry ⇄ vault bridge.
@@ -1376,9 +1381,24 @@
       =ah credentials pull= is an ordinary registry account and launches.
       What remains blocked is only an explicit =--account= naming an
       encrypted account, or an account the daemon synced but nobody pulled.
-    - [ ] DEFERRED: launching an explicit =--account= encrypted account, and
+    - [X] DEFERRED: launching an explicit =--account= encrypted account, and
       materializing daemon-synced vault objects into the registry
-      (=e2e_pulled_account_launches_with_host_home=).
+      (=e2e_pulled_account_launches_with_host_home=). Done 2026-10-30.
+
+    NOTE (2026-10-30): =e2e_pulled_account_launches_with_host_home= passes in
+    host and isolated mode for a pulled plaintext account, an encrypted-at-rest
+    account with the vault unlocked, the same account with the vault locked
+    (refused with the remedy, the agent never started) and an account known
+    only through the background pass. It lives in
+    =crates/ah-cli/tests/fleet_credentials_m7.rs=, beside the Self-Hosted-Fleet
+    M7 tests whose relay, device enrollment and encrypted-account fixtures it
+    reuses, not in =vault_sync_e2e.rs=, whose relay is a mock. The test calls
+    the background pass directly: the live daemon starts it only for a
+    platform server with an =ah login= session, so it never runs against a
+    single-user =ah server= that authenticates with an API key. That is
+    recorded as an issue
+    (=issues/2026-10-30-daemon-background-sync-never-starts-for-a-self-hosted-api-key-server.org=);
+    it does not affect the launch path HL10 covers.
 
 ** HL11: Fail-fast non-interactive launches and no test credentials in production (from the first fleet matrix)
    :PROPERTIES:
