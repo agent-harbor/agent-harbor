@@ -5,6 +5,7 @@
   :status: open
   :recorded: 2026-10-29
   :observed_in: agent-harbor @ 631577865d7 (code read on =agents=; the sandbox runs no daemon, so nothing below is a timing)
+  :reconfirmed: 2026-10-30 @ b1435724947 (=agents=), from a CLI-surface audit; every citation below re-read, none moved
   :area: crates/ah-cli/src/session_cmd.rs, crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-rest-api-contract/src/types.rs, specs/REST-Service/API.md
   :END:
 
@@ -93,6 +94,26 @@
   =/dev/null=), so the wire size and the recording scan are established from the
   code above and not timed. The scaling claim does not depend on a timing: the
   response body is the table and the reconciliation loop is over the table.
+
+  *Re-confirmed 2026-10-30 at b1435724947.* The =Show= arm still calls
+  =fetch_all_sessions= (=session_cmd.rs:1127=, the function at =:4571=);
+  =session_list_requests_full_reconciliation= still keys on =per_page == Some(0)=
+  (=handlers/sessions.rs:4099=) and =session_list_prefix_limit= returns no bound
+  for it (=:4149=); =FilterQuery= (=types.rs:7459=) still has no parent field,
+  =SessionView= (=types.rs:3325=) still has no child field, and =services.rs:74=
+  and =:121= still read =next_page: None, // TODO: Implement pagination=. No
+  milestone plans a parent filter or a view-side child count
+  (=grep -ri 'parent filter\|childSessionIds' milestones/= is empty), so this
+  record stays the home for both.
+
+  One addition. The short-id form pays the table *twice*: =ah session show
+  <prefix>= first runs =resolve_session_id_prefixes=, whose =resolve_rest_slot=
+  probes =GET /sessions/{prefix}=, gets 404, and then calls =list_rest_target=
+  → =list_all_session_ids= → the same =fetch_all_sessions= (=session_cmd.rs:2029=,
+  =session_id_resolve.rs:430=, =session_cmd.rs:4559=) to expand the prefix — and
+  the =Show= arm then fetches the table again for the child count. The full-id
+  form (=is_full_session_id=) skips the first. The fix proposed below removes the
+  second; the first is the prefix feature's own cost and is out of scope here.
 
 * Expected
 
