@@ -476,3 +476,129 @@
    no version recorded beside it, and the catalog has no CI to notice. Pinning
    the consumer side, which is what this fix does, is the containment, not the
    cure.
+
+* 2026-10-30: the pin is honoured, and the shard still does not reach its test step
+
+  Run 40975859051 is the first run on which the forwarded pin took effect, and
+  it answers two questions and opens one.
+
+** The forwarding works, measured rather than inferred
+
+   `Build Electron Windows packages`, job 123803585969, logs the nested
+   installer saying what the standalone one says:
+
+   #+begin_example
+   23:58:47  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- standalone, @32f11f83
+   00:13:17  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- NESTED, @dev
+   #+end_example
+
+   Every previous run has the second line reading 0.2.17. The mechanism the
+   section above describes -- the nested `setup-reprobuild` defaults to
+   `latest`, installs it, and overwrites a pin given only to the standalone
+   step -- is therefore confirmed, and so is the one-line-per-call-site fix.
+
+   No shard reported `interface mismatch: expected f002b7ee, active 31fbc6e0`
+   on this run. That failure is gone.
+
+** The pin was the oldest release that could have been chosen, not the newest
+
+   The section above says v0.2.3 because it is "the first release whose
+   Windows archive ships reprobuild's sources". True, and it is a LOWER bound
+   that was being used as the answer. `EnvelopeVersion`, which is what the
+   fingerprints are hashed at, reads out of
+   `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at each
+   tag:
+
+   | tag     | EnvelopeVersion | agrees with the catalog's f002b7ee |
+   |---------+-----------------+------------------------------------|
+   | v0.2.3  |              20 | yes                                |
+   | v0.2.5  |              20 | yes                                |
+   | v0.2.6  |              20 | yes                                |
+   | v0.2.10 |              20 | yes                                |
+   | v0.2.12 |              28 | no                                 |
+   | v0.2.15 |              29 | no                                 |
+   | v0.2.16 |              29 | no                                 |
+   | v0.2.18 |              29 | no                                 |
+
+   So the window is v0.2.3-v0.2.10 and v0.2.10 is its newest member -- seven
+   releases of fixes past the pin, and the same version
+   `cache-substitution-windows` already pins because it needs >= v0.2.7.
+   Nothing newer is reachable regardless: that job's own note records that
+   v0.2.11 and v0.2.12 cannot run a build at all. v0.2.10's one recorded
+   defect is cross-runner cache-key derivation, which is that job's subject
+   and not a shard's. `842f9cdb27` moves all five call sites to v0.2.10.
+
+** What the shard now dies of instead
+
+   `Set up the Reprobuild dev environment` stops returning.
+
+   | job                   | time in that step | ended by          |
+   |-----------------------+-------------------+-------------------|
+   | build-electron-windows|           113 min | 120-min job cap   |
+   | windows-x64 (1/3)     |           240 min | 240-min job cap   |
+   | windows-x64 (3/3)     |      >200 min     | cancelled with the run |
+
+   Against 15 minutes (40853255413) and 18 minutes (40518663612) to a verdict
+   on the two runs before the pin. The fingerprint mismatch was a FAST
+   failure; passing the fingerprint check leads somewhere slower.
+
+   The step is silent for all of it, by construction. Inside
+   `setup-dev-env@dev` the last sub-step is `Verify Reprobuild
+   development-environment execution`, which runs
+
+   #+begin_example
+   if repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
+       > "$witness_out" 2> "$witness_err"; then
+   #+end_example
+
+   and prints the captured files only after the command returns. A step that
+   never returns prints nothing at all, which is why 113 and 240 minutes of
+   log contain one `##[endgroup]` and then `##[error]The operation was
+   canceled.`
+
+   That sub-step's own comment describes the same shape of hang and dates it:
+
+   #+begin_quote
+   A command substitution waits for EOF from EVERY process holding its pipe,
+   and on Windows `repro exec` leaves runquotad.exe running with the inherited
+   stdout and stderr. The capture then never returns and the job sits in this
+   step until its timeout (2026-10-23: every win-hms job, 240 min).
+   #+end_quote
+
+   The file capture was the fix for the command-substitution form. With files,
+   bash waits for `repro exec` itself -- so what is happening now is that
+   `repro exec` itself does not exit. Whether that is the same daemon-lifetime
+   defect reached by another path is not established here.
+
+** Not fixable from this repository, so it is bounded instead
+
+   The hang is in `metacraft-labs/metacraft-github-actions/setup-dev-env@dev`.
+   `842f9cdb27` puts `timeout-minutes: 30` on the step at both Windows call
+   sites -- about 1.7x the longest this step has ever taken to decide
+   anything.
+
+   This does not buy a pass. It buys:
+
+   - a failure in 30 minutes instead of 240;
+   - a run of the `if: failure()` diagnostic step that sits right after it,
+     which a cancellation skips;
+   - the return of a scarce self-hosted Windows runner. On 40975859051,
+     shard 2/3 and `cache-substitution-windows` were still QUEUED four hours
+     in, waiting behind two shards stuck in this step. One hang cost three
+     jobs, not one.
+
+   GitHub has not always honoured `timeout-minutes` on a step that calls a
+   composite action; the job cap remains the backstop.
+
+** Still open, restated
+
+   Two things, now clearly separate.
+
+   1. The cross-repo defect: a published interface fingerprint silently
+      rebinds on an envelope bump with no version recorded beside it, and the
+      catalog has no CI to notice. Pinning the consumer is containment. An
+      llm-agent catalog republished at EnvelopeVersion 29 would let this
+      repository track `latest` again.
+   2. `repro exec` not returning on Windows under a v0.2.3-v0.2.10 CLI. This
+      is what now stands between the shards and their test step, and it is
+      upstream of this repository in both senses.
