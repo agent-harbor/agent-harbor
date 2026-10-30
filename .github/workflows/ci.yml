@@ -1968,6 +1968,44 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          # FIRST, because it is the only record of the failure this job now
+          # has: what `repro exec` printed before the 30-minute step bound
+          # killed it. `setup-dev-env`'s witness sub-step redirects both of
+          # its streams into files under RUNNER_TEMP and prints them only
+          # after the command RETURNS -- so a command that never returns
+          # prints nothing, which is why 113 and 240 minutes of that step on
+          # run 40975859051 contain one `##[endgroup]` and then a
+          # cancellation. The capture files outlive the timeout; the sub-step
+          # that would have printed them does not. `$$` in their names is
+          # that shell's pid, so they are matched by glob.
+          #
+          # Bounded with `tail -c`: materialization output can carry a single
+          # multi-kilobyte PATH line.
+          echo "::group::setup-dev-env witness capture (what repro exec printed before the bound)"
+          shopt -s nullglob
+          witnessed=false
+          for f in "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.out \
+                   "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.err; do
+            witnessed=true
+            echo "-- ${f##*/} ($(wc -c <"$f" 2>/dev/null || echo 0) bytes) --"
+            tail -c 4000 "$f" 2>/dev/null || true
+            echo
+          done
+          if [ "$witnessed" != true ]; then
+            echo "absent: no witness capture under ${RUNNER_TEMP:-/tmp}."
+            echo "That means the step failed BEFORE the witness ran, so read the steps above it."
+          fi
+          echo "::endgroup::"
+          # Whether materialization was substituting or building. A store with
+          # paths but no progress says the cache was reachable; an empty one
+          # says every path was going to be built on this runner.
+          echo "::group::reprobuild store"
+          for root in "${REPRO_STORE_ROOT:-}" "$HOME/.local/share/reprobuild" "$HOME/.reprobuild"; do
+            [ -n "$root" ] && [ -d "$root" ] || continue
+            echo "-- $root: $(find "$root" -maxdepth 2 2>/dev/null | wc -l) entries at depth<=2 --"
+            find "$root" -maxdepth 2 -newermt '40 minutes ago' 2>/dev/null | head -10 || true
+          done
+          echo "::endgroup::"
           sib="$(dirname "$GITHUB_WORKSPACE")/reprobuild-llm-agent-packages"
           echo "::group::sibling catalog ($sib)"
           if [ -d "$sib/.git" ]; then
