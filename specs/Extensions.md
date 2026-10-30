@@ -1039,12 +1039,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                      | Cursor             | Goose                     | Codex         |
-| ---------- | -------------------------------- | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md` | (n/a)              | (n/a)                     | (n/a)         |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
 | MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                   | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain  |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the

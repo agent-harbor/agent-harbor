@@ -332,7 +332,11 @@ let
     then
       true
     else
-      throw "E2 assertion failed: the unit must declare the account it runs the daemon as in AH_ENROLLMENT_SERVICE_USER; got ${builtins.toJSON (unit.environment.AH_ENROLLMENT_SERVICE_USER or null)} and, with user = svc-ah, ${builtins.toJSON (userUnit.environment.AH_ENROLLMENT_SERVICE_USER or null)}";
+      throw "E2 assertion failed: the unit must declare the account it runs the daemon as in AH_ENROLLMENT_SERVICE_USER; got ${
+        builtins.toJSON (unit.environment.AH_ENROLLMENT_SERVICE_USER or null)
+      } and, with user = svc-ah, ${
+        builtins.toJSON (userUnit.environment.AH_ENROLLMENT_SERVICE_USER or null)
+      }";
 
   allChecks = [
     assertWantedByEmpty

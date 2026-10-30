@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved
+  :status: PARTLY resolved -- one of the two tests in this family still takes both graces (see 2026-10-30)
   :recorded: 2026-10-13
   :observed_in: code inspection after moving ProcessTree::stop onto Retirement (branch fix/unsandboxed-stop-reaps-agent-tree)
   :area: crates/ah-proc-contain/src/retirement.rs; crates/ah-proc-contain/src/linux/process_tree/mod.rs
@@ -104,3 +104,71 @@
   (=an_unreadable_state_is_an_exit_only_when_the_pid_is_gone=) covers both
   branches deterministically on any host, by asserting =Hidden=/=Unknown= for
   the test's own PID is not an exit and for an absent PID is.
+
+* 2026-10-30: I closed this too early -- the sibling test still takes both graces
+
+  `Rust tests | x86_64-linux` on run 41006370744, the first run on which that
+  gate ever finished its test step:
+
+  #+begin_example
+  FAIL [25.099s] ah-proc-contain
+    linux::process_tree::tests::a_stopped_leftover_is_continued_so_it_can_act_on_sigterm
+  25.002995342s (term_grace 15s + kill_grace 10s = 25s);
+  probe before the stop: Live(Stat { ppid: 69279, start: 7834109, zombie: false }),
+  /proc restricted: true
+  #+end_example
+
+  That is this issue's signature exactly: the stall is `term_grace +
+  kill_grace` to the millisecond, and `/proc` is restricted.
+
+** What I verified, and what I did not
+
+   The fix recorded above was verified against
+   `an_unreadable_state_is_an_exit_only_when_the_pid_is_gone`, which is the
+   test this issue was written from, and I ran the whole crate on home-pc:
+   `152 tests run: 152 passed, 10 skipped`. Both are true and neither was
+   enough.
+
+   `a_stopped_leftover_is_continued_so_it_can_act_on_sigterm` was among those
+   152 passes. It passes on home-pc because home-pc's `/proc` is not
+   restricted, so the scenario this issue is about never arises there. The
+   suite is the same size in both places (161 filtered + 1 run = 162 = 152 +
+   10), so nothing was added between: the test was simply green for a reason
+   unrelated to the fix, and I read a green crate as a closed issue.
+
+   The honest statement of what the earlier fix established is narrower than
+   what I wrote: it fixed the unreadable-state case, on a host where the
+   unreadable-state case can be provoked, and said nothing about the stopped
+   case under a restricted `/proc`.
+
+** What the new evidence says about where the remaining stall is
+
+   Worth writing down, because it narrows it without my guessing at a fix.
+
+   Three assertions in that test PASSED: `report.killed.is_empty()`,
+   `report.remaining.is_empty()` and `marker.exists()`. So the shell received
+   its `SIGCONT`, ran its `SIGTERM` trap, wrote its marker and exited, and
+   nothing ever had to `SIGKILL` it. The stop did the right thing. Only the
+   NOTICING took 25 seconds, which is the distinction the test's own comment
+   was added to draw -- "the elapsed time alone cannot distinguish 'the exit
+   was noticed late' from 'the shell was slow to die', and the two want
+   opposite fixes". It is the former.
+
+   `wait_for_exit` already carries a long comment about precisely this, and
+   the rule it settled on -- watch a member unless `Probe::exited` says it is
+   KNOWN to have exited, so a `Hidden` member is still watched -- is in force.
+   So the remaining stall is somewhere other than the decision to watch: with
+   `killed` empty the loop never escalated, which does not fit a plain "waited
+   out term_grace then kill_grace" reading and needs the code in front of
+   someone, not a hypothesis from a log.
+
+** Why it is not fixed here
+
+   It cannot be reproduced on any host this campaign has: home-pc's `/proc` is
+   not restricted, and the two gpu-server guests that restrict it are CI
+   runners. Writing a fix against a 25-second log line, for a path whose last
+   fix I over-claimed, is how this issue got closed early the first time. It
+   needs either a host with `hidepid` to iterate on or a test that fakes the
+   restriction, and the second is probably the better artefact: this family
+   has now cost two debugging sessions for want of a way to provoke it off a
+   CI runner.

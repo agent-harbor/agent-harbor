@@ -778,6 +778,28 @@
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+
+        # bindgen drives libclang DIRECTLY, so it inherits none of the include
+        # paths the cc wrapper passes to a normal compile. On Nix there is no
+        # /usr/include to fall back on, so a bare `clang -include stdio.h` in
+        # this shell fails -- and so does whisper-rs-sys's build script, with
+        #
+        #   Unable to generate bindings: clang diagnosed error:
+        #   ./whisper.cpp/ggml/include/ggml.h:214:10: fatal error:
+        #   'stdio.h' file not found
+        #
+        # That is what turned `lint` red in `Run Lint` on 2026-10-30
+        # (41006370744, runner gpu-server-002-agent-harbor-002). It had passed
+        # twice on gpu-server-001, which is the tell: nothing about the hosts
+        # differs except whether `whisper-rs-sys` was already built in the
+        # persistent CARGO_TARGET_DIR. A build that only works from a warm
+        # cache is a build that fails on whichever runner draws the cold one.
+        #
+        # The flags come from the cc wrapper's own `nix-support` files rather
+        # than from hardcoded store paths, so this carries no compiler or libc
+        # version to keep in sync, and `-idirafter` for clang's builtin headers
+        # keeps them BEHIND libc's -- the ordering the wrapper itself uses.
+        export BINDGEN_EXTRA_CLANG_ARGS="$(cat ${pkgs.stdenv.cc}/nix-support/libc-cflags 2>/dev/null || true) $(cat ${pkgs.stdenv.cc}/nix-support/cc-cflags 2>/dev/null || true) -idirafter ${pkgs.llvmPackages.libclang.lib}/lib/clang/${pkgs.lib.versions.major pkgs.llvmPackages.libclang.version}/include''${BINDGEN_EXTRA_CLANG_ARGS:+ $BINDGEN_EXTRA_CLANG_ARGS}"
         export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
         export ORT_PREFER_DYNAMIC_LINK=1
         ${pkgs.lib.optionalString isDarwin ''

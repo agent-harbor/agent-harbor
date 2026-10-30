@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """An Extension's MCP server reaches an allow-listed session; no other MCP server does.
 
     t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah AH [--claude CLAUDE]
