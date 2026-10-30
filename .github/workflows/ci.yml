@@ -362,7 +362,30 @@ jobs:
 
     name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    # 180 could not hold the Linux leg, and not because anything hung. On run
+    # 40975859051 `Rust tests | x86_64-linux (1/1)` was cancelled at 180m34s
+    # with `Run library-unit tests (shard 1/1)` 67.7 minutes in and still
+    # going. Everything before that step had taken 112 minutes:
+    #
+    #   31.8  Check compilation
+    #   28.7  Build cgroup enforcement test binaries (Linux)
+    #   22.8  Run complete plugin-host package tests
+    #   28.4  the other 19 steps together
+    #
+    # So the cap was spent before the unit tests had a verdict, and the true
+    # cost of that step is not even known -- only that it exceeds 67.7
+    # minutes. 240 gives it the 112 it needs for setup plus a budget for the
+    # tests twice the longest reading there is.
+    #
+    # The same step on aarch64-darwin takes 35 minutes, 25 of which were five
+    # `devshell` tests hitting nextest's 300s timeout one after another;
+    # `901a13d107` bounds the `nix` probes those tests wait on, so the step
+    # should lose that quarter-hour on every platform. That is a reason to
+    # expect the figure to come down, not a reason to leave the cap where a
+    # measurement has already shown it cannot fit: `timeout-minutes` is a cap,
+    # not a reservation, and the darwin leg finishes in 90 minutes under
+    # either number.
+    timeout-minutes: 240
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
