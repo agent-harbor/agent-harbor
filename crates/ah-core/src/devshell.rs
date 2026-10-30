@@ -78,9 +78,14 @@ async fn nix_stdout(args: &[&str], deadline: Duration) -> NixOutcome {
 /// Every `nix` invocation it makes is on a deadline
 /// ([`NIX_LIVENESS_DEADLINE`], [`NIX_EVAL_DEADLINE`]), so a `nix` that is
 /// slow or wedged for reasons that have nothing to do with this flake costs
-/// a bounded amount of time and then the regex fallback answers. The names
-/// are best effort by construction -- the fallback chain says so -- so a
-/// bounded wrong-but-useful answer is better than an unbounded right one.
+/// a bounded amount of time and then the regex fallback answers.
+///
+/// That trade has a cost `.config/nextest.toml` names: the regex cannot see
+/// devshells defined through an overlay or a `let`, so a deadline can turn a
+/// complete answer into a quietly incomplete one. Whenever a deadline is what
+/// sent this to the regex it logs a warning saying so, which is the part the
+/// objection was actually about -- the names are best effort by construction,
+/// but "best effort" has to be visible at the moment it degrades.
 pub async fn devshell_names(root: &Path) -> Result<Vec<String>> {
     let flake_path = root.join("flake.nix");
     if !flake_path.exists() {
@@ -107,13 +112,35 @@ pub async fn devshell_names(root: &Path) -> Result<Vec<String>> {
 
         // A `nix` that ran out of time on ONE system's `devShells` will run
         // out of time on every system's, so the second strategy is skipped
-        // rather than paid for. Asking anyway cost each of the five tests
-        // below a second `NIX_EVAL_DEADLINE`: 2026-10-30, `Rust tests |
-        // aarch64-darwin`, they stopped timing out (the bound did that) and
-        // started reporting `SLOW [>240.000s]` instead -- two deadlines back
-        // to back. A `nix` that ANSWERED and said no is a different case, and
-        // still worth the second question.
-        if !timed_out {
+        // rather than paid for. Asking anyway cost each of the five devshell
+        // tests a second `NIX_EVAL_DEADLINE` back to back. A `nix` that
+        // ANSWERED and said no is a different case, and still worth the
+        // second question.
+        if timed_out {
+            // The one thing `.config/nextest.toml` asks of a bound here.
+            //
+            // Its devshell override argues against bounding these calls at
+            // all, and the reason is exact: "a timeout there would make a
+            // healthy-but-slow flake fall through to the regex parse, which
+            // cannot see devshells defined through overlays or let-bindings.
+            // That trades a visible timeout for a silently wrong answer in
+            // production."
+            //
+            // The objection is to the SILENCE, and it is right. A flake whose
+            // `devShells` are built by an overlay or bound in a `let` has
+            // names the regex cannot see, so a caller that gets the regex's
+            // answer after a deadline has an incomplete list and no reason to
+            // doubt it. So say so. The list is still returned -- a bounded
+            // partial answer is what the fallback chain is for -- but it is no
+            // longer indistinguishable from a complete one.
+            tracing::warn!(
+                flake = %flake_path.display(),
+                deadline_secs = NIX_EVAL_DEADLINE.as_secs(),
+                "`nix eval` did not answer within its deadline; falling back to parsing \
+                 flake.nix with a regex. Devshells defined through an overlay or a \
+                 let-binding are invisible to that parse, so this list may be incomplete."
+            );
+        } else {
             // Fallback: try to get all devShells regardless of system
             if let Ok(shells) = devshell_names_all_systems(&flake_path).await {
                 return Ok(shells);

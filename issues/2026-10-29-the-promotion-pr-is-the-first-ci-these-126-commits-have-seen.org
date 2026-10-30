@@ -383,3 +383,67 @@
    So: a cancellation says the cap was reached, not that the cap was wrong.
    Raise a cap when a measurement shows the work exceeds it; when the work is
    unbounded because a cache missed, the cache is the subject.
+
+* 2026-10-30: two claims of mine this run refuted
+
+  Both are about the five `devshell` tests, and both are the same mistake in
+  different clothes: reading one run as proof.
+
+** The timeouts did not stop because of my fix
+
+   I wrote, after seeing `19673 passed, 2 failed, 0 timed out` on
+   aarch64-darwin, that the five `devshell` timeouts were gone and that
+   `901a13d107` was why. The first half is true and the second is not
+   established.
+
+   `.config/nextest.toml` already carried an override for exactly these tests
+   -- `filter = '(package(=ah-core) & test(/^devshell::tests::/)) |
+   (package(=ah-cli) & test(/^task::tests::test_devshell_/))'`, 60s x 5 = 300s
+   -- and that is the budget they now pass under, reporting `SLOW [>240.000s]`
+   rather than `TIMEOUT [300.017s]`. My bound plausibly moved them from over
+   300s to about 240s, which is two `NIX_EVAL_DEADLINE`s back to back and fits.
+   But that override's own comment says why one pair of runs cannot settle it:
+
+   #+begin_quote
+   A caution for anyone reading a single run as evidence here: the same linux
+   suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+   run-to-run variance of that size, one before/after pair cannot establish
+   that a timeout change fixed anything.
+   #+end_quote
+
+   Which is precisely what I did. The honest claim is that the tests passed on
+   this run, inside a budget that predates my change.
+
+** Bounding those calls was a decision already taken, against
+
+   The same comment rules out the fix I made, with a reason I had not
+   considered:
+
+   #+begin_quote
+   Deliberately NOT fixed by bounding the `nix eval` calls in
+   `devshell_names`: a timeout there would make a healthy-but-slow flake fall
+   through to the regex parse, which cannot see devshells defined through
+   overlays or let-bindings. That trades a visible timeout for a silently
+   wrong answer in production.
+   #+end_quote
+
+   That is a real defect in `901a13d107`, and reverting is not obviously the
+   answer either: the author's own entry concedes the 300s budget "is
+   insurance against a slow start, NOT against a held GC lock", and a user
+   whose `nix` is wedged behind a GC lock waits minutes for a name list.
+
+   What the objection is actually about is the SILENCE -- "a silently wrong
+   answer" -- so that is what is fixed. The bound stays; whenever a deadline
+   is what sent the call to the regex, it now logs a warning naming exactly
+   what the regex cannot see. A bounded partial answer is what a fallback
+   chain is for; one indistinguishable from a complete answer is not.
+
+** The lesson, since it is the third time in this campaign
+
+   `lint` and `commercial-platform-pg` were raised from cancellations that
+   turned out not to be budget problems. The restricted-`/proc` issue was
+   closed on a green crate that was green for an unrelated reason. And these
+   two. Each time the error was treating one observation as a mechanism. The
+   measurements in this file are worth more than the conclusions drawn from
+   them in the same hour, and where a repository already argues a case in a
+   comment, that argument is evidence too.
