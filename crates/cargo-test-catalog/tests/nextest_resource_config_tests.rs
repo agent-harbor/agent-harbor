@@ -10038,8 +10038,13 @@ fn run_nextest_test_group_semantics_check(
     // ~1 s, which is well within budget regardless of contention.  The
     // assertions below still validate the live nextest config because
     // show-config reads `.config/nextest.toml` independent of build state.
+    //
+    // No `CARGO_INCREMENTAL` override, for the reason given at
+    // `pgcrypto_resolution_metadata`: a value other than the ambient one is a
+    // different profile, so this call kept a private, non-incremental copy of
+    // every crate it builds and rebuilt it from scratch after any change below
+    // `ah-command-trace-e2e-tests`.
     nested_cargo(root)
-        .env("CARGO_INCREMENTAL", "0")
         .args([
             "nextest",
             "show-config",
