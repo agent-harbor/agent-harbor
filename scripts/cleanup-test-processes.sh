@@ -159,6 +159,11 @@ read_proc_suite_identity() {
   proc_suite_run_id_count=0
   proc_suite_owner_pid_count=0
   proc_suite_owner_start_time_count=0
+  # `grep -z` hands Bash only the three identity entries. Looping over every
+  # entry in Bash was the hottest line of a wrapper run: test processes inherit
+  # the dev shell's environment (~190 KB, ~500 entries), and the scans of one
+  # run of the wrapper-spawning checks iterated 157 000 entries on hms at load
+  # ~220 (2026-10-30). Counting duplicates is unchanged: each entry is a record.
   while IFS= read -r -d '' entry; do
     case "$entry" in
     AH_TEST_SUITE_RUN_ID=*)
@@ -174,7 +179,8 @@ read_proc_suite_identity() {
       proc_suite_owner_start_time_count=$((proc_suite_owner_start_time_count + 1))
       ;;
     esac
-  done <"/proc/$pid/environ" 2>/dev/null || true
+  done < <(grep -z -a -E '^AH_TEST_SUITE_(RUN_ID|OWNER_PID|OWNER_START_TIME)=' \
+    "/proc/$pid/environ" 2>/dev/null || true)
 }
 
 proc_suite_identity_is_marked() {
@@ -279,27 +285,36 @@ proc_source() {
   # executable names that this cleanup routine can possibly own before reading
   # their command lines. Linux truncates `comm` to 15 bytes; keep the matching
   # names below in that representation.
-  for comm_path in /proc/[0-9]*/comm; do
-    [[ -r "$comm_path" ]] || continue
-    if ! IFS= read -r comm <"$comm_path"; then
-      continue
-    fi
-    case "$comm" in
-    ah | ah-rest-server | scripted-agent | amp | claude | codex | copilot | gemini | llm-api-proxy | ah-fs-snapshot* | agentharborfs-daemon | node | wezterm-mux-ser) ;;
-    *) continue ;;
-    esac
-
+  #
+  # One `grep` reads every `comm` file and prints only the matching ones as
+  # `/proc/<pid>/comm:<name>`. Reading ~2 000 of them in a Bash loop cost
+  # 0.3-0.5s of CPU per scan, a wrapper run makes five scans (two at startup,
+  # three at exit), and on hms at load ~300 (32 cores) that CPU time stretched
+  # one `run-test-suite.sh true` to 8-9s, most of the budget of the
+  # `run_test_suite_*` checks that start it three times. `-s` drops processes
+  # that exit mid-scan; an unreadable `comm` was skipped before as well.
+  local comm_matches=()
+  mapfile -t comm_matches < <(
+    grep -s -H -x -E \
+      'ah|ah-rest-server|scripted-agent|amp|claude|codex|copilot|gemini|llm-api-proxy|ah-fs-snapshot.*|agentharborfs-daemon|node|wezterm-mux-ser' \
+      /proc/[0-9]*/comm
+  )
+  for comm_path in "${comm_matches[@]}"; do
+    comm_path=${comm_path%%/comm:*}
     pid=${comm_path#/proc/}
-    pid=${pid%/comm}
     [[ "$pid" == "$$" ]] && continue
 
+    # A process matched by the `grep` above may exit before this read; the
+    # braces make the failed redirection itself quiet, not just the loop.
     ppid=""
-    while read -r key value _; do
-      if [[ "$key" == "PPid:" ]]; then
-        ppid="$value"
-        break
-      fi
-    done <"/proc/$pid/status" 2>/dev/null || true
+    {
+      while read -r key value _; do
+        if [[ "$key" == "PPid:" ]]; then
+          ppid="$value"
+          break
+        fi
+      done <"/proc/$pid/status"
+    } 2>/dev/null || true
     [[ -n "$ppid" ]] || continue
 
     # Keep one physical output line per process. Arguments may legally contain
@@ -462,9 +477,10 @@ is_owned_daemon_child() {
 is_owned_proc_daemon_child() {
   local pid="$1" arg env_entry executable
   local argv=()
-  while IFS= read -r -d '' arg; do
-    argv+=("$arg")
-  done <"/proc/$pid/cmdline" 2>/dev/null || return 1
+  # One `mapfile` instead of a Bash loop per argument (see
+  # read_proc_suite_identity). It tolerates a process that is gone.
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  mapfile -d '' -t argv <"/proc/$pid/cmdline" 2>/dev/null || return 1
   [[ "${#argv[@]}" -gt 0 ]] || return 1
 
   executable=${argv[0]}
@@ -576,6 +592,14 @@ is_owned_proc_daemon_child() {
   done
   [[ "$recording_owned" == "1" ]] || return 1
 
+  # An exact, whole-record match, read in bulk (see read_proc_suite_identity).
+  # `grep` would split a pattern at a newline, so such a root is compared in
+  # Bash as before.
+  if [[ "$repo_root" != *$'\n'* ]]; then
+    grep -z -a -q -x -F -e "AH_TEST_WORKTREE_ROOT=$repo_root" "/proc/$pid/environ" 2>/dev/null
+    return
+  fi
+  local env_entry
   while IFS= read -r -d '' env_entry; do
     if [[ "$env_entry" == "AH_TEST_WORKTREE_ROOT=$repo_root" ]]; then
       return 0
@@ -754,7 +778,7 @@ collect_test_pids() {
 }
 
 collect_unique_test_pids() {
-  collect_test_pids | sort -n | uniq
+  collect_test_pids | sort -nu
 }
 
 intersect_pids() {
