@@ -10,6 +10,12 @@
 #   3. the server logged its `third_party_posture` line, and that line names the
 #      third-party refusal.
 #
+# and, as a FOURTH condition on the verdict rather than a reported check, that
+# the server THIS RUN started is the process holding that bind address and is
+# still running. See "WHY A FOURTH CONDITION ON THE VERDICT" below: checks 1-3
+# are each a true statement about what they measure, and their conjunction is
+# still not "the stack is up".
+#
 # Usage:
 #   just smoke-hosted-local                        # expect the stack UP
 #   just smoke-hosted-local-with-negative-control  # both arms, one command
@@ -46,9 +52,9 @@
 # still logs a perfectly good posture line and dies. Check 3 alone would
 # therefore go green against a dead process. Check 2 alone would go green
 # against the single-user surface, which boots and answers and arms no
-# interlock whatsoever. The verdict is the AND of all three, and the per-check
-# report below prints each one separately so a partial result is readable
-# rather than collapsing into one word.
+# interlock whatsoever. The verdict is the AND of all three -- and of the fourth
+# condition below -- and the per-check report prints each check separately so a
+# partial result is readable rather than collapsing into one word.
 #
 # Which failures land where, measured 2026-10-30 on this host against
 # agent-harbor `c80c7fd3ad0` + platform `9a25b4c8`: with PostgreSQL entirely
@@ -60,6 +66,38 @@
 # down arm reports 0/3, not 1/3. The "posture logged by a doomed process" case
 # is the narrower one where that product pool connects and a hosted-cell
 # principal is wrong -- a missing `ah_maintenance_login`, say.
+#
+# ---------------------------------------------------------------------------
+# WHY A FOURTH CONDITION ON THE VERDICT
+# ---------------------------------------------------------------------------
+#
+# Because checks 1-3 can all be true at once while this run's own server is
+# dead. The case is a FOREIGN hosted server -- one left behind by a previous
+# run, or serving another worktree -- that already holds the bind address:
+#
+#   - check 2's `curl` gets its 200 from THAT process on the loop's first
+#     iteration, so it breaks out before the `kill -0` guard further down that
+#     same loop is ever evaluated;
+#   - this run's own server logs its posture line BEFORE it binds (the line sits
+#     in the pre-side-effect block, as above), so it logs a perfectly good
+#     posture line and only then dies with EADDRINUSE -- which makes check 3
+#     green as well.
+#
+# Measured on this host 2026-10-30, against agent-harbor `6be833c22f9` with a
+# second hosted server holding 127.0.0.1:8090: `3/3 checks passed;
+# stack_up=yes`, exit 0, with this run's server dead. Every individual report
+# was true. "Something answers on the bind address" and "our server is serving"
+# are different propositions, and the conjunction of checks 1-3 establishes only
+# the first. The negative control cannot catch this one either: it names "a port
+# some other process is holding" as a vacuous-pass shape, but it demonstrates
+# the instrument can read a negative, not that a green is attributable to the
+# process this run started.
+#
+# So the verdict additionally requires the stronger proposition, and it is a
+# condition on the verdict rather than a fourth reported check: checks 1-3 each
+# measure something about the deployment and say so on their own line, while
+# this one is a question about the identity of the process that was measured --
+# the premise the other three share, not a fourth peer to them.
 #
 # ---------------------------------------------------------------------------
 # THE NEGATIVE CONTROL
@@ -260,16 +298,121 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Condition 4 -- the server THIS RUN started is the one holding the bind
+# address, and it is still running.
+# ---------------------------------------------------------------------------
+# See "WHY A FOURTH CONDITION ON THE VERDICT" in the header for the defect this
+# closes. What follows is how it is established.
+#
+# A bare `kill -0 "$server_pid"` here would NOT have caught the measured case,
+# and it is worth being precise about why, because it is the obvious form and it
+# is racy. The boot order is: posture line, then the hosted cell's three pools,
+# then the listener bind. Check 3 returns the instant the posture line appears,
+# so the verdict is reached while the process is still opening pools -- alive,
+# and a second or two away from dying on EADDRINUSE. In the 2026-10-30 run the
+# server's own log ends mid-pool-open, before it ever reached the bind.
+#
+# The decisive signal is the server's own announcement of the port it ACTUALLY
+# bound: `PORT_ANNOUNCEMENT_PREFIX` (crates/ah-rest-server/src/server.rs:115),
+# printed from `serve_with_shutdown` (server.rs:4272). That method consumes a
+# `BoundServer`, which exists only once `TcpListener::bind` has returned `Ok`
+# (server.rs:3158) -- so the line cannot be printed by a process that lost the
+# bind race, and `addr` is the listener's real `local_addr`, not the requested
+# one. server.rs calls it a machine-readable protocol for a parent process to
+# discover the bound port; this script is that parent.
+#
+# Both halves are required. The announcement attributes the socket to our
+# process; `kill -0` says it is still there when the verdict is computed, since
+# a server can announce its port and then die on something that follows. The
+# port is compared rather than merely matched, which is also this pattern's own
+# discriminator: a matcher gone slack would have to yield the configured port
+# number as well to pass, so the vacuous shape the rest of this script guards
+# against (a pattern that matches everything) cannot produce a green here.
+#
+# The wait is bounded and, like check 3's, is cut short the moment the process
+# exits -- so the down arm, where the server is expected to die, spends no time
+# in it. 15 seconds, the same allowance check 3 gives the line that immediately
+# precedes this one in the same boot.
+#
+# That bound cannot make an honest run flaky, and the reason is causal rather
+# than generous, which matters because the obvious reading -- "15 s is enough
+# time to boot" -- is load-sensitive and would be wrong on a busy machine. The
+# announcement is printed BEFORE the process accepts anything (server.rs:4272,
+# then `Starting server on` at :4275, then `axum::serve`). So whenever check 2's
+# 200 came from OUR server, our announcement is already in the log: check 2 is
+# what did the waiting, in its own 900 s window that covers a cold `cargo
+# build`, and the loop below finds the line on its first `sed`. This window is
+# entered only when the 200 came from some OTHER process -- the defect being
+# caught, where "not up" is the correct verdict rather than a flake.
+#
+# Measured on this host 2026-10-30, from the passing up arm's own log at
+# agent-harbor `6be833c22f9` plus this unit, platform at `f2e33326`: posture
+# 08:00:07.990, the three pools, `Binding server` 08:00:10.227, announcement,
+# `Starting server on` 08:00:10.233. That 2.24 s from posture to bind is the
+# same gap that makes `kill -0 "$server_pid"` read TRUE at the verdict.
+bind_port="${AH_HOSTED_LOCAL_BIND##*:}"
+announced_port=""
+own_bind_deadline=$((SECONDS + 15))
+while [ "$SECONDS" -lt "$own_bind_deadline" ]; do
+  announced_port="$(sed -n \
+    's/.*\[ah-rest-server\] Server listening on port \([0-9][0-9]*\).*/\1/p' \
+    "$server_log" | head -n1)"
+  if [ -n "$announced_port" ]; then
+    break
+  fi
+  if ! kill -0 "$server_pid" 2>/dev/null; then
+    # Gone without ever announcing a bound port. Nothing further will write to
+    # this log, so stop waiting and let the assertion below record the absence.
+    break
+  fi
+  sleep 0.5
+done
+
+own_server_serving=no
+if [ -z "$announced_port" ]; then
+  own_server_detail="this run's server never announced a bound port, so it is not serving ${AH_HOSTED_LOCAL_BIND}"
+elif [ "$announced_port" != "$bind_port" ]; then
+  own_server_detail="this run's server bound port ${announced_port}, not the probed ${bind_port}"
+elif ! kill -0 "$server_pid" 2>/dev/null; then
+  own_server_detail="this run's server (pid ${server_pid}) bound port ${announced_port} and has since exited"
+else
+  own_server_serving=yes
+  own_server_detail="pid ${server_pid} bound port ${announced_port} and is still running"
+fi
+
+# ---------------------------------------------------------------------------
 # Verdict.
 # ---------------------------------------------------------------------------
+# The fourth condition is applied to `stack_up` itself rather than inside the
+# `--expect-up` branch, so both arms read the same definition of "the stack is
+# up". That is also why it cannot break the negative control: adding a conjunct
+# can only move `stack_up` toward `no`, and `no` is what the down arm requires.
+# Putting it in the up branch alone would leave the down arm able to pass for
+# the wrong reason -- reporting a stack that is up as not up.
 echo
 stack_up=no
-if [ "$postgres_up" = yes ] && [ "$http_up" = yes ] && [ "$posture_ok" = yes ]; then
+if [ "$postgres_up" = yes ] && [ "$http_up" = yes ] && [ "$posture_ok" = yes ] &&
+  [ "$own_server_serving" = yes ]; then
   stack_up=yes
 fi
 echo "hosted-local-smoke: ${checks_passed}/${checks_total} checks passed; stack_up=${stack_up}"
+echo "hosted-local-smoke: this run's own server -- ${own_server_detail}"
 
-if [ "$stack_up" = no ] && [ "$http_up" = no ]; then
+# Spell out the conjunction when the fourth condition is the only thing holding
+# the verdict down, because that is the reading a reader will otherwise get
+# wrong: three PASS lines above and a stack that is nonetheless not up.
+if [ "$stack_up" = no ] && [ "$own_server_serving" = no ] &&
+  [ "$checks_passed" = "$checks_total" ]; then
+  echo
+  echo "hosted-local-smoke: every check above passed and the stack is STILL not up:" >&2
+  echo "  ${own_server_detail}." >&2
+  echo "  So the 200 on ${AH_HOSTED_LOCAL_BIND} came from some OTHER process --" >&2
+  echo "  most likely a hosted server left behind by an earlier run or serving" >&2
+  echo "  another worktree. Stop it and run this again; nothing above is evidence" >&2
+  echo "  about the server this run started." >&2
+fi
+
+if [ "$stack_up" = no ] && { [ "$http_up" = no ] || [ "$own_server_serving" = no ]; }; then
   echo
   echo "hosted-local-smoke: last 40 lines of $server_log --"
   tail -n 40 "$server_log" | sed 's/^/    /'

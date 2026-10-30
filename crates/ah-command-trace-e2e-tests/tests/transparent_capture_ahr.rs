@@ -584,7 +584,9 @@ enum StandInTraffic<'a> {
 }
 
 /// The inference backend a sandboxed stand-in runs on its own loopback: the
-/// sandbox's network namespace cannot reach one on the host's.
+/// sandbox's network namespace cannot reach one on the host's. Built only
+/// with [`StandInTraffic::InSandbox`], so off Linux its fields are unread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct InSandboxBackend<'a> {
     client: &'a Path,
     backend: &'a Path,

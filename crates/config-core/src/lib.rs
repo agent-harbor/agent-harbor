@@ -1116,6 +1116,9 @@ fn touches_security_critical_key(key: &str) -> bool {
 }
 
 #[cfg(test)]
+mod test_env;
+
+#[cfg(test)]
 mod m18_layer_error_tests {
     //! TPWI **M18**, discharging M17 residual 3 and the third defect found in the same
     //! two lines.
@@ -1143,6 +1146,7 @@ mod m18_layer_error_tests {
     /// below: without it, "an error was recorded" is satisfied by a loader that records
     /// one for every path it is handed.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absent_layer_records_no_error() {
         let root = tempfile::tempdir().expect("tempdir");
         let resolved =
@@ -1156,6 +1160,7 @@ mod m18_layer_error_tests {
 
     /// A **valid** layer is not an error either, and it contributes.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_valid_layer_records_no_error_and_contributes() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1183,6 +1188,7 @@ mod m18_layer_error_tests {
     /// reported. A fixture asserting only the first cannot tell "dropped it silently"
     /// from "dropped it and said so", which is the entire residual.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_invalid_layer_is_recorded_rather_than_dropped_silently() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1230,6 +1236,7 @@ mod m18_layer_error_tests {
     /// `Invalid` arm instead of testing this door at all.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_layer_is_a_different_kind_from_an_invalid_one() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1310,6 +1317,7 @@ mod m18_layer_error_tests {
 
     /// The two kinds are distinct, have unique snake_case ids, and the set is closed.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_layer_error_kinds_are_closed_and_unique() {
         assert_eq!(LayerLoadErrorKind::ALL.len(), 2);
         let mut ids: Vec<&str> = LayerLoadErrorKind::ALL.iter().map(|k| k.id()).collect();
@@ -1331,6 +1339,7 @@ mod m18_layer_error_tests {
     /// converted `RejectInvalid` into "record and continue" would turn resource
     /// preparation's fail-closed behaviour into fail-open.
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_loading_still_fails_on_an_invalid_layer() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1356,6 +1365,7 @@ mod tests {
     /// are not, and that the legacy `IgnoreInvalid` behavior and CLI precedence are
     /// unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strict_file_policy_rejects_invalid_layers_without_exposing_values() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut paths = paths::Paths {
@@ -1449,6 +1459,7 @@ mod tests {
     /// Verifies that TOML configuration files are correctly parsed into JSON,
     /// including nested tables and their key-value pairs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_toml_parsing() {
         let toml = r#"
             ui = "tui"
@@ -1463,6 +1474,7 @@ mod tests {
 
     /// Verifies that valid configuration values pass schema validation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_schema_validation() {
         let valid_toml = r#"
             ui = "tui"
@@ -1478,6 +1490,7 @@ mod tests {
 
     /// Verifies that invalid configuration values (e.g., unrecognized enum variants) fail schema validation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_schema_validation() {
         let invalid_toml = r#"
             ui = "invalid-ui-value"
@@ -1492,6 +1505,7 @@ mod tests {
     /// the instance (`{"storage":"ghp_…"} is not valid under any of the
     /// schemas…`), and a configuration value may be a secret.
     #[test]
+    #[serial_test::parallel(env)]
     fn schema_validation_errors_name_the_key_and_never_quote_the_value() {
         const SECRET: &str = "ghp_SECRETTOKEN123";
         let json = serde_json::json!({
@@ -1516,6 +1530,7 @@ mod tests {
     /// Verifies that nested objects are merged recursively, preserving existing keys
     /// while adding new ones from the overlay layer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_deep_objects() {
         let mut base = serde_json::json!({"a": {"b": 1}});
         let layer = serde_json::json!({"a": {"c": 2}});
@@ -1527,6 +1542,7 @@ mod tests {
 
     /// Verifies that arrays are replaced entirely during merge rather than being combined.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_arrays_replace() {
         let mut base = serde_json::json!({"arr": [1, 2]});
         let layer = serde_json::json!({"arr": [3, 4]});
@@ -1538,6 +1554,7 @@ mod tests {
     /// Verifies that dotted key paths (e.g., "repo.task-runner") are correctly expanded
     /// into nested JSON objects.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_insert_dotted() {
         let mut root = serde_json::json!({});
         merge::insert_dotted(&mut root, "repo.task-runner", serde_json::json!("just"));
@@ -1547,6 +1564,7 @@ mod tests {
     /// Verifies that enforced keys from the system layer are removed from user-provided
     /// configuration layers, preventing users from overriding system-enforced settings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_enforcement_masking() {
         let mut layer = serde_json::json!({"remote-server": "user-value", "ui": "tui"});
         let enforcement = enforcement::Enforcement {
@@ -1561,6 +1579,7 @@ mod tests {
     /// Verifies that provenance tracking correctly records which configuration scope
     /// (e.g., User, Repo) provided the winning value for each key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_provenance_tracking() {
         let before = serde_json::json!({"key": "old"});
         let after = serde_json::json!({"key": "new"});
@@ -1578,6 +1597,7 @@ mod tests {
     /// Verifies that configuration file paths are correctly discovered for system, user,
     /// repo, and repo-user scopes based on a given repository root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_paths_discovery() {
         let temp_dir = TempDir::new().unwrap();
         let repo_root = temp_dir.path().join("repo");
@@ -1605,7 +1625,9 @@ mod tests {
     /// Verifies that environment variables with the AH_ prefix are correctly parsed
     /// and converted into a configuration overlay with non-empty keys.
     #[test]
+    #[serial_test::serial(env)]
     fn test_env_overlay() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test that env overlay handles AH_ prefix correctly
         let original_socket = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
@@ -1627,6 +1649,7 @@ mod tests {
     /// Verifies that CLI flag key-value pairs are correctly converted into a nested
     /// JSON configuration overlay with proper dotted-path expansion.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flags_overlay() {
         let flags = vec![("repo.task-runner", "just"), ("ui", "tui")];
         let overlay = env::flags_overlay(&flags);
@@ -1638,6 +1661,7 @@ mod tests {
     /// Verifies that typed configuration structs can be correctly extracted from
     /// merged JSON configuration using both root-level and path-based extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_typed_extraction() {
         let json = serde_json::json!({
             "ui": "tui",
@@ -1669,6 +1693,7 @@ mod tests {
     /// Keys inside `[general]` are hoisted to the root level so the config
     /// system can see them (it expects flat root-level keys).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_hoists_keys() {
         let mut json = serde_json::json!({
             "general": {
@@ -1691,6 +1716,7 @@ mod tests {
     /// Root-level keys take precedence when the same key also exists
     /// under `[general]`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_root_takes_precedence() {
         let mut json = serde_json::json!({
             "multiplexer": "tmux",
@@ -1711,6 +1737,7 @@ mod tests {
 
     /// No-op when `[general]` is absent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_noop_without_general() {
         let mut json = serde_json::json!({
             "multiplexer": "tmux",
@@ -1728,6 +1755,7 @@ mod tests {
     /// If `general` is not a table (e.g. a string), it is left in place so
     /// the schema validator can report the problem.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_non_table_preserved() {
         let mut json = serde_json::json!({
             "general": "not-a-table"
@@ -1747,6 +1775,7 @@ mod tests {
     /// selection read as the top-level array, instead of the schema rejecting
     /// the key and so dropping every setting in the file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_default_agents_table_loads_as_the_array() {
         let legacy = r#"
             ui = "tui"
@@ -1784,6 +1813,7 @@ mod tests {
     /// and a `default-agents` table the dialog never wrote (another key, or
     /// `agents` that is not an array) is still left for the schema to reject.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_default_agents_unwrap_touches_nothing_else() {
         let mut array = serde_json::json!({ "default-agents": [{ "software": "codex" }] });
         let before = array.clone();
@@ -1808,6 +1838,7 @@ mod tests {
     /// Integration: a TOML config written by the onboarding wizard (with
     /// `[general]`) is loaded and its keys become root-level after flattening.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_with_real_toml() {
         let toml = r#"
             ui = "tui"
@@ -1829,6 +1860,7 @@ mod tests {
     /// Integration: a config with `[general].multiplexer` is correctly loaded
     /// through the full `load_all` pipeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_all_with_general_section() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1905,7 +1937,9 @@ multiplexer = "zellij"
     /// the resolved XDG path, and `load_all` then reads it back from there with
     /// `User` provenance.
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_xdg_from_system_layer() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp_dir = TempDir::new().unwrap();
 
         // The two overrides that outrank the system key must be absent, or the
@@ -1938,6 +1972,13 @@ multiplexer = "zellij"
 
         // A user-scope writer targets the resolved file through the CAS commit
         // path (M9), creating the agent-harbor directory under XDG as it goes.
+        // The guard: the file about to be written is this test's, re-resolved
+        // now.
+        assert!(
+            resolved.starts_with(temp_dir.path())
+                && paths::resolve_user_config_path(&system_path) == resolved,
+            "the user config resolves outside the test's directory just before the write"
+        );
         writer::write_config_key_cas(
             &resolved,
             "ui",
@@ -1976,6 +2017,7 @@ multiplexer = "zellij"
     /// Verifies the complete configuration loading pipeline: merging multiple layers
     /// (user, repo) with correct precedence and tracking provenance for each value.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_all_integration() {
         let temp_dir = TempDir::new().unwrap();
         let repo_root = temp_dir.path().join("repo");
@@ -2037,6 +2079,7 @@ multiplexer = "zellij"
     /// config layer explicitly opts in, and that opting in flows through the
     /// full load pipeline and typed extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_experimental_plugins_flag_pipeline() {
         // 1. Absent ⇒ the typed section is None and the gate reads disabled.
         let empty = serde_json::json!({});
@@ -2084,6 +2127,7 @@ plugins = true
 
     /// Verifies that [[llm-provider]] preset blocks are correctly parsed and validated.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_provider_presets_parsing() {
         let toml_config = r#"
             [[llm-provider]]
@@ -2141,6 +2185,7 @@ plugins = true
     /// the highest-precedence setter of `contested` (DbRepo here) must win, while
     /// each layer's exclusive key survives.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_db_layers_merge_at_correct_scopes() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -2208,6 +2253,7 @@ plugins = true
     /// same key to *different* values, the database value wins the merge and the
     /// disagreement is recorded as a conflict warning.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_db_repo_vs_in_tree_conflict_is_reported() {
         let temp_dir = TempDir::new().unwrap();
         let repo_config_path = temp_dir.path().join("repo.toml");
@@ -2254,6 +2300,7 @@ plugins = true
     /// A DB-repo value that *agrees* with the in-tree repo value is not a
     /// conflict; and a pinned DB-repo override reports its pin outcome.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_db_repo_conflict_pin_outcome_and_no_false_positive() {
         let temp_dir = TempDir::new().unwrap();
         let repo_config_path = temp_dir.path().join("repo.toml");
@@ -2289,6 +2336,7 @@ plugins = true
 
     /// Verifies that LLM provider presets can be extracted into typed structs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_provider_typed_extraction() {
         let json = serde_json::json!({
             "llm-provider": [

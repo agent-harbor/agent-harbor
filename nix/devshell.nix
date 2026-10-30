@@ -736,6 +736,16 @@
           exit 1
         fi
 
+        # Mark WHICH checkout's dev shell this is, so the `dev-bin/just` and
+        # `scripts/nix-env.sh` launchers can tell "this project's shell is
+        # already active" (stay out of `nix develop`) from "some OTHER
+        # workspace's Nix shell leaked in" (IN_NIX_SHELL is set but this
+        # checkout's CARGO_TARGET_DIR/PATH are not, so they must re-enter).
+        # Keying those launchers on a bare IN_NIX_SHELL made a host-home launch
+        # from a foreign Nix shell build cold -- see
+        # issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-...
+        export AH_DEV_SHELL_ROOT="$_ah_repo_root"
+
         _ah_ws_id="$(printf '%s' "$_ah_repo_root" | sha256sum | cut -c1-16)"
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
