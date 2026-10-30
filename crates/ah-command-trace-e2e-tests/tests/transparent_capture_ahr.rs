@@ -577,6 +577,9 @@ enum StandInTraffic<'a> {
     Host(&'a Path),
     /// One inference request, to a backend it runs itself
     /// ([`write_in_sandbox_request_stand_in`]).
+    // Constructed only by `sandboxed_capture_reaches_the_recorder_through_the_notification_sink`,
+    // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     InSandbox(InSandboxBackend<'a>),
 }
 
