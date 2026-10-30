@@ -293,6 +293,10 @@ members = [
   # Screen Activity Archive layer 1: change detection and pixel-only window
   # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
+  # Screen Activity Archive layer 3: the screen-activity data-source kind, the
+  # per-trust-mode sealed-chunk archive store, and ingest into a page-encrypted
+  # FTS5 index after unlock (SDS16, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-archive",
   # SDS14: capture-cost benchmark of the three screen-activity pipelines
   # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
   "crates/ah-screen-capture-bench",
@@ -601,6 +605,7 @@ ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-screen-activity = { path = "./crates/ah-screen-activity" }
+ah-screen-archive = { path = "./crates/ah-screen-archive" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }

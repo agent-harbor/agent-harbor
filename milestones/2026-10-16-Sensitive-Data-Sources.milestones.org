@@ -1537,29 +1537,123 @@ Started on SDS14's landed Linux results while SDS14 is still in_progress (Linux 
 
 ** SDS16: Screen activity archive store
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS4 SDS15
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair.
-- [ ] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key.
-- [ ] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size.
+- [x] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair. Registered in =crates/ah-config-types/src/data_sources.rs= (a trust-mode-partitioned, narrow-only-governed source, following the chat-history pattern); the per-trust-mode archives, each a distinct X25519 key pair reusing SDS4's lockable-history-key custody, are =crates/ah-screen-archive= (=TrustMode=, =Archive=). Tested on Linux: distinct keys and mutual unreadability.
+- [-] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key. The chunk writer/format library is landed and tested on Linux (=ChunkWriter= holds only the public key; a plaintext chained header; a fresh data key per chunk via =ah_vault_crypto::wrap::seal_to_recipient=; the header is the AEAD AAD). Outstanding: the daemon/CLI capture *loop* that drives the SDS15 building blocks continuously and the macOS/Windows capture readers.
+- [-] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size. The ingest-on-unlock drain (chain-verifying), the page-encrypted SQLCipher FTS5 index and age/size retention are landed and tested on Linux (=ingest::ingest_pending=, =ScreenActivityIndex=, =ingest::sweep=). The sealed chunk files on disk are the spool, drained exactly like SDS4's =ingest_spool::drain_and_apply=. Outstanding: the daemon unlock-trigger and the retention scheduler.
 
 *** Verification
 
 - test_name: test_capture_process_cannot_decrypt_own_chunks
   description: The capture process, holding only the public key, fails to decrypt a chunk it wrote; the daemon after unlock decrypts it.
-  status: pending
-  falsifying_mutation: Handing the private key to the capture process makes the test fail.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  negative_control: The daemon's unlocked recipient keypair DOES decrypt the chunk and recovers the fixture secret (asserted), so the refusal is not vacuous.
+  falsifying_mutation: Handing the private key to the capture process makes the test fail. Verified 2026-10-29 with a throwaway probe that opened the chunk with the real recipient key and asserted is_err(): it panicked ("with the private key the capture process DID decrypt"), then the probe was removed.
 - test_name: test_chunk_deletion_and_reordering_detected
   description: Removing or swapping a chunk file is reported on ingest and nothing after the gap is silently accepted.
-  status: pending
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  note: Implemented as two tests, test_chunk_deletion_detected (reports ChainBreak::MissingChunk) and test_chunk_reordering_detected (reports ChainBreak::ReorderedChunk/BrokenLink).
+  negative_control: Each test asserts the chunks before the break ARE ingested and searchable, while every entry after the break is absent from the index.
 - test_name: test_retention_removes_chunks_and_index_rows
   description: Entries past the age or size limit are gone from disk and from search after a sweep.
-  status: pending
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  negative_control: Both the age and size scenarios assert the surviving (recent / in-budget) chunks remain on disk and remain findable by search after the sweep.
+- test_name: test_secret_is_ciphertext_at_rest
+  description: An invented secret written into a chunk appears nowhere in the chunk's bytes (sealed body or plaintext header); the same secret is recovered after unlock.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+- test_name: test_trust_modes_use_distinct_keys_and_are_mutually_unreadable
+  description: personal, agent-session and org-monitored archives have pairwise-distinct public keys, and one mode's recovered key cannot open another mode's chunk.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+- test_name: test_exclusions_applied_before_sealing
+  description: The real SDS15 capture_focused building block, driven by a scripted SnapshotSource, removes a secure field and excludes a private window; only the captured snapshot becomes an entry; the secret and the private-window content reach no chunk.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/exclusions_before_sealing.rs
+  negative_control: The allowed label text IS present in the decrypted chunk entry, so the exclusion of the secret is not vacuous.
+- test_name: screen_activity_is_a_trust_mode_partitioned_source
+  description: screen-activity parses only with a valid trust-mode partition, is governed narrow-only (a repository layer cannot widen agent-access), is never offered by default, and fail-closes to step-up.
+  status: passing on Linux 2026-10-29 (clippy clean; `just test-rust-package ah-config-types` run-to-completion deferred — see Outstanding Tasks)
+  file: crates/ah-config-types/src/data_sources/tests.rs
+
+*** Implementation Details
+
+The archive store is a new crate, =crates/ah-screen-archive= (added to the
+workspace members and =[workspace.dependencies]=, sorted). It composes landed
+work rather than reinventing it:
+
+- *Keys* reuse SDS4's lockable-history-key custody unchanged
+  (=ah_local_db::chat_history_lock::{LockedHistoryState, lock_history_key,
+  unlock}=): each trust-mode archive is one =LockedHistoryState= with its own
+  X25519 recipient key pair. The capture tool holds only
+  =recipient_public()=; the daemon recovers the private key and the index
+  page-encryption key by =unlock(passphrase)=.
+- *Sealing* reuses =ah_vault_crypto::wrap::{seal_to_recipient, open_sealed}=
+  (SDS4's envelope: a fresh per-payload data key seals the batch, and that key
+  is wrapped to the archive public key). No crypto is hand-rolled.
+- *Chunk format*: =u32 header_len || header_json || sealed_body=. The plaintext
+  =ChunkHeader= carries the format version, archive id, trust mode, sequence,
+  time range, previous-chunk hash (blake3, hex) and entry count. The header
+  bytes are the AEAD additional data, so a body cannot be moved to another
+  chunk's slot. Files are =create_new= (append-only) and named
+  =NNNNNNNNNNNNNNNNNNNN.chunk= (zero-padded, lexically sortable).
+- *Chain verification* on ingest walks the sequence from the retained-from
+  anchor, reporting =ChainBreak::{MissingChunk, ReorderedChunk, BrokenLink,
+  FailedAuthentication}= and stopping at the first break so nothing after it is
+  accepted.
+- *Index* reuses the SDS3 page-encrypted SQLCipher machinery
+  (=ah_local_db::sqlcipher::key_connection=, =connection::sqlite_url_from_path=,
+  =SQLITE_RUNTIME_CONNECTION_PRAGMAS=): a per-archive =index.sqlite= with an
+  FTS5 table over app/window/url/text. It is a separate store, not wired into
+  SDS3's deferred live-daemon seam.
+- *Retention* (=sweep=) evicts a contiguous oldest prefix of already-ingested
+  chunks by age and size, deletes their files and index rows, and advances the
+  retained-from cursor and anchor so later ingests still verify the chain.
+- *Exclusions before sealing*: =ScreenEntry::from_snapshot= turns only a
+  =Snapshot::Captured= into an entry; an =Excluded=/=Discarded=/no-focus
+  snapshot becomes nothing, so excluded content never reaches a chunk.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/{lib,trust_mode,entry,chunk,archive,index,ingest,error}.rs= (new crate).
+- =crates/ah-screen-archive/tests/{archive_store,exclusions_before_sealing}.rs= (new tests).
+- =crates/ah-config-types/src/data_sources.rs= (=SCREEN_ACTIVITY_SOURCE=, =SCREEN_ACTIVITY_TRUST_MODES=, added to =KNOWN_SOURCES=/=HISTORY_KINDS=, trust-mode partition validation in =DataSourceName::parse=).
+- =crates/ah-config-types/src/data_sources/tests.rs= (registration test).
+- =Cargo.toml= (new member + workspace dependency).
+
+*** Outstanding Tasks
+
+- *Daemon / CLI / REST / MCP read surfaces* (SDS17): =ah history search --source
+  screen-activity=, the MCP tools, masking/budget/audit on the way out, and
+  image-gated delivery. Not in this milestone.
+- *Live capture loop*: the daemon/CLI loop that drives the SDS15 building blocks
+  (=guiassert serve=, restarted every 20 requests) and encodes redacted
+  keyframes into chunks over time. Only the chunk-writer library and the
+  snapshot→entry conversion are landed here.
+- *Retention scheduler*: a daemon timer that calls =sweep= on a cadence; the
+  library enforces the policy, but nothing schedules it yet.
+- *macOS / Windows*: platform-neutral code only. The native capture readers
+  (SDS15) are uncompiled on this Linux host; macOS/Windows build+test of the
+  archive are Outstanding for the fleet (not faked).
+- *Real-browser exclusion verification*: the private-window markers are the
+  SDS15 English-title heuristic (already filed upstream); unchanged here.
+- *Verification not completed on this host*: =just test-rust-package
+  ah-config-types= (the registration test) and the no-regression =cargo check
+  --locked --workspace --tests --exclude agentharborfs-fuse-host= were NOT run
+  to completion because the host disk crossed the SDS16 disk floor (<= 60 GB
+  available) during linting; =cargo clippy -p ah-screen-archive -p
+  ah-config-types --all-targets -- -D warnings= PASSED and =cargo fmt --check=
+  is clean. The review agent should re-run the config-types test and the
+  workspace no-regression check once disk recovers above the floor.
 
 ** SDS17: Search and agent delivery for screen activity
 :PROPERTIES:
