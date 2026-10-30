@@ -5688,6 +5688,19 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
+☐ Planned (milestones AL39 and AL40, operator decision of 2026-10-30;
+[Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
+the open server a device's `credentials.account-limits.sync-server` names is
+the **hub**, and every display surface reads the fleet view from it. The
+reads below gain an optional `view` object (`origin` `hub`,
+`local_fallback`, `local` or `local_only`, the hub's catalog name, the
+copy's time and a reason), and the stream a `view` event; a device daemon
+with a hub answers the four reads from the hub as a read-through relay and
+accepts `view=local` for its local copy. The batch route gains the optional
+`facts`, `roster` and `device_status` members, the hub's list then names
+every device's credential facts, collector state and refreshes (with
+`device_id`), and its stream adds `device_status_updated`.
+
 - `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
   → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
   daemon's credential registry (only names and agents are read) joined with

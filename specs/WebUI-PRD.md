@@ -1870,6 +1870,10 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
+  fleet view through the daemon's relay, and a header line or warning
+  banner says where the data comes from, including when it is the local
+  fallback copy ([Account-Limits-Dashboard.md § Hub as the source of truth](Account-Limits-Dashboard.md#hub-as-the-source-of-truth)).
 - **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
   not signed in (`401 data-auth-required`) shows "Sign in to see your account
   limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
