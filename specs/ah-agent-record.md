@@ -558,7 +558,9 @@ All UI states (open/closed, selected pipeline/step, follow mode) are exposed via
 - Incremental search with `/`
 - Support all standard short-cuts from `less` and `more`
 - Navigate nearest instruction: `[`/`]` (prev/next by anchor)
-- Quit: `Esc` (double-press to exit)
+- Quit: `Esc` (double-press to exit) in the post-record viewer; in the live
+  recorder `keys:close-session-to-dashboard` (default `F10`), because there
+  `Esc` is the agent's (below)
 
 **Keys in the live recorder (`LiveRecording`)**
 
@@ -572,15 +574,25 @@ application-cursor mode), and a paste is written as one piece, wrapped in
   agent's dialogs and submits its prompt), `Ctrl+<letter>` including `Ctrl-C`,
   `Backspace`, the arrows (`Up`/`Down` reach the agent's prompt history),
   `Tab` and `Shift+Tab`, `Home`/`End`, function keys the viewer does not bind.
-- **`Esc`**: dismisses the instruction overlay or ends a search when one is
-  open; otherwise it is written to the agent (cancel a dialog, interrupt a
-  turn), idle or busy, and the status row shows "Press ESC again to close and
-  return to dashboard". A second `Esc` within 1 s
-  (`ESC_EXIT_CONFIRMATION_WINDOW`) closes the recorder and stops the agent;
-  any other key, or a later `Esc`, starts over. After the agent has exited,
-  `Esc` closes the recorder. A single `Esc` never stops the agent. (An agent's
-  own double-`Esc` gesture, such as Claude Code's, therefore closes the
-  recorder when typed within the window.)
+- **`Esc`** is the agent's while the agent's TUI is in the foreground: every
+  press, the first and any later one, is written to the agent, idle or busy,
+  so the agent's own `Esc` behaviour applies (interrupt a turn, close a dialog
+  or a startup review, Claude Code's and Codex's own double-`Esc` gestures).
+  Agent Harbor never takes `Esc` from a running agent and shows no "press
+  again" prompt. The viewer keeps `Esc` only for its own overlays while one is
+  open: it dismisses the instruction overlay or ends a search. After the
+  agent has exited, `Esc` closes the recorder. (Operator decision,
+  2026-10-30: "Esc goes to the agent, and ah never takes Esc while the
+  agent's TUI is in the foreground; the dashboard needs its own key chord".
+  It replaces the double-`Esc` close of 2026-10-27, which took an agent's own
+  second `Esc`.)
+- **`keys:close-session-to-dashboard`** (default `F10`) closes the recorder:
+  it stops the agent and returns focus to the dashboard, what a double `Esc`
+  did before. The status row names it at its right edge
+  (" F10 Close session "). `F10` is bound by none of the agents Agent Harbor
+  launches (Claude Code, Codex, agy, OpenCode, Grok, Amp) and is the
+  conventional quit key of terminal programs. `keys:focus-dashboard` (`F1`)
+  still switches to the dashboard without stopping the agent.
 - **Kept by the viewer**: `PgUp`/`PgDn` and `Ctrl+Up`/`Ctrl+Down` (scrolling;
   the mouse wheel is forwarded as `PgUp`/`PgDn` when the viewer has no
   scrollback of its own), `Ctrl+Home`/`Ctrl+End`, incremental search

@@ -176,6 +176,10 @@ pub enum KeyboardOperation {
     ActivateCurrentItem,
     DeleteCurrentTask,
     FocusDashboard,
+    /// Close the live recorder: stop the agent and return to the dashboard
+    /// (`specs/ah-agent-record.md` § "Keys in the live recorder"). Esc is
+    /// the agent's, so this action has a key of its own.
+    CloseSessionToDashboard,
     /// Open the Share popup for the current session (Session-Sharing M12).
     ShareSession,
 
@@ -328,6 +332,7 @@ impl KeyboardOperation {
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::ShareSession => "shortcut-share-session",
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
@@ -446,6 +451,7 @@ impl KeyboardOperation {
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::ShareSession => "Share session",
             KeyboardOperation::FocusDashboard => "Dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
             KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
@@ -921,6 +927,7 @@ pub struct KeymapConfig {
     pub delete_current_task: Option<Vec<KeyMatcher>>,
     pub share_session: Option<Vec<KeyMatcher>>,
     pub focus_dashboard: Option<Vec<KeyMatcher>>,
+    pub close_session_to_dashboard: Option<Vec<KeyMatcher>>,
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
@@ -1349,6 +1356,13 @@ impl KeymapConfig {
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
             ),
+            // F10: no agent Agent Harbor launches (Claude Code, Codex, agy,
+            // OpenCode, Grok, Amp) binds it, and it is the conventional
+            // "quit" key of terminal programs (htop, mc).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::CloseSessionToDashboard,
+                vec!["F10".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ToggleContextSidebar,
                 vec!["F2".to_string()],
@@ -1499,6 +1513,7 @@ impl KeymapConfig {
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
             KeyboardOperation::ShareSession => &self.share_session,
             KeyboardOperation::FocusDashboard => &self.focus_dashboard,
+            KeyboardOperation::CloseSessionToDashboard => &self.close_session_to_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
             KeyboardOperation::MoveBackwardOneWord => &self.move_backward_one_word,
@@ -1655,6 +1670,9 @@ impl KeymapConfig {
             }
             KeyboardOperation::ShareSession => self.share_session.clone().unwrap_or_default(),
             KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
+            KeyboardOperation::CloseSessionToDashboard => {
+                self.close_session_to_dashboard.clone().unwrap_or_default()
+            }
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
             }
@@ -1948,6 +1966,7 @@ impl Default for KeymapConfig {
             delete_current_task: None,
             share_session: None,
             focus_dashboard: None,
+            close_session_to_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
@@ -2042,6 +2061,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ShareSession => config.share_session = Some(matchers),
                     KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
+                    KeyboardOperation::CloseSessionToDashboard => {
+                        config.close_session_to_dashboard = Some(matchers)
+                    }
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
                     }

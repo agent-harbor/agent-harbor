@@ -5,7 +5,7 @@
   :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
   :last_updated: 2026-10-28
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
   :END:
 
 * Introduction
@@ -1048,15 +1048,18 @@
     - [X] Keep the status row and its counters unchanged (the confirmation
       message "Press ESC again to close and return to dashboard" is the
       existing one).
+    - Superseded 2026-10-30 by HL22: the double-ESC close and its "Press
+      ESC again" message are gone; Esc is the agent's on every press and F10
+      closes the session.
 
 *** Verification
-    - test_name: esc_is_forwarded_to_agent_and_double_esc_exits
-      description: A single ESC is written to the agent PTY whether the agent is idle or busy; two ESC presses within the confirmation window exit the recorder.
+    - test_name: every_esc_reaches_a_running_agent
+      description: A single ESC is written to the agent PTY whether the agent is idle or busy. (Was =esc_is_forwarded_to_agent_and_double_esc_exits=, whose double-ESC exit HL22 removed; the test now asserts that every ESC reaches a running agent.)
       file: crates/ah-tui/src/record.rs
       status: passing 2026-10-27; fails with the old idle-exit rule restored. The real-PTY half (the ESC byte reaches the agent, a single ESC leaves the session running, a double ESC ends it; Esc cancels Claude Code's and Codex's model pickers) is HL15's recorder_delivers_keys_to_the_agent_pty and the real-TUI tests, which fail with ESC written as Ctrl-C
 
 *** Implementation Details
-    Run: =just test-rust-package-focused ah-tui esc_is_forwarded_to_agent_and_double_esc_exits=.
+    Run: =just test-rust-package-focused ah-tui every_esc_reaches_a_running_agent=.
 
 *** Key Source Files
     - crates/ah-tui/src/record.rs - =resolve_esc_action= and the key loop.
@@ -2220,7 +2223,7 @@
 
 *** Verification
     - test_name: recorder_delivers_keys_to_the_agent_pty
-      description: `ah claude` with the `ai --ah-lite` composition in a private tmux pane (`tmux -L <unique> -f /dev/null`, own `TMUX_TMPDIR`, killed on drop), a raw-mode stand-in logging every byte: Down = `1b 5b 42`, Enter and C-m = `0d`, a single Esc = `1b` (the session lives on), Ctrl-C = `03`, a paste = `ESC[200~ab<CR>cd ESC[201~` in one piece; a double Esc ends the session.
+      description: `ah claude` with the `ai --ah-lite` composition in a private tmux pane (`tmux -L <unique> -f /dev/null`, own `TMUX_TMPDIR`, killed on drop), a raw-mode stand-in logging every byte: Down = `1b 5b 42`, Enter and C-m = `0d`, a single Esc = `1b` (the session lives on), Ctrl-C = `03`, a paste = `ESC[200~ab<CR>cd ESC[201~` in one piece; a double Esc ends the session (since HL22 a double Esc is the agent's and F10 ends the session).
       file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
       status: passing 2026-10-27; fails with `ActivateCurrentItem` removed from the passthrough list (Enter: received `1b 5b 42`, no `0d`) and with ESC written as Ctrl-C (Esc: received `03`)
     - test_name: real_claude_tui_accepts_keys_through_the_recorder
@@ -3075,3 +3078,126 @@
       final =4xx= OpenCode reports at once is not decided.
     - [ ] OpenCode 1.19.4's Zen path =/inference/openai/v1/responses= is not
       on the proxy's =opencode.ai= allowlist (see the Zen-key run above).
+
+** HL22: Esc is the agent's while its TUI is in the foreground; F10 closes the session (UXFIX 6, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL7 HL15
+   :complexity: small
+   :END:
+
+   Reported from FC4 (2026-10-28, a fleet host on pin =84e80e76d=): in an
+   interactive =ai --ah-lite --no-tmux codex= in a fresh repository, Enter
+   confirmed the folder trust, and the Esc meant to close Codex's "Hooks
+   need review" screen made the status row print "Press ESC again to close
+   and return to dashboard" while the review stayed; a second Esc closed it.
+   No new flag, subcommand or environment variable.
+
+   Reproduction on this checkout (=cbed6c33a38=, which contains the HL15
+   ESC forwarding the pin also has), the exact sequence in a private tmux
+   server with a scratch HOME (=_AH_TEST_HOME=) whose =~/.codex/config.toml=
+   declares a =UserPromptSubmit= hook it never trusted, Codex 0.165.0: the
+   recorder's log shows the first Esc as =ESC pressed, forwarding ESC to
+   agent=, and Codex closed the review on that first press, both a few
+   seconds after the review appeared and the moment it appeared. The same
+   held for an Esc interrupting a running Claude Code (2.1.312) and Codex
+   turn, with and without =TMUX=, and through a tmux client with the
+   operator's tmux settings attached in front of the pane. The fleet host's
+   lost first press is therefore not reproduced here; what is reproduced is
+   the recorder's claim on Esc: every forwarded Esc armed a one-second
+   window in which the next Esc closed the recorder and stopped the agent,
+   so the agent's own second Esc (Codex's "Esc again to edit the previous
+   message", Claude Code's double Esc that clears the input or rewinds) was
+   never the agent's, and the status row answered every Esc with "Press ESC
+   again".
+
+   Decision (the operator's manager, 2026-10-30): Esc goes to the agent, and
+   ah never takes Esc while the agent's TUI is in the foreground; the
+   dashboard needs its own key chord. Specified in specs/ah-agent-record.md
+   § "Keys in the live recorder" and specs/TUI-Keyboard-Shortcuts.md.
+
+   Choice of key. =keys:close-session-to-dashboard=, default F10: free in
+   Agent Harbor's keymap (F1 focus dashboard, F2 context, F3 find next, F4
+   Activity UI, F5 tree view, F6 view switcher) and bound by none of the
+   agents it launches. Checked in the sources of Codex and OpenCode and the
+   binaries of Claude Code 2.1.312, OpenCode 1.19.4, agy 1.3.5, Grok 1.0.70
+   and Amp: F10 appears only in their key-name tables. It is the
+   conventional quit key of terminal programs (htop, mc). F1
+   (=keys:focus-dashboard=) still switches to the dashboard without
+   stopping the agent.
+
+*** Deliverables
+    - [X] =resolve_esc_action= keeps no state: Esc dismisses the instruction
+      overlay or ends a search when one is open, closes the recorder once
+      the agent has exited, and is otherwise written to the agent on every
+      press; =ESC_EXIT_CONFIRMATION_WINDOW= and the arming are removed
+      (=crates/ah-tui/src/record.rs=).
+    - [X] =KeyboardOperation::CloseSessionToDashboard= (F10) closes the live
+      recorder: switch to the dashboard, stop the agent, exit
+      (=closes_session_to_dashboard=; a key press only, never a release).
+    - [X] The status row names it at its right edge (" F10 Close session ",
+      =SessionViewerViewModel::close_session_hint=).
+    - [X] Specs: specs/ah-agent-record.md (§ Key interactions and § Keys in
+      the live recorder), specs/TUI-Keyboard-Shortcuts.md.
+
+*** Verification
+    - test_name: real_codex_first_esc_closes_the_hooks_review
+      description: The operator's sequence with the real Codex: scratch HOME with an untrusted hook in =~/.codex/config.toml=, no agent arguments, Enter on the folder trust, then one Esc on "Hooks need review": the review closes, Codex runs, no "Press ESC again".
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-30 with Codex 0.165.0 and the dev shell's Codex; fails when the recorder takes the first Esc (mutation)
+    - test_name: real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes
+      description: The real Claude Code on a pre-trusted folder, a turn in flight against a local endpoint that never answers: the first Esc of the session interrupts the turn and puts the prompt back; Claude Code's own double Esc clears it and the session stays; the status row shows "F10 Close session"; F10 ends the session.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-30 with Claude Code 2.1.312 and the dev shell's 2.1.272; fails with the old double-Esc close restored (mutation) and when the recorder takes the first Esc
+    - test_name: esc_action_exhaustive_truth_table
+      description: The 8-row truth table of =resolve_esc_action=: the overlay and search keep Esc, an exited agent's Esc closes the recorder, a running agent gets it (=every_esc_reaches_a_running_agent=, HL7's entry, checks three presses in a row).
+      file: crates/ah-tui/src/record.rs
+      status: passing 2026-10-30
+    - test_name: f10_closes_the_session_and_esc_does_not
+      description: F10 (a press, unmodified) is =keys:close-session-to-dashboard=; Esc, F1, F9, Shift+F10 and an F10 release are not; the status-row hint is " F10 Close session ".
+      file: crates/ah-tui/src/record.rs
+      status: passing 2026-10-30
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-cli --test recorder_terminal_input_e2e=
+    and =just test-rust-package-focused ah-tui --lib esc_action_tests=.
+
+    - The launch script prints its =AH-EXITED= marker on a line of its own:
+      Claude Code leaves its cursor at the end of its footer, which wrapped
+      the marker across two screen lines.
+    - =recorder_delivers_keys_to_the_agent_pty= (HL15's entry) now gets Esc
+      as the session's first key and a second Esc 300 ms later (=1b 1b=, no
+      prompt, the session alive), Alt+x as =1b 78=, and ends with F10, which
+      writes nothing to the agent. It fails with either mutation.
+    - The turn-interrupt test's endpoint (a listener that accepts and never
+      answers) is its only stand-in; the test file's header says why.
+    - Results (2026-10-30, dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=,
+      host load average 70-110): =recorder_terminal_input_e2e= 6/6 with the
+      dev shell's Claude Code 2.1.272 and Codex and again with Claude Code
+      2.1.312 and Codex 0.165.0; =esc_action_tests= 6/6; ah-tui 2116/2129,
+      the 13 failures all in the families HL15 recorded as failing on its
+      baseline (arena-opponent defaults, default fallback label, ds030, model
+      viewmodel, PRD mouse, cursor and goose snapshot indicators), none in
+      the recorder, the session viewer or its status row. Mutations: the old
+      double-Esc close restored fails the Claude Code test and the stand-in
+      test; a recorder that takes the first Esc fails those two and the
+      Codex hooks-review test. Clippy (=-D warnings=, all targets) on ah-tui
+      and ah-cli and rustfmt are clean. The real =~/.codex/config.toml= was
+      byte-identical (hash and mtime) before and after. The real
+      =~/.claude/.credentials.json= changed once during the runs (same size,
+      a new access token expiring 8 h after the write, about 8 h after the
+      previous write): the developer's own long-running Claude Code
+      refreshing its login on schedule. Every launch here ran with a scratch
+      HOME and =_AH_TEST_HOME= and no Claude login.
+
+*** Key Source Files
+    - crates/ah-tui/src/record.rs - =resolve_esc_action=, =closes_session_to_dashboard=, the key loop.
+    - crates/ah-tui/src/settings.rs - =CloseSessionToDashboard= and its F10 default.
+    - crates/ah-tui/src/view/session_viewer.rs - The status-row hint.
+    - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The real-terminal tests.
+
+*** Outstanding Tasks
+    - [ ] Verify on a fleet host: the operator's =ai --ah-lite --no-tmux codex=
+      hooks-review sequence on a pin with this change, and whether the
+      first press is still lost there (not reproduced here).
+
