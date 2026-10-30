@@ -221,6 +221,42 @@ pub struct InternalSession {
     /// succeeds. `None` for single-host tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
+    /// The task's Extensions request (`CreateTaskRequest::extras`), stored with
+    /// the session so that every launch of it delivers the same Extensions: the
+    /// first launch, a relaunch after the session was parked (a rate-limit wait
+    /// tears the agent down), and a relaunch after the server restarted. `None`
+    /// when the task named no Extension. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras_request: Option<StoredExtrasRequest>,
+}
+
+/// A session's stored Extensions request ([`InternalSession::extras_request`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StoredExtrasRequest {
+    /// The request as the task sent it.
+    Request {
+        /// The request.
+        request: ah_rest_api_contract::ExtrasRequest,
+    },
+    /// A request was stored but cannot be read back. A launch of the session
+    /// is refused with this reason rather than run without the Extensions the
+    /// task asked for.
+    Unreadable {
+        /// Why it could not be read.
+        error: String,
+    },
+}
+
+impl StoredExtrasRequest {
+    /// What a task's `extras` stores: nothing for an absent or empty request.
+    pub fn from_task_request(extras: Option<&ah_rest_api_contract::ExtrasRequest>) -> Option<Self> {
+        extras
+            .filter(|request| **request != ah_rest_api_contract::ExtrasRequest::default())
+            .map(|request| Self::Request {
+                request: request.clone(),
+            })
+    }
 }
 
 impl InternalSession {
@@ -372,6 +408,58 @@ struct PersistedSessionRuntimeParts {
     starting_point_selection: Option<StartingPointSelection>,
     /// The task's tool allow-list ([`Session::allowed_tools`]).
     allowed_tools: Option<Vec<String>>,
+    /// The task's Extensions request ([`InternalSession::extras_request`]).
+    extras_request: Option<StoredExtrasRequest>,
+    /// The task's LLM provider as stored ([`persisted_llm_provider`]).
+    llm_provider: Option<LlmProviderConfig>,
+}
+
+/// The key the persisted record stores a session's LLM provider under.
+const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
+
+/// A session's LLM provider as the persisted record stores it: its endpoint,
+/// API style, model and placeholder marker, never a configured credential.
+/// A placeholder key (server-made, no secret) is kept so the provider reads
+/// back whole; a configured key is not written, so a provider read back after
+/// a server restart carries an empty `api_key`, which no request can hold
+/// (`LlmProviderConfig::api_key` is validated non-empty) and which a relaunch
+/// refuses with that reason instead of starting the agent without the
+/// credential its task named.
+fn persisted_llm_provider_json(provider: &LlmProviderConfig) -> serde_json::Value {
+    serde_json::json!({
+        "apiStyle": provider.api_style,
+        "baseUrl": provider.base_url.as_str(),
+        "model": provider.model,
+        "apiKeyIsPlaceholder": provider.api_key_is_placeholder,
+        "placeholderApiKey": provider.api_key_is_placeholder.then(|| provider.api_key.clone()),
+    })
+}
+
+/// Read [`persisted_llm_provider_json`] back. A value that does not read is no
+/// provider: the relaunch then has none, as before the endpoint was stored.
+fn persisted_llm_provider(raw: Option<&serde_json::Value>) -> Option<LlmProviderConfig> {
+    let value = raw?;
+    let base_url = url::Url::parse(value.get("baseUrl")?.as_str()?).ok()?;
+    let api_style = serde_json::from_value(value.get("apiStyle")?.clone()).ok()?;
+    let placeholder = value.get("apiKeyIsPlaceholder")?.as_bool()?;
+    let api_key = if placeholder {
+        value.get("placeholderApiKey")?.as_str()?.to_string()
+    } else {
+        String::new()
+    };
+    Some(LlmProviderConfig {
+        api_style,
+        base_url,
+        api_key,
+        api_key_is_placeholder: placeholder,
+        model: value.get("model").and_then(|m| m.as_str()).map(str::to_string),
+    })
+}
+
+/// Whether a session's LLM provider lost its configured credential: read back
+/// from the persisted record after a server restart ([`persisted_llm_provider`]).
+pub fn llm_provider_credential_not_retained(provider: &LlmProviderConfig) -> bool {
+    !provider.api_key_is_placeholder && provider.api_key.is_empty()
 }
 
 fn default_runtime_config() -> RuntimeConfig {
@@ -425,6 +513,30 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::json!(allowed_tools),
             );
         }
+        if let Some(provider) = session.llm_provider.as_ref() {
+            map.insert(
+                PERSISTED_LLM_PROVIDER_KEY.to_string(),
+                persisted_llm_provider_json(provider),
+            );
+        }
+        // The request itself, not the wrapper: what was stored is what a later
+        // read checks. An unreadable one is kept as it was read (its raw value is
+        // not known here), so it stays unreadable rather than becoming "none".
+        match internal.extras_request.as_ref() {
+            Some(StoredExtrasRequest::Request { request }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            Some(StoredExtrasRequest::Unreadable { error }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::json!({ "unreadable": error }),
+                );
+            }
+            None => {}
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -466,6 +578,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .get("output")
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
+    let extras_request = persisted_extras_request(value.get("extras_request"));
+    let llm_provider = persisted_llm_provider(value.get(PERSISTED_LLM_PROVIDER_KEY));
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -475,6 +589,40 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         project_id,
         starting_point_selection,
         allowed_tools,
+        extras_request,
+        llm_provider,
+    }
+}
+
+/// Read a persisted Extensions request back, failing CLOSED like
+/// [`persisted_allowed_tools`]: absent is no request, and a present value that
+/// is not an `ExtrasRequest` is [`StoredExtrasRequest::Unreadable`], which
+/// refuses the session's launch, never "no Extensions".
+fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtrasRequest> {
+    let value = match raw {
+        None | Some(serde_json::Value::Null) => return None,
+        Some(value) => value,
+    };
+    if let Some(error) = value.get("unreadable").and_then(|e| e.as_str()) {
+        return Some(StoredExtrasRequest::Unreadable {
+            error: error.to_string(),
+        });
+    }
+    // `ExtrasRequest` admits unknown fields and defaults every one, so an
+    // object of the wrong shape would read as the empty request: require an
+    // object whose keys are the request's own.
+    let known = value.as_object().is_some_and(|object| {
+        object.keys().all(|key| matches!(key.as_str(), "with" | "without" | "roles"))
+    });
+    match serde_json::from_value::<ah_rest_api_contract::ExtrasRequest>(value.clone()) {
+        Ok(request) if known => Some(StoredExtrasRequest::Request { request }),
+        Ok(_) => Some(StoredExtrasRequest::Unreadable {
+            error: "the stored Extensions request has fields an Extensions request does not"
+                .to_string(),
+        }),
+        Err(error) => Some(StoredExtrasRequest::Unreadable {
+            error: format!("the stored Extensions request cannot be read: {error}"),
+        }),
     }
 }
 
@@ -822,6 +970,17 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(())
     }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
+
+    /// The configured LLM credential kept at rest for `session_id`
+    /// ([`crate::session_credentials`]): `Ok(None)` when this store keeps
+    /// none; an error (whose message holds no secret) when it keeps them but
+    /// cannot give this one.
+    async fn session_llm_credential(
+        &self,
+        _session_id: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+        Ok(None)
+    }
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
     async fn list_sessions_for_tenant(
         &self,
@@ -1302,6 +1461,9 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session,
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -1791,6 +1953,10 @@ type DeliveryProjectionRegistry =
 
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
+    /// Where a session's LLM credential is kept at rest
+    /// ([`crate::session_credentials`]); `None` keeps none, and a relaunch
+    /// after a restart that needs one is refused.
+    session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
     database_access: SessionDatabaseAccess,
     events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
     /// Serializes the complete append path for each session.
@@ -2140,6 +2306,7 @@ impl DatabaseSessionStore {
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
             inbound_messages: None,
+            session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
         }
@@ -2197,6 +2364,7 @@ impl DatabaseSessionStore {
             event_storage_policy,
             server_workspace_inspection: true,
             inbound_messages: None,
+            session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
         }
@@ -2231,6 +2399,7 @@ impl DatabaseSessionStore {
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
             inbound_messages: self.inbound_messages.clone(),
+            session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
             insert_probe: self.insert_probe.clone(),
         }
@@ -2241,6 +2410,100 @@ impl DatabaseSessionStore {
     /// deployment builds its stores with
     /// [`crate::hosted_placement::local_execution_allowed`], so it never runs
     /// Git (or writes refs) at a tenant-chosen path on the server.
+    /// Keep each session's configured LLM credential in `credentials` for the
+    /// session's lifetime ([`crate::session_credentials`]).
+    ///
+    /// The credential goes at one choke point: the session lifecycle journal
+    /// ([`crate::session_lifecycle::SessionLifecycleJournal::observe`]), which
+    /// records every status this store writes, by any of its paths (a full
+    /// update, a recorder's terminal publication, a refresh from the durable
+    /// row, a deletion). A change to completed, failed or cancelled, or a
+    /// removal, forgets it ([`crate::session_credentials::forget_on_lifecycle_event`]).
+    pub fn with_session_credentials(
+        mut self,
+        credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    ) -> Self {
+        if let Some(credentials) = credentials.clone() {
+            self.lifecycle.observe(std::sync::Arc::new(move |event| {
+                crate::session_credentials::forget_on_lifecycle_event(credentials.as_ref(), event);
+            }));
+        }
+        self.session_credentials = credentials;
+        self
+    }
+
+    /// Forget the kept credential of every session this store no longer
+    /// needs it for: one that is gone, completed, failed or cancelled. Run when
+    /// the server starts, for what ended while it was down or was written by
+    /// another process. Returns how many were removed.
+    pub async fn sweep_session_credentials(&self) -> usize {
+        let Some(credentials) = self.session_credentials.clone() else {
+            return 0;
+        };
+        let held = {
+            let credentials = credentials.clone();
+            match tokio::task::spawn_blocking(move || credentials.held_sessions()).await {
+                Ok(Ok(held)) => held,
+                Ok(Err(reason)) => {
+                    warn!(%reason, "could not list the vault's session credentials");
+                    return 0;
+                }
+                Err(error) => {
+                    warn!(%error, "listing the vault's session credentials failed");
+                    return 0;
+                }
+            }
+        };
+        let mut removed = 0;
+        for session_id in held {
+            let ended = match self.get_session(&session_id).await {
+                Ok(None) => true,
+                Ok(Some(session)) => {
+                    crate::session_credentials::status_ends_the_credential(&session.session.status)
+                }
+                Err(error) => {
+                    warn!(session_id = %session_id, %error, "could not read a session to sweep its credential");
+                    false
+                }
+            };
+            if ended && matches!(credentials.remove(&session_id), Ok(true)) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Keep `request`'s configured LLM credential for `session_id`. A store
+    /// that fails is logged, without the secret: the session runs (the key is
+    /// in its in-memory record), and a relaunch after a restart is refused.
+    async fn keep_session_credential(&self, session_id: &str, request: &CreateTaskRequest) {
+        let (Some(credentials), Some(provider)) = (
+            self.session_credentials.clone(),
+            request.llm_provider.as_ref(),
+        ) else {
+            return;
+        };
+        if provider.api_key_is_placeholder || provider.api_key.is_empty() {
+            return;
+        }
+        let secret = zeroize::Zeroizing::new(provider.api_key.clone());
+        let id = session_id.to_string();
+        let kept =
+            tokio::task::spawn_blocking(move || credentials.store(&id, secret.as_str())).await;
+        match kept {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => warn!(
+                session_id = %session_id,
+                %reason,
+                "the session's LLM credential is not kept; a relaunch after a server restart \
+                 will be refused"
+            ),
+            Err(error) => {
+                warn!(session_id = %session_id, %error, "keeping the session's LLM credential failed")
+            }
+        }
+    }
+
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
         self
@@ -2614,8 +2877,9 @@ impl DatabaseSessionStore {
                         commit: None,
                     }),
                 sandbox: persisted.sandbox,
-                // TODO: Persist and retrieve llm_provider from database
-                llm_provider: None,
+                // The endpoint only, never a configured credential
+                // (`persisted_llm_provider_json`).
+                llm_provider: persisted.llm_provider,
                 status: Self::string_to_session_status(&record.status),
                 created_at: started_at,
                 updated_at: ended_at.unwrap_or(started_at),
@@ -2643,6 +2907,7 @@ impl DatabaseSessionStore {
             observed_timeline: None, // Timeline is populated when command tracing is enabled
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
+            extras_request: persisted.extras_request,
         }
     }
 
@@ -3728,6 +3993,9 @@ impl SessionStore for DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session: Session {
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
@@ -3935,6 +4203,9 @@ impl SessionStore for DatabaseSessionStore {
                     Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&internal_session.session).await;
+                // The configured LLM credential, at rest only in the vault
+                // (`crate::session_credentials`); never in this row.
+                self.keep_session_credential(&session_id, request).await;
 
                 session_ids.push(session_id.clone());
             }
@@ -4401,6 +4672,20 @@ impl SessionStore for DatabaseSessionStore {
             return Ok(None);
         }
         Ok(Some(previous))
+    }
+
+    async fn session_llm_credential(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+        let Some(credentials) = self.session_credentials.clone() else {
+            return Ok(None);
+        };
+        let id = session_id.to_string();
+        tokio::task::spawn_blocking(move || credentials.load(&id))
+            .await
+            .map_err(|error| format!("reading the vault failed: {error}"))?
+            .map(Some)
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
@@ -5057,6 +5342,134 @@ mod tests {
                 .allowed_tools,
             None
         );
+    }
+
+    /// A task's LLM provider is stored with its session as an endpoint only:
+    /// read back from the record (a server restart), it names the same
+    /// endpoint, style and model, carries no configured credential, and is
+    /// marked as having lost it; nothing in the stored record holds the key.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_stored_llm_provider_keeps_its_endpoint_and_never_its_credential()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let secret = "sk-live-credential-7f3a";
+        let provider = LlmProviderConfig {
+            api_style: LlmApiStyle::Anthropic,
+            base_url: url::Url::parse("http://127.0.0.1:18082")?,
+            api_key: secret.to_string(),
+            api_key_is_placeholder: false,
+            model: Some("claude-sonnet-4-5".to_string()),
+        };
+        let mut task = test_request(None);
+        task.llm_provider = Some(provider.clone());
+        let id = store.create_session(&task).await?.pop().expect("session id");
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let read = reread.get_session(&id).await?.expect("session").session.llm_provider;
+        let read = read.expect("the endpoint is stored");
+        assert_eq!(read.base_url, provider.base_url);
+        assert_eq!(read.api_style, provider.api_style);
+        assert_eq!(read.model, provider.model);
+        assert!(read.api_key.is_empty(), "the credential is not stored");
+        assert!(llm_provider_credential_not_retained(&read));
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(runtime_config AS TEXT) FROM sessions WHERE runtime_config IS NOT NULL",
+        )
+        .fetch_all(db.pool())
+        .await?;
+        assert!(
+            !stored.is_empty(),
+            "vacuity guard: the session's record was read"
+        );
+        assert!(
+            stored.iter().all(|config| !config.contains(secret)),
+            "the stored record holds the credential: {stored:?}"
+        );
+        Ok(())
+    }
+
+    /// A task's Extensions request is stored with its session and read back
+    /// from the record, and an unreadable one stays unreadable through it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_stored_extensions_request_survives_the_session_record() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        let mut task = test_request(None);
+        task.extras = Some(request.clone());
+        let id = store.create_session(&task).await?.pop().expect("session id");
+        // A fresh store over the same database reads the record, not a cache.
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut internal = reread.get_session(&id).await?.expect("session");
+        assert_eq!(
+            internal.extras_request,
+            Some(StoredExtrasRequest::Request { request })
+        );
+        internal.extras_request = Some(StoredExtrasRequest::Unreadable {
+            error: "lost".to_string(),
+        });
+        reread.update_session(&id, &internal).await?;
+        let again = DatabaseSessionStore::new(Arc::clone(&db));
+        assert_eq!(
+            again.get_session(&id).await?.expect("session").extras_request,
+            Some(StoredExtrasRequest::Unreadable {
+                error: "lost".to_string()
+            })
+        );
+        let plain = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        assert_eq!(
+            DatabaseSessionStore::new(Arc::clone(&db))
+                .get_session(&plain)
+                .await?
+                .expect("session")
+                .extras_request,
+            None
+        );
+        Ok(())
+    }
+
+    /// A stored Extensions request reads back as stored, and fails CLOSED: a
+    /// value that is not an Extensions request, or one marked unreadable, is
+    /// `Unreadable` (the launch is refused), never "no Extensions".
+    #[test]
+    fn a_persisted_extensions_request_reads_back_and_fails_closed() {
+        assert_eq!(persisted_extras_request(None), None);
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::Value::Null)),
+            None
+        );
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::to_value(&request).unwrap())),
+            Some(StoredExtrasRequest::Request {
+                request: request.clone()
+            })
+        );
+        for bad in [
+            serde_json::json!("probe-ext"),
+            serde_json::json!({ "with": 7 }),
+            serde_json::json!({ "extensions": ["probe-ext"] }),
+            serde_json::json!({ "unreadable": "lost" }),
+        ] {
+            assert!(
+                matches!(
+                    persisted_extras_request(Some(&bad)),
+                    Some(StoredExtrasRequest::Unreadable { .. })
+                ),
+                "{bad} must read as unreadable"
+            );
+        }
+
+        // The writer and the reader agree, through the stored session record:
+        // `a_stored_extensions_request_survives_the_session_record`.
     }
 
     /// A persisted tool allow-list reads back as written, an absent one as
@@ -6840,6 +7253,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
+            extras_request: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),

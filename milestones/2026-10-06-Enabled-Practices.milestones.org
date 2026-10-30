@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP2 is partially completed: prompt assembly (once per launch), prompt fragments (including server-resolved =ah-db://= ones), prompt programs and per-session snapshots are in place on the local CLI and open-server launch paths and its verification tests pass; SDK spawns placed on a hosted deployment's organization executors and =ah acp client= launches still get no assembled prompt, and a local CLI launch refuses an =ah-db://= fragment (EP2 Outstanding Tasks). EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP5 (owned schedules) and EP3 (standard practice content, on EP2's assembly), then, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
-  :last_updated: 2026-10-24
+  :next_steps: EP2 is partially completed: prompt assembly (once per launch), prompt fragments (including server-resolved =ah-db://= ones), prompt programs and per-session snapshots are in place on the local CLI and open-server launch paths and its verification tests pass; SDK spawns placed on a hosted deployment's organization executors and =ah acp client= launches still get no assembled prompt, and a local CLI launch refuses an =ah-db://= fragment (EP2 Outstanding Tasks). EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP5 (owned schedules) and EP3 (standard practice content, on EP2's assembly), then, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-10-28
   :current_milestone: EP2
   :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches. EP2 (prompt assembly) is partially completed: assembly, fragments, prompt programs and per-session snapshots work on the local CLI and open-server launch paths; hosted organization-executor spawns, =ah acp client= launches and local =ah-db://= fragments remain.
   :END:
@@ -1072,7 +1072,8 @@
 
 ** EP12: The Coordinator
    :PROPERTIES:
-   :status: planned
+   :status: superseded
+   :superseded_by: specs/Manager-Agent.md "The fleet manager"; [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM3
    :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:
@@ -1140,6 +1141,14 @@
    :depends_on: EP11 EP14
    :complexity: large
    :END:
+
+   Note (2026-10-28): Under =FM-AREQ22= (=specs/Manager-Agent.md=,
+   [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM2),
+   the Workspace Index (=.ah/workspace-index.md= in the workspace root repository)
+   is held directly inside the Manager Agent's cached prefix and kept current via
+   =ah agent monitor= (=workspace_index.delta= diff hunks), eliminating the need
+   for a separate =@spec-index= oracle session for Manager decisions while keeping
+   =ah spec ask= and the maintainer below as general workspace capabilities.
 
 *** Deliverables
     - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision of the =spec-index= workspace artifact (EP11) per successful run and none for a failed one; run by a practice-owned periodic schedule (EP5) that first finds spec commits since the commits the current revision was built from, so no event feed is required.

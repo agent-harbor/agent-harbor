@@ -213,6 +213,7 @@ mod scope_tier_tests {
     /// narrow a data-source key. Exhaustive over [`Scope`] by a `match`, so a
     /// new scope must decide whether it is one.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_the_repository_and_workspace_tags_are_exactly_those_scopes() {
         use ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS as TAGS;
         for scope in Scope::ALL.iter().copied() {
@@ -257,6 +258,7 @@ mod scope_tier_tests {
     /// §"Configuration Layers and Precedence" and from each variant's own doc
     /// comment, not derived from `trust_tier`.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
         let expected: &[(Scope, Tier)] = &[
             // Shipped with Agent Harbor: the built-in defaults layer.

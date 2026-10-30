@@ -44,6 +44,7 @@ pub mod health;
 pub mod injection;
 pub mod path_policy;
 pub mod relay;
+pub mod relay_log;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;

@@ -373,6 +373,21 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   candidate, delivered nothing but its own session's work, renewed only while
   the session is live, and revoked when the instance is torn down
   ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
+  I1 reaches back to that identity's token: the launcher commits the lease's
+  `creating` intent **before** the bootstrap token is minted
+  (`VmSessionLauncher::reserve_instance_lease`, Batch K2a), the token names
+  the lease, and the issuance records it (`issued_svids.lease_id`). The
+  create op that follows reuses the reserved intent, and a reservation that
+  was torn down before its launch never gets a substrate resource
+  (`CloudLaunchError::LeaseNotCreatable`), nor does one torn down after the
+  launch enqueued its create: the operations worker runs a create op only
+  while its lease is still `creating` with goal `running`. A reservation that is never
+  launched is the crash-after-intent case: `creating` with nothing on the
+  substrate, resolved by the reconciler's tagged `list`.
+  **Pending (K2b, owner decision D5 of 2026-10-28):** a `session_instance`
+  lease gets a hard deadline, its start plus the maximum session lifetime
+  (24 hours by default, operator-overridable), and the session-scoped SVID's
+  `not_after` becomes the earlier of its one-hour lifetime and that deadline.
 
 `desired=stopped` and the `stopping`/`stopped` states apply **only** to
 `managed_executor_host` leases; the reconciler rejects them for
@@ -1569,7 +1584,27 @@ session reaches nothing but that session. Personal, BYO and operator hosts are
 not changed: no guest VM is forced on them and placement does not avoid them,
 because the local sandbox, which needs no image and no setup, stays the
 default. Their exposure (a session account that can become root can read the
-SVID key) is reported, not refused. Revocation reaches every kind's live
+SVID key) is reported, not refused: every executor's `Hello` carries the
+session-root label, which the executor listing and `ah health` show (Batch
+K2a).
+
+How a managed host keeps that promise was decided by the owner on
+2026-10-28 (Executor-Enrollment.md §3.1.1, "The phased plan", K2): a
+QEMU/KVM guest per session counts as the microVM boundary, so a managed Linux
+host needs `/dev/kvm` (D1); the host reaches each guest over SSH with a key
+minted for that guest alone, copies the session's credentials in and reads
+results from stdout, and the guest has no route back to the host daemon
+(D2); the session's workspace lives in its guest and every session-scoped
+executor call is forwarded there (D3); only a platform-minted managed-class
+issuance makes a host eligible for hosted placement (D4); a `session_instance`
+lease ends at a hard deadline, 24 hours after its start by default (D5); and
+a Windows managed host takes hosted work only while bound to a single
+principal, otherwise `409` (D6). Batch K2a delivered the prerequisites
+(session-scoped tokens on every per-session VM path, the lease reserved
+before its token, the label); K2b (the managed-class claim, the placement
+and Windows rules, the lease deadline), K2c (the guest-session runtime and
+forwarding) and K2d (the platform `ProvisioningBackend` and guest images) are
+pending. Revocation reaches every kind's live
 connection at once. Control-plane RLS
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)) protects the
 _database_; it does not protect tenant A from tenant B's code on

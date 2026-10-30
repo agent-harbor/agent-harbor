@@ -810,6 +810,7 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.to_string(),
             org_id: None,

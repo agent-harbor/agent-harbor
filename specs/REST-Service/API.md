@@ -577,6 +577,32 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 }
 ```
 
+#### Reserved paths and the WebUI fallback
+
+_Decision Q105 (2026-10-29)._ A server that serves the WebUI (`ah webui`,
+`ah server start`, the fleet hub) serves it from the same listener as the
+API, as a fallback after every route: a path that is a WebUI file is that
+file, and any other path is the SPA's `index.html`, so client-side routes
+load. Two prefixes are **reserved** and never get the SPA:
+
+- `/api` and everything under `/api/`;
+- `/.well-known` and everything under `/.well-known/` (the well-known URIs
+  of [RFC 8615](https://www.rfc-editor.org/rfc/rfc8615)).
+
+A request under a reserved prefix that no route and no WebUI file answers is
+a `404` with a Problem+JSON body (`application/problem+json`, `instance` the
+path), with or without WebUI assets. A file the WebUI build itself ships
+under `.well-known/` is still served. A prefix matches whole path segments
+only: `/apiary` is a client-side route.
+
+_Rationale._ Machine clients request these paths. A `200 text/html` page in
+place of a missing document reads to them as a document that exists and
+does not parse: the fleet hub answered
+`/.well-known/agent-harbor/proxy-ca.json`, which only the remote LLM proxy
+serves (on its own listener), with the WebUI's page. The server serves no
+`/.well-known/agent-harbor/*` path today; the client-side consequence is
+[Remote-LLM-Proxy-Trust.md § The server's CA report is unavailable](../Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable).
+
 ### Data Model (high‑level)
 
 - **Session**
@@ -1101,7 +1127,7 @@ sandbox. It is an array of strings in the agent CLI's own vocabulary.
   (`POST /sessions/{id}/continuations/launch`); a continuation registered after
   it already ran is a record and launches nothing.
 - **Work it spawns stays under it**: an SDK sub-session (`POST
-  /tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
+/tasks/{id}/sub-sessions`) inherits its task's list, and one whose agent
   cannot enforce it is refused; a branch or fork of a session inherits its
   parent's list and is refused onto an executor or to an agent that cannot
   enforce it; an SDK `ask`, whose fan-out runs agents the list does not bound,
@@ -1120,12 +1146,13 @@ For **Claude Code** an entry is a built-in tool name (`Read`, `Grep`, `Glob`,
 options at once, because none of them alone bounds a session
 ([Claude Code permissions](https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions)):
 
-| Claude Code option | Set to | Why |
-| --- | --- | --- |
-| `--tools` | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all |
-| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules) |
-| `--permission-mode dontAsk` | | a call no rule allows is refused, never prompted |
-| `--setting-sources ""` | | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
+| Claude Code option                                                                      | Set to                                                                             | Why                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--tools`                                                                               | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all                                                                                                                                                    |
+| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim                                                              | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules)                                                                                                    |
+| `--permission-mode dontAsk`                                                             |                                                                                    | a call no rule allows is refused, never prompted                                                                                                                                                           |
+| `--setting-sources ""`                                                                  |                                                                                    | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list                            |
+| `--strict-mcp-config`                                                                   |                                                                                    | MCP servers come only from the session's own `--mcp-config` (below), not from a user-scope `.claude.json` or a repository's `.mcp.json`, so an `mcp__<server>__<tool>` entry names a server the task chose |
 
 Operator passthrough after `--` that could widen the list
 (`--dangerously-skip-permissions`, `--permission-mode`, `--allowedTools`,
@@ -1135,6 +1162,45 @@ scripted model: with `["Read","Grep","Glob","Edit(//<report dir>/**)"]` and a wr
 workspace, a scripted model's `Write` outside the report directory and into
 the workspace was refused, `Bash` answered "No such tool available", and the
 report was written.
+
+**MCP tools on the list come from the task's Extensions.** An Extension's MCP
+servers (`extras.with`) reach a Claude Code session through the session's own
+MCP configuration: the server writes them into an owner-only file in the
+session's private directory, passes it to the launch as `--mcp-config`, and the
+launcher merges it with Agent Harbor's own servers into the `--mcp-config` file
+it writes under the agent's home. The task's `extras` are stored with the
+session, and every launch builds that file from them: the first launch, and a
+relaunch after the session was parked (a rate-limit wait parks it and removes
+the file) or after the server restarted. A relaunch whose Extensions cannot be
+delivered (one is no longer installed, or the stored request cannot be read) is
+refused with that reason rather than run without them. A relaunch resolves the
+stored request again against the Extension store of that moment. The store
+holds one installed copy of each Extension and a request resolves to it by name
+(`load_resolved`), so a relaunch loads whatever copy is installed then: an
+Extension updated between a session's launches is relaunched at its new
+version, and one removed refuses the relaunch. A session recorded before its
+task's `extras` were stored with it has no stored request and relaunches without
+Extensions. A branch or fork of a session does not inherit its parent's
+Extensions (`issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org`).
+Nothing is written into the workspace, so a repository's own `.mcp.json` is never
+rewritten or removed, and a session under a list, which loads no project file,
+still has the Extension's tools. Each server keeps the name its manifest gives
+it, so `mcp__<that name>__<tool>` names its tools on the list. Measured with
+Claude Code 2.1.310 against a real `ah server` and through `ah agent start`,
+with a scripted model (`just t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent`): under
+`["Read","mcp__probe__probe"]` the Extension's `probe` answered, its unlisted
+tool was refused without asking, and no server planted in the operator's user
+configuration, the repository's `.mcp.json` or the session home started or was
+offered, while each planted server Claude Code reads did reach the same launch
+without a list. `--setting-sources ""` and `--strict-mcp-config` each keep those
+servers out alone (removing either one left the result unchanged; removing both
+let the user configuration's and the repository's servers start and be offered).
+
+**A task's Extensions are delivered or the task is refused.** A task whose
+`extras` name an Extension that cannot be resolved, loaded or materialized is
+not started: the session fails with that reason (`failure_reason`, and an
+`error` event), and its agent never runs. The server no longer starts such a
+task without the Extension.
 
 #### List Tasks
 
@@ -1734,7 +1800,7 @@ by the request so a replay refreshes the same entry rather than adding one.
 
 #### Logs and Events
 
-- `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs.
+- `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
@@ -1944,7 +2010,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "at"}`. `session_completed` covers every terminal status; `status` says which.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session runs on when the frame is sent (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -2048,16 +2114,17 @@ them identically:
   - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
   - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
+  - `logs`: `{"id", "kind": "logs", "sessionId", "query": {"tail"?, "level"?, "since"?}}` — the session's logs, as `GET /api/v1/sessions/{id}/logs` with that query would answer them on that machine (its terminal output among them). The server asks for them on each logs request; they are not uploaded.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
 
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`: `application/json` `{"status": <http status>, "body": <the diff response or the error body>}`.
+  - For `diff` and `logs`: `application/json` `{"status": <http status>, "body": <the diff or logs response, or the error body>}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`; `ah session list`, `show` and `logs` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`, and so does `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent); `ah session list` and `show` keep answering from what the daemon uploaded.
 
 - `POST /api/v1/sessions/import`
 
@@ -4407,6 +4474,7 @@ Accepted event types (minimum set):
   - Response entries include: `id`, `os`, `arch`, `snapshotCapabilities` (e.g., `zfs`, `btrfs`, `overlay`, `copy`), and health.
   - Each entry also carries `capabilities`, the **machine-matchable** projection an agent selects a target with (`ah executor list`, [CLI/executor.md](../CLI/executor.md)): `os`, `arch`, `snapshotProviders`, `sandboxProfiles`, `entitled`, and `entitlementReason` when `entitled` is false. `os` and `arch` are **omitted** here when the server holds no durable evidence of the executor's platform — the display-only `os`/`arch` strings beside them carry the literal `"unknown"` for compatibility, and an absent field is the only rendering of "we do not know" a matcher cannot misread as a value. `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`, `owned-by-another-principal`, so an executor that is visible and unusable says which.
   - The response envelope carries `entitlement`, which makes an empty `items` legible: `{"status": "entitled"}` means the fleet really is that size, and `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "<role>"}` means the caller may not enumerate it and the list says nothing about how many executors exist. `total` is `0` for an unentitled caller, because a count is what the refusal withholds. The two have opposite remedies (enroll a machine, versus obtain membership), and collapsing them to an empty array is what this field exists to prevent.
+  - Each entry carries `sessionRoot`, the informational session-root label ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains)): whether the account the executor runs agent sessions as can become root, as the executor reported it in its `Hello` (`access` is `yes`, `no` or `unknown`, plus `account`, `via` and `detail` when known). An executor that reports nothing, including one that predates the label, reads `{"access": "unknown"}`. It is outside `capabilities` because nothing matches or places on it, and it is the executor's own unverified claim.
   - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
@@ -5620,6 +5688,19 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
+☐ Planned (milestones AL39 and AL40, operator decision of 2026-10-30;
+[Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
+the open server a device's `credentials.account-limits.sync-server` names is
+the **hub**, and every display surface reads the fleet view from it. The
+reads below gain an optional `view` object (`origin` `hub`,
+`local_fallback`, `local` or `local_only`, the hub's catalog name, the
+copy's time and a reason), and the stream a `view` event; a device daemon
+with a hub answers the four reads from the hub as a read-through relay and
+accepts `view=local` for its local copy. The batch route gains the optional
+`facts`, `roster` and `device_status` members, the hub's list then names
+every device's credential facts, collector state and refreshes (with
+`device_id`), and its stream adds `device_status_updated`.
+
 - `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
   → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
   daemon's credential registry (only names and agents are read) joined with
@@ -6176,9 +6257,12 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
-- `executorId` (optional) names the enrolled executor the server routes the
-  session to, by the same routing decision the terminal attach makes; it is
-  absent for a server-resident session. `ah session attach --running
+- `executorId` (optional) names the enrolled executor the session runs on: the
+  executor the server routes it to, by the same routing decision the terminal
+  attach makes, else the executor its placement assigned it to (placement on a
+  hub's enrolled executors records one before the session runs). It is absent
+  for a server-resident or not yet placed session. The session lifecycle feed
+  reports the same value as `executor`. `ah session attach --running
 --executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers

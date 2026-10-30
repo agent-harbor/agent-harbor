@@ -44,6 +44,11 @@
 //!   and [`ZaiQuotaLimitCollector`], `zai.quota_limit` (`GET
 //!   https://api.z.ai/api/monitor/usage/quota/limit`, unconfirmed on the
 //!   wire): milestone AL20.
+//! * [`MinimaxRemainsCollector`], `minimax.remains` (`GET
+//!   https://www.minimax.io/v1/api/openplatform/coding_plan/remains`,
+//!   unconfirmed on the wire): milestone AL29, an OpenCode account's
+//!   `minimax` key, by the same rules as the three above. It records each
+//!   model's window, total and reset, and an unknown used share.
 //!
 //! **Which DeepSeek, Kimi and Z.ai credentials.** An account of limit
 //! provider `deepseek`, `moonshot` or `zai` whose stored credential presents
@@ -1314,6 +1319,9 @@ pub const MOONSHOT_BALANCE: CollectorId = CollectorId("moonshot.balance");
 /// The `zai.quota_limit` collector id.
 pub const ZAI_QUOTA_LIMIT: CollectorId = CollectorId("zai.quota_limit");
 
+/// The `minimax.remains` collector id (milestone AL29).
+pub const MINIMAX_REMAINS: CollectorId = CollectorId("minimax.remains");
+
 /// The DeepSeek API origin (<https://api-docs.deepseek.com/>: base URL
 /// `https://api.deepseek.com`, which also serves `/user/balance`).
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
@@ -1327,6 +1335,12 @@ pub const MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai";
 /// endpoint is `/api/monitor/usage/quota/limit` on the same origin,
 /// unconfirmed: [`crate::bodies`]).
 pub const ZAI_BASE_URL: &str = "https://api.z.ai";
+
+/// The MiniMax international origin the community scripts call for the
+/// Token Plan's remains (`www.minimax.io`; the China platform is
+/// `www.minimaxi.com`, a separate account). Unconfirmed until AL29's live
+/// step ([`crate::bodies`] module docs).
+pub const MINIMAX_BASE_URL: &str = "https://www.minimax.io";
 
 /// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the DeepSeek
 /// collector ([`DeepSeekBalanceCollector::for_daemon`]), with the same
@@ -1342,6 +1356,11 @@ pub const MOONSHOT_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_MOONSHO
 /// ([`ZaiQuotaLimitCollector::for_daemon`]), with the same `test-support`
 /// and loopback restrictions.
 pub const ZAI_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_ZAI_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the MiniMax
+/// collector ([`MinimaxRemainsCollector::for_daemon`]), with the same
+/// `test-support` and loopback restrictions.
+pub const MINIMAX_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_MINIMAX_BASE_URL";
 
 /// The fixed, non-secret headers of `GET /user/balance`: DeepSeek's
 /// documented request sends `Accept: application/json` and the key as
@@ -1362,6 +1381,14 @@ pub const MOONSHOT_BALANCE_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "appli
 /// says it was checked against the live service, and is **unconfirmed**
 /// here until AL20's live step.
 pub const ZAI_QUOTA_LIMIT_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
+
+/// The fixed, non-secret headers of `GET
+/// /v1/api/openplatform/coding_plan/remains`: the community scripts send the
+/// Token Plan key as `Authorization: Bearer` and JSON headers. None of them
+/// sends the account's `GroupId` to this endpoint, so the collector does not
+/// either; whether the endpoint needs it is unconfirmed until AL29's live
+/// step.
+pub const MINIMAX_REMAINS_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
 
 /// `GET /user/balance` with the account's DeepSeek API key (the documented
 /// balance call), parsed by [`crate::bodies::parse_deepseek_balance`]: one
@@ -1387,6 +1414,15 @@ pub struct MoonshotBalanceCollector {
 /// tier.
 #[derive(Debug, Clone)]
 pub struct ZaiQuotaLimitCollector {
+    http: CollectorHttp,
+}
+
+/// `GET /v1/api/openplatform/coding_plan/remains` with the account's MiniMax
+/// Token Plan key (the call the community scripts make; unconfirmed on the
+/// wire), parsed by [`crate::bodies::parse_minimax_remains`]: one window per
+/// metered model, with its total and reset but an unknown used share.
+#[derive(Debug, Clone)]
+pub struct MinimaxRemainsCollector {
     http: CollectorHttp,
 }
 
@@ -1438,6 +1474,11 @@ keyed_collector_constructors!(
     ZaiQuotaLimitCollector,
     ZAI_BASE_URL,
     ZAI_BASE_URL_OVERRIDE_ENV
+);
+keyed_collector_constructors!(
+    MinimaxRemainsCollector,
+    MINIMAX_BASE_URL,
+    MINIMAX_BASE_URL_OVERRIDE_ENV
 );
 
 #[async_trait]
@@ -1533,6 +1574,49 @@ impl AccountLimitCollector for MoonshotBalanceCollector {
 }
 
 #[async_trait]
+impl AccountLimitCollector for MinimaxRemainsCollector {
+    fn id(&self) -> CollectorId {
+        MINIMAX_REMAINS
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is a MiniMax Token Plan key (limit
+    /// provider `minimax`: an OpenCode `minimax` key) presented as a bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        serves_bearer_of(LimitProvider::Minimax, account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let read = keyed_get(
+            &self.http,
+            UsageEndpoint::MinimaxRemains,
+            MINIMAX_REMAINS_CLIENT_HEADERS,
+            account,
+            ctx,
+        )
+        .await?;
+        Ok(CollectedLimits {
+            windows: observations(read.windows, account, ctx),
+            facts: None,
+            retry_after: read.retry_after,
+            variant: Some(read.variant),
+            member_drifts: Vec::new(),
+        })
+    }
+}
+
+#[async_trait]
 impl AccountLimitCollector for ZaiQuotaLimitCollector {
     fn id(&self) -> CollectorId {
         ZAI_QUOTA_LIMIT
@@ -1597,7 +1681,7 @@ mod tests {
     }
 
     /// Each collector's base-URL override, with the origin it replaces.
-    fn daemon_collectors() -> [(&'static str, &'static str, String); 8] {
+    fn daemon_collectors() -> [(&'static str, &'static str, String); 9] {
         [
             (
                 ANTHROPIC_BASE_URL_OVERRIDE_ENV,
@@ -1638,6 +1722,11 @@ mod tests {
                 ZAI_BASE_URL_OVERRIDE_ENV,
                 ZAI_BASE_URL,
                 ZaiQuotaLimitCollector::for_daemon().http.base_url,
+            ),
+            (
+                MINIMAX_BASE_URL_OVERRIDE_ENV,
+                MINIMAX_BASE_URL,
+                MinimaxRemainsCollector::for_daemon().http.base_url,
             ),
         ]
     }

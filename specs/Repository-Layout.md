@@ -49,7 +49,7 @@ agent-harbor/
 │  ├─ skills/                    # Reusable agent skills (Desktop-Automation, Onboard-Project-VM, …)
 │  ├─ workflows/                 # `/cmd` workflow definitions
 │  ├─ guides/                    # AI-Development-Guide and related authoring guides
-│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs
+│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs + declarative Org schemas (milestones-file.schema.toml, manager-journal.schema.toml)
 ├─ platform/                     # GIT SUBMODULE — commercial layer (private repo)
 │  └─ crates/
 │     ├─ ah-auth/                # OAuth / password / email-verification for the hosted platform

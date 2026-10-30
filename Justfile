@@ -3266,9 +3266,21 @@ build-network-tests: build-sbx-helper build-network-test-binaries
 
 # Build every binary the Linux sandbox isolation suites drive: sbx-helper, the
 # debugging/overlay/network orchestrators and their probes, and `ah`.
+# `{{CARGO_DEBUG_ENV}}` (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`), which
+# this recipe and `test-sandbox-isolation` below were the only cargo
+# invocations in the `Sandbox isolation` job to go without. Full debuginfo plus
+# an incremental session is what fills a disk: run 40853255413 cleared its
+# target root to 60 GiB free, passed the 20 GiB pre-flight, and then died
+# compiling `ah-rest-server` with
+#
+#   error: failed to write file .../debug/incremental/ah_rest_server-.../
+#   dep-graph.part.bin: No space left on device (os error 28)
+#
+# while `test-plugin-host-namespaces` and
+# `test-delegated-session-native-sandbox`, in the same job, carried it.
 build-sandbox-isolation-tests:
-    cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
-    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{CARGO_DEBUG_ENV}} cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
 
 # Mutation-test the sandbox isolation modules (AH4 part 2). Mutates the
 # filesystem write-policy planner and executor, the mount-API wrappers and the
@@ -3307,8 +3319,8 @@ mutants-sandbox-isolation *args:
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -3959,6 +3971,16 @@ webui-build-matrix mode="both":
 # from the tenant WebUI; emits to webui/admin/dist.
 webui-admin-build:
     ./scripts/webui-admin-build.sh
+
+# An Extension's MCP server reaches a session under a tool allow-list through
+# the session's own --mcp-config, and no other MCP server does (user
+# configuration, a repository's .mcp.json, the session home); a repository's
+# tracked .mcp.json is left byte-identical; a task naming a missing Extension is
+# refused. Runs a real `ah server` and `ah agent start` with the real Claude
+# Code and a scripted model (see the script's header). AH_BIN names the `ah`
+# binary; ROOT, when set, is the scratch root (never under /tmp).
+t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
+    python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
 
 # Reject floating registry dependencies in deployable WebUI manifests.
 test-dependency-manifest-contract:
@@ -6277,12 +6299,79 @@ dev-psql:
     @source ./scripts/dev-postgres-setup.sh && \
         psql -h "$AH_DEV_PGHOST" -p "$AH_DEV_PGPORT" -d agent_harbor
 
-# Run the REST server in multi-tenant mode with local PostgreSQL
+# NOTE ON THE NAME of the recipe below: it does NOT boot the real-hosted
+# platform cell, despite `multi-tenant`. `configs/rest-server-test.toml` sets
+# neither `[platform] enabled` nor `[server] deployment_mode`, so
+# `ServerConfig::is_real_hosted` (crates/ah-rest-server/src/config.rs:1021-1025)
+# is false and the server takes the single-user/OSS branch at
+# crates/ah-rest-server/src/server.rs:272 -- `hosted_boot` never runs and the
+# third-party interlock is never armed. The `DATABASE_URL` it exports is itself
+# forbidden in a real-hosted serving process. For the hosted surface use the
+# `*-hosted-local` recipes below.
+
+# Run the REST server in multi-tenant mode with local PostgreSQL (NOT real-hosted)
 start-rest-server-multi-tenant:
     @source ./scripts/dev-postgres-setup.sh && \
         DATABASE_URL="$AH_DEV_DATABASE_URL" \
         cargo run -p ah-rest-server --bin ah-rest-server -- \
             --config configs/rest-server-test.toml
+
+# ----------------------------------------------------------------------------
+# Local REAL-HOSTED bring-up (TPWI M29 Phase A1)
+# ----------------------------------------------------------------------------
+# The only path in this repository that reaches `boot_real_hosted_cell`
+# (crates/ah-rest-server/src/server.rs:273) from a checked-in configuration, and
+# therefore the only one under which the third-party runtime interlock is armed
+# and its `third_party_posture` line is logged. Three recipes, in order:
+#
+#   just hosted-local-bootstrap   # prepare the database (idempotent, once)
+#   just start-rest-server-hosted-local
+#   just smoke-hosted-local       # assert, from the running processes
+#
+# The bootstrap is separate from the serve step because the real-hosted serving
+# path is serving-only by construction: `PreparedHostedServingParams` cannot
+# carry a migration URL, and the serving process refuses to start if a migration
+# credential is even VISIBLE in its environment. Something other than the server
+# has to migrate, and that something is the one-shot `ah-migrate-hosted`.
+
+# Prepare the worktree's dev PostgreSQL for a real-hosted boot (idempotent)
+hosted-local-bootstrap:
+    @just dev-services-start
+    @bash "{{root-dir}}/scripts/hosted-local-bootstrap.sh"
+
+# Run the REST server on the REAL-HOSTED surface against the dev PostgreSQL
+start-rest-server-hosted-local:
+    @bash "{{root-dir}}/scripts/hosted-local-serve.sh"
+
+# The check asserts three things, and the verdict is their AND: Postgres answers
+# a query, the server answers on its bind address, and the running process logged
+# a `third_party_posture` line naming the refusal. Defaults to `--expect-up`;
+# pass `--expect-down` for the negative control, or use the recipe below to run
+# both arms in one command.
+
+# Smoke-check the local real-hosted bring-up from the running processes
+[positional-arguments]
+smoke-hosted-local *args:
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm stops the dev
+# services and requires the check to REPORT the stack as not up; the up arm then
+# restarts them, re-converges the database and requires a pass. A smoke check
+# only ever observed in its passing arm cannot be distinguished from one that
+# asserts nothing, which is precisely the artefact this phase exists to refuse.
+#
+# It leaves the services RUNNING, because the up arm is last. Stop them with
+# `just dev-services-stop`.
+
+# The local real-hosted smoke check AND its negative control, in one command
+smoke-hosted-local-with-negative-control:
+    @echo "=== negative control: dev services DOWN, the check must report NOT up ==="
+    @just dev-services-stop || true
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: dev services UP, the check must report UP ==="
+    @just hosted-local-bootstrap
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
@@ -6504,12 +6593,27 @@ test-vault-pki: identity-services-start
 # `types`/`main` entries of the ones before it, which point into their `dist/`.
 # Building `ah-lib` before `sdk`/`milestones-file` fails on a clean checkout
 # with "Cannot find module '@agent-harbor/sdk'".
+#
+# `embed-protocol` is here because `@agent-harbor/embed` started importing it in
+# M27 (`js-libs-embed-check` records that build order) and nothing added it to
+# this list, which is the ONE place ci.yml's TypeScript matrix builds sibling
+# dists -- its "Build TypeScript packages" step runs exactly this recipe. So
+# every `TypeScript tests | embed` run since has failed to COLLECT, all four
+# suites, on
+#
+#   Error: Failed to resolve entry for package "@agent-harbor/embed-protocol".
+#
+# which is a missing `dist/`, not a test. It belongs here and not in
+# `test-embed` for the reason the `test-typescript` comment gives: rewriting a
+# `dist/` underneath a running vitest produces phantom failures, so the build
+# runs once, before any suite starts.
 build-loop-driver:
-    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
+    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sse-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
+    cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc
     cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
@@ -6638,6 +6742,13 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     epoch="$(git log -1 --format=%ct HEAD)"
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
+    # The dependency first. `@agent-harbor/embed` depends on
+    # `@agent-harbor/embed-protocol`, whose `package.json` resolves to `dist/`,
+    # so `tsc` cannot even resolve the import until the protocol package has
+    # been emitted (TS2307, not a type error). That is the order
+    # `js-libs-embed-check` documents; this recipe was written the day after the
+    # dependency landed and never followed it, so no SDK release has ever built.
+    (cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc)
     (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
     cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
       --dist "{{root-dir}}/js-libs/embed/dist" \

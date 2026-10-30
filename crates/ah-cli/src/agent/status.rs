@@ -575,6 +575,17 @@ impl AgentStatusArgs {
                     timestamp, e.captured_bytes, e.max_bytes
                 );
             }
+            SessionEvent::ProxySilence(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY_SILENCE {}: {} after {} ms ({})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.state),
+                    String::from_utf8_lossy(&e.class),
+                    e.silent_ms,
+                    String::from_utf8_lossy(&e.detail)
+                );
+            }
         }
     }
 }

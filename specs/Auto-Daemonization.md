@@ -334,6 +334,29 @@ they never delete the PID file or sockets of a daemon holding it, never spawn a 
 one beside it, and after asking an unreachable daemon to stop they confirm it is gone
 (lock released, pid exited) before replacing it — or fail, naming the PID file.
 
+#### Startup: what the PID file waits for
+
+The PID file is the daemon's readiness signal: clients that find the instance lock
+held but no PID file wait for one (up to the discovery timeout, 120 s) rather than
+start a second daemon. So the daemon awaits, between taking the lock and writing
+the PID file, only what accepting connections needs: opening (and migrating) its
+database, building the REST stack, constructing the task manager, binding the
+sockets. Work that scales with the host's history — per-session, per-recording or
+per-ledger-row passes such as the local resource reconciler's startup passes
+([Task-Resource-Management.md](Task-Resource-Management.md) § 7) and the
+recordings-index backfill — runs in background tasks started at the same point and
+is not awaited. On a busy host those passes issue several substrate commands per
+ledger row and took longer than ten minutes, during which the daemon was
+unreachable (issue
+[2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+
+Every startup step is named in the daemon log as it finishes, with its duration
+(`daemon startup step finished step=...`), and a step that takes 5 s or more is
+logged as a warning. A hot-upgrade successor also writes the step it is in as the
+`detail` of its `starting` hand-over record, so the coordinator's progress lines
+and its reports name it
+([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
+
 ### Sockets and ports
 
 - **Control socket** (`control_sock`): a per-user UDS dedicated to
@@ -936,7 +959,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, and a diff. The daemon serves each from its own copy of the session — the terminal it already relays to local followers, the diff its own `GET /api/v1/sessions/{id}/diff` answers — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach and diff for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent, the times, the status and the session's events; never its working directory or prompt — plus the diffs and terminal output a user on that server asks for.
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, and the session's logs. The daemon serves each from its own copy of the session — the terminal it already relays to local followers, the diff and the logs its own `GET /api/v1/sessions/{id}/diff` and `…/logs` answer (for an interactive agent, its terminal output) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff and logs for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs and terminal output a user on that server asks for.
 
 ### AHR streaming upstream
 

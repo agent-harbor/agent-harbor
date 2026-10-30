@@ -136,12 +136,23 @@ tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
 built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
 Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
 the process `--settings` document with `"defaultMode": "dontAsk"`,
-`--permission-mode dontAsk` and `--setting-sources ""`. The last one matters: allow
-rules from every settings source are merged, so without it a user-level
-`permissions.allow` of `Write` let a session bounded to `Edit(./report/**)` write
-outside `report/` (measured with Claude Code 2.1.310). Passthrough options that
-could widen the list are refused (`ClaudeToolAllowList` in
+`--permission-mode dontAsk`, `--setting-sources ""` and `--strict-mcp-config`.
+`--setting-sources ""` matters: allow rules from every settings source are
+merged, so without it a user-level `permissions.allow` of `Write` let a session
+bounded to `Edit(./report/**)` write outside `report/` (measured with Claude
+Code 2.1.310). `--strict-mcp-config` keeps every MCP server but the session's own
+`--mcp-config` out. Measured with Claude Code 2.1.310, with the caller's own home
+(`--home-isolation host`): a server in its `~/.claude.json` user scope and one in
+the repository's `.mcp.json` reached a session launched with neither
+`--setting-sources ""` nor `--strict-mcp-config`, and neither reached it with
+either flag alone, so the two are independent layers for MCP servers. Passthrough options that could
+widen the list are refused (`ClaudeToolAllowList` in
 `crates/ah-agents/src/claude.rs`).
+
+**MCP servers of a task's Extensions** reach Claude Code through the session's
+own `--mcp-config` file under its home, never through a `.mcp.json` written into
+the workspace (`extras_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
+"Per-Agent Translation").
 
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
@@ -402,6 +413,29 @@ refresh token. When the session is not a subscriber but a stored claude.ai login
 `user:mcp_servers`, Claude Code shows "claude.ai connectors are disabled because ANTHROPIC_API_KEY
 or another auth source is set and takes precedence over your claude.ai login" and loads none. A
 subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
+
+**Through the remote LLM proxy, 2.1.312** (run with the real binary, decision Q104 of
+[Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md#decisions)):
+
+- _The banner._ On the proxy host's setup token the banner reads `<model> · Claude API`: a login from
+  `CLAUDE_CODE_OAUTH_TOKEN` has no plan unless `CLAUDE_CODE_SUBSCRIPTION_TYPE` names one, and the
+  label falls back to `Claude API` (2.1.312 as 2.1.300). It is still a subscription session (no
+  `API Usage Billing`, Q99). A held claude.ai login shows its plan (`Claude Max`) from the
+  placeholder's `subscriptionType`, which is the held login's own; a held login stored without one
+  shows `Claude API` too.
+- _Its requests._ Besides inference and the session requests of 2.1.300, 2.1.312 on a subscription
+  sends `POST /api/artifacts/mcp` (the built-in `claude-artifacts` MCP server, retried several times
+  when refused), `GET /api/frame/contract/latest`, `GET /mcp-registry/v0/servers` (without a
+  credential) and, on a held login, `GET /api/oauth/organizations/<org>/referral/eligibility`, all
+  to `api.anthropic.com`; the proxy forwards them since Q104 (before, `remote_proxy_path_refused`).
+  Every other host it reached in the run was tunnelled from the device by the relay
+  (`downloads.claude.ai`, `github.com`, `raw.githubusercontent.com`). It reports any non-`200`
+  answer to its `CONNECT` as `Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy
+refused the tunnel: check its credentials and that it allows this host`, whichever hop refused;
+  the device relay's tunnel log names the hop, host and reason.
+- _Updates._ A remote-mode launch sets `DISABLE_AUTOUPDATER=1` (read from the 2.1.312 bundle: it
+  outranks `autoUpdates` in `~/.claude.json`, which a native install ignores when
+  `autoUpdatesProtectedForNative` is set), so a session keeps the version it was launched at.
 
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's

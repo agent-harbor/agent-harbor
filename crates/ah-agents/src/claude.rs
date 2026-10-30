@@ -1136,10 +1136,7 @@ impl AgentExecutor for ClaudeAgent {
         // directory of this launch (`crate::resumed_session`).
         if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
             let source = source.as_path();
-            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
-                .unwrap_or_else(|| {
-                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
-                });
+            let claude_dir = crate::resumed_session::claude_config_dir(&config, using_custom_home);
             let carried = crate::resumed_session::carry_claude_session(
                 source,
                 &claude_dir,
@@ -1166,6 +1163,11 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            // The isolated home's `.claude` is the agent's configuration, not
+            // an inherited `CLAUDE_CONFIG_DIR` (the operator's); a launch that
+            // names one in its own environment still sets it below.
+            // `resumed_session::claude_config_dir` makes the same choice.
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`, because Claude
@@ -2004,11 +2006,23 @@ impl ClaudeToolAllowList {
     }
 
     /// The command-line half: the built-ins that exist, the refusing mode,
-    /// and no settings file.
+    /// no settings file, and no MCP server but the session's own.
+    ///
+    /// `--strict-mcp-config` makes Claude Code load MCP servers from the
+    /// `--mcp-config` file the launcher writes under the session's home (the
+    /// task's Extensions and Agent Harbor's own servers) and from nowhere else:
+    /// not the user-scope servers of the home's `.claude.json`, not a
+    /// repository's `.mcp.json`. With Claude Code 2.1.310 `--setting-sources
+    /// ""` happened to keep those servers out too, and either flag alone did
+    /// (measured by `tests/extension-mcp-session-config`, with both removed
+    /// they started and were offered); this one states the intent directly, so
+    /// the bound does not rest on how a later Claude Code scopes its settings
+    /// sources.
     fn push_args(&self, cmd: &mut tokio::process::Command) {
         cmd.arg("--tools").arg(self.builtins.join(","));
         cmd.arg("--permission-mode").arg("dontAsk");
         cmd.arg("--setting-sources").arg("");
+        cmd.arg("--strict-mcp-config");
     }
 
     /// Refuse operator passthrough that would widen the list.
@@ -3295,6 +3309,10 @@ mod tests {
         assert_eq!(value_of("--tools").as_deref(), Some("Read,Grep,Edit,Write"));
         assert_eq!(value_of("--permission-mode").as_deref(), Some("dontAsk"));
         assert_eq!(value_of("--setting-sources").as_deref(), Some(""));
+        assert!(
+            args.iter().any(|a| a == "--strict-mcp-config"),
+            "an allow-list launch loads no MCP server but the session's own: {args:?}"
+        );
         let settings: serde_json::Value =
             serde_json::from_str(&value_of("--settings").expect("a --settings document"))
                 .expect("--settings is JSON");
@@ -3317,6 +3335,77 @@ mod tests {
             "a bare Write rule would allow writing anywhere"
         );
         assert_eq!(settings["permissions"]["defaultMode"], "dontAsk");
+    }
+
+    /// An Extension's MCP server reaches an allow-listed session through the
+    /// session's own `--mcp-config` file under its home, and
+    /// `--strict-mcp-config` keeps every other MCP configuration out; a launch
+    /// without an allow-list keeps loading the agent's other MCP
+    /// configuration as before (no `--strict-mcp-config`).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_an_allow_listed_launch_takes_mcp_servers_from_its_own_config_only() {
+        use crate::mcp_config::{McpServerConfig, McpTransportType};
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let server = McpServerConfig {
+            name: "probe".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("/usr/bin/env".to_string()),
+            args: Some(vec!["true".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+        for allow_listed in [true, false] {
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let mut config = AgentLaunchConfig::new(temp_home.path())
+                .api_key("test-key")
+                .unrestricted(true)
+                .mcp_servers(vec![server.clone()]);
+            if allow_listed {
+                config = config.allowed_tools(Some(vec!["mcp__probe__probe".to_string()]));
+            }
+            config.working_dir = temp_work.path().to_path_buf();
+            config.prompt = Some("test".to_string());
+            config.copy_credentials = false;
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+            let mcp_config = args
+                .windows(2)
+                .find(|pair| pair[0] == "--mcp-config")
+                .map(|pair| PathBuf::from(&pair[1]))
+                .unwrap_or_else(|| panic!("no --mcp-config in {args:?}"));
+            assert!(
+                mcp_config.starts_with(temp_home.path()),
+                "the session's MCP configuration is under its home, not the workspace: {mcp_config:?}"
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&mcp_config).unwrap()).unwrap();
+            assert!(
+                written["mcpServers"]["probe"].is_object(),
+                "the server is registered under its own name, which mcp__probe__* names: {written}"
+            );
+            assert!(
+                !temp_work.path().join(".mcp.json").exists(),
+                "nothing is written into the workspace"
+            );
+            assert_eq!(
+                args.iter().any(|a| a == "--strict-mcp-config"),
+                allow_listed,
+                "--strict-mcp-config exactly when the launch is allow-listed: {args:?}"
+            );
+        }
     }
 
     /// An empty allow-list leaves Claude Code no built-in at all, and is

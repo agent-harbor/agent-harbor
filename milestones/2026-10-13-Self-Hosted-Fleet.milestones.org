@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 credentials on every executor; desktop interface M13-M17
-  :last_updated: 2026-10-27
+  :next_steps: M7 credentials on every executor; desktop interface M14-M17 (M13, the workstation daemon federated with an OSS hub, is done)
+  :last_updated: 2026-10-29
   :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
@@ -1105,7 +1105,7 @@
 
 ** M13: Workstation daemon federated with an OSS hub
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M5
    :complexity: large
    :requires: os.linux
@@ -1113,17 +1113,70 @@
    :END:
 
 *** Deliverables
-    - [ ] Federated-Remote-Daemon M1-M3 implemented (persistent upstream connection per [servers.*] entry, coarse lifecycle sync with on-demand elevation, session routing table with brokered view/attach/prompt/stop/diff), and their milestones file updated.
-    - [ ] The upstream connection authenticates to an OSS hub with the catalog entry's session (M1) or API key (api_key_file).
-    - [ ] The Remote-Mode milestones file and its section 6 roadmap table reflect what is implemented; the stale --remote-server option is removed from CLI/webui.md.
+    - [X] Federated-Remote-Daemon M1-M3 implemented (persistent upstream connection per [servers.*] entry, coarse lifecycle sync with on-demand elevation, session routing table with brokered view/attach/prompt/stop/diff), and their milestones file updated.
+    - [X] The upstream connection authenticates to an OSS hub with the catalog entry's session (M1) or API key (api_key_file).
+    - [X] The Remote-Mode milestones file and its section 6 roadmap table reflect what is implemented; the stale --remote-server option is removed from CLI/webui.md.
 
 *** Verification
     - test_name: test_workstation_daemon_syncs_oss_fleet_sessions
+      file: crates/ah-cli/tests/workstation_daemon_fleet_m13.rs
       description: A local daemon connected to an in-process OSS hub lists a session running on an enrolled executor, with its origin, and tracks its status changes
-      status: pending
+      status: passing
+      vacuity_guard: The hub is a real ah server start process and the executor a real ah server enrollment-agent enrolled through ah enroll install; the daemon is a real ah daemon serve whose catalog entry names the hub (through the recording proxy) with its key in an api_key_file. The session is placed on the executor with ah agent start --executor directly at the hub, so the daemon can only learn of it from the hub. The stand-in agent records that it started and waits for a release file, so the test sees the running state: the index must show the session with server hub, the executor's id and status running while the hub's own database says running, then completed (with ended_at) after the release, as the hub records it. The sync must show 1 list resync, 1 feed open and at least 2 applied feed changes; at the hub, the one lifecycle-feed request presented the ApiKey scheme on connection 1, and the hub accepted exactly 1 connection; the key never reaches the log.
+      falsifying_mutation: Dropping the executor from the lifecycle frames (event.executor = executor.filter(|_| false) in handlers/session_lifecycle.rs) fails it: "the daemon's index never showed <id> on executor <executor> in the expected state; it showed [(Running, None)]".
+      allowed_mocks: The agent binary on the executor is a stand-in script. The recording proxy only numbers connections and records requests (method, path, credential scheme) on the server side of the wire.
     - test_name: test_session_attach_brokered_through_local_daemon
+      file: crates/ah-cli/tests/workstation_daemon_fleet_m13.rs
       description: ah session attach and stop for a fleet session, with no --server, are routed by the local daemon to the hub and drive the remote PTY
-      status: pending
+      status: passing
+      vacuity_guard: The CLI runs in a HOME with no catalog, no server and no credential; only the daemon knows the hub. The session is a real recorded PTY behind a real QUIC executor connection routed by a real single-user ah-rest-server (API key, session secret). The attach must repaint the session's marker; a line typed into it must come back as the session program's own answer (pty-answered:<line>, which a local echo cannot produce); the detach key must exit 0 printing "Detached from <id>" with the session still running. At the hub, exactly one GET /api/v1/sessions/<id>/terminal upgrade arrived, presenting the ApiKey scheme, on a connection other than the pooled one, and the hub accepted exactly 2 connections. ah session stop <id> must print "stop <id>", the hub's controller must have been asked to stop exactly that session, and its one POST /stop arrived on the pooled connection with the ApiKey scheme, adding no connection.
+      falsifying_mutation: Not installing the daemon's terminal opener (runtime.rs without with_terminal_opener) fails it: the daemon refuses the attach, the CLI keeps its usual path and fails with "No session <id> here or in your fleet", and nothing repaints.
+      allowed_mocks: The executor is the attach harness's QUIC endpoint (common/attach_quic_harness.rs) bridging to a real recorder; the enrollment daemon does not serve attach streams yet (M14). The proxy as above.
+    - test_name: workstation_daemon_authenticates_with_its_login_session_and_renews_it
+      file: crates/ah-cli/tests/workstation_daemon_fleet_m13.rs
+      description: With an ah login session stored for the catalog entry (an OSS session exchanged from the API key, its access token expired), the daemon renews it through the refresh grant and reads the hub's lifecycle feed as a Bearer session, never presenting the API key; the renewed pair is stored.
+      status: passing
+      falsifying_mutation: Dropping the stored session's renewal in the daemon's resolver (crates/ah-cli/src/daemon/server_pool.rs) fails it: the hub refuses the expired token and the daemon never follows the feed.
+    - test_name: the_executor_origin_survives_changes_and_resyncs_that_omit_it
+      file: crates/ah-server/src/session_index.rs
+      description: The index keeps a session's executor when a later change or a resync from the session list omits it.
+      status: passing
+    - test_name: attach_session_terminal_round_trips_after_get_session_timeline
+      file: crates/ah-core/src/control_plane_wire.rs
+      description: The AttachSessionTerminal request and reply round-trip and are appended after GetSessionTimeline.
+      status: passing
+    - test_name: lifecycle_events_serialize_in_camel_case_with_snake_case_kinds
+      file: crates/ah-rest-api-contract/src/session_lifecycle.rs
+      description: A lifecycle frame carries executor, and one without it (an older server) still decodes.
+      status: passing
+    - test_name: a_follower_that_leaves_during_a_reconnect_ends_the_pump
+      file: crates/ah-cli/src/session_attach.rs
+      description: An attach pump whose follower leaves while it is reconnecting ends instead of retrying unread (a brokered attach's pump runs in the daemon).
+      status: passing
+
+*** Implementation Details
+    - Federated-Remote-Daemon M1-M3 were implemented and their milestones file marked completed before this milestone; the tests here exercised them against an OSS hub and found two things missing, both added here and recorded in that file: the session's executor (origin) and attach brokering.
+    - Origin. SessionLifecycleEvent.executor (crates/ah-rest-api-contract/src/session_lifecycle.rs) is filled in by the feed handler when it sends each frame (crates/ah-rest-server/src/handlers/session_lifecycle.rs) from handlers::sessions::session_executor_id: the request router's executor route, else the executor placement assigned the session to (hosted_executor_assignments, read through HostedExecutorAssignmentStore::for_database in the caller's tenant scope). The first run of the sync test showed why the fallback is needed: on an ah server start hub a session placed on an enrolled executor (M4) has no router entry, so GET /api/v1/sessions/{id}/info reported no executorId either; it now uses the same helper. RemoteSessionEntry.executor (crates/ah-server/src/session_index.rs) keeps a known executor when a frame or resync omits it; a resync asks GET /api/v1/sessions/{id}/info for the in-progress sessions whose executor it does not know (lifecycle_sync.rs fill_executors, 8 at a time, 5 s each).
+    - Authentication. Unchanged code, now verified: the daemon's pool resolves each entry through crate::daemon::server_pool::ServerAccessResolver, which calls server_access::resolve_server_access (the M5 resolver), so a stored ah login session (with its StoredSessionRenewal, renewed first when expired and again on a 401 through the RestClient send path) wins over the catalog API key, which is read from api_key_file. The renewal's POST /api/v1/auth/token rides a connection of the renewal's own; every other request uses the pooled one.
+    - Attach brokering. New control-socket request AttachSessionTerminal {session_id, server, options_json} (crates/ah-core/src/control_plane_wire.rs, appended), answered with a SessionRouteResponse. crates/ah-server: SessionRoutingTable::remote_target (the route resolution, returning the pooled client), TerminalAttachOptions, TerminalOpener and UpstreamBroker::open_terminal / with_terminal_opener (upstream.rs), the inline handler in rpc/server.rs that on remote hands the connection to bridge_control_stream (shared with OpenSessionSocketTunnel, whose bridge it was extracted from), and rpc::client::attach_session_terminal_on_stream. crates/ah-cli: session_attach::daemon_terminal_opener (the existing attach transport: binary framing, reconnect, the client's credential on the upgrade and its renewal) installed by the daemon runtime; session_broker::broker_terminal_attach; handle_session_attach asks it when no server is named and neither this machine nor the daemon's own store has the session, and renders the stream with run_attached_terminal (RemoteViaDaemon prediction). The terminal WebSocket is one connection from the daemon for the attach's lifetime (an HTTP/1.1 upgrade cannot ride the pooled HTTP/2 connection without RFC 8441); the CLI opens none, and the credential never leaves the daemon. Stop was already brokered (FRD M3).
+    - Docs. specs/Remote-Mode.md §3.2 (origin) and §3.5 (attach) and the §6 table; specs/CLI/session.md (attach resolution); specs/REST-Service/API.md (executor in lifecycle frames, executorId in /info); specs/CLI/webui.md: ah webui never had a --remote-server option (WebuiArgs takes --host, --port, --open, --login-url); the page now describes the daemon-served WebUI, records the decision (fleet sessions reach the local WebUI through the daemon; a hub's own WebUI is served by the hub), and drops the equally stale --bind and --max-concurrent-tasks. milestones/2026-09-24-Remote-Mode.milestones.org: M1, M2 and M4 completed with their tests; M3 partially_completed, its legacy [[server]] aliasing not implemented.
+    - Test fixtures. The recording proxy (crates/ah-server/tests/common/recording_proxy.rs) records each request's credential scheme and splices a connection whose first request is a WebSocket upgrade to the server byte for byte, recording it like any request. common/attach_quic_harness.rs gained RecordedSession::start_script; common/oss_hub_harness.rs TestLog::path. .config/nextest.toml gives the new binary the daemon-spawn group and a 120 s x 5 timeout.
+    - Test runs (2026-10-29, loaded host, load average 110-140). just test-rust-package-focused ah-cli -E 'binary(workstation_daemon_fleet_m13)' 3/3 (the first run failed the sync test with the executor missing, which is what led to session_executor_id's placement fallback; 1/1 after it, then 3/3 again after the mutations were restored). ah-cli: session_brokering 3/3, daemon_server_pool 2/2, oss_session_commands_m5 4/4; --lib session_broker 2/2, daemon::server_pool 3/3, server_access 5/5, test_api_base_url 4/4, server_catalog 16/16. ah-core --lib control_plane_wire 23/23; ah-rest-api-contract --lib session_lifecycle 3/3; ah-rest-server session_lifecycle_feed 2/2, oss_user_attribution 1/1, --lib session_lifecycle 5/5, --lib test_oss_ 2/2, --lib tray_metrics 13/13 (the last five also back the Remote-Mode milestone statuses); just test-rust-package ah-server 143/143. Mutations, applied together (each touches only its test's path) and run once: all three tests failed with the messages above; restored, files touched, 3/3. Clippy -D warnings clean on ah-rest-api-contract, ah-core, ah-rest-server and ah-server (all targets) and ah-cli (lib, bins and the touched test binaries); prek run --files over every changed and untracked file passes.
+    - Review (2026-10-30, load average 130-300). Re-run, one target at a time: ah-cli workstation_daemon_fleet_m13 3/3, session_brokering 3/3, daemon_server_pool 2/2, oss_session_commands_m5 4/4, and the binaries that include the changed fixtures (attach_refusals_m9 2/2, attach_fleet_e2e_m11 3/3, attach_lifecycle_m9 3/3, ws_terminal_local_and_remote_m10 1/1, session_attach_placement_m6 10/10); ah-rest-server session_lifecycle_feed 2/2, --lib session_lifecycle 5/5, tenant_isolation test_session_lifecycle_feed_is_scoped_to_authenticated_tenant 1/1; ah-rest-api-contract --lib session_lifecycle 3/3; ah-core --lib control_plane_wire 23/23; ah-server session_routing 5/5, federated_session_sync 3/3, --lib session_index 4/4. Mutation: not installing the daemon's terminal opener (runtime.rs) fails test_session_attach_brokered_through_local_daemon ("the brokered attach must repaint the session's terminal"); restored, 1/1. Fixed: the attach pump (session_attach.rs pump), which the daemon now runs for every brokered attach, did not notice its follower leaving while it was reconnecting, so a detach (or the CLI's control connection closing) during a transport drop left a daemon task retrying, unread, for as long as the server refused the reattach (e.g. a session that ended); it now ends when the follower is gone. Regression test session_attach::tests::a_follower_that_leaves_during_a_reconnect_ends_the_pump (ah-cli --lib session_attach::tests:: 17/17); with the fix reverted it fails ("the pump kept reconnecting after its follower left (6 connections)"). Clippy -D warnings clean on ah-rest-api-contract, ah-core, ah-rest-server and ah-server (all targets) and ah-cli (lib, bins and the M13, brokering, M5, M6, M9 lifecycle and server-pool test binaries); prek run --files over every changed and untracked file passes.
+
+*** Key Source Files
+    - crates/ah-cli/tests/workstation_daemon_fleet_m13.rs - The M13 tests
+    - crates/ah-rest-server/src/handlers/session_lifecycle.rs - executor in lifecycle frames
+    - crates/ah-rest-server/src/handlers/sessions.rs - session_executor_id (feed and /info)
+    - crates/ah-server/src/session_index.rs - RemoteSessionEntry.executor
+    - crates/ah-server/src/lifecycle_sync.rs - fill_executors on resync
+    - crates/ah-server/src/upstream.rs - TerminalOpener, open_terminal
+    - crates/ah-server/src/session_router.rs - remote_target
+    - crates/ah-server/src/rpc/server.rs - AttachSessionTerminal, bridge_control_stream
+    - crates/ah-cli/src/session_attach.rs - daemon_terminal_opener
+    - crates/ah-cli/src/session_broker.rs - broker_terminal_attach
+    - crates/ah-cli/src/session_cmd.rs - brokered attach
+    - crates/ah-cli/src/daemon/server_pool.rs - credential resolution (unchanged)
 
 ** M14: Launching on the fleet from the workstation
    :PROPERTIES:
@@ -1390,6 +1443,7 @@
     - [X] Hub: the direct-session registration route with a durable origin record (=direct_sessions=, both dialects), the origin check on the recording routes of a direct session, and the reverse stream serving attach and diff of a direct session.
     - [X] Daemon: per enabled =[servers.*]= entry, a persisted outbox of owed registrations, the session's =events.ahr= uploaded from the server's last acknowledged record over the pool connection (paused while it is down, resumed on reconnect and after a daemon restart), a bounded re-registration on an unknown-session answer, finalize at the end; the reverse stream served from the daemon's own terminal and diff. No =ah login= requirement.
     - [X] Executor =get_session_diff= no longer answers the default workspace's diff for a session it did not launch.
+    - [X] Logs of an interactive session (HUBLOGS, issue =issues/2026-10-29-ah-session-logs-prints-nothing-for-an-interactive-session-locally-and-through-the-hub.org=): =GET /api/v1/sessions/{id}/logs= merges the terminal output rendered from the session's =recording.ahr= with its log entries; the hub asks a direct session's origin for its logs over the reverse stream (=logs= request), and answers =503 origin_unreachable= while the origin is offline; =ah session logs= says on stderr when a session has no log output. Nothing new is uploaded.
 
 *** Verification
     - test_name: direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
@@ -1423,7 +1477,19 @@
     - test_name: only_the_requests_origin_may_answer_it
       description: A reverse-stream answer from another device than the request's is not delivered; requests for an origin without a live stream fail at once.
       file: crates/ah-rest-server/src/daemon_channel.rs
-      status: passing 2026-10-29 (on agents 647c32bc2); fails with the origin comparison removed from answer_diff
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the origin comparison removed from answer_diff (now answer_json)
+    - test_name: direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub (HUBLOGS)
+      description: The same test, extended: while the interactive agent runs, `ah session logs <id>` on the host and `ah session logs <id> --server hub` from the other machine print the marker it painted on its terminal; once it ended, `--json` logs through the hub still carry it (not only the `[exit]` line); with the host's daemon stopped, `--server hub` logs exit non-zero with `503 origin_unreachable` instead of printing nothing.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: passing 2026-10-29 (on agents aab709b42); fails with the terminal output left out of the local logs ("ah ["session", "logs", <id>] must print the agent's terminal output"), separately with the hub not asking the origin (the `--server hub` assertion), and with an unreachable origin answered by an empty list (the offline assertion)
+    - test_name: an_interactive_agents_screen_is_its_log
+      description: A recording with a coloured banner, a cursor-addressed prompt and an error a second later renders to exactly those three lines, stamped with when each was painted, in time order.
+      file: crates/ah-rest-server/src/terminal_logs.rs
+      status: passing 2026-10-29 (on agents aab709b42); fails with the screen not sampled during the replay (every line stamped with the end time)
+    - test_name: a_logs_request_carries_its_query_and_gets_its_answer
+      description: A reverse-stream `logs` request fails at once without a stream, carries its session and query down a live one, and its origin's answer reaches the asker.
+      file: crates/ah-rest-server/src/daemon_channel.rs
+      status: passing 2026-10-29 (on agents aab709b42)
 
     - Related suites, 2026-10-28 (Linux, loaded shared host): ah-local-db direct_sessions and migration_policy (with PostgreSQL) pass; ah-rest-server lib daemon_channel/recording/direct_session (40) and session_import_api (20) pass; ah-server direct_upstream, server_connection_pool, uploader_flush_block and recorder tests (48) pass; ah-cli session_attach_placement_m6, fleet_credentials_m7, daemon_server_pool and the M20 suites pass. daemon_upstream j2 and j3 hit the test client's 5 s daemon-start deadline on a loaded host with and without this milestone alike (2026-10-29, back to back at load 25-65: j2 failed 5 of 6 runs on the base and 6 of 6 on the branch, j3 1 of 6 and 0 of 6), so the failure predates it; with `--no-rest` the M20 upstream is not constructed. Clippy (`-D warnings`, all targets) on the touched crates and rustfmt are clean. Review, 2026-10-29, rebased on agents 647c32bc2: the M20 suites, direct_upstream_m20, the lib tests above (203), migration_policy and session_import_api with PostgreSQL (24), fleet_credentials_m7 and daemon_server_pool pass; the bounded re-registration and the stale-recording mutations were reproduced (each fails its test, as listed). session_attach_placement_m6 test_attach_split_modes_each_backend and test_attach_on_zellij_when_answers_precede_the_pane reach the 60-70 s termination on that host on agents alone too. The M20 binary takes 50-60 s per test, so .config/nextest.toml gives it five 60 s periods. j2 and j3: issues/2026-10-29-the-m10-upstream-tests-time-out-starting-their-in-process-daemon-on-a-loaded-host.org.
 
@@ -1436,5 +1502,5 @@
     - crates/ah-local-db/src/direct_sessions.rs, crates/ah-local-db/migrations/{,postgres/}20261029000100_direct_sessions.*.sql - The origin record.
 
 *** Outstanding Tasks
-    - The fleet end-to-end check (FC11): from another machine, list, show, logs, diff and attach of a session launched directly on a fleet host, against the fleet hub. Needs the hub and the host upgraded to a build with this milestone and a =[servers.<hub>]= entry with =api_key_file= on the host.
-    - Operator question: the upload strips the working directory and prompt from the launch metadata only; the session's other records (its conversation events and terminal output) are uploaded as recorded and can show both. Confirm that this is what Auto-Daemonization.md § Daemon as local proxy item 6 ("never its working directory or prompt") means, or narrow the upload.
+    - The fleet end-to-end check (FC11): from another machine, list, show, logs, diff and attach of a session launched directly on a fleet host, against the fleet hub. For logs (HUBLOGS), an interactive =ai --ah-lite claude= session must show its screen text through =ah session logs <id>= locally and with =--server <hub>=, and fail with =origin_unreachable= once the host's daemon is stopped; the hub and the host both need a build with HUBLOGS (the reverse-stream =logs= request is new on both sides). Needs the hub and the host upgraded to a build with this milestone and a =[servers.<hub>]= entry with =api_key_file= on the host.
+    - Operator question: the upload strips the working directory and prompt from the launch metadata only; the session's other records (its conversation events) are uploaded as recorded and can show both. Its terminal output is not uploaded: a direct launch's terminal is in =recording.ahr=, and its =events.ahr= holds no PTY record (0 in the HUBLOGS run of the M20 test); since HUBLOGS the hub asks the origin for logs on request instead. Confirm that this is what Auto-Daemonization.md § Daemon as local proxy item 6 ("never its working directory or prompt") means, or narrow the upload.

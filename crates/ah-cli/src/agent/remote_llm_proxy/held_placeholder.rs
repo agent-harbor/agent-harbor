@@ -1926,6 +1926,7 @@ mod tests {
     /// remote-mode `ANTHROPIC_AUTH_TOKEN` placeholder above all) before it
     /// sets it. No other agent or shape gets it.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_oauth_token_is_an_environment_only_placeholder() {
         let token = PlaceholderDescriptor::ClaudeOauthToken {};
         assert!(login_is_environment_only(AgentSoftware::Claude, &token));

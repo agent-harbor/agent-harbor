@@ -1584,6 +1584,7 @@ async fn admit_sub_session(
     };
 
     let internal = InternalSession {
+        extras_request: None,
         session: session.clone(),
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -3523,6 +3524,7 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
+        extras_request: None,
         session,
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(

@@ -132,6 +132,12 @@ pub enum ExpectedEventRequest {
     /// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
     /// last so the SSZ union indices of the earlier variants are unchanged.
     LlmTraffic(LlmTrafficData),
+    /// A session-silence incident the proxy raised or closed
+    /// (`specs/Halt-Discovery.md` § "Session silence detection", HD-AREQ2):
+    /// the session has sent no LLM request for the configured threshold, or
+    /// new traffic has closed the incident that said so. Appended last so the
+    /// SSZ union indices of the earlier variants are unchanged.
+    ProxySilence(ProxySilenceData),
 }
 
 /// One request's absorbed-overload episode
@@ -200,6 +206,85 @@ pub mod llm_traffic_kinds {
     pub const RESPONSE: u8 = 1;
     /// The session's capture reached `monitoring.llm-traffic-max-bytes`.
     pub const CAP_REACHED: u8 = 2;
+}
+
+/// One session-silence incident ([`ExpectedEventRequest::ProxySilence`],
+/// `specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// The proxy raises one incident per silent period, classified by how the
+/// session's last LLM exchange ended, and closes it when new traffic arrives.
+/// The recorder writes each to the session's AHR file and delivers it on the
+/// notification channel.
+///
+/// `unattended_only` and `on_silence` are the configuration as the proxy
+/// received it, carried here because the two decisions they drive belong to
+/// the recorder: only it knows whether a human has typed into the session,
+/// and only it can launch an investigation. The notification socket is
+/// one-way, so the proxy cannot ask.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ProxySilenceData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The incident (UTF-8): one per silent period, shared by the notification
+    /// that opens it and the one that closes it.
+    pub incident_id: Vec<u8>,
+    /// One of [`silence_states`].
+    pub state: u8,
+    /// One of [`silence_classes`].
+    pub class: u8,
+    /// The session's last exchange (UTF-8), the `exchange_id` of its captured
+    /// traffic when the session captures any; empty when there was none.
+    pub exchange_id: Vec<u8>,
+    /// A short description of that exchange
+    /// (`METHOD <endpoint family> -> status`), for a reader of the AHR file.
+    /// Every part is matched against a fixed list
+    /// ([`crate::traffic_capture::exchange_detail`]), never copied from the
+    /// request, a provider's text or anything else the agent wrote.
+    pub detail: Vec<u8>,
+    /// When the last exchange ended (ns since the Unix epoch), or 0 when none
+    /// has. The recorder's attended/unattended rule compares a human's typing
+    /// against it: a human who typed *after* the turn ended is attending.
+    pub last_exchange_ended_at_ns: u64,
+    /// How long the session had been silent when the incident was raised, ms.
+    pub silent_ms: u64,
+    /// `[anti_halting.proxy_silence] threshold`, ms.
+    pub threshold_ms: u64,
+    /// `[anti_halting.proxy_silence] unattended_only`.
+    pub unattended_only: bool,
+    /// `[anti_halting.proxy_silence] on_silence`: 0 `notify`, 1 `investigate`.
+    pub on_silence: u8,
+    /// When the proxy sent this notification, **on the proxy's clock**
+    /// (ns since the Unix epoch).
+    ///
+    /// Named for the field it mirrors elsewhere on this socket; the proxy is
+    /// the only party that stamps it, and the recorder must not compare it
+    /// with its own clock. [`Self::last_exchange_ended_at_ns`] is on the
+    /// same clock, and it is their **difference** — how long ago the turn
+    /// ended when this was sent — that the recorder uses, because a
+    /// single clock's interval carries no offset even when the proxy runs on
+    /// another host.
+    pub received_at_ns: u64,
+}
+
+/// [`ProxySilenceData::state`] values.
+pub mod silence_states {
+    /// The session went silent: the incident is open.
+    pub const OPENED: u8 = 0;
+    /// New LLM traffic arrived: the incident is closed.
+    pub const CLOSED: u8 = 1;
+}
+
+/// [`ProxySilenceData::class`] values, the four classes of
+/// `specs/Halt-Discovery.md` § "Session silence detection".
+pub mod silence_classes {
+    /// A request is still in flight, with no response bytes.
+    pub const AWAITING_UPSTREAM: u8 = 0;
+    /// The response ended by asking for a tool call.
+    pub const AWAITING_TOOL: u8 = 1;
+    /// The proxy returned an error status or a failed stream.
+    pub const ERROR_RETURNED: u8 = 2;
+    /// The response ended the turn normally.
+    pub const TURN_ENDED: u8 = 3;
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`], mirroring the contract
@@ -772,6 +857,51 @@ impl NotificationSocketServer {
         self.client_tracker.clone()
     }
 
+    /// Deliver this server's notifications over a connection to `sink`, a
+    /// listener the consumer bound, as well as to the clients that connect to
+    /// this server's own socket.
+    ///
+    /// This is the direction a sandboxed launch needs: the Linux local
+    /// sandbox seals the directory of the recorder's notification socket
+    /// read-only, so the capture inside cannot bind a listener there, but
+    /// `connect(2)` through a read-only mount still reaches a listener the
+    /// unsandboxed recorder bound (`specs/LLM-Request-Capture.md` § "The
+    /// notification sink"). The connection carries exactly the stream an
+    /// accepted client receives (length-prefixed SSZ `ExpectedEventRequest`s)
+    /// and is drained on shutdown like one, through [`Self::client_tracker`].
+    ///
+    /// Connecting is retried until `budget` has elapsed. The subscription to
+    /// the event channel is taken before this returns, so nothing published
+    /// afterwards is missed.
+    pub async fn attach_outbound(
+        &self,
+        sink: &Path,
+        budget: std::time::Duration,
+    ) -> Result<(), io::Error> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let stream = loop {
+            match ah_ipc::connect(sink).await {
+                Ok(stream) => break stream,
+                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
+                Err(error) => {
+                    debug!(?sink, %error, "Notification sink not reachable yet; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let event_rx = self.event_tx.subscribe();
+        let shutdown = self.shutdown.clone();
+        self.client_tracker.spawn(async move {
+            if let Err(e) = handle_client_connection(stream, event_rx, shutdown).await {
+                if e.kind() != io::ErrorKind::ConnectionReset {
+                    error!("Error delivering to the notification sink: {}", e);
+                }
+            }
+        });
+        info!("Notification socket server attached to sink {:?}", sink);
+        Ok(())
+    }
+
     /// Get a sender for publishing events to connected clients.
     ///
     /// The returned sender can be cloned and used from multiple tasks to
@@ -1052,6 +1182,27 @@ pub fn send_llm_traffic_event(
     event: LlmTrafficData,
 ) -> Result<(), ExpectedEventSendError> {
     match tx.send(ExpectedEventRequest::LlmTraffic(event)) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
+/// Send one session-silence notification (an incident opening or closing)
+/// through the broadcast channel.
+///
+/// No-subscriber is treated as success (the proxy may run before any recorder
+/// connects).
+pub fn send_proxy_silence_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: ProxySilenceData,
+) -> Result<(), ExpectedEventSendError> {
+    match tx.send(ExpectedEventRequest::ProxySilence(event)) {
         Ok(_) => Ok(()),
         Err(e) => {
             if tx.receiver_count() == 0 {
@@ -1524,6 +1675,82 @@ mod tests {
         }
     }
 
+    /// A server attached to a sink the consumer bound delivers its
+    /// notifications over that connection, including one published just
+    /// before shutdown (the drain), and the attachment is what a sandboxed
+    /// capture uses instead of a listener of its own
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink").
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attached_sink_receives_the_notifications_and_the_shutdown_drain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink_path = dir.path().join("sink.sock");
+        let mut sink = ah_ipc::IpcListener::bind(&sink_path).expect("bind the sink");
+        let server = NotificationSocketServer::bind(&dir.path().join("events.sock"))
+            .await
+            .expect("bind the server");
+        server
+            .attach_outbound(&sink_path, std::time::Duration::from_secs(5))
+            .await
+            .expect("attach to the sink");
+        let mut delivered = sink.accept().await.expect("the server connects to the sink");
+
+        let tx = server.event_sender();
+        let shutdown = server.shutdown_flag();
+        let tracker = server.client_tracker();
+        let run = tokio::spawn(server.run());
+        let call = |model: &[u8]| {
+            ExpectedEventRequest::LlmApiCall(LlmApiCallData {
+                session_id: b"sandboxed".to_vec(),
+                model: model.to_vec(),
+                ..Default::default()
+            })
+        };
+        tx.send(call(b"first")).expect("a subscriber is attached");
+        tx.send(call(b"last")).expect("a subscriber is attached");
+        shutdown.store(true, Ordering::Relaxed);
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("the sink handler drains and ends");
+        let _ = run.await;
+
+        let mut received = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            match delivered.read_exact(&mut len).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read the sink: {e}"),
+            }
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            delivered.read_exact(&mut body).await.expect("read a frame");
+            received.push(ExpectedEventRequest::from_ssz_bytes(&body).expect("decode a frame"));
+        }
+        assert_eq!(received, vec![call(b"first"), call(b"last")]);
+    }
+
+    /// Attaching to a sink nobody bound fails once the budget is spent, so the
+    /// launch can fail open instead of waiting forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attaching_to_an_absent_sink_fails_within_the_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = NotificationSocketServer::bind(&dir.path().join("events.sock"))
+            .await
+            .expect("bind the server");
+        let started = std::time::Instant::now();
+        let result = server
+            .attach_outbound(
+                &dir.path().join("absent.sock"),
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(result.is_err(), "no listener, no attachment");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(server.event_sender().receiver_count(), 0);
+    }
+
     /// Test send_expected_event helper function.
     #[test]
     fn test_send_expected_event_no_subscribers() {
@@ -1545,6 +1772,33 @@ mod tests {
         // Should succeed even with no subscribers
         let result = send_expected_event(&tx, test_event);
         assert!(result.is_ok());
+    }
+
+    /// SSZ round trip of `ExpectedEventRequest::ProxySilence`, pinned to
+    /// union selector 9: both enums append it after `LlmTraffic`, and the
+    /// mirror test on the other side pins the same selector, so a silence
+    /// incident decodes in the recorder as itself.
+    #[test]
+    fn test_expected_event_request_proxy_silence_roundtrip() {
+        let data = ProxySilenceData {
+            session_id: b"sess-silence".to_vec(),
+            incident_id: b"sil-1".to_vec(),
+            state: silence_states::OPENED,
+            class: silence_classes::AWAITING_TOOL,
+            exchange_id: b"x-3".to_vec(),
+            detail: b"POST /v1/responses -> 200".to_vec(),
+            last_exchange_ended_at_ns: 1_706_300_000_000_000_000,
+            silent_ms: 600_000,
+            threshold_ms: 600_000,
+            unattended_only: true,
+            on_silence: 1,
+            received_at_ns: 1_706_300_600_000_000_000,
+        };
+        let request = ExpectedEventRequest::ProxySilence(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 9, "union selector of ProxySilence");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::ProxySilence(data));
     }
 
     /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union

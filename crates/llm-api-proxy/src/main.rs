@@ -529,6 +529,75 @@ impl LlmTrafficArgs {
     }
 }
 
+/// Session silence detection for the recorded session (HD-AREQ2,
+/// `specs/Halt-Discovery.md` § "Session silence detection"): the launcher's
+/// spelling of `[anti_halting.proxy_silence]`. Shared by the forwarding proxy
+/// and the TLS MITM.
+///
+/// The detector is a **separate opt-in** from the AHR traffic capture
+/// ([`LlmTrafficArgs`]): either may be on without the other. It is not a
+/// security-critical key — it stores no payload and changes nothing the agent
+/// sees — so it needs no policy floor and is passed as configured.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct ProxySilenceArgs {
+    /// Watch the session for silence, raising an incident when no LLM request
+    /// has arrived for this long (`250ms`, `5s`, `2m`, `10m`, `1h`; a bare
+    /// number is refused, as the configuration key is). Absent: no watch.
+    #[arg(long = "proxy-silence-threshold", value_name = "DURATION")]
+    proxy_silence_threshold: Option<String>,
+
+    /// What the recorder is asked to do with a silence incident:
+    /// `notify` (the default) or `investigate`.
+    #[arg(long = "proxy-silence-on", value_name = "ACTION")]
+    proxy_silence_on: Option<String>,
+
+    /// Suppress a `turn_ended` silence in an attended session. The proxy
+    /// cannot tell; the flag travels with the incident for the recorder,
+    /// which owns the session's input stream.
+    #[arg(long = "proxy-silence-unattended-only", value_name = "BOOL")]
+    proxy_silence_unattended_only: Option<bool>,
+}
+
+impl ProxySilenceArgs {
+    /// The policy these flags ask for, or `None` when silence detection was
+    /// not requested. An unusable value is an error at config-validation
+    /// time rather than a silently unwatched session.
+    fn policy(
+        &self,
+    ) -> Result<Option<llm_api_proxy::silence::ProxySilencePolicy>, Box<dyn std::error::Error>>
+    {
+        let Some(text) = self.proxy_silence_threshold.as_deref() else {
+            return Ok(None);
+        };
+        let threshold = ah_command_trace_server::anti_halting::parse_settings_duration(text)
+            .ok_or_else(|| -> Box<dyn std::error::Error> {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "--proxy-silence-threshold {text:?} needs a unit: write e.g. \"30s\", \
+                         \"2m\" or \"10m\""
+                    ),
+                ))
+            })?;
+        let on_silence = match self.proxy_silence_on.as_deref() {
+            None => llm_api_proxy::silence::OnSilence::default(),
+            Some(text) => llm_api_proxy::silence::OnSilence::parse(text).ok_or_else(
+                || -> Box<dyn std::error::Error> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("--proxy-silence-on {text:?} is not \"notify\" or \"investigate\""),
+                    ))
+                },
+            )?,
+        };
+        Ok(Some(llm_api_proxy::silence::ProxySilencePolicy {
+            threshold,
+            on_silence,
+            unattended_only: self.proxy_silence_unattended_only.unwrap_or(true),
+        }))
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
@@ -598,6 +667,9 @@ enum Commands {
 
         #[command(flatten)]
         llm_traffic: LlmTrafficArgs,
+
+        #[command(flatten)]
+        proxy_silence: ProxySilenceArgs,
     },
     /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
     RawTlsMitm {
@@ -680,6 +752,15 @@ enum Commands {
         /// Unix socket path for sending semantic request-capture notifications.
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
+
+        /// A notification listener the recorder already bound outside the
+        /// sandbox: the launch connects to it before starting the child and
+        /// delivers the same notifications over that connection, as if the
+        /// listener had connected to `--notification-socket`. A launch the
+        /// Linux local sandbox runs cannot bind a socket where the recorder
+        /// connects (specs/LLM-Request-Capture.md § "The notification sink").
+        #[arg(long = "notification-sink")]
+        notification_sink: Option<PathBuf>,
 
         /// Path to the command-trace shim library. If omitted, the launcher checks AH_COMMAND_TRACE_SHIM and target/*/deps.
         #[arg(long)]
@@ -1088,9 +1169,12 @@ enum Commands {
         /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
         /// When the CA loads and permits every routed host, the listener signs
         /// with it, so agents that verify only against the system trust settings
-        /// (Go agents) accept the interception; otherwise the launch uses a
-        /// per-session CA as without the flag. The device CA is never created
-        /// or modified here.
+        /// (Go agents) accept the interception. A CA that does not permit every
+        /// routed host gives way to a per-session CA, and so does one whose key
+        /// this process cannot read; one whose handed-over key
+        /// (`--device-ca-key-fifo`) does not load refuses the launch before the
+        /// agent starts (decision Q108). The device CA is never created or
+        /// modified here.
         #[arg(
             long = "device-ca-dir",
             value_name = "DIR",
@@ -1098,11 +1182,26 @@ enum Commands {
         )]
         device_ca_dir: Option<PathBuf>,
 
+        /// The pipe on which `ah` hands over the device CA's key, read from
+        /// the Keychain by `ah` itself (decision Q108,
+        /// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an
+        /// upgrade). Without it the key is read from the OS secret store by
+        /// this process.
+        #[arg(
+            long = "device-ca-key-fifo",
+            value_name = "PATH",
+            requires = "device_ca_dir"
+        )]
+        device_ca_key_fifo: Option<PathBuf>,
+
         #[command(flatten)]
         overload: OverloadArgs,
 
         #[command(flatten)]
         llm_traffic: LlmTrafficArgs,
+
+        #[command(flatten)]
+        proxy_silence: ProxySilenceArgs,
 
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
@@ -1269,6 +1368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capture_all_llm_requests,
             overload,
             llm_traffic,
+            proxy_silence,
         } => {
             run_proxy_server(
                 port,
@@ -1286,6 +1386,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 capture_all_llm_requests,
                 overload.policy(),
                 llm_traffic,
+                proxy_silence,
             )
             .await?;
         }
@@ -1328,6 +1429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             upstream_ca_cert,
             disable_http2,
             notification_socket,
+            notification_sink,
             shim,
             node_connect_shim,
             native_hide_preload_skip_count,
@@ -1375,9 +1477,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_credential_shim_agent,
             remote_proxy_credential_shim_version,
             device_ca_dir,
+            device_ca_key_fifo,
             command,
             overload,
             llm_traffic,
+            proxy_silence,
         } => {
             if let Some(remote_proxy) = remote_proxy {
                 let exit_code = run_remote_relay_launch(
@@ -1419,6 +1523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream_ca_cert,
                 !disable_http2,
                 notification_socket,
+                notification_sink,
                 shim,
                 node_connect_shim,
                 native_hide_preload_skip_count,
@@ -1462,10 +1567,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 proxy_note,
-                device_ca_dir,
+                DeviceCaCliArgs {
+                    dir: device_ca_dir,
+                    key_fifo: device_ca_key_fifo,
+                },
                 collection_mode,
                 overload.policy(),
                 llm_traffic,
+                proxy_silence,
                 command,
             )
             .await?;
@@ -2469,6 +2578,56 @@ fn build_note_injector(
     }
 }
 
+/// The `--device-ca-*` options of `raw-tls-mitm-launch`.
+struct DeviceCaCliArgs {
+    dir: Option<PathBuf>,
+    key_fifo: Option<PathBuf>,
+}
+
+/// The exit status of a `raw-tls-mitm-launch` refused because its device CA
+/// cannot be used (`EX_CONFIG` of sysexits(3)); the child never started.
+const DEVICE_CA_UNUSABLE_EXIT: i32 = 78;
+
+/// The listener's device CA (decision Q108): `Ok(None)` without
+/// `--device-ca-dir` or when the CA does not permit every routed host (a
+/// per-session CA then), and the CA when it loads. With
+/// `--device-ca-key-fifo` its key is the one `ah` read and handed over, and
+/// a key that does not arrive or does not load refuses the launch: `ah`
+/// hands one over only after loading the CA itself. Without it (an `ah` from
+/// before Q108) this process reads the key from the OS store with no dialog
+/// and falls back to a per-session CA, with a warning, when it cannot.
+async fn load_device_ca(
+    device_ca: DeviceCaCliArgs,
+    route_hosts: &[String],
+) -> Result<Option<llm_api_proxy::remote::ProxyCa>, String> {
+    let Some(dir) = device_ca.dir else {
+        return Ok(None);
+    };
+    let Some(fifo) = device_ca.key_fifo else {
+        return Ok(llm_api_proxy::device_ca::load_for_launch(&dir, route_hosts));
+    };
+    #[cfg(unix)]
+    {
+        let handed = llm_api_proxy::device_ca::read_key_fifo(&fifo).await.map_err(|reason| {
+            format!(
+                "the local LLM proxy's device CA cannot be used: {reason}. Run `{}` to repair \
+                 it",
+                ah_proxy_ca_custody::FIX_PROXY_TRUST_COMMAND
+            )
+        })?;
+        llm_api_proxy::device_ca::load_for_launch_with(
+            &dir,
+            std::sync::Arc::new(handed),
+            route_hosts,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fifo, route_hosts);
+        Err("--device-ca-key-fifo is supported on Unix only".to_string())
+    }
+}
+
 /// The `--remote-proxy*` options of `raw-tls-mitm-launch`.
 struct RemoteRelayCliArgs {
     remote_proxy: String,
@@ -2637,6 +2796,11 @@ async fn run_remote_relay_launch(
     Ok(exit_code)
 }
 
+/// How long a launch keeps trying to reach the recorder's notification sink.
+/// The recorder binds it before it starts the command, so the first attempt
+/// normally succeeds; the budget only covers a recorder still starting up.
+const NOTIFICATION_SINK_CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -2646,6 +2810,7 @@ async fn run_raw_tls_mitm_launch(
     upstream_ca_cert: Option<PathBuf>,
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
+    notification_sink: Option<PathBuf>,
     shim: Option<PathBuf>,
     node_connect_shim: Option<PathBuf>,
     native_hide_preload_skip_count_override: Option<usize>,
@@ -2665,10 +2830,11 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     proxy_note_json: Option<String>,
-    device_ca_dir: Option<PathBuf>,
+    device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
+    proxy_silence: ProxySilenceArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2819,6 +2985,20 @@ async fn run_raw_tls_mitm_launch(
         );
     }
     let llm_traffic_session_id = capture_attribution.ah_session_id.clone().unwrap_or_default();
+
+    // ---- SESSION SILENCE DETECTION, ALSO AT CONFIG-VALIDATION TIME ----
+    //
+    // HD-AREQ2 (`specs/Halt-Discovery.md` § "Session silence detection"). A
+    // separate opt-in from the capture above: it stores no payload, so no
+    // trust class refuses it, but an unusable threshold is an error here
+    // rather than a session that is silently unwatched.
+    let proxy_silence_policy = proxy_silence.policy()?;
+    if proxy_silence_policy.is_some() && notification_socket.is_none() {
+        tracing::warn!(
+            "--proxy-silence-threshold without --notification-socket: there is no recorder to \
+             raise a silence incident with, so the session is not watched"
+        );
+    }
 
     // ---- ACCOUNT CREDENTIAL PROFILES, ALSO AT CONFIG-VALIDATION TIME ----
     //
@@ -3009,9 +3189,20 @@ async fn run_raw_tls_mitm_launch(
     // environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key
     // custody).
     let route_hosts: Vec<String> = routes.keys().cloned().collect();
-    let listener_ca = match device_ca_dir.as_deref() {
-        Some(dir) => llm_api_proxy::device_ca::load_for_launch(dir, &route_hosts),
-        None => None,
+    let listener_ca = match load_device_ca(device_ca, &route_hosts).await {
+        Ok(ca) => ca,
+        Err(refusal) => {
+            // Refused before the child starts (decision Q108): on stderr,
+            // which `ah` and the person at the terminal see, never in the
+            // agent's own output on stdout.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "llm-api-proxy: {refusal}. The launch is refused before the agent starts."
+            );
+            tracing::error!(%refusal, "the device CA cannot be used; the launch is refused");
+            return Ok(DEVICE_CA_UNUSABLE_EXIT);
+        }
     };
     let (ca_cert_pem, ca_key_pem) = match listener_ca {
         Some(device) => (
@@ -3047,6 +3238,24 @@ async fn run_raw_tls_mitm_launch(
             socket_path
         );
         let server = NotificationSocketServer::bind(&socket_path).await?;
+        if let Some(sink) = notification_sink.as_deref() {
+            // Before the child starts, so the recorder's one-shot sink is
+            // taken by this launch and not by anything the agent runs.
+            match server.attach_outbound(sink, NOTIFICATION_SINK_CONNECT_BUDGET).await {
+                Ok(()) => tracing::info!(
+                    sink = %sink.display(),
+                    "Delivering request-capture notifications to the recorder's sink"
+                ),
+                // Fail open, as for a recorder that never connects: the
+                // launch runs and the recorder reports the degraded capture.
+                Err(error) => tracing::warn!(
+                    sink = %sink.display(),
+                    %error,
+                    "Could not reach the recorder's notification sink; captured requests \
+                     will not reach the recorder"
+                ),
+            }
+        }
         let event_tx = server.event_sender();
         let shutdown_handle = NotificationSocketServerShutdown {
             shutdown_flag: server.shutdown_flag(),
@@ -3202,7 +3411,7 @@ async fn run_raw_tls_mitm_launch(
             upstream_ca_cert_path: upstream_ca_cert,
             enable_http2,
             capture_tx: Some(capture_tx.clone()),
-            event_tx: notification_event_tx,
+            event_tx: notification_event_tx.clone(),
             request_shield_runtime,
             response_rehydrator,
             shield_event_tx: None,
@@ -3227,11 +3436,31 @@ async fn run_raw_tls_mitm_launch(
         None => proxy,
     };
     let proxy = proxy.with_overload_policy(overload_policy);
-    let proxy = match &llm_traffic_capture {
-        Some(policy) => proxy.with_llm_traffic_capture(std::sync::Arc::new(
-            llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, llm_traffic_session_id),
-        )),
-        None => proxy,
+    // HD-AREQ5 and HD-AREQ2: the two per-exchange observers, each installed
+    // only when its own key asked for it.
+    let mut monitors = llm_api_proxy::traffic_capture::ExchangeMonitors::default();
+    if let Some(policy) = &llm_traffic_capture {
+        monitors = monitors.with_capture(std::sync::Arc::new(
+            llm_api_proxy::traffic_capture::LlmTrafficCapture::new(
+                policy,
+                llm_traffic_session_id.clone(),
+            ),
+        ));
+    }
+    if let (Some(policy), Some(tx)) = (&proxy_silence_policy, &notification_event_tx) {
+        // The watch task holds only a weak reference; the monitors below are
+        // what keep the detector alive for the listener's lifetime.
+        let detector = std::sync::Arc::new(llm_api_proxy::silence::SilenceDetector::new(
+            *policy,
+            llm_traffic_session_id.clone(),
+            tx.clone(),
+        ));
+        detector.spawn_watch();
+        monitors = monitors.with_silence(detector);
+    }
+    let proxy = match monitors.is_empty() {
+        false => proxy.with_exchange_monitors(monitors),
+        true => proxy,
     };
     let mitm_addr = proxy.local_addr()?;
     let proxy_task = tokio::spawn(proxy.run());
@@ -4235,6 +4464,7 @@ async fn run_proxy_server(
     capture_all_llm_requests: bool,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
+    proxy_silence: ProxySilenceArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
     // HD-AREQ5: resolved before anything binds, so a granted session that asks
@@ -4249,6 +4479,15 @@ async fn run_proxy_server(
         tracing::warn!(
             "--record-llm-traffic-in-ahr without --notification-socket: there is no recorder \
              to hand the traffic to, so none is captured"
+        );
+    }
+    // HD-AREQ2: a separate opt-in, resolved here for the same reason — an
+    // unusable threshold must not start a session that is silently unwatched.
+    let proxy_silence_policy = proxy_silence.policy()?;
+    if proxy_silence_policy.is_some() && notification_socket.is_none() {
+        tracing::warn!(
+            "--proxy-silence-threshold without --notification-socket: there is no recorder to \
+             raise a silence incident with, so the session is not watched"
         );
     }
     tracing::info!("Host bind address: {}", host);
@@ -4343,9 +4582,9 @@ async fn run_proxy_server(
             tracing::info!("Proxy created successfully");
             let mut p = p;
             if let Some(policy) = &llm_traffic_capture {
-                p.set_llm_traffic_capture(Arc::new(
+                p.set_exchange_monitors(p.exchange_monitors().clone().with_capture(Arc::new(
                     llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, ""),
-                ));
+                )));
             }
             p
         }
@@ -4574,11 +4813,27 @@ async fn run_proxy_server(
         &notification_event_tx,
     );
 
-    // HD-AREQ5: capture every exchange, redacted, for the session's AHR file.
-    let llm_traffic = proxy.read().await.llm_traffic_capture().cloned();
-    let app = match (llm_traffic, notification_event_tx.clone()) {
-        (Some(capture), Some(tx)) => app.layer(axum::middleware::from_fn_with_state(
-            (capture, tx),
+    // HD-AREQ2: watch the session for silence. Installed here rather than at
+    // construction because the detector publishes on the notification
+    // socket's channel, which only exists once the socket server is up.
+    if let (Some(policy), Some(tx)) = (&proxy_silence_policy, &notification_event_tx) {
+        let detector = Arc::new(llm_api_proxy::silence::SilenceDetector::new(
+            *policy,
+            "",
+            (**tx).clone(),
+        ));
+        detector.spawn_watch();
+        let mut guard = proxy.write().await;
+        let monitors = guard.exchange_monitors().clone().with_silence(detector);
+        guard.set_exchange_monitors(monitors);
+    }
+
+    // HD-AREQ5 and HD-AREQ2: observe every exchange — capture it, redacted,
+    // for the session's AHR file, and watch for the session going silent.
+    let monitors = proxy.read().await.exchange_monitors().clone();
+    let app = match (monitors.is_empty(), notification_event_tx.clone()) {
+        (false, Some(tx)) => app.layer(axum::middleware::from_fn_with_state(
+            (monitors, tx),
             llm_api_proxy::traffic_capture::capture_http_exchanges,
         )),
         _ => app,
@@ -8028,12 +8283,12 @@ fn broadcast_rate_limit_absorbed(
 /// then every text frame sent back, up to the turn's terminal event.
 struct CapturingWebSocket {
     socket: axum::extract::ws::WebSocket,
-    capture: Option<(
-        Arc<llm_api_proxy::traffic_capture::LlmTrafficCapture>,
+    monitors: Option<(
+        llm_api_proxy::traffic_capture::ExchangeMonitors,
         Arc<broadcast::Sender<ExpectedEventRequest>>,
     )>,
     upgrade_headers: Vec<(String, String)>,
-    turn: Option<llm_api_proxy::traffic_capture::TrafficExchange>,
+    turn: Option<llm_api_proxy::traffic_capture::ObservedExchange>,
 }
 
 impl CapturingWebSocket {
@@ -8077,10 +8332,10 @@ impl CapturingWebSocket {
     /// open (it never reached a terminal event) is published incomplete.
     fn begin_turn(&mut self, path: &str, request: &serde_json::Value) {
         drop(self.turn.take());
-        let Some((capture, tx)) = &self.capture else {
+        let Some((monitors, tx)) = &self.monitors else {
             return;
         };
-        self.turn = capture.begin(
+        self.turn = monitors.begin(
             tx,
             llm_api_proxy::traffic_capture::ExchangeStart {
                 transport: llm_api_proxy::traffic_capture::TrafficTransport::WebSocket,
@@ -8385,12 +8640,13 @@ async fn handle_openai_responses_websocket(
 ) {
     use axum::extract::ws::Message;
 
-    // HD-AREQ5: each turn is captured as one exchange when the session keeps
-    // its LLM traffic in its AHR file.
-    let capture = proxy.read().await.llm_traffic_capture().cloned();
+    // HD-AREQ5 and HD-AREQ2: each turn is one observed exchange — captured
+    // when the session keeps its LLM traffic in its AHR file, and watched for
+    // silence when the session watches for it.
+    let monitors = proxy.read().await.exchange_monitors().clone();
     let mut socket = CapturingWebSocket {
         socket,
-        capture: capture.zip(event_tx.clone()),
+        monitors: (!monitors.is_empty()).then_some(monitors).zip(event_tx.clone()),
         upgrade_headers: upgrade_headers
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))

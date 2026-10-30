@@ -68,6 +68,12 @@ pub struct LifecycleSyncConfig {
     pub retry_delay: Duration,
     /// How often a server without the feed is resynced from its session list.
     pub unsupported_refresh: Duration,
+    /// How many `GET /api/v1/sessions/{id}/info` lookups a resync runs at
+    /// once to learn the executor of the sessions it lists (see [`resync`]).
+    pub origin_lookups: usize,
+    /// The bound on one such lookup; a lookup that misses it leaves the
+    /// session's executor unknown until the feed names it.
+    pub origin_lookup_timeout: Duration,
 }
 
 impl Default for LifecycleSyncConfig {
@@ -78,6 +84,8 @@ impl Default for LifecycleSyncConfig {
             idle_timeout: Duration::from_secs(45),
             retry_delay: Duration::from_secs(2),
             unsupported_refresh: Duration::from_secs(60),
+            origin_lookups: 8,
+            origin_lookup_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -377,6 +385,69 @@ async fn follow_feed(
     }
 }
 
+/// Learn the executor of each listed session the index does not know one for.
+///
+/// The session list (`GET /api/v1/sessions`) does not say where a session
+/// runs; the lifecycle feed's frames do (`SessionLifecycleEvent::executor`),
+/// but a resync replaces exactly the state those frames would have built.
+/// So, for the sessions still in progress whose executor the index does not
+/// hold yet, the sync asks `GET /api/v1/sessions/{id}/info` (its
+/// `executorId`), a bounded number at a time over the pooled connection.
+/// Ended sessions are not asked about: an ended session's executor is
+/// history the dashboard does not need to fetch, and a fleet's ended
+/// sessions far outnumber its live ones. A failed lookup only leaves the
+/// executor unknown.
+async fn fill_executors(
+    client: &RestClient,
+    server: &str,
+    index: &RemoteSessionIndex,
+    config: &LifecycleSyncConfig,
+    entries: &mut [RemoteSessionEntry],
+) {
+    let wanted: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.status.is_terminal())
+        .filter(|(_, entry)| {
+            index
+                .get_on(server, &entry.session_id)
+                .and_then(|known| known.executor)
+                .is_none()
+        })
+        .map(|(position, _)| position)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let timeout = config.origin_lookup_timeout;
+    let found: Vec<(usize, Option<String>)> = futures_util::stream::iter(wanted)
+        .map(|position| {
+            let session_id = entries[position].session_id.clone();
+            async move {
+                let executor = match tokio::time::timeout(
+                    timeout,
+                    client.get_session_info(&session_id),
+                )
+                .await
+                {
+                    Ok(Ok(info)) => info.executor_id,
+                    Ok(Err(error)) => {
+                        debug!(server = %server, session_id = %session_id, error = %describe_error(&error), "could not learn the session's executor");
+                        None
+                    }
+                    Err(_) => None,
+                };
+                (position, executor)
+            }
+        })
+        .buffer_unordered(config.origin_lookups.max(1))
+        .collect()
+        .await;
+    for (position, executor) in found {
+        entries[position].executor = executor;
+    }
+}
+
 /// Rebuild `server`'s part of the index from its session list.
 async fn resync(
     client: &RestClient,
@@ -409,6 +480,7 @@ async fn resync(
             break;
         }
     }
+    fill_executors(client, server, index, config, &mut entries).await;
     let sessions = entries.len();
     index.replace_server(server, entries);
     index.update_sync(server, |status| status.full_resyncs += 1);

@@ -592,6 +592,11 @@ Configuration keys are therefore split into two classes:
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
     entry (see [`[screen-activity]`](#screen-activity-section)).
+  - `[anti_halting.proxy_silence] on_silence` — `investigate` launches an
+    agent session that reads a stalled session's evidence and files issues
+    into a repository, so a repository or workspace layer may only set
+    `notify` (see
+    [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1508,6 +1513,17 @@ Manager-supervised session honours it. See
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
+
+☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
+[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
+
+```toml
+[manager]
+auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
+time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
+time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+drafter = "campaign-manager"       # campaign-manager | fresh-agent
+```
 
 ### `[inbox]` Section
 
@@ -2429,6 +2445,52 @@ the floored value to the capture proxy as `--record-llm-traffic-in-ahr` and
 `--llm-traffic-max-bytes`; `ah agent replay --print-llm-traffic` prints what
 was captured.
 
+### `[anti_halting.proxy_silence]` Section
+
+The LLM proxy's session-silence detector
+([Halt-Discovery.md § Session silence detection](Halt-Discovery.md#session-silence-detection),
+HD-AREQ2), typed by `ProxySilenceSettings` in
+`crates/ah-command-trace-server/src/anti_halting/config.rs` with the rest of
+`[anti_halting]` (which
+[Agent-Anti-Halting.md § Configuration](Agent-Anti-Halting.md) documents).
+
+| Key                                          | Type                                        | Purpose                                                                           | Default    |
+| -------------------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                              | `false`    |
+| `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent               | `"10m"`    |
+| `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session (H4) | `"notify"` |
+| `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching                 | `true`     |
+
+`threshold` **requires a unit**, like every other `[anti_halting]` duration: a
+bare number is refused. An `on_silence` this build cannot act on is reported
+through `settings_notices` (with every other unsupported key under the
+subsection, the H4-owned `[anti_halting.proxy_silence.investigator]` table
+included) and the incident is only notified.
+
+`on_silence` is a **security-critical** key
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+its lattice is `investigate` → `notify`, `notify` is both the default and the
+safe rung, so a repository's or workspace's `.agents/config.toml` may only
+ever set `notify` and a request for `investigate` from one is clamped. The
+reason is what `investigate` does — by
+[Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions)
+it launches an agent session on a time budget that reads the stalled
+session's evidence and **files issues into a repository**. `enabled`,
+`threshold` and `unattended_only` carry no floor: they decide only whether,
+and how soon, an incident is recorded, so a repository may set them.
+
+The **underscore spelling is the only one** this subsection accepts. The
+other `[anti_halting]` subsections take a kebab alias; this one does not,
+because the floor matches the literal dotted path a layer wrote and a second
+accepted spelling of a floored key would be a bypass. A kebab spelling is
+reported through `settings_notices` and ignored.
+
+The launcher passes the resolved settings — `on_silence` read through the
+floor — to the capture proxy as `--proxy-silence-threshold`,
+`--proxy-silence-on` and `--proxy-silence-unattended-only`. `investigate` is
+not passed at all while it is unimplemented (H4), and `settings_notices`
+says so rather than letting it silently do nothing.
+
 ### `[breakage-reports]` Section
 
 Opt-in breakage reports to the Agent Harbor maintainers
@@ -2648,7 +2710,7 @@ provider's endpoint is enabled by its secret.
 ### `[workspace-feed]` Section (server)
 
 Tunes the REST server's workspace feed commit sweep
-([Coordinator-Agent.md §"What it is fed"](Coordinator-Agent.md#what-it-is-fed)). The
+([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)). The
 server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
 `deny_unknown_fields`) and refuses to start when an entry is malformed.

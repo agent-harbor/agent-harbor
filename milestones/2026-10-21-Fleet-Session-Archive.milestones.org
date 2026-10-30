@@ -5727,6 +5727,35 @@ for the 650 MB debug =ah= took 63-85 s of CPU per dump in the journal since
 2026-10-27. The fault now ends the process with =SIGKILL=, which is what it
 simulates and which dumps no core, and the test asserts that signal.
 
+*Dotfiles and rollout (2026-10-29).* The dotfiles' =agent-harbor= input
+(=github:agent-harbor/agent-harbor/agents=, package =ah-release=, used by
+every home-manager host) is pinned at =52c70a86ab0= (dotfiles =9a3e3eb=,
+lock hash corrected in =5ceb36f=, main at =41e4d17=). New in the dotfiles:
+=config/session-import.json= (the switch: =enable= false, =server= =hms=,
+=excludeHosts= home-pc), =lib/session-import.nix=,
+=modules/home-manager/services/agent-harbor-session-import.nix= (hourly
+systemd user timer / launchd agent at low priority), and an hourly
+=\AgentHarbor\SessionImport= task in =bin/home-switch.ps1= (registered
+disabled while gated). The periodic command is =ah session import --upload
+--server hms=, never =--all=. While gated the runner never starts =ah=; the
+flake check =checks.<system>.session-import= fails on every host if it
+does. Enabling the switch *is* the backfill: a host's first run has no
+earlier completed run, so it imports the whole history
+(=docs/agent-harbor-deployment.md=).
+
+home-switch ran and was verified (new =ah= with =--upload=, unit installed,
+a gated run uploads nothing, linger on, =ah credentials pull= works against
+the current hub) on gpu-server-002, nixos-ci-bare-001..004, arch (linger
+enabled), high-mem-server, m1, m3 and m4. Not switched, waiting on the
+operator: eli-pc (=repro exec= fails with the reprobuild Windows
+interface-fingerprint mismatch of
+=issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=,
+so no =ah.exe= at the pin), gpu-server-001 (its dotfiles checkout is on the
+unpushed branch =ai-restore-sessions-safe-sync= with local commits that
+conflict with main), eli-wsl (dotfiles 737 commits behind, with uncommitted
+changes), vm-m4-nixos (not running), m1-mini (unreachable), and home-pc
+(its history needs the operator). The HMS hub still runs its old revision.
+
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:
 :status: planned

@@ -472,6 +472,11 @@ pub struct SessionViewerViewModel {
     /// when `show_switch_affordance` is enabled.
     pub switch_affordance_label: String,
 
+    /// The live recorder's hint for `keys:close-session-to-dashboard` (e.g.
+    /// ` F10 Close session `), shown passively at the right of the status row
+    /// when no switch affordance takes that slot. `None` elsewhere.
+    pub close_session_hint: Option<String>,
+
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
     /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
@@ -647,6 +652,7 @@ impl SessionViewerViewModel {
             session_id: None,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            close_session_hint: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),

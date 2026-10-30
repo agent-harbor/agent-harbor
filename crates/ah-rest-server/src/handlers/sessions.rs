@@ -1240,6 +1240,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PriorityChanged(_) => "priority_changed",
         SessionEvent::LlmTraffic(_) => "llm_traffic",
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
     }
 }
 
@@ -1408,6 +1409,12 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::LlmTrafficCapReached(event) => format!(
             "LLM traffic capture stopped at its cap ({} of {} bytes)",
             event.captured_bytes, event.max_bytes
+        ),
+        SessionEvent::ProxySilence(event) => format!(
+            "Session silence {}: {} after {} ms",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.class),
+            event.silent_ms
         ),
     }
 }
@@ -1856,6 +1863,38 @@ pub(crate) async fn route_verified_session(
         return None;
     }
     router.route_session(session_id).await
+}
+
+/// The enrolled executor `session_id` runs on, as `tenant` may see it: the
+/// executor the request router routes the session to (a session registered
+/// by its executor, a VM launch), else the executor its placement assigned it
+/// to (`hosted_executor_assignments`: hosted placement, and placement on a
+/// single-user hub's enrolled executors, Self-Hosted-Fleet M4), read in the
+/// tenant's scope. `None` for a server-resident or not yet placed session.
+///
+/// What `GET /api/v1/sessions/{id}/info` reports as `executorId` and the
+/// session lifecycle feed as `executor` (Self-Hosted-Fleet M13), so the two
+/// always agree.
+pub(crate) async fn session_executor_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    if let Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) =
+        route_verified_session(state, tenant_ctx, session_id).await
+    {
+        return Some(executor_id);
+    }
+    match ah_local_db::HostedExecutorAssignmentStore::for_database(&state.db, tenant_ctx)
+        .get(session_id)
+        .await
+    {
+        Ok(assignment) => assignment.map(|assignment| assignment.executor_id),
+        Err(error) => {
+            tracing::debug!(session_id, %error, "could not read the session's executor assignment");
+            None
+        }
+    }
 }
 
 async fn require_tenant_parent_sessions(
@@ -2662,6 +2701,7 @@ fn legacy_internal_session_from_summary(
     };
 
     let mut internal = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
@@ -3826,6 +3866,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
@@ -4983,6 +5024,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -5516,6 +5558,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -9677,6 +9720,32 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's terminal is on the machine
+    // that registered it, so its logs — its terminal output among them — are
+    // asked of that machine's daemon over its reverse stream, as its diff is
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6). While the
+    // machine cannot be reached the answer is `503 origin_unreachable`: what
+    // it uploaded holds no terminal output — an ended interactive session's
+    // would be its `[exit]` line alone — and an empty or partial list would
+    // read as "the session printed nothing".
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return match state
+            .daemon_channels
+            .request_logs(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await
+        {
+            Ok(answer) => relay_direct_session_logs(answer),
+            Err(err) => Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
+        };
+    }
+
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
         let scope = crate::executor_presence::PresenceScope::for_request(
             state.config.deployment_mode,
@@ -9705,6 +9774,10 @@ pub async fn get_session_logs(
             .filter_map(session_event_log_entry)
             .collect();
     }
+    // An interactive agent writes no log entries of its own — a session
+    // that ended has only its `[exit]` lines — because it talks to its user
+    // through its terminal: that output is its log.
+    logs = merge_session_log_sources(logs, load_terminal_log_entries(&state, &session_id).await);
     apply_log_query(&mut logs, &query);
 
     Ok(Json(SessionLogsResponse {
@@ -9712,6 +9785,61 @@ pub async fn get_session_logs(
         next_page: None,
     })
     .into_response())
+}
+
+/// The answer a direct session's origin gave to a logs request, relayed: its
+/// refusal as it is, its logs once they are known to be logs.
+fn relay_direct_session_logs(
+    answer: ah_rest_api_contract::DaemonDiffAnswer,
+) -> ServerResult<Response> {
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        return Ok((status, Json(answer.body)).into_response());
+    }
+    let logs: SessionLogsResponse = serde_json::from_value(answer.body).map_err(|err| {
+        ServerError::Internal(format!(
+            "the session's machine answered malformed logs: {err}"
+        ))
+    })?;
+    Ok(Json(logs).into_response())
+}
+
+/// A session's terminal output as log lines
+/// ([`crate::terminal_logs::terminal_log_entries`]), from the recording its
+/// live recorder writes, else the `recording.ahr` held for it. Empty when
+/// neither holds output; an unreadable recording is logged and skipped.
+async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
+    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    if let Some(dir) = state.config.recordings_dir.as_deref() {
+        if let Ok(Some(path)) = crate::handlers::recording_rpc::held_recording_path(dir, session_id)
+        {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        for path in candidates {
+            match crate::terminal_logs::terminal_log_entries(&path) {
+                Ok(entries) if !entries.is_empty() => return entries,
+                Ok(_) => {}
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    path = %path.display(),
+                    error = %error,
+                    "cannot read the session's terminal recording for its logs"
+                ),
+            }
+        }
+        Vec::new()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
@@ -12825,14 +12953,9 @@ pub async fn get_session_info(
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
-        // The same routing decision the terminal attach and every pull-RPC
-        // handler make, so "runs on executor X" here is where an attach goes.
-        executor_id: match route_verified_session(&state, &tenant_ctx, &session_id).await {
-            Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) => {
-                Some(executor_id)
-            }
-            _ => None,
-        },
+        // The routing decision the terminal attach and every pull-RPC
+        // handler make, else the executor placement assigned the session to.
+        executor_id: session_executor_id(&state, &tenant_ctx, &session_id).await,
     };
     Ok(Json(response))
 }
@@ -14089,6 +14212,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            extras_request: None,
             session: parent_session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14539,6 +14663,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14689,6 +14814,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -15031,6 +15157,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            extras_request: None,
             session: test_session(
                 "second-precision-live-timeline",
                 SessionStatus::Running,

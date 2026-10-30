@@ -39,6 +39,9 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -293,6 +296,7 @@ fn private_run() -> FinishedRun {
 /// newly published report, even when the user's current umask is restrictive.
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn test_report_store_keeps_private_content_owner_only() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -326,6 +330,7 @@ fn test_report_store_keeps_private_content_owner_only() {
 /// Keep a reader open before publication, so a chmod-only repair cannot pass.
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn test_report_store_does_not_leak_private_content_through_temporary_links() {
     use std::io::Read;
 
@@ -445,6 +450,7 @@ fn lay_out_run(root: &Path, workers: usize) -> (BTreeMap<String, PathBuf>, Vec<W
 /// @tag agent-notification-channel
 /// @spec specs/Agent-Notification-Channel.md
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_report_is_readable_after_the_workspace_is_destroyed() {
     let mut fixture = ReportFixture::new("report-survives-workspace-teardown").await;
     let workspace_root = fixture.path("workspaces");
@@ -565,6 +571,7 @@ async fn test_report_is_readable_after_the_workspace_is_destroyed() {
 /// @tag agent-notification-channel
 /// @spec specs/Agent-Notification-Channel.md
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_stalled_subject_surfaces_as_slow_on_the_monitor_stream() {
     let mut fixture = ReportFixture::new("stalled-subject-surfaces-as-slow").await;
     let channel = fixture.channel();
@@ -716,6 +723,7 @@ async fn test_a_stalled_subject_surfaces_as_slow_on_the_monitor_stream() {
 /// @tag agent-notification-channel
 /// @spec specs/Agent-Notification-Channel.md
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_report_answers_while_the_run_is_still_in_flight() {
     let mut fixture = ReportFixture::new("report-answers-in-flight").await;
     let ids: Vec<String> = (0..6).map(|index| format!("reviewer-{index}")).collect();
@@ -890,9 +898,10 @@ async fn session_row(store: &NotificationStore, session_id: &str) -> Option<(Str
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag integration
-#[serial_test::serial(ah_session_environment)]
+#[serial_test::serial(env, ah_session_environment)]
 #[tokio::test]
 async fn test_a_registered_run_publishes_to_itself_without_ah_session_id() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut fixture = ReportFixture::new("registered-run-publishes-to-itself").await;
     let run_id = "3f9ac0de-2222-4000-8000-00000000c0de";
     let _environment = EnvironmentUnderTest::new(&fixture.database, None);
@@ -999,9 +1008,10 @@ async fn test_a_registered_run_publishes_to_itself_without_ah_session_id() {
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag integration
-#[serial_test::serial(ah_session_environment)]
+#[serial_test::serial(env, ah_session_environment)]
 #[tokio::test]
 async fn test_an_external_ah_session_id_still_wins_for_a_child() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut fixture = ReportFixture::new("external-session-id-wins-for-a-child").await;
     let child_run = "4a0bd1ef-3333-4000-8000-00000000beef";
     let supervisor = "ses_enclosing_supervisor";
@@ -1153,6 +1163,7 @@ async fn serve(database: &Path, recordings: PathBuf) -> RunningServer {
 // polled while that blocking call is outstanding, so every request deadlocks —
 // which is exactly how this test first failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_session_report_needs_no_run_id_special_case() {
     let mut fixture = ReportFixture::new("one-id-namespace").await;
     // A UUID, as `review_run_dir` mints: the run directory's name IS the
@@ -1326,6 +1337,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
 // `test_session_report_needs_no_run_id_special_case`: the in-process server
 // must keep being polled while the thread blocks on `Command::output()`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
     let mut fixture = ReportFixture::new("session-id-prefix").await;
     let run_id = "a7342e21-62c3-45fc-9459-c1ae60dcfe47";
@@ -1455,6 +1467,7 @@ async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
 /// @tag integration
 /// @spec specs/CLI/session.md
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
     let mut fixture = ReportFixture::new("session-id-prefix-dead-server").await;
     let dead = {
@@ -1517,8 +1530,9 @@ async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
 /// Exercises the CLI registrar and terminal publisher against a real database
 /// and HTTP server; no agent is needed to reproduce the lost task transition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(ah_session_environment)]
+#[serial_test::serial(env, ah_session_environment)]
 async fn test_cli_launch_terminal_task_status() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_cli::run_sessions::LaunchRunDescriptor;
     let mut fixture = ReportFixture::new("cli-terminal-task-status").await;
     let workspace = fixture.path("workspace");
@@ -1610,6 +1624,7 @@ async fn test_cli_launch_terminal_task_status() {
 /// The real CLI registrar must capture member repositories even when the
 /// workspace root is not itself a repository. No agent or Git behavior is mocked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
     use ah_cli::run_sessions::LaunchRunDescriptor;
     let mut fixture = ReportFixture::new("cli-git-boundaries").await;

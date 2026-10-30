@@ -264,6 +264,17 @@
           "signed_in": {
             "type": "string",
             "description": "The account's signed-in state after the change."
+          },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "The account's subscription view after the change (AL31); omitted by a\nserver that predates it."
+              }
+            ]
           }
         }
       },
@@ -1229,6 +1240,17 @@
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
           },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "`plan_tier` read by the subscription model (AL31); absent for a\nprovider without a modelled subscription family, and from a server\nthat predates it."
+              }
+            ]
+          },
           "vault_credentials": {
             "type": "array",
             "items": {
@@ -1717,6 +1739,67 @@
           "host_bound"
         ]
       },
+      "AccountProbeView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The provider accepted the key.",
+            "required": [
+              "windows",
+              "limitsKnown",
+              "status"
+            ],
+            "properties": {
+              "limitsKnown": {
+                "type": "boolean",
+                "description": "Whether any of them carries a known reading."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "verified"
+                ]
+              },
+              "windows": {
+                "type": "integer",
+                "description": "Limit windows the check read.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stored without a check; the first use verifies it.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unverified"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The same key was already stored under the label; nothing changed.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unchanged"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How the submitted key was checked."
+      },
       "AccountRefreshAttempt": {
         "type": "object",
         "description": "One path an account's refresh tried (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an active\nrefresh\", \"The record of a refresh\"). Identifiers and outcomes only.",
@@ -1830,6 +1913,40 @@
               "null"
             ],
             "description": "The windows a reset clears, as the provider names them\n(`five_hour`, `five_hour,seven_day`); `null` when it does not say."
+          }
+        }
+      },
+      "AccountSubscriptionView": {
+        "type": "object",
+        "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
+        "required": [
+          "family"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "description": "The subscription family (`grok`, `cursor`, `google`, `moonshot` — the\nKimi API Platform — `zai`, `minimax`)."
+          },
+          "raw_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier exactly as the provider stated it; kept even when unknown."
+          },
+          "surfaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The surfaces this one subscription entitles (`grok`, `cursor`), when\nobserved; empty until the subscriptions adapter reads them."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
           }
         }
       },
@@ -5238,6 +5355,94 @@
           }
         }
       },
+      "CreateAccountRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts`: add an account with a key-shaped onboarding method\n(`specs/Account-Onboarding.md` §\"REST: key submission\", milestone OB5).\n\n`fields` carries the method's declared fields by name, the secret ones\nincluded. The server never echoes, logs or returns a field value, and the\n`Debug` form of this type prints field names only.",
+        "required": [
+          "provider"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "description": "The method's fields by name (`api_key`, `group_id`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account label; the provider key when absent."
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The method (`api_key`); the provider's preferred one when absent."
+          },
+          "probe": {
+            "type": "boolean",
+            "description": "Whether to check the key with the provider before storing it (default\ntrue; false stores it unverified)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the\ndescriptor accepts)."
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Whether a different key already stored under the label may be replaced."
+          }
+        }
+      },
+      "CreateAccountResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts` response. It never contains a field value.",
+        "required": [
+          "label",
+          "provider",
+          "accountId",
+          "method",
+          "credentialKind",
+          "probe",
+          "changed"
+        ],
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The registry id (`opencode:<label>`)."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether anything was written."
+          },
+          "credentialKind": {
+            "type": "string",
+            "description": "The credential kind stored (`static-key`)."
+          },
+          "label": {
+            "type": "string",
+            "description": "The account label."
+          },
+          "method": {
+            "type": "string",
+            "description": "The method used (`api_key`)."
+          },
+          "probe": {
+            "$ref": "#/components/schemas/AccountProbeView",
+            "description": "How the key was checked."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key."
+          }
+        }
+      },
       "CreateAgentHarborFsBranchRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/branches`.",
@@ -7576,6 +7781,10 @@
                 "$ref": "#/components/schemas/OverlayInfo"
               }
             ]
+          },
+          "sessionRoot": {
+            "$ref": "#/components/schemas/SessionRootReport",
+            "description": "Whether the account this executor runs agent sessions as can become\nroot (Executor-Enrollment.md §3.1.1, the `session.root_access`\nfeature): an informational exposure label that no placement rule\nreads. `access` is `\"unknown\"` when the executor does not report it\n(one that predates the label, or a row with no advertised features)."
           },
           "snapshotCapabilities": {
             "type": "array",
@@ -10804,7 +11013,7 @@
       },
       "LoginCapabilitiesResponse": {
         "type": "object",
-        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.",
+        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2, and\n`specs/Account-Onboarding.md` for `onboardingMethods`.",
         "required": [
           "provider",
           "displayName",
@@ -10843,9 +11052,61 @@
             ],
             "description": "Plain-language notice shown when a grant is unavailable (e.g. Google/DBSC)."
           },
+          "onboardingMethods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingMethod"
+            },
+            "description": "The ways to add an account, most preferred first. Absent from an older\nserver; a client reads absence as an empty list."
+          },
           "provider": {
             "type": "string",
             "description": "The provider these capabilities describe."
+          }
+        }
+      },
+      "LoginProviderSummary": {
+        "type": "object",
+        "description": "One provider an account can be added for, as the Add-account picker lists\nit (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).",
+        "required": [
+          "provider",
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "description": "Human display name."
+          },
+          "preferredMethod": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OnboardingMethodKind",
+                "description": "The kind of the provider's preferred onboarding method."
+              }
+            ]
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key (`claude`, `minimax`, …)."
+          }
+        }
+      },
+      "LoginProvidersResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/login-capabilities`: every provider the server can onboard,\nin catalog order, so no front end hard-codes the list.",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LoginProviderSummary"
+            },
+            "description": "The providers."
           }
         }
       },
@@ -11583,6 +11844,124 @@
           }
         ],
         "description": "Node.js interpreter selection for API requests.\n\nWhen using the `agent-harbor` task executor, a Node.js runtime is required\nto execute the TypeScript loop driver.\n\n- `auto`: Automatically detect the best available interpreter (Electron > node)\n- `electron`: Use the Electron binary bundled with the GUI application\n- Custom path: Use a specific Node.js executable at the given path"
+      },
+      "OnboardingCredentialKind": {
+        "type": "string",
+        "description": "The credential kind an onboarding method produces. Mirrors\n`ah_credentials::CredentialKind` (same kebab-case spelling); the contract\ncrate does not depend on `ah-credentials`, so the server maps between them.",
+        "enum": [
+          "static-key",
+          "long-lived-issued-token",
+          "rotating-token",
+          "browser-session"
+        ]
+      },
+      "OnboardingCustody": {
+        "type": "string",
+        "description": "Where a sealed credential lives. Derived from the credential kind\n(`ah_credentials::CredentialKind::scope`), never chosen independently.",
+        "enum": [
+          "shared",
+          "executor-scoped"
+        ]
+      },
+      "OnboardingField": {
+        "type": "object",
+        "description": "One input an onboarding method collects.",
+        "required": [
+          "name",
+          "label",
+          "required",
+          "secret"
+        ],
+        "properties": {
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the user finds this value on the provider's dashboard."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human label."
+          },
+          "name": {
+            "type": "string",
+            "description": "Stable field name, sent back in the submission (`api_key`, `group_id`)."
+          },
+          "pattern": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional client-side sanity pattern. Advisory only: the probe is the\nreal check."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Whether the submission must carry a non-blank value."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Whether the value is a secret: read without echo, never rendered,\nlogged or returned."
+          }
+        }
+      },
+      "OnboardingMethod": {
+        "type": "object",
+        "description": "One way to add an account for a provider.",
+        "required": [
+          "kind",
+          "credentialKind",
+          "custody",
+          "label"
+        ],
+        "properties": {
+          "credentialKind": {
+            "$ref": "#/components/schemas/OnboardingCredentialKind",
+            "description": "The credential kind this method produces."
+          },
+          "custody": {
+            "$ref": "#/components/schemas/OnboardingCustody",
+            "description": "Where the credential is sealed; derived from `credential_kind`."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingField"
+            },
+            "description": "The inputs to collect, in display order. Empty for flow-driven methods\n(`cli_login`, `browser_session`)."
+          },
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page that mints the credential; the target of re-mint and upgrade\nguidance."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OnboardingMethodKind",
+            "description": "How the credential is obtained."
+          },
+          "label": {
+            "type": "string",
+            "description": "What the provider's dashboard calls the credential."
+          },
+          "preferred": {
+            "type": "boolean",
+            "description": "Whether front ends default to this method. Exactly one per provider."
+          }
+        }
+      },
+      "OnboardingMethodKind": {
+        "type": "string",
+        "description": "How an onboarding method obtains a credential\n(`specs/Account-Onboarding.md` §\"The descriptor extension\").\n\nA kind this build does not know deserializes as\n[`OnboardingMethodKind::Unsupported`], so an older client renders \"not\nsupported by this version\" rather than failing to parse the descriptor.",
+        "enum": [
+          "api_key",
+          "setup_token",
+          "oauth_device",
+          "cli_login",
+          "browser_session",
+          "unsupported"
+        ]
       },
       "OpenIdePreference": {
         "type": "string",
@@ -16432,6 +16811,29 @@
               }
             ],
             "description": "The session's LLM traffic capture reached its size cap and stopped."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxySilenceEvent",
+                "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_silence"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
           }
         ]
       },
@@ -18165,6 +18567,99 @@
           }
         }
       },
+      "SessionProxySilenceEvent": {
+        "type": "object",
+        "description": "A session-silence incident the LLM proxy raised or closed (HD-AREQ2,\n`specs/Halt-Discovery.md` § \"Session silence detection\").\n\nThe proxy saw no LLM request from the session for\n`[anti_halting.proxy_silence] threshold` and classified the silence by how\nthe session's last exchange ended. One incident is recorded per silent\nperiod: an `opened` event when the threshold passes, and a `closed` one\nwhen new traffic arrives.",
+        "required": [
+          "incidentId",
+          "state",
+          "class",
+          "exchangeId",
+          "detail",
+          "linkedInterventionId",
+          "silentMs",
+          "thresholdMs",
+          "timestamp"
+        ],
+        "properties": {
+          "class": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The silence class: `awaiting_upstream`, `awaiting_tool`,\n`error_returned` or `turn_ended`. UTF-8."
+          },
+          "detail": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A short description of that exchange (`METHOD path -> status`),\ncomposed by the proxy from its own routing fields. UTF-8."
+          },
+          "exchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session's last exchange when the incident was raised: the\n`exchangeId` of its captured traffic, when the session captures any.\nEmpty when there was none. UTF-8."
+          },
+          "incidentId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The incident; the `opened` and `closed` events share it. UTF-8."
+          },
+          "linkedInterventionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+          },
+          "silentMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the session had been silent when the incident was raised, ms.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`PROXY_SILENCE_STATE_OPENED`] or [`PROXY_SILENCE_STATE_CLOSED`].\nUTF-8."
+          },
+          "thresholdMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`[anti_halting.proxy_silence] threshold`, ms.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "unattended": {
+            "type": "boolean",
+            "description": "Whether the session was unattended: no human had typed into it since\nthe turn ended."
+          }
+        }
+      },
       "SessionRateLimitWaitCompletedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
@@ -18347,6 +18842,46 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionRootAccess": {
+        "type": "string",
+        "description": "Can the session account become root (or Administrator) without a\ncredential it does not hold?",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
+      "SessionRootReport": {
+        "type": "object",
+        "description": "What an executor reports about its session account's root access.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SessionRootAccess",
+            "description": "The verdict."
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session account the probe examined, when one was resolved."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The probe's one-line explanation of its verdict."
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the account gains root, when it can (`sudo`, `doas`, `uid0`,\n`administrators`)."
           }
         }
       },

@@ -621,6 +621,57 @@ The request-capture layer is responsible for provider-specific parsing:
 - Cursor/OpenCode/Copilot/Qwen/Goose protocol-specific inference traffic where
   supported.
 
+### The notification sink
+
+The notification stream normally runs from a listener the capture binds to a
+client the recorder connects: the recorder advertises a socket path
+(`AH_NOTIFICATION_SOCKET`), the capture proxy binds it, and the recorder
+connects and reads. A capture that the Linux local sandbox runs cannot do its
+half. The advertised socket lives in an Agent Harbor endpoint directory, and
+the sandbox carries every such directory **read-only**, so that no sandboxed
+process can put a listener where an unsandboxed client connects
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1). That rule stays: the recorder is exactly the kind of unsandboxed
+client it protects, and the fix is not to unseal the directory.
+
+What the seal does not stop is `connect(2)`. So the channel is turned around
+for that case:
+
+- A recorder that consumes a capture's notifications also binds a **sink**:
+  an owner-only (`0600`) Unix listener in an endpoint directory of its own
+  session (beside the notification socket when the recorder allocated it,
+  `notify-*/sink.sock`, else `sink-*/sink.sock`), exported to the recorded
+  command as `AH_NOTIFICATION_SINK_SOCKET`. Like the other endpoint variables,
+  the sandbox carries that directory across read-only and hides every other
+  session's.
+- A capture wrapper built for the Linux local sandbox binds its own
+  notification socket in the sandbox's private temporary directory (nothing
+  outside can reach it) and passes the proxy `--notification-sink <path>`. The
+  proxy connects to the sink **before it starts the agent** and sends over
+  that connection exactly the stream an accepted client of its own socket
+  receives (length-prefixed SSZ `ExpectedEventRequest` frames), drained at
+  shutdown like one.
+- The recorder takes whichever attaches first: its connection to the
+  notification socket, or the capture's connection to the sink. It reads both
+  the same way.
+- **The sink takes one connection.** Once the recorder has accepted it, or has
+  attached through the notification socket instead, it removes the sink's
+  socket, so later connections fail. The capture connects before the agent
+  exists, so nothing the agent runs can be first, and nothing it runs later
+  can feed the recorder requests of its own. The direction of trust is the one
+  the seal intends: the listener is the unsandboxed recorder, and the
+  sandboxed side is only ever a client.
+- A capture that cannot reach the sink within its connect budget (5 s) still
+  launches the agent, fail-open as for any trusted capture whose recorder never
+  attaches, and the recorder records the degraded profile at session end.
+
+With the sink, a sandboxed session's captured requests reach the recorder as
+they do for an unsandboxed one, and the session keeps the captured profile:
+the recorder attached, which is the evidence the
+[Monitoring Capability Model](#monitoring-capability-model) asks for. The
+headless passthrough recorder, whose start profile cannot claim a capture
+nobody has seen yet, records the captured profile when the capture attaches.
+
 ### Versioned ProviderObservation
 
 Provider parsing emits a **versioned `ProviderObservation`** rather than an
@@ -774,13 +825,16 @@ The first production integration is in place:
   `--no-monitoring` for the degraded profile.
 - The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
   writes only `ca.pem` to `--out-dir` for the child's trust environment
-  (RLP-AREQ3). On macOS, `ah` passes `--device-ca-dir` when the local
-  proxy's persistent device CA exists; the listener then signs with it (its
-  key read from the Keychain without a dialog), so agents that verify only
-  against the system trust settings accept it, and falls back to a
-  per-session CA with a warning naming `ah health fix-proxy-trust` when the
-  device CA is unusable or does not permit a routed host
-  ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
+  (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
+  exists, `ah` reads its key from the Keychain without a dialog and passes
+  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
+  carries the key (decision Q108); the listener then signs with it, so
+  agents that verify only against the system trust settings accept it, and
+  falls back to a per-session CA with a warning when it does not permit a
+  routed host. When `ah` cannot read the key it refuses the launch of such
+  an agent (`agy`) and runs any other with a per-session CA, naming `ah
+health fix-proxy-trust` either way
+  ([Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)).
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL
@@ -822,11 +876,12 @@ The first production integration is in place:
   ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
   §5.4.1); binding it there failed the whole launch with `EROFS` before the
   agent started (a daemon-launched sandboxed reviewer never ran). Such a wrapper
-  binds a socket of its own in the sandbox's private temporary directory
-  instead, so the launch proceeds and the recorder records the degraded
-  capability, as for any capture that never attaches. Delivering a sandboxed
-  wrapper's captures to the recorder needs a channel whose listener is outside
-  the sandbox; that is not built yet.
+  binds a socket of its own in the sandbox's private temporary directory and
+  delivers its notifications by connecting to the recorder's
+  [notification sink](#the-notification-sink), so the recorder receives the
+  captured requests and keeps the captured profile. Only a wrapper that finds
+  no sink, or cannot reach it, leaves the recorder to record the degraded
+  capability, as for any capture that never attaches.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
@@ -1065,8 +1120,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   (`llm_api_proxy::remote::path_policy`), and the evidence they rest on
   (the real binaries' code and the requests the real-binary checks
   recorded):
-  - `api.anthropic.com` (Claude Code 2.1.300; OpenCode 1.19.0's Anthropic
-    provider):
+  - `api.anthropic.com` (Claude Code 2.1.300 and 2.1.312; OpenCode
+    1.19.0's Anthropic provider):
     - Inference: `POST /v1/messages`, `/v1/messages/count_tokens` and
       `/v1/messages/cache_touch`; `GET /v1/models` and `/v1/models/*`.
     - Session: `GET /v1/me`, `GET /v1/mcp_servers`, `GET /api/oauth/profile`,
@@ -1083,9 +1138,19 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/api/event_logging/v2/batch`; `GET|POST /api/eval/*` and
       `/api/eval-authed/*` (GrowthBook).
     - No credential needed: `GET /api/hello` and `GET /api/web/domain_info`.
+    - claude.ai connectors of a subscription (Claude Code 2.1.312, Q104):
+      the built-in `claude-artifacts` MCP server,
+      `GET|POST|DELETE /api/artifacts/mcp` (one MCP Streamable HTTP
+      endpoint); its frame contract, `GET /api/frame/contract/latest`; the
+      MCP registry listing, `GET /mcp-registry/v0/servers` (which Claude
+      Code sends without a credential); and
+      `GET /api/oauth/organizations/*/referral/eligibility`. Nothing else
+      under those prefixes.
     - Observed: `POST /v1/messages`, `GET /api/oauth/profile`,
       `GET /v1/mcp_servers`, `GET /api/claude_code/settings`,
-      `GET /api/claude_code/policy_limits`.
+      `GET /api/claude_code/policy_limits`; with 2.1.312 also
+      `POST /api/artifacts/mcp`, `GET /api/frame/contract/latest`,
+      `GET /mcp-registry/v0/servers` and the referral eligibility read.
     - Refused, among others: `/api/oauth/claude_cli/create_api_key` (mints
       an API key), `/api/oauth/claude_cli/roles`, `/api/auth/trusted_devices`
       (issues a device token), the billing, overage, prepaid-credit and
@@ -1392,7 +1457,11 @@ provider traffic goes.
    refusal (`401`, `403`, `407`, …) is passed back to the agent verbatim. A
    `CONNECT` to any other host is tunnelled from the device directly, because
    the remote proxy refuses non-provider targets. Any other request is
-   answered `405` (`remote_relay_connect_only`).
+   answered `405` (`remote_relay_connect_only`). Every request the relay
+   answers, a refusal above all, is recorded in `relay-tunnels.jsonl` of the
+   launch's directory with its target, route, status and code, and the
+   refusals are named on the relay's stderr once the agent exits (Q104,
+   [Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104)).
 6. Every provider credential the operator exported
    (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
    the agent's environment and the agent's own credential variables are set

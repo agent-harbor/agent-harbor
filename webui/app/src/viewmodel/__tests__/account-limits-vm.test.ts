@@ -29,6 +29,8 @@ import type {
 } from '@agent-harbor/rest-client';
 
 import {
+  accountGuidance,
+  toSubscriptionModel,
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
@@ -56,6 +58,7 @@ import {
   formatResetCountdown,
   peakUsedPercentAt,
   providerHasBankableResets,
+  providerLabel,
   REFRESH_RESULT_TIMEOUT_MS,
   refreshAccepted,
   refreshFailed,
@@ -2325,5 +2328,191 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
     expect(formatCompactDuration(2 * HOUR + 5 * MINUTE)).toBe('2h05m');
     expect(formatCompactDuration(3 * DAY + 6 * HOUR + 59 * MINUTE)).toBe('3d6h');
     expect(formatCompactDuration(-5)).toBe('0s');
+  });
+});
+
+// =============================================================================
+// G3: user-facing guidance (re-authenticate, update, no limit source)
+// =============================================================================
+
+describe('account-limits view model tells the user what to do about an account (G3)', () => {
+  const collector = (last_outcome: string | null) => ({
+    collector: 'minimax.remains',
+    last_outcome,
+    last_success_at_ms: NOW - HOUR,
+    next_due_at_ms: NOW + HOUR,
+    backoff_until_ms: null,
+  });
+
+  it('shows nothing for a known-good account', () => {
+    expect(accountGuidance(account('claude:work'))).toBeNull();
+    expect(toAccountCardModel(account('claude:work'), NOW).guidance).toBeNull();
+    expect(accountGuidance(account('opencode:mm', { collectors: [collector('ok')] }))).toBeNull();
+  });
+
+  it('asks to re-authenticate an account whose credential the provider refused', () => {
+    for (const overrides of [
+      { signed_in: 'invalid' },
+      { signed_in: 'signed_out' },
+      { collectors: [collector('invalid')] },
+    ] as Partial<AccountLimits>[]) {
+      const guidance = accountGuidance(account('claude:work', overrides));
+      expect(guidance?.kind).toBe('reauth');
+      expect(guidance?.tone).toBe('error');
+      expect(guidance?.title).toBe('Re-authenticate work');
+      expect(guidance?.command).toBe('ah credentials reauth work');
+      expect(guidance?.href).toBeNull();
+    }
+    // A coding-plan key is re-minted on its dashboard and added again.
+    const minimax = accountGuidance(
+      account('opencode:mm', { limit_provider: 'minimax', collectors: [collector('invalid')] }),
+    );
+    expect(minimax?.command).toBe('ah accounts add minimax --label mm --replace');
+    expect(minimax?.href).toBe('https://platform.minimax.io');
+  });
+
+  it('asks to update Agent Harbor after drift, without hiding the readings', () => {
+    const drifted = account('opencode:mm', {
+      limit_provider: 'minimax',
+      collectors: [collector('drift')],
+    });
+    const card = toAccountCardModel(drifted, NOW);
+    expect(card.guidance?.kind).toBe('update');
+    expect(card.guidance?.tone).toBe('warning');
+    expect(card.guidance?.text).toContain('MiniMax changed how it reports usage');
+    expect(card.meters.length).toBe(1);
+  });
+
+  it('puts re-authentication before an update', () => {
+    const both = account('opencode:mm', {
+      signed_in: 'invalid',
+      collectors: [collector('drift')],
+    });
+    expect(accountGuidance(both)?.kind).toBe('reauth');
+  });
+
+  /**
+   * OB7: each coding-plan provider has a label and a canonical mapping back
+   * to the `ah accounts add <provider>` key that re-mints its key. Moonshot's
+   * two products are two limit providers and two keys: `moonshot` is the
+   * pay-as-you-go Kimi API Platform, re-minted with `kimi-platform`, and
+   * `kimi-code` is the membership, re-minted with `kimi` at its own console.
+   * Crossing the two would send the operator to mint the wrong key.
+   */
+  it('maps every coding-plan provider to its label and its re-mint command (OB7)', () => {
+    const expected = [
+      ['zai', 'Z.ai', 'ah accounts add zai --label a --replace', 'https://z.ai'],
+      [
+        'minimax',
+        'MiniMax',
+        'ah accounts add minimax --label a --replace',
+        'https://platform.minimax.io',
+      ],
+      [
+        'moonshot',
+        'Kimi API Platform',
+        'ah accounts add kimi-platform --label a --replace',
+        'https://platform.moonshot.ai',
+      ],
+      [
+        'kimi-code',
+        'Kimi Code',
+        'ah accounts add kimi --label a --replace',
+        'https://www.kimi.com/code/console',
+      ],
+    ] as const;
+    for (const [provider, label, command, href] of expected) {
+      const sealed = account('opencode:a', { limit_provider: provider });
+      expect(providerLabel(provider)).toBe(label);
+      expect(toAccountCardModel(sealed, NOW).providerLabel).toBe(label);
+      const refused = account('opencode:a', {
+        limit_provider: provider,
+        collectors: [collector('invalid')],
+      });
+      expect(accountGuidance(refused)?.command).toBe(command);
+      expect(accountGuidance(refused)?.href).toBe(href);
+    }
+  });
+
+  it('explains an account of an unknown provider instead of a bare id', () => {
+    const amp = account('amp:me', { limit_provider: 'unknown', no_limit_source: true }, []);
+    const guidance = accountGuidance(amp);
+    expect(guidance?.kind).toBe('no_source');
+    expect(guidance?.tone).toBe('info');
+    // A known provider with no limit source (a Gemini API key) is not "unknown".
+    expect(
+      accountGuidance(account('gemini:k', { limit_provider: 'google-api', no_limit_source: true })),
+    ).toBeNull();
+  });
+});
+
+// =============================================================================
+// AL31: plans read by the subscription model
+// =============================================================================
+
+describe('account-limits view model shows the plan as the subscription model reads it (AL31)', () => {
+  it('names a known tier, keeps an unknown one verbatim and marked, and drops nothing', () => {
+    expect(
+      toSubscriptionModel({ family: 'grok', tier: 'x.premium_plus', raw_tier: 'X Premium+' }),
+    ).toMatchObject({ label: 'Grok · X Premium+', tierUnknown: false });
+    expect(toSubscriptionModel({ family: 'minimax', raw_tier: 'Plus' })).toMatchObject({
+      label: 'MiniMax · Plus (unrecognized)',
+      tierLabel: 'Plus',
+      tierUnknown: true,
+    });
+    expect(toSubscriptionModel({ family: 'cursor' })).toMatchObject({
+      label: 'Cursor',
+      tierLabel: null,
+      tierUnknown: false,
+    });
+    expect(toSubscriptionModel(undefined)).toBeNull();
+    // A family a newer server names is shown as sent.
+    expect(toSubscriptionModel({ family: 'newco', raw_tier: 'gold' })?.label).toBe(
+      'newco · gold (unrecognized)',
+    );
+    expect(
+      toSubscriptionModel({ family: 'x', tier: 'x.premium_plus', surfaces: ['grok', 'cursor'] })
+        ?.surfaceLabels,
+    ).toEqual(['Grok', 'Cursor']);
+  });
+
+  it('carries the view on the card and replaces it from a credentials update', () => {
+    const grok = account('grok:gmail', {
+      limit_provider: 'xai',
+      plan_tier: 'SuperGrok Heavy',
+      subscription: { family: 'grok', tier: 'SuperGrok Heavy', raw_tier: 'SuperGrok Heavy' },
+    });
+    expect(toAccountCardModel(grok, NOW).subscription?.label).toBe('Grok · SuperGrok Heavy');
+    expect(toAccountCardModel(account('claude:work'), NOW).subscription).toBeNull();
+
+    const state = stateFromList({ accounts: [grok], now_ms: NOW } as AccountLimitsList, NOW);
+    const { state: updated } = applyCredentialsUpdated(
+      state,
+      {
+        account_id: 'grok:gmail',
+        signed_in: 'signed_in',
+        plan_tier: 'X Premium+',
+        subscription: { family: 'grok', tier: 'x.premium_plus', raw_tier: 'X Premium+' },
+        availability: grok.availability,
+        credentials: [],
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(updated.accounts[0]?.subscription?.tier).toBe('x.premium_plus');
+    // An update from a server that predates AL31 drops the stale view.
+    const { state: older } = applyCredentialsUpdated(
+      updated,
+      {
+        account_id: 'grok:gmail',
+        signed_in: 'signed_in',
+        plan_tier: 'X Premium+',
+        availability: grok.availability,
+        credentials: [],
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(older.accounts[0]?.subscription).toBeUndefined();
   });
 });

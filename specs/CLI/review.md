@@ -197,6 +197,13 @@ OPTIONS
                            the environment and the configured policy say. Use
                            it from a supervising agent that wants the review's
                            verdict as this command's exit code.
+  --shared-context-fork   ☐ Warm a single base exploration session that reads the
+                           diff, governing specs, and key source files once, then
+                           fork each selected specialist reviewer (`goal-adherence`,
+                           `security`, `architecture`, `test-integrity`, …) from
+                           that warm session via `--seed-from` so every reviewer
+                           gets a 100% prompt-cache hit on the shared context
+                           (Variant Sweep, `FM-AREQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -593,6 +600,15 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
+  --diff-base <REV>     ☐ Also check the milestone's review record against the
+                        diff since REV, as `ah milestone complete --diff-base`.
+  --shared-context-fork ☐ Warm a single base review session that reads the diff,
+                        the milestone's Spec Changes / governing specs, and the
+                        Key Source Files once, then fork each selected specialist
+                        reviewer (`goal-adherence`, `security`, `architecture`,
+                        `test-integrity`, …) from that warm session so every
+                        reviewer gets a 100% prompt-cache hit on the shared
+                        context (Variant Sweep).
 
 EXIT CODES
   0   Review passed; milestone status set to `completed`

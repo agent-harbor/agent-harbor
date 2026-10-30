@@ -1071,7 +1071,7 @@ pub async fn handle_session_command(
                 let merged = crate::config::load_config(repo_path, cli_config, None)?;
                 args.common.model = configured_session_model(agent, &merged.resolved_json);
             }
-            crate::agent_launchers::AgentLaunch {
+            let launch = crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
                 prompt_file: args.prompt_file,
@@ -1082,9 +1082,12 @@ pub async fn handle_session_command(
                 // `--no-record` goes after `new` and not between `session` and
                 // `new`.
                 subcommand_words: 2,
-            }
-            .run(json)
-            .await
+            };
+            // Boxed, like `ah agent start`'s launch: inline, the launch future
+            // set the debug-build frame of this dispatch within reach of the
+            // 16 MiB entrypoint stack (`ah_core::async_entrypoint`), and the
+            // detached `ah session new` child overflowed it.
+            Box::pin(launch.run(json)).await
         }
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
@@ -1093,8 +1096,11 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for session in response.items {
-                    write_stdout_line(format_session_list_row(&session))?;
+                // The ids of the whole page, so each row's short id is
+                // unambiguous among the rows the user sees.
+                let listed: Vec<&str> = response.items.iter().map(|s| s.id.as_str()).collect();
+                for session in &response.items {
+                    write_stdout_line(format_session_list_row(session, &listed))?;
                 }
                 Ok(())
             }
@@ -1200,24 +1206,43 @@ pub async fn handle_session_command(
                 follow_session_logs(config, json, args).await
             } else {
                 let response = fetch_session_logs(config, &args, args.tail, None).await?;
+                if !json && response.items.is_empty() {
+                    crate::rest_cli::write_stderr_line(empty_session_logs_note(&args.session_id))?;
+                }
                 print_session_logs_response(json, response)
             }
         }
         SessionCommands::Prompt(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
-            let response = target
-                .rest_client()
-                .prompt_session(
-                    &args.session_id,
-                    &SessionPromptRequest {
-                        prompt,
-                        from,
-                        operation_id: args.operation_id,
-                    },
-                )
-                .await?;
+            let request = SessionPromptRequest {
+                prompt,
+                from,
+                operation_id: args.operation_id,
+            };
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // prompted through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Prompt(request.clone()),
+            ))
+            .await?;
+            let response: SessionPromptResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().prompt_session(&args.session_id, &request).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)?;
             } else if response.accepted {
@@ -1245,7 +1270,30 @@ pub async fn handle_session_command(
         }
         SessionCommands::Share(args) => handle_session_share(config, json, args).await,
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
-        SessionCommands::Stop(args) => post_session_control(config, json, args, "stop").await,
+        SessionCommands::Stop(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // stopped through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Stop {
+                    reason: args.reason.clone(),
+                },
+            ))
+            .await?;
+            match brokered {
+                crate::session_broker::Brokered::Remote { body, .. } => {
+                    print_session_control(json, "stop", &args.session_id, body)
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    crate::session_broker::with_unknown_note(
+                        Box::pin(post_session_control(config, json, args, "stop")).await,
+                        unknown,
+                    )
+                }
+            }
+        }
         SessionCommands::Cancel(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response =
@@ -1391,15 +1439,55 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Diff(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // diffed through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Diff {
+                    path: args.path.clone(),
+                    query: session_file_diff_query(&args),
+                },
+            ))
+            .await?;
+            let unknown = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    return if args.path.is_some() {
+                        let response: SessionFileDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    } else {
+                        let response: SessionDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    };
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => unknown,
+            };
             if args.path.is_some() {
-                let response = fetch_session_file_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_file_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
                     write_stdout(response.diff)
                 }
             } else {
-                let response = fetch_session_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
@@ -1408,8 +1496,28 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Timeline(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().get_session_timeline(&args.session_id).await?;
+            // Federated-Remote-Daemon M3: brokered like `diff`.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Timeline,
+            ))
+            .await?;
+            let response: SessionTimelineResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().get_session_timeline(&args.session_id).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)
             } else {
@@ -2011,7 +2119,7 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 #[allow(clippy::disallowed_methods)]
 async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
-    use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
+    use crate::session_attach_terminal::run_attached_terminal;
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -2060,6 +2168,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         args.connect_timeout
             .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
     );
+    // Self-Hosted-Fleet M13: with no server named, a session this machine's
+    // daemon does not hold may run on one of its connected servers; the
+    // daemon then attaches it there and hands this command the terminal.
+    let mut brokered: Option<(String, ah_ipc::BoxedIpcStream)> = None;
+    let mut unknown_note: Option<String> = None;
     let (server, fleet_has_it) = if local_socket.is_some() {
         (
             server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
@@ -2081,10 +2194,60 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     via_local_daemon = true;
                     (Some(origin), true)
                 }
-                None => (None, false),
+                None => {
+                    let (cols, rows) = crate::session_attach_terminal::current_viewport();
+                    let options = ah_server::upstream::TerminalAttachOptions {
+                        read_only: args.read_only,
+                        backlog: args.backlog.clone(),
+                        cols,
+                        rows,
+                    };
+                    match Box::pin(crate::session_broker::broker_terminal_attach(
+                        config,
+                        &args.rest,
+                        &session_id,
+                        &options,
+                    ))
+                    .await?
+                    {
+                        crate::session_broker::BrokeredAttach::Attached { server, stream } => {
+                            brokered = Some((server, stream));
+                        }
+                        crate::session_broker::BrokeredAttach::UsualPath { unknown } => {
+                            unknown_note = unknown;
+                        }
+                    }
+                    (None, false)
+                }
             },
         }
     };
+
+    // Prediction is left on its default policy rather than exposed as a flag:
+    // the spec's flag set is deliberately small, and `auto` already does the
+    // right thing on both sides of the split (off locally, on across a
+    // network, decided by a measured round trip rather than a guess).
+    let prediction_mode = crate::show_execution::PredictionMode::Auto;
+    let prediction_threshold = std::time::Duration::from_millis(15);
+
+    if let Some((server, stream)) = brokered {
+        tracing::info!(
+            session_id = %session_id,
+            server = %server,
+            "attached through the local daemon to a session on a connected server"
+        );
+        let exit = run_attached_terminal(
+            stream,
+            args.read_only,
+            prediction_mode,
+            prediction_threshold,
+            // The terminal crosses the network behind the daemon.
+            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+        )
+        .await?;
+        report_attach_exit(&session_id, exit);
+        return Ok(());
+    }
 
     let inputs = ResolutionInputs {
         local_session_ids: local_socket
@@ -2096,15 +2259,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         base_url: None,
     };
 
-    let route = resolve_attach(&session_id, &inputs, |_| fleet_has_it)
-        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-
-    // Prediction is left on its default policy rather than exposed as a flag:
-    // the spec's flag set is deliberately small, and `auto` already does the
-    // right thing on both sides of the split (off locally, on across a
-    // network, decided by a measured round trip rather than a guess).
-    let prediction_mode = crate::show_execution::PredictionMode::Auto;
-    let prediction_threshold = std::time::Duration::from_millis(15);
+    let route = crate::session_broker::with_unknown_note(
+        resolve_attach(&session_id, &inputs, |_| fleet_has_it)
+            .map_err(|e| anyhow::anyhow!("{}", e.message())),
+        unknown_note,
+    )?;
 
     let exit = match route {
         AttachRoute::Local { .. } => {
@@ -2173,9 +2332,17 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
-    // Say which of the two things happened. "Detached" and "the session
-    // ended" leave the user in completely different situations, and a silent
-    // exit makes them look identical.
+    report_attach_exit(&session_id, exit);
+    Ok(())
+}
+
+/// Say which of the two things happened. "Detached" and "the session ended"
+/// leave the user in completely different situations, and a silent exit makes
+/// them look identical. The outcome is the command's output, which
+/// `specs/Logging-Guidelines.md` reserves stdout for.
+#[allow(clippy::disallowed_methods)]
+fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::AttachExit) {
+    use crate::session_attach_terminal::AttachExit;
     match exit {
         AttachExit::Detached => {
             println!(
@@ -2187,7 +2354,6 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             println!("Session {session_id} ended.");
         }
     }
-    Ok(())
 }
 
 /// Ask the configured server whether it knows this session.
@@ -2801,6 +2967,44 @@ fn describe_share_error(err: &ah_rest_client::RestClientError) -> anyhow::Error 
 /// `ah daemon`'s control socket; otherwise a direct session-socket UDS is used
 /// (explicit `--session-socket` or discovered under `ah-sess/<short-id>/`).
 async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
+    // Federated-Remote-Daemon M3: local-first as before — an explicit
+    // transport or a session socket on this machine is used with no network
+    // call. Otherwise the local daemon is asked where the session runs; a
+    // session on a connected server is viewed through the daemon's elevated
+    // stream of it (one more stream on its pooled connection).
+    if args.session_socket.is_none()
+        && !args.remote_via_daemon
+        && discover_session_socket(&args.session_id, args.id.as_deref()).is_err()
+    {
+        let brokered = Box::pin(crate::session_broker::broker_session_operation(
+            config,
+            &args.rest,
+            &args.session_id,
+            ah_server::session_router::SessionOperation::Get,
+        ))
+        .await?;
+        match brokered {
+            crate::session_broker::Brokered::Remote { server, .. } => {
+                return Box::pin(crate::session_broker::view_remote_session(
+                    &args.session_id,
+                    &server,
+                ))
+                .await;
+            }
+            crate::session_broker::Brokered::UsualPath { unknown } => {
+                return crate::session_broker::with_unknown_note(
+                    Box::pin(handle_session_view_usual(config, args)).await,
+                    unknown,
+                );
+            }
+        }
+    }
+    Box::pin(handle_session_view_usual(config, args)).await
+}
+
+/// `ah session view` over a session socket, the daemon tunnel, or the REST
+/// target's terminal WebSocket (the pre-M3 path, unchanged).
+async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
     use std::sync::Arc;
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -3810,6 +4014,12 @@ async fn fetch_session_logs(
         .map_err(Into::into)
 }
 
+/// What `ah session logs` says on stderr when the session has no log output:
+/// an empty stdout alone reads as a failure to fetch them.
+fn empty_session_logs_note(session_id: &str) -> String {
+    format!("Session {session_id} has no log output yet.")
+}
+
 fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
     if json {
         print_json(&response)
@@ -3891,10 +4101,22 @@ async fn post_session_control(
     } else {
         target.post_empty(&path).await?
     };
+    print_session_control(json, operation, &args.session_id, response)
+}
+
+/// Print a session control command's outcome: the server's answer under
+/// `--json`, `<operation> <id>` otherwise. One function for the local and the
+/// daemon-brokered path, so both print the same.
+fn print_session_control(
+    json: bool,
+    operation: &str,
+    session_id: &str,
+    response: serde_json::Value,
+) -> Result<()> {
     if json {
         print_json_value(response)
     } else {
-        write_stdout_line(format!("{operation} {}", args.session_id))
+        write_stdout_line(format!("{operation} {session_id}"))
     }
 }
 
@@ -4687,10 +4909,15 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
 /// The outcome is there so a coordinator can triage twenty sessions from this
 /// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
 /// "How the result reaches the parent").
-fn format_session_list_row(session: &Session) -> String {
+///
+/// The id column is the short form of the id ([`listed_session_id`]) so what
+/// the list prints can be typed back into any `ah session` verb; `listed` is
+/// the ids of the same listing, which keeps that short form unambiguous among
+/// the rows shown. `--json` carries the full id.
+fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
         "{}\t{}{}{}",
-        session.id,
+        listed_session_id(&session.id, listed),
         session.status,
         session
             .activity
@@ -4698,20 +4925,84 @@ fn format_session_list_row(session: &Session) -> String {
             .as_deref()
             .map(|outcome| format!("\toutcome: {}", crate::session_report::inert_text(outcome)))
             .unwrap_or_default(),
-        if session.activity.awaiting_input
-            && session
-                .activity
-                .awaiting_input_source
-                .as_deref()
-                .is_some_and(|source| source.starts_with("settle-heuristic:"))
-        {
-            "\tawaiting input (estimated)"
-        } else if session.activity.awaiting_input {
-            "\tawaiting input"
-        } else {
-            ""
-        }
+        format_awaiting_input(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default()
     )
+}
+
+/// The id `ah session list` prints for `id` when the listing holds `listed`:
+/// the shortest head of a UUID-shaped id, at least as long as the eight
+/// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+/// prefixes"), that the prefix resolver turns back into exactly `id` against
+/// the listed ids. A child id (`<uuid>.<suffix>`) keeps its whole suffix after
+/// the shortened parent, which is the segment-wise form the resolver accepts.
+///
+/// An id of any other shape (`ses_1`, a branch name) is printed in full: the
+/// eight-character short form is a convention for UUIDs, and nothing says a
+/// head of a branch name means anything to the reader.
+///
+/// The resolver itself ([`match_session_id`]) is the oracle, so the printed id
+/// round-trips by construction: every `ah session` verb resolves it to this
+/// session as long as the candidates it consults are these. The id's own
+/// presence among the candidates is guaranteed here, so a caller need not
+/// include it in `listed`. A prefix is never cut after a `-`, and the full id
+/// is the fallback (an exact match always wins), so the loop terminates.
+fn listed_session_id(id: &str, listed: &[&str]) -> String {
+    use crate::session_id_resolve::{is_full_session_id, match_session_id, short_session_id};
+
+    if !is_full_session_id(id) {
+        return id.to_string();
+    }
+    // `is_full_session_id` guarantees an ASCII head, so byte offsets are
+    // character offsets.
+    let (head, suffix) = match id.split_once('.') {
+        Some((head, suffix)) => (head, Some(suffix)),
+        None => (id, None),
+    };
+    let candidates = || listed.iter().copied().chain(std::iter::once(id));
+    let mut end = short_session_id(head).len();
+    while end < head.len() {
+        let abbreviated = match suffix {
+            Some(suffix) => format!("{}.{suffix}", &head[..end]),
+            None => head[..end].to_string(),
+        };
+        if !head[..end].ends_with('-')
+            && match_session_id(&abbreviated, candidates()).ok().flatten().as_deref() == Some(id)
+        {
+            return abbreviated;
+        }
+        end += 1;
+    }
+    id.to_string()
+}
+
+/// The words for a session that awaits input, or `None` when it does not:
+/// the one phrase `ah session list` appends as a column and `ah session show`
+/// prints as its `Input:` line, so the two cannot drift.
+///
+/// The wire carries the wait's source as a label (`awaiting_input_source`:
+/// "explicit hook/request identity or a clearly labelled heuristic", per
+/// `specs/Session-Analytics.md` § "Native CLI turn boundaries" — a Claude
+/// wait is the `claude-stop-hook`, a Codex one `codex-task-complete`). A
+/// `settle-heuristic:` label is a recorder's estimate rather than evidence
+/// that the turn ended, so it reads `awaiting input (estimated)`. The label
+/// is an implementation detail: it stays on `--json` and on `show`'s
+/// secondary `signal:` line, and this is the only place that interprets it.
+fn format_awaiting_input(session: &Session) -> Option<&'static str> {
+    if !session.activity.awaiting_input {
+        return None;
+    }
+    let estimated = session
+        .activity
+        .awaiting_input_source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("settle-heuristic:"));
+    Some(if estimated {
+        "awaiting input (estimated)"
+    } else {
+        "awaiting input"
+    })
 }
 
 /// Render a session detail block for `ah session show`.
@@ -4727,12 +5018,18 @@ fn format_session_detail(session: &Session) -> String {
     // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
     // level so `ah session show` answers what `ah session priority` changed.
     out.push_str(&format!("Priority:  {}\n", session.priority));
-    out.push_str(&format!(
-        "Awaiting input: {}\n",
-        session.activity.awaiting_input
-    ));
+    // The awaiting-input state in the words `ah session list` uses. The raw
+    // label behind it used to be the only thing shown (`Input signal:
+    // settle-heuristic:codex`); it is kept for debugging on a secondary line
+    // under the phrase, never as the state itself.
+    if let Some(phrase) = format_awaiting_input(session) {
+        out.push_str(&format!("Input:     {phrase}\n"));
+    }
     if let Some(source) = &session.activity.awaiting_input_source {
-        out.push_str(&format!("Input signal: {source}\n"));
+        out.push_str(&format!(
+            "           signal: {}\n",
+            crate::session_report::inert_text(source)
+        ));
     }
     if let Some(reason) = &session.activity.failure_reason {
         out.push_str(&format!("Failure:   {reason}\n"));
@@ -5410,16 +5707,105 @@ mod tests {
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
-            !format_session_list_row(&session).contains("outcome"),
+            !format_session_list_row(&session, &[]).contains("outcome"),
             "{}",
-            format_session_list_row(&session)
+            format_session_list_row(&session, &[])
         );
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
-            format_session_list_row(&session),
+            format_session_list_row(&session, &[]),
             "demo-repo/feature\trunning\toutcome: partial"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// `ah session list` prints an id a reader can type back: the eight
+    /// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+    /// prefixes"), extended only as far as the listing itself needs to keep
+    /// it unambiguous, with a child's suffix kept whole. Each printed id is a
+    /// prefix of its full id, resolves to exactly that session against the
+    /// listing, and the full id stays on the `--json` path and in
+    /// `ah session show`. An id that is not a UUID is printed in full.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_short_ids_that_round_trip_within_the_listing() {
+        use crate::session_id_resolve::match_session_id;
+
+        let ids = [
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47",
+            // Shares its first eight characters with the one above.
+            "a7342e21-ffff-4000-8000-000000000000",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.corner-cases",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.correctness",
+            "22996810-0b1c-4d2e-8f3a-5b6c7d8e9f00",
+            "demo-repo/feature",
+        ];
+        let sessions: Vec<Session> = ids
+            .iter()
+            .map(|id| {
+                let mut session = sample_session();
+                session.id = id.to_string();
+                session
+            })
+            .collect();
+        let listed: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let printed: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                let row = format_session_list_row(session, &listed);
+                row.split('\t').next().expect("the row has an id column").to_string()
+            })
+            .collect();
+
+        assert_eq!(
+            printed,
+            [
+                "a7342e21-6",
+                "a7342e21-f",
+                "a7342e21.corner-cases",
+                "a7342e21.correctness",
+                "22996810",
+                "demo-repo/feature",
+            ]
+        );
+        for (short, full) in printed.iter().zip(ids) {
+            assert!(
+                full.starts_with(short.split('.').next().unwrap()),
+                "{short} / {full}"
+            );
+            assert_eq!(
+                match_session_id(short, listed.iter().copied()),
+                Ok(Some(full.to_string())),
+                "{short} must resolve to {full} against the listing"
+            );
+        }
+        let mut unique = printed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            printed.len(),
+            "short ids collide: {printed:?}"
+        );
+
+        // The machine path is untouched: `--json` serialises the response as
+        // the server sent it, full ids included.
+        let response = ah_rest_api_contract::SessionListResponse {
+            items: sessions,
+            next_page: None,
+            total: None,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        let json_ids: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(json_ids, ids);
+        assert!(
+            format_session_detail(&response.items[0]).contains(&format!("ID:        {}\n", ids[0]))
+        );
     }
 
     /// `ah session list` and `ah session show` print one status vocabulary:
@@ -5449,7 +5835,7 @@ mod tests {
         ] {
             let mut session = sample_session();
             session.status = status.clone();
-            let row = format_session_list_row(&session);
+            let row = format_session_list_row(&session, &[]);
             let listed = row.split('\t').nth(1).expect("the row has a status column");
             let detail = format_session_detail(&session);
             let shown = detail
@@ -5464,6 +5850,63 @@ mod tests {
                 "the listed word is not the wire/--status word"
             );
         }
+    }
+
+    /// `ah session list` and `ah session show` say that a session awaits
+    /// input in one human phrase, and a recorder's estimate (a
+    /// `settle-heuristic:` source) is marked `(estimated)` in both. `show`
+    /// used to print `Awaiting input: true` and then the raw label as the
+    /// state (`Input signal: settle-heuristic:codex`); the label now follows
+    /// the phrase on a secondary `signal:` line, and `--json` still carries
+    /// it verbatim.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_awaiting_input_with_one_phrase() {
+        for (source, phrase) in [
+            ("claude-stop-hook", "awaiting input"),
+            ("codex-task-complete", "awaiting input"),
+            ("settle-heuristic:codex", "awaiting input (estimated)"),
+        ] {
+            let mut session = sample_session();
+            session.activity.awaiting_input = true;
+            session.activity.awaiting_input_source = Some(source.to_string());
+
+            let row = format_session_list_row(&session, &[]);
+            let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
+            assert_eq!(listed, phrase, "{row}");
+
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Input:"))
+                .map(str::trim)
+                .expect("the detail has an Input: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+
+            // The raw label is secondary: it never stands as the state, it
+            // follows the phrase, and the line carrying it is labelled.
+            assert!(!detail.contains("Input signal:"), "{detail}");
+            assert!(!detail.contains("Awaiting input: true"), "{detail}");
+            let phrase_at = detail.find(phrase).unwrap();
+            let source_at = detail.find(source).expect("show keeps the source for debugging");
+            assert!(phrase_at < source_at, "{detail}");
+            let source_line = detail.lines().find(|line| line.contains(source)).unwrap();
+            assert!(
+                source_line.trim_start().starts_with("signal:"),
+                "{source_line:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&session.activity).unwrap()["awaiting_input_source"],
+                serde_json::Value::String(source.to_string()),
+                "the wire keeps the raw label"
+            );
+        }
+
+        // A session that does not await input says nothing about it in either.
+        let session = sample_session();
+        assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("Awaiting input:"));
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its
@@ -5845,6 +6288,14 @@ mod tests {
             // "running" appears; the serde value matches, so the omit-list
             // only documents that fact.
             ("/status", "asserted via lower-case 'running'"),
+            // The flag renders as the shared awaiting-input phrase when true
+            // (`Input:     awaiting input`) and as no line at all when
+            // false, exactly as `ah session list` prints no column; the
+            // literal `false` is not user-facing text.
+            (
+                "/awaiting_input",
+                "false renders as the absence of the Input: line",
+            ),
         ];
 
         let mut missing = Vec::new();

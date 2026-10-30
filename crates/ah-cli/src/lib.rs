@@ -15,6 +15,9 @@ mod version;
 mod workspace_artifacts;
 pub use version::{BuildInfo, build_info, version_string};
 
+pub mod account_limits;
+pub mod accounts;
+pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
@@ -42,6 +45,7 @@ pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
+pub mod connect_retry;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;
@@ -86,6 +90,7 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
@@ -115,6 +120,7 @@ pub mod session_attach;
 pub mod session_attach_placement;
 pub mod session_attach_resolve;
 pub mod session_attach_terminal;
+pub mod session_broker;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
@@ -441,6 +447,16 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Add, list, show and remove provider accounts: the one front door over
+    /// `ah credentials` (`specs/Account-Onboarding.md`).
+    Accounts(accounts::AccountsArgs),
+    /// Every account's usage limits: windows, resets and availability
+    /// (`specs/Account-Limits-Dashboard.md` § CLI). The same view
+    /// `ah credentials status` serves, as a verb of its own.
+    AccountLimits(account_limits::AccountLimitsArgs),
+    /// Account-centric repository policy: which repositories an account may
+    /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
+    Policy(policy::PolicyArgs),
     /// Manage Extensions — named bundles of skills + MCP servers + plugins and
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
@@ -929,6 +945,9 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Accounts(_)) => {}
+            Some(Commands::AccountLimits(_)) => {}
+            Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}

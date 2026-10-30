@@ -4714,6 +4714,7 @@ exit 1
     /// `zfs_clone_mount_component_separates_a_legacy_hash_collision`), so only
     /// the `-{sha256}` suffix tells the daemon-created directories apart.
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_mountpoint_matches_daemon_naming_including_hash_suffix() {
         let prefix = format!("pool/{}", "x".repeat(140));
         let first = format!("{prefix}-50007");
@@ -4733,6 +4734,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_removes_the_daemon_created_mountpoint_and_tolerates_a_missing_one() {
         let prefix = format!("pool/{}", "x".repeat(140));
         let first = format!("{prefix}-50007");
@@ -4759,6 +4761,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_sweep_reclaims_only_empty_orphaned_mountpoints() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path();
@@ -4804,6 +4807,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_sweep_leaves_recent_orphaned_mountpoints_alone() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path();

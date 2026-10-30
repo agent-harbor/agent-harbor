@@ -126,6 +126,7 @@ pub mod security_audit;
 pub mod server;
 pub mod service_activator;
 pub mod services;
+pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_index;
@@ -136,6 +137,7 @@ pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
+pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
@@ -158,6 +160,7 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+pub mod terminal_logs;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]

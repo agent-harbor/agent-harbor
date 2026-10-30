@@ -368,6 +368,13 @@ ah credentials import --encrypted codex sensitive
   exists, `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` can be imported as deterministic metered xAI
   API-key credentials.
 
+**Key-first onboarding for coding-plan providers (🚧 proposed).** Kimi, GLM and MiniMax token plans
+authenticate with a static key or a long-lived issued token, so the proposed onboarding is key-first:
+probe the key against the provider, then seal it into the vault once so the existing credential sync
+makes it available fleet-wide. No such probe-then-seal command exists yet; the related fleet
+account policy is only drafted (FP0) on the local-only branch `feat/subscription-model` (not pushed). See M26 in
+`milestones/Credential-Automation.milestones.org`.
+
 ### `ah credentials encrypt <account-name>`
 
 Encrypt a specific account's credentials:

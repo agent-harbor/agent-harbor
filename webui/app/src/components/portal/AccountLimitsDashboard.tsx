@@ -63,6 +63,7 @@ import type {
   RefreshTone,
   WindowFreshness,
   WindowMeterModel,
+  AccountGuidanceModel,
 } from '../../viewmodel/account-limits-vm';
 import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
 import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
@@ -836,6 +837,108 @@ function AccountDetail(props: {
  * `<tbody>` keeps the AL5 card's test id, fragment id and focus mark, so a
  * link from the Credentials page (`#<account_id>`) still lands on it.
  */
+const GUIDANCE_TONE_CLASS: Record<AccountGuidanceModel['tone'], string> = {
+  error: 'border-status-error/40 bg-status-error/5',
+  warning: 'border-status-warning/40 bg-status-warning/5',
+  info: 'border-bdr bg-surface-inset/40',
+};
+
+/**
+ * Where dismissed guidance is remembered, per viewer: `{ <account id>: <kind> }`.
+ * Keyed by kind, so a different problem on the same account shows again.
+ * Browser storage may be unavailable (private window, blocked site data); the
+ * note then simply shows until dismissed in this page view.
+ */
+const GUIDANCE_DISMISSED_KEY = 'ah.account-limits.dismissed-guidance';
+
+function readDismissed(): Record<string, string> {
+  try {
+    const raw = globalThis.localStorage?.getItem(GUIDANCE_DISMISSED_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberDismissed(accountId: string, kind: string): void {
+  try {
+    const dismissed = readDismissed();
+    dismissed[accountId] = kind;
+    globalThis.localStorage?.setItem(GUIDANCE_DISMISSED_KEY, JSON.stringify(dismissed));
+  } catch {
+    // Storage unavailable: the dismissal lasts for this page view only.
+  }
+}
+
+/**
+ * The row's guidance (G3): re-authenticate, update Agent Harbor, or why no
+ * limits show. Always visible under the row, never replacing its readings,
+ * and dismissible.
+ */
+function GuidanceRow(props: { card: AccountCardModel; testId: string }) {
+  const [dismissed, setDismissed] = createSignal(readDismissed()[props.card.accountId] ?? null);
+  const guidance = () => {
+    const current = props.card.guidance;
+    return current !== null && current.kind !== dismissed() ? current : null;
+  };
+  return (
+    <Show when={guidance()}>
+      {shown => (
+        <tr data-testid={`account-limits-guidance-${props.testId}`} data-kind={shown().kind}>
+          <td colSpan={COLUMN_COUNT} class="px-2 pb-1.5">
+            <div
+              role={shown().tone === 'error' ? 'alert' : 'status'}
+              class={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${GUIDANCE_TONE_CLASS[shown().tone]}`}
+            >
+              <div class="min-w-0 flex-1 space-y-1">
+                <p class="font-semibold text-heading">{shown().title}</p>
+                <p class="text-secondary">{shown().text}</p>
+                <Show when={shown().command}>
+                  {command => (
+                    <p>
+                      <code
+                        class="rounded bg-surface-inset px-1 font-mono text-[11px]"
+                        data-testid={`account-limits-guidance-command-${props.testId}`}
+                      >
+                        {command()}
+                      </code>
+                    </p>
+                  )}
+                </Show>
+                <Show when={shown().href}>
+                  {href => (
+                    <a
+                      class="text-brand-primary underline"
+                      href={href()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {shown().hrefLabel ?? href()}
+                    </a>
+                  )}
+                </Show>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 rounded px-1 text-muted hover:text-primary"
+                aria-label={`Dismiss: ${shown().title}`}
+                data-testid={`account-limits-guidance-dismiss-${props.testId}`}
+                onClick={() => {
+                  rememberDismissed(props.card.accountId, shown().kind);
+                  setDismissed(shown().kind);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </td>
+        </tr>
+      )}
+    </Show>
+  );
+}
+
 function AccountRow(props: {
   card: AccountCardModel;
   focused: boolean;
@@ -911,7 +1014,27 @@ function AccountRow(props: {
                   {props.card.agent}
                 </span>
                 {props.card.providerLabel}
-                <Show when={props.card.planTier}> · {props.card.planTier}</Show>
+                {/* AL31: the plan as the subscription model reads it (an
+                    unknown tier verbatim and marked), else the raw plan. */}
+                <Show
+                  when={props.card.subscription}
+                  fallback={<Show when={props.card.planTier}> · {props.card.planTier}</Show>}
+                >
+                  {subscription => (
+                    <span
+                      data-testid={`account-limits-subscription-${testId()}`}
+                      data-tier-unknown={subscription().tierUnknown ? 'true' : undefined}
+                      title={
+                        subscription().surfaceLabels.length > 0
+                          ? `One subscription for: ${subscription().surfaceLabels.join(', ')}`
+                          : undefined
+                      }
+                    >
+                      {' '}
+                      · {subscription().label}
+                    </span>
+                  )}
+                </Show>
               </span>
             </span>
             <span class="ml-auto md:hidden">
@@ -935,6 +1058,7 @@ function AccountRow(props: {
           <LivenessCell card={props.card} testId={testId()} />
         </td>
       </tr>
+      <GuidanceRow card={props.card} testId={testId()} />
       <tr id={detailId()} hidden={!props.open} class="bg-surface-inset/40" data-testid={detailId()}>
         <td colSpan={COLUMN_COUNT} class="border-t border-bdr">
           <AccountDetail card={props.card} testId={testId()} onRefresh={props.onRefresh} />

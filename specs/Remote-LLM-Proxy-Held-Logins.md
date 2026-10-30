@@ -539,3 +539,56 @@ directory's SHA-256>` appended when either variable is set), falling back
   larger than the stream window included); the hang the device showed is
   not explained by them and stays open in
   [Grok-Build.md § Remote LLM proxy requests](3rd-Party-Agents/Grok-Build.md#remote-llm-proxy-requests).
+
+- **Which model a device's OpenCode runs on a held login.** A macOS device
+  (`ai --ah-lite -p hi opencode`, enrolled in remote mode) found the proxy
+  selecting a held ChatGPT login for OpenCode (Q39) and OpenCode then
+  sending its turn to the OpenCode Zen gateway, where the proxy does not
+  present that account: `502` (`account … is not presented to
+opencode.ai`), surfaced only by the one-shot silence watchdog after
+  about two minutes. OpenCode's placeholder login (`OPENCODE_AUTH_CONTENT`)
+  makes its provider usable but does not choose a model. OpenCode 1.19 takes
+  its configured `model`, else the first `model.json` recent whose provider
+  is usable, else a model of the first usable provider in its catalogue
+  order. Agent Harbor's model policy left any configured or remembered model
+  to OpenCode, and on a configuration without one named an `openai/` model
+  only when `OPENAI_API_KEY` was exported, a variable a held-login launch
+  then removes from OpenCode's environment: the policy ran before the
+  session's login was known. So the outcome depended on the operator's own
+  OpenCode files (a host-home launch reads them) and environment. Reproduced
+  with the real OpenCode 1.19.4: an `opencode.json` choosing
+  `opencode/big-pickle` sent the turn to `opencode.ai`, which the proxy
+  refused (`502`). The Linux hosts that passed presumably had no such choice,
+  or an exported OpenAI key.
+
+  _Resolved (Q106, 2026-10-29):_ a remote-mode OpenCode whose capture
+  session carries a placeholder login runs a model of **that login's
+  provider**, the key it is filed under in `OPENCODE_AUTH_CONTENT`: `openai`
+  for a held ChatGPT login, `xai` for a held SuperGrok login, `opencode`,
+  `opencode-go` or `github-copilot` for an OpenCode key
+  (`PlaceholderDescriptor::opencode_provider`). In order:
+  1. An explicit model stands: Agent Harbor's `--model`, or `--model` / `-m`
+     after `--`. It is the operator's word, even when it names another
+     provider (the proxy then refuses it, as before).
+  2. The model OpenCode would choose itself stands when it is on that
+     provider: the effective configured `model` (`OPENCODE_CONFIG_CONTENT`,
+     the working directory's `opencode.json(c)`, `OPENCODE_CONFIG`, the
+     global configuration files), else the first `model.json` recent whose
+     provider the session can use (the login's, or the keyless Zen).
+  3. Otherwise the launch passes `--model <provider>/<policy model>`
+     (`specs/Configuration.md`, Model defaults; `AH_MODEL_DEFAULT_<PROVIDER>`
+     overrides it) for `openai` and `xai` (and `anthropic` and `google`,
+     should a login of theirs be served to OpenCode). The gateways and
+     Copilot have no policy model, so OpenCode's own choice stands; on a
+     fresh configuration with only a Zen key that is a Zen model.
+
+  The choice is made from the launch's arguments and files only, and is
+  platform-independent: OpenCode reads the same XDG paths on macOS as on
+  Linux (`~/.config/opencode`, `~/.local/state/opencode`, or the
+  `XDG_CONFIG_HOME` / `XDG_STATE_HOME` the launch has). Nothing is written to
+  OpenCode's configuration. A session whose account is a provider API key
+  stored for OpenCode carries no placeholder descriptor, so the device does
+  not learn its provider and the environment-keyed policy still applies;
+  naming that provider in the capture session is left open. The refusal
+  itself is still a `502`, which OpenCode retries silently; answering it as a
+  final `4xx` the agent reports at once is not decided here.

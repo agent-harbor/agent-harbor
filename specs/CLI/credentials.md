@@ -604,7 +604,56 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
+### ah account-limits
+
+`ah account-limits` is the same view as `ah credentials status` under a verb of its own
+(`specs/Account-Limits-Dashboard.md` § CLI; milestone AL34). "What are my
+limits" is its own question, and `ah credentials status` answers it as a second
+job beside a credential's health.
+
+```text
+ah account-limits [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Every account's usage-limit windows, reset times and availability. Takes
+  exactly the options `ah credentials status` takes, with the same defaults,
+  and renders through the same code, so the table, the single-account view and
+  the --json shape are identical. Never prints a secret.
+
+  Reads the local daemon's account-limits REST API, with the same
+  daemon-start, GUI-token and offline-fallback behaviour as
+  `ah credentials status` (below). Milestone AL33 makes the fleet hub the
+  source this pulls from, so that the view is every reporting device's
+  readings rather than this machine's; the verb itself does not change.
+
+OPTIONS
+  The options of `ah credentials status`: [ACCOUNT], --provider, --agent,
+  --sort, --json, --watch, --refresh, --timeout-seconds, and --history with
+  --since, --scope and --limit.
+```
+
+Whether `ah credentials status` keeps its limits table once this verb exists is
+open (AL34's manual step); until it is settled both are served, from one
+implementation.
+
+☐ Planned (AL42, operator decision of 2026-10-30): the verb reads the fleet view
+from the hub, with a marked local fallback, gains the hub options, and prints
+the WebUI dashboard's dense table in the WebUI's default order. Its full
+command surface is [account-limits.md](account-limits.md).
+
 ### ah credentials status
+
+> ☐ **Planned (AL42, operator decision of 2026-10-30).** The fleet view has its
+> own read verb, [`ah account-limits`](account-limits.md), with the WebUI
+> dashboard's columns and order. This command stays the credential-centric view
+> (badges, `--refresh`, `--history`), and both read the **hub** first: from
+> AL42 a plain read goes to the hub with the catalog entry's credential, the
+> daemon-or-database path below becomes the marked local fallback (stderr line,
+> exit status 3), and the command gains `--hub <NAME>`, `--local` and
+> `--no-fallback` with the meanings of
+> [account-limits.md § Hub selection and the local copy](account-limits.md#hub-selection-and-the-local-copy).
+> `--refresh` still asks the local daemon and reads the hub once the refreshed
+> rows reached it (Account-Limits-Dashboard.md § CLI, "Transport from AL42").
 
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]

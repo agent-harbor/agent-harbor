@@ -222,6 +222,7 @@ mod tests {
     /// Every cell of the rule, including the two near misses a looser rule would
     /// trust: the enrolled commit of a *different* file, and an uncommitted read.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_enrolled_revision_of_the_enrolled_source_is_configured() {
         let cases = [
             (commit(A), None, ConfigScopeTier::Untrusted),
@@ -263,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_full_commit_ids_are_revisions() {
         assert!(SourceRevision::parse(A).is_ok());
         assert!(SourceRevision::parse(&"a".repeat(64)).is_ok());

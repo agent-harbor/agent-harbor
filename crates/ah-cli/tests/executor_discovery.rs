@@ -105,6 +105,7 @@ fn executor(id: &str, capabilities: ExecutorCapabilities) -> Executor {
         org_id: None,
         source: None,
         capabilities,
+        session_root: Default::default(),
     }
 }
 

@@ -653,6 +653,55 @@ mod tests {
         );
     }
 
+    /// Decision Q108 (`specs/Remote-LLM-Proxy-Trust.md` § Keychain access
+    /// after an upgrade): being on an item's access list is not enough. The
+    /// item is also in the partition of the binary that created it, here
+    /// `/usr/bin/security` (`apple-tool:`), so this test binary, which the
+    /// access list names, is still refused without a dialog. This is why
+    /// the device CA key is read by `ah`, which creates it, and handed to
+    /// `llm-api-proxy` rather than read by both.
+    #[test]
+    fn a_binary_on_the_access_list_is_refused_outside_the_items_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partition.keychain-db");
+        let keychain = Keychain::create_unlocked(&path, "test-only").expect("create a keychain");
+        let account = "outside_partition";
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                account,
+                "-w",
+                "k",
+                "-T",
+            ])
+            .arg(this_test_binary())
+            .arg(&path)
+            .status()
+            .expect("run security");
+        assert!(status.success(), "security add-generic-password: {status}");
+        let Some(ItemAccess::TrustedApplications(apps)) =
+            keychain.generic_password_access(SERVICE, account).expect("access")
+        else {
+            panic!("a restricted access list");
+        };
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        assert!(
+            apps.iter().any(|app| canonical(app) == canonical(&this_test_binary())),
+            "{apps:?}"
+        );
+        let outcome = without_user_interaction(|| keychain.find_generic_password(SERVICE, account))
+            .expect("dialogs off");
+        assert!(
+            matches!(outcome, Err(KeychainError::NotAuthorized { .. })),
+            "{outcome:?}"
+        );
+        let _ = keychain.delete();
+    }
+
     /// A freshly generated certificate has no trust setting in either
     /// domain. Only the read path is exercised: changing trust settings is
     /// domain-wide (not per keychain), so no test changes them.

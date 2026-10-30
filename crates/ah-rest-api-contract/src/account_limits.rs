@@ -269,6 +269,31 @@ pub struct AccountLimitRefusedRequest {
     pub count: u64,
 }
 
+/// An account's plan as the subscription model reads it
+/// (`specs/Account-Limits-Dashboard.md` § "Plans and subscriptions", AL31):
+/// the subscription family, the tier by its canonical id when the model
+/// knows it, and always the provider's own tier string, verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountSubscriptionView {
+    /// The subscription family (`grok`, `cursor`, `google`, `moonshot` — the
+    /// Kimi API Platform — `zai`, `minimax`).
+    pub family: String,
+    /// The tier's canonical id in the subscription model's vocabulary
+    /// (`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`
+    /// for a tier it does not know or no stated tier. A stable spelling:
+    /// clients map it to a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// The tier exactly as the provider stated it; kept even when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tier: Option<String>,
+    /// The surfaces this one subscription entitles (`grok`, `cursor`), when
+    /// observed; empty until the subscriptions adapter reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<String>,
+}
+
 /// One account's limits, as of the response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -283,6 +308,11 @@ pub struct AccountLimits {
     pub limit_provider: String,
     /// The provider plan, from the newest credential facts that state one.
     pub plan_tier: Option<String>,
+    /// `plan_tier` read by the subscription model (AL31); absent for a
+    /// provider without a modelled subscription family, and from a server
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<AccountSubscriptionView>,
     /// `signed_in`, `signed_out`, `invalid` or `unknown`, from the newest
     /// credential facts of any device.
     pub signed_in: String,
@@ -1036,6 +1066,10 @@ pub struct AccountCredentialsUpdated {
     pub signed_in: String,
     /// The account's plan tier after the change.
     pub plan_tier: Option<String>,
+    /// The account's subscription view after the change (AL31); omitted by a
+    /// server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<AccountSubscriptionView>,
     /// The account's availability after the change.
     pub availability: AccountAvailability,
     /// Every device's facts, as now stored.

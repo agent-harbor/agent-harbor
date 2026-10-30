@@ -1,0 +1,211 @@
+#+TITLE: The dev-shell launchers trust any IN_NIX_SHELL, so a host-home launch from a foreign Nix shell builds cold instead of reusing the warm cargo cache
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 38c6f0fa81a (agents); launcher =ah 0.6.16-dev (channel dev, checkout dd58b402a338)=
+  :area: the repository's dev-shell entry launchers (=dev-bin/just=, =scripts/nix-env.sh=, =nix/devshell.nix= =mkDevShellHook=) and the environment contract of an unsandboxed =--home-isolation host= launch (=crates/ah-cli/src/agent/start.rs=)
+  :END:
+
+* Observed
+
+  An AH session launched with =ah claude --no-sandbox --home-isolation host
+  --working-copy auto --fs-snapshots zfs --detach= into a ZFS branch of
+  =~/ah/dev= builds cold. Measured from inside that session (the agent's own
+  shell, working directory =~/ah/dev/agent-harbor=, the branch mounted at the
+  preserved path):
+
+  #+begin_example
+  HOME=/home/zahary PWD=/home/zahary/ah/dev/agent-harbor CARGO_TARGET_DIR= XDG_CACHE_HOME= AH_HOME=
+  IN_NIX_SHELL=impure DIRENV_DIR=-/home/zahary/m/dev DIRENV_FILE=/home/zahary/m/dev/.envrc
+  cargo=   just=/nix/store/x6bvf2yyik9jlp2bdsdh8hbzg4l9sd49-just-1.46.0/bin/just
+  AH_BRANCH_PROVIDER=zfs AH_BRANCH_PATH=/home/zahary/ah/dev
+  #+end_example
+
+  - =cargo= is not on =PATH= at all, so a bare =cargo build= fails outright.
+  - =just --evaluate target_dir= prints =target=: the Justfile's
+    =target_dir := env('CARGO_TARGET_DIR', 'target')= resolved to the
+    repo-local directory, a cold build.
+  - =./dev-bin/just --evaluate target_dir= (the launcher that is supposed to
+    "enter the project flake before Just evaluates the Justfile") also prints
+    =target=. It saw the inherited =IN_NIX_SHELL=impure= and ran the real
+    =just= directly without =nix develop=.
+  - =env -u IN_NIX_SHELL ./dev-bin/just --evaluate target_dir= prints
+    =/home/zahary/.cache/ah/cargo-target/dd58b402a3382b74=, which is the
+    host's warm target directory for this checkout path. The path-preserving
+    branch does give the same hash; only the launcher's short-circuit stood in
+    the way.
+
+  The inherited Nix shell is not this repository's. Every process in the
+  launch chain, from the =ah= supervisor down to the agent, carries
+  =DIRENV_DIR=-/home/zahary/m/dev=, =OLDPWD=/home/zahary/m/dev= and a working
+  directory of =/home/zahary/ah/dev=: the operator ran =ah= from the workspace
+  root with the =~/m/dev= workspace's direnv environment still loaded. That
+  environment sets =IN_NIX_SHELL=impure=, puts its own =just= on =PATH=, and has
+  neither =cargo= nor this repository's =dev-bin= on =PATH=, nor
+  =CARGO_TARGET_DIR=.
+
+  Why the sandboxed sessions the coordinator measured did build into a
+  populated target directory: the Linux sandbox's bounded agent environment
+  (=SANDBOX_RUNTIME_PARENT_ENV_VARS= and =sandbox_parent_env_is_allowed= in
+  =crates/ah-cli/src/agent/start.rs=) does not allow =IN_NIX_SHELL= across, so
+  inside the sandbox the launchers see no marker and re-enter the flake. The
+  unsandboxed host-home launch inherits the launcher's environment unchanged
+  (no =env_clear= on the =exec_agent_with_optional_request_capture= path), so
+  the foreign marker reaches the agent and both launchers trust it.
+
+  Agent Harbor's own launch code behaves as specified: =CARGO_TARGET_DIR= is
+  deliberately not passed on, and =export_developer_cache_env= runs only when
+  =home_isolation.enabled()= (a host-home launch already has the developer's
+  =HOME=). The defect is in the two repository launchers that the environment
+  contract relies on, and in the contract's unstated precondition.
+
+* Expected
+
+  - =specs/Credentials-Management.md= § "Developer Caches In An AH-Managed
+    Home": "Path-keyed variables such as =CARGO_TARGET_DIR= are not passed on.
+    The launcher derived them from its own working directory, which need not
+    be the agent's. The agent's environment derives them again from the cache
+    locations above." and "Inside a path-preserving branch view … the
+    developer's cache path is the branch's copy, so the agent reuses the warm
+    build and its build writes land in the clone." The agent's environment
+    did not derive =CARGO_TARGET_DIR= again, because the launchers that do the
+    deriving believed they were already inside the dev shell.
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §1: "host build caches
+    are immediately usable under the same paths."
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md=, "Path preservation: when
+    feasible, mount the agent's isolated view under the same repo path so
+    incremental builds remain fast and absolute paths remain valid." Path
+    preservation worked; the build was cold anyway.
+  - The contract the launch code documents above =SANDBOX_RUNTIME_PARENT_ENV_VARS=:
+    "=PATH= remains intentionally inherited: it points at pinned project
+    tools, whose launchers can enter the complete development environment
+    before evaluating build commands. Agent Harbor's own =dev-bin/just=
+    launcher follows that contract." The launcher does not follow it when
+    any Nix shell, not this repository's, is active.
+
+  Who activates the dev shell is settled against AH:
+  =specs/Privileged-Session-Prerequisites.md= § Non-goals, "Replacing
+  dev-shell activation for every agent command … the session launch capsule
+  still selects the shell/runtime used to execute the agent", and the planned
+  mechanism is =specs/Active-Proxy.md= § "Pilot 1: direnv command
+  enforcement", which is not implemented. Not specified anywhere: that a
+  host-home, unsandboxed launch must be started from inside the project's own
+  dev shell for the warm-cache goal to hold. Today that precondition is
+  silent, and when it is violated nothing warns.
+
+* Evidence
+
+  All measured on 2026-10-29 inside the session described above, launched by
+  =/home/zahary/ah-bin/ah-fixed-16456d74e08= (=ah 0.6.16-dev=, checkout
+  =dd58b402a338=), against the =agents= checkout at =38c6f0fa81a= (the
+  launcher files are byte-identical at =8156240f955=, where the commands ran).
+
+  #+begin_example
+  $ echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR XDG_CACHE_HOME=$XDG_CACHE_HOME IN_NIX_SHELL=$IN_NIX_SHELL DIRENV_DIR=$DIRENV_DIR"
+  CARGO_TARGET_DIR= XDG_CACHE_HOME= IN_NIX_SHELL=impure DIRENV_DIR=-/home/zahary/m/dev
+  $ command -v cargo; echo "rc=$?"
+  rc=1
+  $ just --evaluate target_dir
+  target
+  $ ./dev-bin/just --evaluate target_dir
+  target
+  $ env -u IN_NIX_SHELL ./dev-bin/just --evaluate target_dir
+  /home/zahary/.cache/ah/cargo-target/dd58b402a3382b74
+  $ tr '\0' '\n' < /proc/$AH_AGENT_LAUNCHED_BY/environ | grep -E '^(DIRENV_DIR|OLDPWD|PWD|CARGO_TARGET_DIR)='
+  DIRENV_DIR=-/home/zahary/m/dev
+  OLDPWD=/home/zahary/m/dev
+  PWD=/home/zahary/ah/dev
+  #+end_example
+
+  The same =DIRENV_DIR= and the absence of =CARGO_TARGET_DIR= hold for every
+  ancestor up to the =ah … --detach= supervisor (read from =/proc/<pid>/environ=
+  along the parent chain).
+
+  Code, cited by symbol:
+
+  - =dev-bin/just=: the =if [[ -n "${IN_NIX_SHELL:-}" ]]; then exec "$REAL_JUST"=
+    guard runs before the =nix develop "$repo_root" … --command "$REAL_JUST"=
+    entry.
+  - =scripts/nix-env.sh=: the =if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]=
+    branch. It already knows the marker is not specific: it re-enters
+    =nix develop= when =pkg-config --exists fontconfig freetype2= fails, a
+    proxy for "some other Nix shell". That heuristic passes in the foreign
+    shell measured here, and it runs after Just has evaluated =target_dir=.
+  - =nix/devshell.nix= =mkDevShellHook=: derives
+    =CARGO_TARGET_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<sha256(checkout path)>=
+    and prepends =$_ah_repo_root/dev-bin= to =PATH=. Both exist only in a
+    process that entered this shell.
+  - =crates/ah-cli/src/agent/start.rs=: =sandbox_parent_env_is_allowed= (the
+    sandbox drops =IN_NIX_SHELL=, which is why sandboxed sessions re-enter the
+    flake); =export_developer_cache_env= gated on =home_isolation.enabled()=;
+    the raw-exec and spawn paths inherit the process environment.
+  - =crates/ah-cli/src/agent/managed_home_env.rs=: the module doc states the
+    rule; =CARGO_TARGET_DIR= is not in =DEFAULT_TOOL_CACHE_DIRS= by design.
+
+  Inferred, not measured: that the operator's shell had =cd='d from =~/m/dev=
+  to =~/ah/dev= without direnv switching environments (=DIRENV_DIR= still named
+  the old one). The launch chain's environment is the measurement; how it got
+  that way is the inference.
+
+* Suggested direction
+
+  Two halves; the first is a repository fix, the second needs a spec decision.
+
+  1. *Make the launchers recognise this checkout's shell, not any Nix shell.*
+     Export a checkout-specific marker from =mkDevShellHook=, for example
+     =AH_DEV_SHELL_ROOT="$_ah_repo_root"=, and have =dev-bin/just= and
+     =scripts/nix-env.sh= short-circuit only when it equals (or is an ancestor
+     of) the checkout they belong to; otherwise enter =nix develop= as they do
+     today when no shell is active. The =pkg-config= re-entry heuristic in
+     =nix-env.sh= and its =AH_NIX_ENV_REENTERED= loop guard become
+     unnecessary. Trade-offs: =IN_NIX_SHELL= plus =AH_NIX_ENV_REENTERED= is a
+     de-facto "already inside" protocol used to keep tests out of the flake
+     (=crates/ah-test-paths/tests/worktree_target_isolation.rs=,
+     =crates/ah-harness-vm/tests/test_in_vm_cli.rs=,
+     =scripts/test_platform_runner.py=, =scripts/test_just_variadic_args.py=,
+     =crates/ah-vm-recipe/tests/agent_harbor_recipe.rs=), and by the dev-VM
+     cached shell wrapper (=scripts/dev-vm/stages/agent-harbor-project-common.sh=
+     exports =IN_NIX_SHELL=cached-ah-agent-devshell=). The wrapper sources a
+     =nix print-dev-env= dump that ends in =eval "$shellHook"=, so it would
+     carry the new marker automatically, but the hook's root walk (which
+     exits with "enter the Agent Harbor dev shell from inside its checkout")
+     needs checking under the wrapper's working directory. A direnv cache
+     predating the marker re-enters =nix develop= once per recipe until the
+     =.envrc= watch on =nix/*.nix= reloads it. This fix is not enough on its
+     own: it only helps when =dev-bin= is on =PATH= or invoked explicitly, and
+     in the session above it was neither.
+
+  2. *Decide whether an unsandboxed host-home launch may inherit a foreign
+     dev environment silently.* Options, each with a cost:
+     - Document the precondition in =specs/Credentials-Management.md= §
+       "Developer Caches In An AH-Managed Home" (launch =ah= from the
+       project's own dev shell) and have =ah agent start= warn when
+       =--home-isolation host --no-sandbox= inherits =IN_NIX_SHELL= or a
+       =DIRENV_DIR= outside the workspace. Cheap, keeps AH repo-agnostic,
+       still relies on the operator.
+     - Implement =specs/Active-Proxy.md= Pilot 1 (direnv command enforcement)
+       so commands are wrapped in the approved project environment regardless
+       of the launcher's shell. Correct by construction, but it is a planned
+       initiative, not a wiring fix, and it covers only typed command tool
+       calls.
+     - Have the launch activate the project's environment itself. Contradicts
+       =specs/Privileged-Session-Prerequisites.md= § Non-goals and would make
+       AH aware of Nix, direnv or reprobuild per repository; needs a human
+       spec decision before any code.
+
+  Passing =CARGO_TARGET_DIR= from the launcher is not an option: the spec
+  excludes path-keyed variables on purpose, and the launcher here did not
+  have one to pass.
+
+* Related
+
+  - =issues/2026-10-13-a-failed-zfs-branch-falls-back-to-a-git-worktree-silently-and-defeats-path-preservation.org=:
+    the other way the warm-cache goal fails silently (the path changes). Here
+    the path is preserved and the environment is wrong.
+  - =specs/Credentials-Management.md= § "Developer Caches In An AH-Managed
+    Home" and =crates/ah-cli/tests/agent_launch_developer_caches.rs=: the
+    managed-home half of the same goal, which this launch mode does not use.
+  - =specs/Active-Proxy.md= § "Pilot 1: direnv command enforcement".
+  - =specs/Privileged-Session-Prerequisites.md= § Non-goals.

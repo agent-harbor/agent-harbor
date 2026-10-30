@@ -13,6 +13,23 @@ is exactly what running several of you is meant to avoid.
 
 {{WORKSPACE}}
 
+## The review record
+
+The milestone's review record (`*** Spec Changes`, `*** Verification`,
+`*** Implementation Details`, `*** Key Source Files`; Milestones-Files.md, "Review
+Record") is what the operator reads instead of the diff. Check it against the work:
+
+- every spec change in the diff has an entry whose `summary` states what the change does
+  to the specified behaviour — a summary that misstates or understates a spec change is a
+  **blocking** finding, because the operator approves specs from it;
+- an entry marked `approved` cites a feedback response, and one marked `editorial` changes
+  no behaviour;
+- the tests listed are the tests added, with the status they really have;
+- Implementation Details describes the architecture that was built, not the plan.
+
+Fix the record yourself when the fix is a matter of fact (a missing file, a wrong status);
+never change an `approval` value.
+
 ## What blocking means for a milestone
 
 The protocol above is binding, including its order: verify, then fix, then commit, then

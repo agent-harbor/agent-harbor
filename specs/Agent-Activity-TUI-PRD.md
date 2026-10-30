@@ -432,6 +432,53 @@ current external-viewer count, matching the WebUI badge. The popup drives the sa
 [REST surface](Session-Sharing.md#rest-surface) and origin resolution as the
 [`ah session share`](CLI.md#ah-session-share) CLI command.
 
+## Inbox and Progress in the Status Line
+
+☐ Proposed (2026-10-23). The window that follows a session is the terminal's
+equivalent of the WebUI task-details page, and offers the same means to decide
+(FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
+
+- **Inbox controls.** A segment at the left of the status line, before the
+  session-health indicators: `‹ N ›` — the count of inbox items waiting for the
+  operator, between Prev and Next. They walk the server's inbox order with the user's
+  default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
+  the count takes the blocked accent while any item's agent is stopped. Keys:
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`).
+- **Progress trackers.** For a session working on a plan, `M4/9` with the current
+  milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
+  Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
+  Milestones and Sessions views of the WebUI's Task Progress Viewer — and, from a
+  milestone, its review record (Spec Changes, Tests, Implementation Details;
+  [Milestones-Files.md → Review Record](Milestones-Files.md#review-record)). All of
+  it is parsed from the plan, never generated
+  ([WebUI-PRD.md → No LLM-generated screens](WebUI-PRD.md#no-llm-generated-screens)).
+- **The item on arrival.** When Next brings a waiting session to this window, its
+  question card is shown above the Instructions Card, with the manager's draft when
+  there is one, and the session's executive summary leads when the operator is
+  unfamiliar with it, exactly as on the task-details page
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+
+**What Next does to the screen.** It brings the target session to the front through
+Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
+
+1. If a window or pane of the enclosing multiplexer already shows that session — it
+   carries the session's pane marker (`@ah_attach_session` on tmux; the backend's
+   marker or window title elsewhere) — focus it.
+2. Otherwise this window switches to following the target session itself: the
+   session TUI renders any session's live terminal and activity from the server's
+   recorded stream, as the WebUI task page does, so it needs no local process, no
+   workspace and no SSH. `Alt+[` returns to the previous one.
+3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
+   the target per the launch split mode.
+
+The tree of live work and the inbox groups that navigation walks are provided per the
+multiplexer's tier
+([TUI-Multiplexers-Overview.md → the three navigation tiers](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#optional-capabilities-and-the-three-navigation-tiers)).
+
+This works for every session the server knows — including agents started outside a
+task with the direct `ah <agent>` launchers, which register their sessions and
+stream their recordings like any other.
+
 ## Keyboard Shortcuts
 
 The Agent Activity TUI follows the standard keyboard operations defined in [`TUI-Keyboard-Shortcuts.md`](TUI-Keyboard-Shortcuts.md).

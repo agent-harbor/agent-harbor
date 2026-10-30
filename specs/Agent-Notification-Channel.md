@@ -382,11 +382,12 @@ can decide, across arbitrary sessions, that a resource is "at risk". A category
 that cannot be implemented leaves each publisher to interpret it, which is exactly
 how this channel would fill up.
 
-| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                          |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running |
-| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
-| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary         |
+| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running                        |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                                         |
+| `session.awaiting_input` ☐  | an item of a session this agent launched (directly or transitively) entering the inbox: a blocked question, an ended turn awaiting input, a permission gate          | The session waits for someone and makes no progress meanwhile; a manager that is not told answers late or not at all |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary                                |
 
 `workflow.milestone_landed` is published by the gate every `ah implement` loop mode
 closes a milestone through — the fixed loops run `ah review milestone`, the agentic
@@ -397,6 +398,15 @@ publishes to"); it names the milestone id, the plan file's name and the workflow
 session when there is one, never the milestone's title or deliverable text (plan prose),
 and its `follow_up` is `ah milestone status <plan>`. `correlation_id` is the milestone in
 its plan, so a re-run gate refreshes the one line.
+
+☐ `session.awaiting_input` (proposed 2026-10-23) is published once per inbox item, with
+`correlation_id` the item, and retracted when the item is resolved, so a reader is
+told once and told again only that it is over. It names the session, the item kind
+and the inbox item id, never the question's text (agent prose), and its
+`follow_up` is `ah session status <id>`. It goes to the session's launcher and to
+the campaign manager that owns the session, which is what lets a manager answer or
+draft without watching screens
+([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)).
 
 `session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
 than expected, look at it", and deliberately does not try to decide why. That
@@ -1194,6 +1204,105 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
+#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+
+Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+while the session goes on. Claude Code's bounded `Monitor` variant
+(`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
+its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
+monitor can also die with its process. Today the fold's note asks the model to
+re-arm with `--since`, which is the reliance on the model's memory that the
+bootstrap exists to remove. A long-lived session — a
+[manager](Manager-Agent.md#visible-attachable-sessions) above all — would then be
+deaf after its first half hour. So the proxy **re-arms** the same way it armed:
+
+1. **Detect.** On a request of the session's own main loop (the candidate rules
+   above), the proxy looks for one of:
+   - the harness's end-of-watch notice for a monitor tool use whose id carries the
+     reserved prefix `toolu_agentharbor_monitor_` (Claude Code reports the task's
+     stop as a `<task-notification>` naming the task), or
+   - a stale presence record (§ "The command": no heartbeat for 30 seconds) for a
+     session whose latch already fired, with no monitor tool use of its own still
+     running.
+2. **Qualify** as for the bootstrap — verified version, the tool offered,
+   `tool_choice` allowing it, no structured-output constraint — plus one more
+   rule: the request starts a turn rather than continuing a tool loop. Its last
+   user turn carries no `tool_result` other than the end-of-watch notice, so the
+   re-arm never wedges a tool call into the middle of the agent's own work.
+   A request that does not qualify defers the re-arm to the next one that does.
+3. **Answer** with a synthetic re-arm turn: the same call as the bootstrap, with
+   `--since <the last event id the monitor delivered>`
+   (`monitor-delivered`), so nothing in the gap is lost or repeated. Its tool-use
+   id is `toolu_agentharbor_monitor_rearm_<n>`, so the fold, the ledger and
+   the `x-agent-harbor-synthesized: monitor-rearm` header treat it exactly as the
+   bootstrap's turn.
+4. **Bound it.** At most one re-arm per ended watch, never two within
+   `[notifications] monitor-rearm-min-interval` (default 5 minutes), and at most
+   `monitor-rearm-max` per session (default 200, enough for four days of 30-minute
+   watches). A re-arm whose monitor fails to record presence within 30 seconds is
+   counted, logged and not retried until the next ended-watch notice.
+
+Where the harness declares `persistent`, the bootstrap already asks for a
+session-length watch and re-arm fires only when the monitor dies.
+
+**Open question — a blocking wait instead of a watch.** An alternative to
+re-arming a watch is to make each wait finite on purpose:
+`ah agent monitor --until-event` started as a **background shell command**
+(Claude Code's `Bash` with `run_in_background`, and the equivalent in any agent
+whose background commands notify on exit) blocks until the next admitted event or
+batch, prints it, and exits. A background command has no expiry, and its exit is
+what wakes the agent, which then starts the next wait. In field use this replaced
+expiring watches for long-lived manager sessions. It reaches more agents than
+`Monitor` does, because "background command that notifies on exit" is a far more
+common facility than a stream watcher. Its cost is that the next wait is started
+by the model after every event rather than once per expiry. The proxy can re-arm
+it by the same rules, keyed on the command's completion notice. **Recommendation:**
+keep `Monitor` with proxy re-arm as the primary path where the capability record
+verifies it, and add `--until-event` with the same proxy re-arm as the fallback
+for agents whose record names a notifying background-command facility but no
+stream watcher.
+
+<a id="manager-context-file-group-deltas-and-scoped-manager-journal-routing"></a>
+
+#### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
+
+Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
+(`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
+file-group deltas** so the Manager's cached prefix stays synchronized with the three
+file groups on disk without restarting or compacting:
+
+1. **Manager Journal entries (`manager_journal.entry`)**:
+   - Whenever a Manager fork or substrate producer creates a timestamped Org-mode entry
+     file under the configured `manager-journal-dir` (default `.ah/manager-journal` in
+     the workspace root repository, which follows the `-pm` / `spec` `latest` branch
+     model) at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (or
+     updates `<manager-journal-dir>/standing-state.org`), `ah lint` validates its
+     `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`) and 2–6 line
+     body bound, and the monitor delivers the new entry's content framed as
+     `[MANAGER-JOURNAL-ENTRY path="<relative-path>" scope="<scope>"]`.
+2. **Workspace Index deltas (`workspace_index.delta`)**:
+   - Whenever the background index maintainer updates the configured
+     `workspace-index-path` (default `.ah/workspace-index.md` in the workspace root
+     repository), the monitor delivers the compact unified diff hunk framed as
+     `[WORKSPACE-INDEX-DELTA rev="<n>"]`.
+3. **Manager Behavior File deltas (`manager_behavior.delta`)**:
+   - Whenever any file in `manager-behavior-paths` or `autonomy-doc-path` (`AGENTS.md`,
+     `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository) changes
+     (whether edited directly by the operator or updated by a post-message
+     `Fork-to-Distill` turn, `FM-AREQ28`), the monitor delivers the unified diff hunk
+     framed as `[MANAGER-BEHAVIOR-DELTA path="<relative-path>"]`, generalizing the
+     `manager-guide-watch` pattern.
+4. **Scoped routing for focused managers (`--scope <FILTER>`)**:
+   - `ah agent monitor --scope <list>` filters `manager_journal.entry` events by the
+     entry's Org `:PROPERTIES:` drawer (`:SCOPE: fleet | campaign | repo`,
+     `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`):
+     - `@fleet-manager` runs with `--scope all` and receives every Manager Journal entry
+       across the workspace.
+     - A campaign manager `@<plan-slug>` runs with
+       `--scope campaign:<plan-slug>,repo:<governed-repos>,fleet` and receives only
+       Manager Journal entries matching its campaign or repositories plus workspace-wide
+       `fleet` entries, preventing a firehose of unrelated campaign updates.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
@@ -1892,14 +2001,6 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   the one that commits second sees the other: a claim that won is skipped by the
   monitor, and a record that won makes the claim lose. This holds however long
   either side stalls; it does not depend on the heartbeat being fresh;
-- a record the monitor cannot confirm (the endpoint failed or refused, the
-  write lock stayed held past the busy timeout) writes **nothing**: the monitor
-  keeps its position and records again at its next poll, and gives up on those
-  events, with an error, only once the session has ended and 30 seconds of
-  retries failed; until a record succeeds the note may still deliver them.
-  Only a monitor no route can ever record for — no endpoint, and a database
-  that refuses its every write — streams on the note's position read on its
-  own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
   position, read the same way.
 
@@ -2179,11 +2280,7 @@ resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
 nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
 monitor logs that it records through its endpoint (`info`), an unreachable one
 (`debug`, then the database) and a failed exchange (`warn` once) under
-`operation = "agent_monitor"`. A delivery record it cannot confirm withholds
-every event the session queues meanwhile, so a run of them is `warn` at its
-first record and at most once a minute while it lasts, with the events withheld,
-how long, and the attempts since the previous warning; every other retry is
-`debug`, and a record confirmed again after such a warning is `info`; the endpoint logs each recorded delivery
+`operation = "agent_monitor"`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ### TUI injection (`inject-next-turn`, `inject-mid-turn`)

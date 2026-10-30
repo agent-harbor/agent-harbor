@@ -280,3 +280,394 @@
    fingerprint is computed differently" from "the comparison is fed the wrong
    interface". Until that is read, the Windows gate is blocked on reprobuild and
    not on anything in this repository.
+
+* 2026-10-29: SOLVED, and one of yesterday's eliminations was wrong
+
+  *The MECHANISM below is wrong; the measurements are not.* The envelope
+  table, the fingerprint arithmetic and "the pin was never the defect" all
+  stand. "The pin is INERT" and "no repository change can fix this" do not.
+  See the 2026-10-30 section.
+
+  :PROPERTIES:
+  :recorded: 2026-10-29
+  :observed_in: PR #663, run 40825415863 (windows-x64 1/3, job 123287832457)
+  :END:
+
+  The diagnostic step added for this answered it on its first run. The runner
+  prints:
+
+  #+begin_example
+  revision 3987e1925bd04423652744b4203b58f265c957f6
+  -- the fingerprint it publishes for claude-code --
+  55:  interfaceFingerprint "f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8"
+  repro 0.2.17
+  extractor artifact: absent: the extractor failed before writing it
+  #+end_example
+
+  *=repro 0.2.17=.* This job pins =repro-version: v0.2.3=. The pin is INERT:
+  =setup-reprobuild= documents =repro-version= as "ignored ... when a =repro=
+  is already on PATH", and these Windows runners are persistent, so the CLI
+  baked into the image wins. The step comment's reasoning -- "setup-reprobuild
+  is a no-op when =repro= is already on PATH, so installing the pinned release
+  first makes setup-dev-env reuse it" -- holds only on a clean runner.
+
+** The correction
+
+   Yesterday's note eliminated "envelope-version drift" because
+   =EnvelopeVersion= is =20= under both v0.2.3 and 0.2.6. That measurement was
+   right and the conclusion was wrong: *both versions I compared were ones the
+   runner never ran.*
+
+   | reprobuild                    | EnvelopeVersion | `claude-code` fingerprint |
+   |-------------------------------+-----------------+---------------------------|
+   | v0.2.3 (what this job pins)   |              20 | =f002b7ee= (= the pin)    |
+   | 0.2.6 (what my shell had)     |              20 | =f002b7ee= (= the pin)    |
+   | *0.2.17 (what the runner ran)* |          *29* | *=31fbc6e0=*              |
+
+   =interfaceFingerprint= hashes =encodeInterfacePayload(value, version,
+   forFingerprint = true)= at =EnvelopeVersion=, and that payload is
+   version-gated (v12 added =publicResources=, v13
+   =provisioningContributions=, v14 =runtimeToolUses=, ...). So the SAME
+   unchanged interface hashes differently under 20 and 29. Reproduced by
+   compiling agent-harbor's own =repro.nim= against each tag and printing
+   =canonicalPackageInterfaceFingerprint=: 0.2.17 prints exactly the
+   =31fbc6e0= the runner reports.
+
+   It is not one package. The catalog's own tool under 0.2.17 recomputes *all
+   ten* published fingerprints -- =amp= becomes =b0852ba8=, =codex=
+   =fa936c46=, and so on. Every pin the catalog publishes was computed under
+   envelope 20.
+
+** So the pin was never the defect
+
+   =f002b7ee= is correct *for the reprobuild the catalog was pinned against*.
+   The defect is that a published cross-repo fingerprint silently rebinds on
+   an envelope bump, with no version recorded beside it, and the catalog has
+   no CI to notice. Bumping the literal would only move the breakage to
+   whichever consumer runs a different CLI.
+
+** What would actually fix the gate
+
+   Note first that re-pinning the catalog alone CANNOT fix this runner: it
+   syncs catalog revision =3987e192= (2026-09-23), chosen "(explicit)" by the
+   workspace metadata, and reprobuild says in the same breath that "the lock
+   does not pin this repo". A new catalog commit is not consulted.
+
+   1. *Drop the baked-in =repro= from the Windows runner image* so the
+      existing =repro-version: v0.2.3= pin takes effect. Then envelope 20 is
+      what runs and the committed pins match as they stand. One host change,
+      no repository change, and it is what the pin was written to do -- the
+      action's own words for it are "pin this to make a consumer's CI
+      reproducible across reprobuild releases".
+   2. Or regenerate the catalog's ten pins under the newer CLI *and* move the
+      workspace metadata's explicit revision to that commit, together. Both
+      live outside this repository, and it re-breaks on the next envelope bump
+      unless the fingerprint carries its envelope version.
+
+   (1) is the smaller and the aligned one. Until a host change lands, the new
+   =The pinned repro CLI is the one that will run= step fails this job in
+   seconds with the cause named, instead of 16 minutes later with a hash --
+   `install-source == path` is exactly what the action exposes that output for.
+
+* 2026-10-30: the mechanism was wrong -- the pin is OVERWRITTEN, not ignored
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: run 40853255413, job 123391610927 (windows-x64 1/3)
+  :END:
+
+  Yesterday's section concluded that =repro-version: v0.2.3= is inert because
+  the runner already ships a =repro=, and therefore that only a runner-image
+  change or a catalog re-pin -- both outside this repository -- could fix the
+  gate. The log of the next run says otherwise. *Two* installs, in one job:
+
+  #+begin_example
+  516: setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+       (id=repro-cli.release)
+  580: install-source: release
+  581: repro 0.2.3
+  781: setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+       (id=__metacraft-labs_metacraft-github-actions.repro-cli.release)
+  #+end_example
+
+  Line 516 is ci.yml's own pinned step: =install-source: release=, not =path=.
+  The pin was honoured. Line 581 is the fail-fast step added yesterday,
+  printing =repro 0.2.3= -- the pinned CLI was on PATH and working. Line 781
+  is a *nested* =setup-reprobuild= inside =setup-dev-env=, installing 0.2.17
+  over it.
+
+** Why the two installers disagree: they are the same action at two revisions
+
+   | Call site                           | Revision   | PATH probe | Honours an explicit version |
+   |-------------------------------------+------------+------------+-----------------------------|
+   | ci.yml's =Install the pinned repro CLI= | =32f11f83= | yes        | only when PATH is empty     |
+   | =setup-dev-env@dev='s nested call   | =@dev=     | *none*     | *always*                    |
+
+   The pinned revision =32f11f83= opens with an "Idempotency probe": if
+   =command -v repro= succeeds it writes =already-present=true=, every install
+   step is skipped by =if: already-present != 'true'=, and =install-source= is
+   =path=. Its =repro-version= is documented as "Ignored when =from-source= is
+   true, *or when a =repro= is already on PATH*". That sentence is what
+   yesterday's reasoning and the ci.yml comment were built on, and it is true
+   of that revision.
+
+   =setup-reprobuild@dev= has deleted the probe. There is no =already-present=
+   output, =install-source= can only be =release= or =source=, and the input
+   now reads "An unrelated CLI on PATH *never* overrides this selection". So
+   the nested call installs whatever version it is given -- and
+   =setup-dev-env='s own =repro-version= input, which ci.yml never passed,
+   defaults to:
+
+   #+begin_src yaml
+   repro-version:
+     description: >
+       Reprobuild release tag or latest, forwarded to setup-reprobuild when the
+       reprobuild flavor or repro-lock strategy installs the CLI. An unrelated
+       CLI on PATH does not override it. Ignored when repro-from-source is true.
+     required: false
+     default: "latest"
+   #+end_src
+
+   =latest= was 0.2.17. Envelope 29. =31fbc6e0=. The rest of yesterday's
+   arithmetic then follows exactly as recorded.
+
+** The fix is in this repository, one line per call site
+
+   Forward the pin. Five =setup-dev-env= call sites:
+
+   | File        | Job                         | Forwarded                            |
+   |-------------+-----------------------------+--------------------------------------|
+   | ci.yml      | =build-electron-windows=    | =v0.2.3=                             |
+   | ci.yml      | =test-rust-windows=         | =v0.2.3= (the required gate)         |
+   | ci.yml      | =cache-substitution-windows= | =${{ env.CACHE_CHECK_REPRO_VERSION }}= |
+   | release.yml | =build-windows-x64=         | =v0.2.3=                             |
+   | release.yml | =build-windows-arm64=       | =v0.2.3=                             |
+
+   =cache-substitution-windows= keeps its own value: it downloads
+   =CACHE_CHECK_REPRO_VERSION= (=v0.2.10=) by hand and needs >= v0.2.7 for
+   portable roots, so forwarding =v0.2.3= there would fight its own step.
+
+   Neither remedy from yesterday is needed. Dropping the baked-in =repro= from
+   the runner image would not have helped at all: the nested =@dev= installer
+   does not consult PATH, so =latest= would still have won on a clean runner.
+
+** The assertion was green while the premise was false
+
+   Yesterday's fail-fast step asserted
+   =steps.repro-cli.outputs.install-source != 'path'=. It passed, on the run
+   quoted above, in a job that then ran 0.2.17 -- twice wrong:
+
+   - it asked about the *mechanism* (how this one installer resolved) rather
+     than the *post-condition* (which CLI the suite will invoke);
+   - it ran *before* =setup-dev-env=, and the overwrite happens after it. The
+     value it feared, =path=, does not even exist at =@dev=.
+
+   Replaced by an assertion of the post-condition, placed after
+   =setup-dev-env=: =repro --version= must report the pinned release.
+   Exercised both ways against a stub (0.2.3 passes, 0.2.17 fails). The
+   general lesson is the cheap one: a CI guard that asserts a mechanism can
+   report success while the thing it guards is broken. Assert the state the
+   next step depends on, where it is finally true.
+
+** Still open
+
+   The cross-repo defect yesterday's section names is untouched by this: a
+   published interface fingerprint silently rebinds on an envelope bump with
+   no version recorded beside it, and the catalog has no CI to notice. Pinning
+   the consumer side, which is what this fix does, is the containment, not the
+   cure.
+
+* 2026-10-30: the pin is honoured, and the shard still does not reach its test step
+
+  Run 40975859051 is the first run on which the forwarded pin took effect, and
+  it answers two questions and opens one.
+
+** The forwarding works, measured rather than inferred
+
+   `Build Electron Windows packages`, job 123803585969, logs the nested
+   installer saying what the standalone one says:
+
+   #+begin_example
+   23:58:47  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- standalone, @32f11f83
+   00:13:17  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- NESTED, @dev
+   #+end_example
+
+   Every previous run has the second line reading 0.2.17. The mechanism the
+   section above describes -- the nested `setup-reprobuild` defaults to
+   `latest`, installs it, and overwrites a pin given only to the standalone
+   step -- is therefore confirmed, and so is the one-line-per-call-site fix.
+
+   No shard reported `interface mismatch: expected f002b7ee, active 31fbc6e0`
+   on this run. That failure is gone.
+
+** The pin was the oldest release that could have been chosen, not the newest
+
+   The section above says v0.2.3 because it is "the first release whose
+   Windows archive ships reprobuild's sources". True, and it is a LOWER bound
+   that was being used as the answer. `EnvelopeVersion`, which is what the
+   fingerprints are hashed at, reads out of
+   `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at each
+   tag:
+
+   | tag     | EnvelopeVersion | agrees with the catalog's f002b7ee |
+   |---------+-----------------+------------------------------------|
+   | v0.2.3  |              20 | yes                                |
+   | v0.2.5  |              20 | yes                                |
+   | v0.2.6  |              20 | yes                                |
+   | v0.2.10 |              20 | yes                                |
+   | v0.2.12 |              28 | no                                 |
+   | v0.2.15 |              29 | no                                 |
+   | v0.2.16 |              29 | no                                 |
+   | v0.2.18 |              29 | no                                 |
+
+   So the window is v0.2.3-v0.2.10 and v0.2.10 is its newest member -- seven
+   releases of fixes past the pin, and the same version
+   `cache-substitution-windows` already pins because it needs >= v0.2.7.
+   Nothing newer is reachable regardless: that job's own note records that
+   v0.2.11 and v0.2.12 cannot run a build at all. v0.2.10's one recorded
+   defect is cross-runner cache-key derivation, which is that job's subject
+   and not a shard's. `842f9cdb27` moves all five call sites to v0.2.10.
+
+** What the shard now dies of instead
+
+   `Set up the Reprobuild dev environment` stops returning.
+
+   | job                   | time in that step | ended by          |
+   |-----------------------+-------------------+-------------------|
+   | build-electron-windows|           113 min | 120-min job cap   |
+   | windows-x64 (1/3)     |           240 min | 240-min job cap   |
+   | windows-x64 (3/3)     |      >200 min     | cancelled with the run |
+
+   Against 15 minutes (40853255413) and 18 minutes (40518663612) to a verdict
+   on the two runs before the pin. The fingerprint mismatch was a FAST
+   failure; passing the fingerprint check leads somewhere slower.
+
+   The step is silent for all of it, by construction. Inside
+   `setup-dev-env@dev` the last sub-step is `Verify Reprobuild
+   development-environment execution`, which runs
+
+   #+begin_example
+   if repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
+       > "$witness_out" 2> "$witness_err"; then
+   #+end_example
+
+   and prints the captured files only after the command returns. A step that
+   never returns prints nothing at all, which is why 113 and 240 minutes of
+   log contain one `##[endgroup]` and then `##[error]The operation was
+   canceled.`
+
+   That sub-step's own comment describes the same shape of hang and dates it:
+
+   #+begin_quote
+   A command substitution waits for EOF from EVERY process holding its pipe,
+   and on Windows `repro exec` leaves runquotad.exe running with the inherited
+   stdout and stderr. The capture then never returns and the job sits in this
+   step until its timeout (2026-10-23: every win-hms job, 240 min).
+   #+end_quote
+
+   The file capture was the fix for the command-substitution form. With files,
+   bash waits for `repro exec` itself -- so what is happening now is that
+   `repro exec` itself does not exit. Whether that is the same daemon-lifetime
+   defect reached by another path is not established here.
+
+** Not fixable from this repository, so it is bounded instead
+
+   The hang is in `metacraft-labs/metacraft-github-actions/setup-dev-env@dev`.
+   `842f9cdb27` puts `timeout-minutes: 30` on the step at both Windows call
+   sites -- about 1.7x the longest this step has ever taken to decide
+   anything.
+
+   This does not buy a pass. It buys:
+
+   - a failure in 30 minutes instead of 240;
+   - a run of the `if: failure()` diagnostic step that sits right after it,
+     which a cancellation skips;
+   - the return of a scarce self-hosted Windows runner. On 40975859051,
+     shard 2/3 and `cache-substitution-windows` were still QUEUED four hours
+     in, waiting behind two shards stuck in this step. One hang cost three
+     jobs, not one.
+
+   GitHub has not always honoured `timeout-minutes` on a step that calls a
+   composite action; the job cap remains the backstop.
+
+** Still open, restated
+
+   Two things, now clearly separate.
+
+   1. The cross-repo defect: a published interface fingerprint silently
+      rebinds on an envelope bump with no version recorded beside it, and the
+      catalog has no CI to notice. Pinning the consumer is containment. An
+      llm-agent catalog republished at EnvelopeVersion 29 would let this
+      repository track `latest` again.
+   2. `repro exec` not returning on Windows under a v0.2.3-v0.2.10 CLI. This
+      is what now stands between the shards and their test step, and it is
+      upstream of this repository in both senses.
+
+* 2026-10-30, later: the hang is an unenrolled runner, and this repo already says so
+
+  The step is not deadlocked. It is building the entire Windows dev
+  environment from source, every run, because the runner trusts no binary
+  cache.
+
+  Run 41002850546, `Cache substitution | windows-x64`, step 5 -- a check this
+  repository already carries for exactly this question:
+
+  #+begin_example
+  ##[error]Runner 'garm-odheunrw6pvn' has no reprobuild caches.conf
+  (REPRO_CACHES_CONFIG, %ProgramData%\repro\caches.conf or
+  ~/.config/repro/caches.conf), so it trusts no cache. It is not enrolled in
+  the shared binary cache; this check cannot run here.
+  #+end_example
+
+  Its own comment states the rule:
+
+  #+begin_quote
+  Substitution trusts only the producers a caches.conf names, and the runner's
+  bootstrap provides that file (REPRO_CACHES_CONFIG) and the endpoint this host
+  can reach. Without it every lookup would miss and the verdict would blame
+  keys for what is an unenrolled runner.
+  #+end_quote
+
+  That resolves the question the previous section left open. `repro exec` in
+  `Set up the Reprobuild dev environment` has no cache to substitute from, so
+  materialisation is a full source build of the Windows toolchain on the
+  runner. 113 minutes, 240 minutes and >200 minutes are what that costs; the
+  silence is the file-capture, not a stall. The 2026-10-23 `runquotad` hang the
+  action's comment records is a different defect that happens to look the same
+  from outside.
+
+** Why this is not fixable here
+
+   Three ways to fix it, and this repository owns none of them.
+
+   1. Enrol the Windows runner image in the shared cache, which is what every
+      other platform's bootstrap does. `garm-odheunrw6pvn` is GARM-provisioned
+      and ephemeral, so the file has to come from the image, not from a job.
+   2. Have the workflow write a `caches.conf` itself. Mechanically possible --
+      the endpoint is `https://repro-cache.metacraft-labs.com` and
+      `REPRO_CACHES_CONFIG` would point at it -- but the file is TRUST
+      configuration: it names the producers whose signatures the runner will
+      accept. Synthesising that in a workflow from values this repository does
+      not already hold is not a thing to guess at, and the repository holds
+      `REPRO_PUBLISH_KEY`/`REPRO_PUBLISH_CERT` for publishing, not a producer
+      set to trust.
+   3. Make the shards not need a materialised environment, i.e. the retired
+      `windows-diy` flavor. `env.ps1` and `windows-devenv/windows-diy-sync.ps1`
+      were deleted and "nothing replaced it" (ci.yml, on the WinFsp step), so
+      that route is gone by decision, not by oversight.
+
+   So the Windows shards' remaining blocker is an operator action on the
+   runner image. What this repository can do it now does: the pin is forwarded
+   and honoured (v0.2.10), the step is bounded at 30 minutes so the failure
+   arrives diagnosably instead of eating a 240-minute cap and a scarce runner,
+   and the diagnostic prints the witness capture that the bound makes
+   reachable.
+
+** The two measurements to expect after enrolment
+
+   Worth writing down so the next run is read correctly. With a trusted cache,
+   `Set up the Reprobuild dev environment` should drop from hours to the
+   minutes a substitution takes, and the 30-minute step bound should stop
+   firing. If it still fires with a reachable cache in place, THEN the
+   `runquotad` hang is the live hypothesis and the witness capture is the
+   evidence for it.

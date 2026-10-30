@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="100%" height="auto" role="img" aria-label="Agent Harbor Two-Tier Manager and Warm-Cache Fork Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#00F5D4"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect width="1120" height="620" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Main Title -->
+  <text x="560" y="34" text-anchor="middle" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" letter-spacing="0.6">
+    TWO-TIER MANAGER ARCHITECTURE — WARM-CACHE FORK-TO-ACT &amp; ZERO-COMPACTION LOOP
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- TOP BAND: TWO-TIER HIERARCHY & SELF-ADJUSTING AUTONOMY                 -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="52" width="1064" height="128" rx="12" fill="#111827" stroke="#38BDF8" stroke-width="1.5" stroke-opacity="0.55"/>
+    <rect x="28" y="52" width="1064" height="30" rx="12" fill="#1E293B"/>
+    <rect x="28" y="68" width="1064" height="14" fill="#1E293B"/>
+    <circle cx="48" cy="67" r="5" fill="#38BDF8"/>
+    <text x="62" y="72" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="0.3">
+      1. TWO-TIER PERSISTENT MANAGEMENT HIERARCHY (BREADTH VS. DEPTH)
+    </text>
+    <text x="1072" y="72" text-anchor="end" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">
+      Specify → Approve → Plan → Assign
+    </text>
+
+    <g transform="translate(38, 92)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <!-- Fleet Manager Card -->
+      <rect x="0" y="0" width="336" height="76" rx="8" fill="#0F172A" stroke="#334155"/>
+      <text x="168" y="21" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">@fleet-manager (1 per Operator / Workspace)</text>
+      <line x1="16" y1="29" x2="320" y2="29" stroke="#1E293B" stroke-width="1"/>
+      <text x="168" y="45" text-anchor="middle" fill="#CBD5E1" font-size="10">Owns initiative pipeline, cross-campaign conflict detection,</text>
+      <text x="168" y="61" text-anchor="middle" fill="#CBD5E1" font-size="10">fleet capacity &amp; quota remediation, and Smart Inbox routing</text>
+
+      <!-- Arrow Fleet -> Campaign -->
+      <line x1="342" y1="38" x2="366" y2="38" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowSky)"/>
+
+      <!-- Campaign Managers Card -->
+      <rect x="372" y="0" width="336" height="76" rx="8" fill="#0F172A" stroke="#334155"/>
+      <text x="540" y="21" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">@&lt;plan-slug&gt; Campaign Managers (1 per Plan)</text>
+      <line x1="388" y1="29" x2="692" y2="29" stroke="#1E293B" stroke-width="1"/>
+      <text x="540" y="45" text-anchor="middle" fill="#CBD5E1" font-size="10">Drives milestone execution (ah implement --loop smart),</text>
+      <text x="540" y="61" text-anchor="middle" fill="#CBD5E1" font-size="10">multi-vendor code reviews, and worker unblocking</text>
+
+      <!-- Self-Adjusting Autonomy Card -->
+      <rect x="720" y="0" width="324" height="76" rx="8" fill="#0F172A" stroke="#334155"/>
+      <text x="882" y="21" text-anchor="middle" fill="#00F5D4" font-size="11.5" font-weight="700">Bandwidth-Aware Self-Adjusting Autonomy</text>
+      <line x1="736" y1="29" x2="1028" y2="29" stroke="#1E293B" stroke-width="1"/>
+      <text x="882" y="45" text-anchor="middle" fill="#CBD5E1" font-size="10">Adapts to live operator response latency &amp; active session</text>
+      <text x="882" y="61" text-anchor="middle" fill="#CBD5E1" font-size="10">count (1–3 hands-on → 100+ fleet-shepherd via .ah/autonomy.md)</text>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- LEFT PANEL: CANONICAL WARM-CACHE RECEIVER                             -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="202" width="490" height="392" rx="12" fill="#111827" stroke="#818CF8" stroke-width="1.5" stroke-opacity="0.65"/>
+    <rect x="28" y="202" width="490" height="30" rx="12" fill="#1E1B4B"/>
+    <rect x="28" y="218" width="490" height="14" fill="#1E1B4B"/>
+    <circle cx="48" cy="217" r="5" fill="#818CF8"/>
+    <text x="62" y="222" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="0.3">
+      2. CANONICAL MANAGER SESSION (WARM-CACHE PREFIX)
+    </text>
+
+    <g transform="translate(42, 244)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <!-- Group 1 -->
+      <rect x="0" y="0" width="462" height="74" rx="8" fill="#0F172A" stroke="#312E81"/>
+      <text x="14" y="21" fill="#A5B4FC" font-size="11.5" font-weight="700">Group 1: Workspace Index (.ah/workspace-index.md)</text>
+      <text x="448" y="21" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">Cached Prefix</text>
+      <line x1="14" y1="29" x2="448" y2="29" stroke="#1E1B4B" stroke-width="1"/>
+      <text x="14" y="46" fill="#CBD5E1" font-size="10.5">• Concise overview &amp; boundaries of every repo in the workspace</text>
+      <text x="14" y="63" fill="#CBD5E1" font-size="10.5">• 1-line-per-spec discovery map (supersedes standalone @spec-index)</text>
+
+      <!-- Group 2 -->
+      <rect x="0" y="84" width="462" height="74" rx="8" fill="#0F172A" stroke="#312E81"/>
+      <text x="14" y="105" fill="#A5B4FC" font-size="11.5" font-weight="700">Group 2: Manager Behavior &amp; Autonomy Files</text>
+      <text x="448" y="105" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">Cached Prefix</text>
+      <line x1="14" y1="113" x2="448" y2="113" stroke="#1E1B4B" stroke-width="1"/>
+      <text x="14" y="130" fill="#CBD5E1" font-size="10.5">• AGENTS.md, .ah/manager/*.md, and .ah/autonomy.md</text>
+      <text x="14" y="147" fill="#CBD5E1" font-size="10.5">• Defines delegation rules, review gates &amp; autonomy thresholds</text>
+
+      <!-- Group 3 -->
+      <rect x="0" y="168" width="462" height="84" rx="8" fill="#0F172A" stroke="#312E81"/>
+      <text x="14" y="189" fill="#A5B4FC" font-size="11.5" font-weight="700">Group 3: Org-Mode Manager Journal (.ah/manager-journal/)</text>
+      <text x="448" y="189" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">Windowed 40k tok</text>
+      <line x1="14" y1="197" x2="448" y2="197" stroke="#1E1B4B" stroke-width="1"/>
+      <text x="14" y="214" fill="#CBD5E1" font-size="10.5">• standing-state.org + YYYY/MM/&lt;timestamp&gt;-&lt;slug&gt;.org entries</text>
+      <text x="14" y="231" fill="#CBD5E1" font-size="10.5">• Schema-validated via oq (:SCOPE:, :CAMPAIGN:, :REPOS:, :REFS:)</text>
+      <text x="14" y="246" fill="#94A3B8" font-size="10">• Short 2–6 line pointer summaries; zero lossy /compact summarization</text>
+
+      <!-- Live Monitor Bar -->
+      <rect x="0" y="262" width="462" height="72" rx="8" fill="#090D16" stroke="#00F5D4" stroke-width="1.2"/>
+      <text x="231" y="282" text-anchor="middle" fill="#00F5D4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">
+        ah agent monitor --until-event --scope &lt;all | campaign,repo,fleet&gt;
+      </text>
+      <text x="231" y="301" text-anchor="middle" fill="#CBD5E1" font-size="10">
+        Streams new journal entries &amp; file-group diffs into the tail of the warm prefix.
+      </text>
+      <text x="231" y="318" text-anchor="middle" fill="#94A3B8" font-size="10">
+        When budget (200k/150k tok) is reached → Zero-Compaction Rolling Restart.
+      </text>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CENTER ARROWS: FORK PREFIX -> ACT -> WRITE JOURNAL DELTA              -->
+  <!-- ===================================================================== -->
+  <line x1="522" y1="330" x2="594" y2="330" stroke="#818CF8" stroke-width="2.2" marker-end="url(#arrowIndigo)"/>
+  <rect x="525" y="294" width="66" height="28" rx="6" fill="#0F172A" stroke="#312E81"/>
+  <text x="558" y="307" text-anchor="middle" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">100% Cache</text>
+  <text x="558" y="318" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9">Fork Prefix</text>
+
+  <line x1="594" y1="485" x2="522" y2="485" stroke="#00F5D4" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <rect x="525" y="493" width="66" height="28" rx="6" fill="#0F172A" stroke="#065F46"/>
+  <text x="558" y="506" text-anchor="middle" fill="#00F5D4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">Write .org</text>
+  <text x="558" y="517" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9">&amp; Discard</text>
+
+  <!-- ===================================================================== -->
+  <!-- RIGHT PANEL: EPHEMERAL WARM-CACHE FORKS (WORK WITHOUT POLLUTION)      -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="598" y="202" width="494" height="392" rx="12" fill="#111827" stroke="#00F5D4" stroke-width="1.5" stroke-opacity="0.6"/>
+    <rect x="598" y="202" width="494" height="30" rx="12" fill="#064E3B"/>
+    <rect x="598" y="218" width="494" height="14" fill="#064E3B"/>
+    <circle cx="618" cy="217" r="5" fill="#00F5D4"/>
+    <text x="632" y="222" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="0.3">
+      3. EPHEMERAL WARM-CACHE FORKS (90% CHEAPER CACHED READS)
+    </text>
+
+    <g transform="translate(612, 244)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <!-- Fork Type 1 -->
+      <rect x="0" y="0" width="466" height="80" rx="8" fill="#0F172A" stroke="#065F46"/>
+      <text x="14" y="21" fill="#00F5D4" font-size="11.5" font-weight="700">A. Wake, Triage &amp; Investigation Forks (--loop smart)</text>
+      <line x1="14" y1="29" x2="452" y2="29" stroke="#064E3B" stroke-width="1"/>
+      <text x="14" y="46" fill="#CBD5E1" font-size="10.5">• Follows pointers to read full governing specs, diffs &amp; transcripts</text>
+      <text x="14" y="62" fill="#CBD5E1" font-size="10.5">• Answers worker questions or rewinds obsolete work (ah session rewind)</text>
+      <text x="14" y="75" fill="#94A3B8" font-size="9.5">• All heavy tool output stays in the disposable fork; only a 2–6 line .org entry is saved</text>
+
+      <!-- Fork Type 2 -->
+      <rect x="0" y="90" width="466" height="80" rx="8" fill="#0F172A" stroke="#065F46"/>
+      <text x="14" y="111" fill="#00F5D4" font-size="11.5" font-weight="700">B. Post-Message Fork-to-Distill (Zero-Repeat Operator Memory)</text>
+      <line x1="14" y1="119" x2="452" y2="119" stroke="#064E3B" stroke-width="1"/>
+      <text x="14" y="136" fill="#CBD5E1" font-size="10.5">• Evaluates every operator message against a strict 3-destination taxonomy:</text>
+      <text x="14" y="152" fill="#CBD5E1" font-size="10.5">  1. Project AREQs (specs/*.md)   2. Behavior Files   3. Host Memory</text>
+      <text x="14" y="165" fill="#94A3B8" font-size="9.5">• Highlighted at a glance in the Review Sidebar with 1-click [Undo / Revert]</text>
+
+      <!-- Fork Type 3 -->
+      <rect x="0" y="180" width="466" height="74" rx="8" fill="#0F172A" stroke="#065F46"/>
+      <text x="14" y="201" fill="#00F5D4" font-size="11.5" font-weight="700">C. Sticky Operator Chat &amp; Stale-Thread Resumption</text>
+      <line x1="14" y1="209" x2="452" y2="209" stroke="#064E3B" stroke-width="1"/>
+      <text x="14" y="226" fill="#CBD5E1" font-size="10.5">• Active chats stay sticky inside the warm fork (30 min window)</text>
+      <text x="14" y="242" fill="#CBD5E1" font-size="10.5">• Resuming an old thread forks the latest Manager + injects prior reference</text>
+
+      <!-- Fork Type 4 -->
+      <rect x="0" y="264" width="466" height="70" rx="8" fill="#0F172A" stroke="#065F46"/>
+      <text x="14" y="285" fill="#00F5D4" font-size="11.5" font-weight="700">D. Scheduled Executive / CEO Trajectory Reviews</text>
+      <line x1="14" y1="293" x2="452" y2="293" stroke="#064E3B" stroke-width="1"/>
+      <text x="14" y="310" fill="#CBD5E1" font-size="10.5">• Graph workflows weigh external signals (issues, telemetry, market)</text>
+      <text x="14" y="325" fill="#CBD5E1" font-size="10.5">  against internal campaign velocity and commit reprioritized plans</text>
+    </g>
+  </g>
+</svg>

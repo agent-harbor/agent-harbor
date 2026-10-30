@@ -224,7 +224,7 @@ through inheritance. "gated" means maintenance reads only through
 | `executor_features`                   | `org_id`                                    | G     | yes        | S                     | —             | —                             | S/I/D + U(3 columns)  | S (gated)        | gateway `ah_gateway_inventory` (`true`); key `(executor_id, feature_name, org_id)`; gateway UPDATE of `health`, `health_detail`, `updated_at` only                                                                                                                                                                                                                                                                                                                                                                                     |
 | `executor_credential_grants`          | `org_id`                                    | G     | yes        | —                     | —             | S/I/U/D                       | S + U(2 columns)      | S (gated)        | sealed single-use credential grants of credentialed commands (Batch S2); key `command_id`, deleted with the command; background login `ah_session_delivery_worker` (`true`) installs and deletes them; gateway `ah_executor_gateway_credential_redeem` (`true`), UPDATE of `sealed_bundle` and `redeemed_at` only                                                                                                                                                                                                                      |
 | `executor_gateways`                   | `org_id`                                    | G     | yes        | —                     | —             | —                             | S/I/U                 | S (gated)        | gateway `ah_executor_gateway` (`true`); key `(cell_id, executor_id, org_id)`; `ah_schema_owner` SELECT policy and grant for `executor_gateway_presence`                                                                                                                                                                                                                                                                                                                                                                                |
-| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate                                                                                                                                                                                                             |
+| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate; `lease_id` is set when the VM's launcher keeps an instance lease, whose intent it commits before the token is minted (Batch K2a); a managed-class column is pending (K2b, owner decision D4)               |
 | `agents`                              | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `operations`                          | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local daemon and HA harness stores only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `org_cell_route_cache`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | org→cell directory; see [below](#the-orgcell-directory-tables)                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -701,6 +701,15 @@ and the candidate set admits only a lease bound to an `executor`-scoped
 issuance (`ExecutorGatewayStore::list_active_for_team_on`; the local matcher
 applies the same scope). The gateway delivers such an identity nothing but
 its own session's work.
+**Pending (K2b; owner decisions of 2026-10-28,
+[Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)):**
+hosted work is placed only on managed-class executors. The class is a claim
+the platform mints into a managed host's enrollment token and the issuance
+records (`issued_svids`, D4); a `Hello` cannot claim it. A Windows managed
+host bound to more than one principal is refused hosted work with `409` (D6).
+Until K2b lands, the candidate set is the one described above. The
+session-root label an executor reports (`session.root_access`, Batch K2a) is
+informational and is not part of the candidate set's predicate.
 When nothing is connected, a sub-session's `409` names the pseudo-feature
 `executor.connected`. `unmet` names what is missing, never which executors were
 considered
@@ -1078,7 +1087,7 @@ receive it. The rule is the credential counterpart of
 declaration must not make the server read what only the server may read.
 
 The workspace feed's commit sweep is the one such fetcher today
-([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). On a
+([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). On a
 multi-tenant server it fetches the repository URLs tenants' workspace
 memberships declare, and every Git process it runs starts from an empty
 environment: only `PATH`, the locale, the TLS trust anchors and the egress
@@ -1132,7 +1141,7 @@ registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
 The workspace feed's commit sweep is the one such fetcher of tenant URLs
-today ([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). Before a
+today ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). Before a
 repository's network commands run, the sweep resolves its host once and
 refuses the repository when **any** resolved address is not global and not
 allow-listed: it is reported unreachable with the host, the address and its

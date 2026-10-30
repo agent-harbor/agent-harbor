@@ -274,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn release_removes_only_endpoints_this_daemon_still_owns() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("server.pid");
@@ -297,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sockets_are_kept_once_a_successor_owns_the_pid_file() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("server.pid");

@@ -52,6 +52,7 @@ import type {
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
   AccountLimitsSyncStatus,
+  AccountSubscriptionView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -223,9 +224,14 @@ export function applyCredentialsUpdated(
 ): UpdateResult {
   const index = state.accounts.findIndex(account => account.account_id === update.account_id);
   if (index < 0) return { state, applied: false };
-  // The summary is replaced with the event's; an event without one (a
-  // server that predates AL4b) drops it rather than keeping a stale one.
-  const { credential_summary: _stale, ...account } = state.accounts[index]!;
+  // The summary and the subscription view are replaced with the event's; an
+  // event without one (a server that predates AL4b or AL31) drops it rather
+  // than keeping a stale one.
+  const {
+    credential_summary: _stale,
+    subscription: _staleSubscription,
+    ...account
+  } = state.accounts[index]!;
   const accounts = state.accounts.slice();
   accounts[index] = {
     ...account,
@@ -234,6 +240,7 @@ export function applyCredentialsUpdated(
     availability: update.availability,
     credentials: update.credentials,
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
+    ...(update.subscription ? { subscription: update.subscription } : {}),
   };
   return {
     state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
@@ -937,8 +944,10 @@ const PROVIDER_LABELS: Record<string, string> = {
   xai: 'xAI (Grok)',
   openrouter: 'OpenRouter',
   deepseek: 'DeepSeek',
-  moonshot: 'Moonshot (Kimi)',
+  moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
   zai: 'Z.ai',
+  minimax: 'MiniMax',
   qwen: 'Qwen',
   unknown: 'Other providers',
 };
@@ -1178,6 +1187,8 @@ export interface AccountCardModel {
   provider: string;
   providerLabel: string;
   planTier: string | null;
+  /** The plan as the subscription model reads it (AL31), or `null`. */
+  subscription: SubscriptionModel | null;
   availability: AvailabilityModel;
   /** The provider exposes no limits: a state, not an error. */
   noLimitSource: boolean;
@@ -1222,6 +1233,8 @@ export interface AccountCardModel {
   otherDevices: CredentialDeviceModel[];
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
+  /** What the user should do about the account (AL30), or `null`. */
+  guidance: AccountGuidanceModel | null;
   /**
    * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
    * none runs. The stored reading stays on the card meanwhile.
@@ -1726,6 +1739,167 @@ export function collectorNote(
   return null;
 }
 
+/**
+ * What a user should do about an account, shown on its row and dismissible
+ * (spec § WebUI dashboard, "Upgrade and re-authentication guidance";
+ * milestone AL30). It augments the row: the stored
+ * readings stay as they are. At most one per account, the most urgent first.
+ */
+export interface AccountGuidanceModel {
+  /**
+   * `reauth`: the provider refused the credential (401/403, revoked,
+   * expired); `update`: a collector's provider changed its answer's shape
+   * (drift), so Agent Harbor needs an update; `no_source`: Agent Harbor reads
+   * no limits for this kind of account.
+   */
+  kind: 'reauth' | 'update' | 'no_source';
+  /** `error` for reauth, `warning` for update, `info` for no_source. */
+  tone: 'error' | 'warning' | 'info';
+  /** The headline, naming the account. */
+  title: string;
+  /** One sentence: what happened and what it means for the readings. */
+  text: string;
+  /** The command that fixes it, shown as code; `null` when none applies. */
+  command: string | null;
+  /** A page that helps (the provider's key dashboard); `null` when none. */
+  href: string | null;
+  /** The link's text. */
+  hrefLabel: string | null;
+}
+
+/**
+ * Coding-plan providers re-authenticate by minting a new key on their
+ * dashboard and adding it again (`specs/Account-Onboarding.md`); the provider
+ * key `ah accounts add` takes and the dashboard, as
+ * `ah_subscriptions::coding_plan` records them.
+ */
+const KEY_PLAN_REAUTH: Record<string, { provider: string; dashboard: string }> = {
+  moonshot: { provider: 'kimi-platform', dashboard: 'https://platform.moonshot.ai' },
+  'kimi-code': { provider: 'kimi', dashboard: 'https://www.kimi.com/code/console' },
+  zai: { provider: 'zai', dashboard: 'https://z.ai' },
+  minimax: { provider: 'minimax', dashboard: 'https://platform.minimax.io' },
+};
+
+/** Collector outcomes that mean the provider refused the credential. */
+const REFUSED_OUTCOMES = new Set(['invalid', 'signed_out']);
+
+/**
+ * The guidance `account` warrants, or `null` for an account that needs
+ * nothing. Re-authentication outranks an update, which outranks the
+ * no-limit-source note. Built from fields the row already has; it never
+ * reads or shows a credential.
+ */
+export function accountGuidance(account: AccountLimits): AccountGuidanceModel | null {
+  const refused =
+    account.signed_in === 'invalid' ||
+    account.signed_in === 'signed_out' ||
+    account.collectors.some(collector => REFUSED_OUTCOMES.has(collector.last_outcome ?? ''));
+  if (refused) {
+    const plan = KEY_PLAN_REAUTH[account.limit_provider];
+    return {
+      kind: 'reauth',
+      tone: 'error',
+      title: `Re-authenticate ${account.name}`,
+      text:
+        'The provider no longer accepts this account’s credential (it expired or was revoked). ' +
+        'Its limits stop updating until you sign in again; the readings below are the last ones.',
+      command: plan
+        ? `ah accounts add ${plan.provider} --label ${account.name} --replace`
+        : `ah credentials reauth ${account.name}`,
+      href: plan?.dashboard ?? null,
+      hrefLabel: plan ? 'Create a new API key' : null,
+    };
+  }
+  if (account.collectors.some(collector => collector.last_outcome === 'drift')) {
+    return {
+      kind: 'update',
+      tone: 'warning',
+      title: 'Update Agent Harbor to keep these limits accurate',
+      text:
+        `${providerLabel(account.limit_provider)} changed how it reports usage, and this ` +
+        'version cannot read the new answer. The readings below are the last ones it understood.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  if (account.no_limit_source && account.limit_provider === 'unknown') {
+    return {
+      kind: 'no_source',
+      tone: 'info',
+      title: 'No usage limits for this account',
+      text:
+        'Agent Harbor does not read usage limits for this kind of account yet, so none are ' +
+        'shown. The account still works.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  return null;
+}
+
+/** An account's plan as the subscription model reads it (AL31). */
+export interface SubscriptionModel {
+  /** The family's display name (`Grok`, `MiniMax`). */
+  familyLabel: string;
+  /**
+   * The tier to show: the known tier's display name, else the provider's own
+   * string verbatim; `null` when no tier was stated.
+   */
+  tierLabel: string | null;
+  /** Whether the tier is one the model does not know (shown as stated). */
+  tierUnknown: boolean;
+  /** The surfaces one subscription entitles (`Grok`, `Cursor`); empty until observed. */
+  surfaceLabels: string[];
+  /** `Grok · X Premium+`, or `Grok · Plus (unrecognized)`. */
+  label: string;
+}
+
+const FAMILY_LABELS: Record<string, string> = {
+  x: 'X',
+  grok: 'Grok',
+  cursor: 'Cursor',
+  muse: 'Muse',
+  meta: 'Meta AI',
+  google: 'Google',
+  moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
+  zai: 'Z.ai GLM',
+  minimax: 'MiniMax',
+};
+
+/** Display names of the tiers the subscription model knows, by canonical id. */
+const TIER_LABELS: Record<string, string> = {
+  'SuperGrok Heavy': 'SuperGrok Heavy',
+  'x.premium': 'X Premium',
+  'x.premium_plus': 'X Premium+',
+};
+
+/**
+ * The card's view of `subscription`: known tiers by display name, unknown
+ * ones verbatim and marked, never dropped (Subscription-Model rule).
+ */
+export function toSubscriptionModel(
+  subscription: AccountSubscriptionView | undefined,
+): SubscriptionModel | null {
+  if (!subscription) return null;
+  const familyLabel = FAMILY_LABELS[subscription.family] ?? subscription.family;
+  const known = subscription.tier ? (TIER_LABELS[subscription.tier] ?? subscription.tier) : null;
+  const tierLabel = known ?? subscription.raw_tier ?? null;
+  const tierUnknown = known === null && tierLabel !== null;
+  const surfaceLabels = (subscription.surfaces ?? []).map(s => FAMILY_LABELS[s] ?? s);
+  const tierPart =
+    tierLabel === null ? '' : ` · ${tierLabel}${tierUnknown ? ' (unrecognized)' : ''}`;
+  return {
+    familyLabel,
+    tierLabel,
+    tierUnknown,
+    surfaceLabels,
+    label: `${familyLabel}${tierPart}`,
+  };
+}
+
 /** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
 export interface RefreshAttemptModel {
   collector: string;
@@ -1853,6 +2027,7 @@ export function toAccountCardModel(
     provider: account.limit_provider,
     providerLabel: providerLabel(account.limit_provider),
     planTier: account.plan_tier,
+    subscription: toSubscriptionModel(account.subscription),
     availability: toAvailabilityModel(account, nowMs),
     noLimitSource: account.no_limit_source,
     noObservations: !account.no_limit_source && account.windows.length === 0,
@@ -1877,6 +2052,7 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    guidance: accountGuidance(account),
     refreshing:
       account.refreshing === undefined
         ? null

@@ -87,8 +87,9 @@ use ah_cloud_vm::{
     OpKind, TaggedResource,
 };
 use ah_local_db::{
-    AnyPool, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, EnqueueOp, IdentityTuple,
-    IntendParams, LeaseKind, LeaseStore, OperationsStore, ShardStore, lease_tags, shard_id_for,
+    AnyPool, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, DesiredState, EnqueueOp,
+    IdentityTuple, IntendParams, LeaseKind, LeaseState, LeaseStore, OperationsStore, ShardStore,
+    lease_tags, shard_id_for,
 };
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use ah_vm::{
@@ -172,6 +173,22 @@ pub enum CloudLaunchError {
     StillPresent {
         /// The vm id that was expected to be gone.
         vm_id: String,
+    },
+    /// The launch's instance lease was reserved before its token was minted
+    /// ([`CloudVmSessionLauncher::reserve_lease`]) and is no longer waiting
+    /// for its create: it was torn down, or has moved past `creating`. No
+    /// substrate resource may be created under it.
+    #[error(
+        "instance lease {lease_id:?} is {state} with goal {desired}, not creating with goal \
+         running; refusing to create a resource under it"
+    )]
+    LeaseNotCreatable {
+        /// The reserved lease.
+        lease_id: String,
+        /// Its observed state.
+        state: String,
+        /// Its observed goal.
+        desired: String,
     },
 }
 
@@ -628,50 +645,24 @@ impl CloudVmSessionLauncher {
     ) -> Result<CloudLaunchHandle, CloudLaunchError> {
         let lease_id = Self::lease_id_for(spec);
 
-        // ---- M10: decide the isolation boundary + emit the co-tenancy
-        //          warning (if opted into untrusted sharing) BEFORE the lease
-        //          intent, and record the posture + labeling on the lease. ----
-        let decision = self.decide_and_warn(spec).await;
-        // M7: merge the placement decision (when a multi-cloud fleet was wired)
-        // into the lease attributes alongside the isolation posture.
-        let mut attributes_json = decision.to_attributes_json();
-        if let Some(placement) = self.compute_placement()? {
-            if let (Some(obj), Some(p)) = (
-                attributes_json.as_object_mut(),
-                placement.to_attributes_json().as_object(),
-            ) {
-                for (k, v) in p {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        Self::record_base_image(&mut attributes_json, spec);
-        let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
-            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
-                "serialize isolation attributes: {e}"
-            )))
-        })?;
-
         // ---- (1) I1: intent before action. Commit the `creating` row
-        //          BEFORE any substrate call so a crash leaves a trace. ----
+        //          BEFORE any substrate call so a crash leaves a trace —
+        //          unless the handler already reserved it before minting the
+        //          token (`reserve_lease`), in which case it is reused. ----
         let store = LeaseStore::new(&self.pool);
-        store
-            .intend(&IntendParams {
-                lease_id: lease_id.clone(),
-                org_id: self.identity.org_id.clone(),
-                // Org-level lease (NULL team_id): the launcher's `identity.team_id`
-                // is the shard/org scoping key, not an acting team. NULL ⇒
-                // org-level; we no longer overload team_id with it (OT5 follow-up).
-                team_id: None,
-                orchestrator: self.cloud_id().to_string(),
-                lease_kind: LeaseKind::SessionInstance,
-                session_id: Some(spec.vm_name.clone()),
-                session_group_id: None,
-                shard_id: None,
-                region: self.identity.region.clone(),
-                attributes: Some(attributes),
-            })
-            .await?;
+        let decision = if self.reserved_lease(&lease_id).await? {
+            // The reservation recorded the isolation posture and warned about
+            // co-tenancy; only the labeling tags are needed again.
+            session_isolation::decide_isolation(
+                &self.isolation,
+                self.identity.tenant_trust,
+                &self.identity.org_id,
+            )
+        } else {
+            let (params, decision) = self.intent_params(spec, None).await?;
+            store.intend(&params).await?;
+            decision
+        };
         info!(
             lease_id = %lease_id,
             orchestrator = %self.cloud_id(),
@@ -757,50 +748,10 @@ impl CloudVmSessionLauncher {
         identity: &IdentityTuple,
     ) -> Result<String, CloudLaunchError> {
         let lease_id = Self::lease_id_for(spec);
-
-        // ---- M10: resolve the isolation boundary for this placement and emit
-        //          the documented co-tenancy warning if the operator opted into
-        //          sharing untrusted tenants. The decision (boundary + always-on
-        //          labeling) is recorded on the lease attributes so every
-        //          session durably carries its posture. ----
-        let decision = self.decide_and_warn(spec).await;
-        // ---- M7: run the placement policy (if a multi-cloud fleet was wired)
-        //          and merge the chosen substrate + instance type into the
-        //          durable lease attributes alongside the isolation posture, so
-        //          every session carries the substrate it was placed on AND why
-        //          (starting-point locality / budget). ----
-        let mut attributes_json = decision.to_attributes_json();
-        if let Some(placement) = self.compute_placement()? {
-            if let (Some(obj), Some(p)) = (
-                attributes_json.as_object_mut(),
-                placement.to_attributes_json().as_object(),
-            ) {
-                for (k, v) in p {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        Self::record_base_image(&mut attributes_json, spec);
-        let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
-            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
-                "serialize isolation attributes: {e}"
-            )))
-        })?;
-
-        let params = IntendParams {
-            lease_id: lease_id.clone(),
-            org_id: self.identity.org_id.clone(),
-            // Org-level lease (NULL team_id): see the sibling intend above — the
-            // launcher has no acting team (OT5 follow-up).
-            team_id: None,
-            orchestrator: self.cloud_id().to_string(),
-            lease_kind: LeaseKind::SessionInstance,
-            session_id: Some(spec.vm_name.clone()),
-            session_group_id: None,
-            shard_id: Some(identity.shard_id.clone()),
-            region: self.identity.region.clone(),
-            attributes: Some(attributes),
-        };
+        // A lease the handler reserved before minting the token
+        // (`reserve_lease`) already carries the committed intent, its
+        // isolation posture and its placement; only the create op is missing.
+        let reserved = self.reserved_lease(&lease_id).await?;
         // Serialize the REAL BI1 bootstrap payload into the op so the worker
         // creates the VM with the same enrollment carrier (server_url, fleet
         // url, JWT + JTI, CA pin) the handler minted — without this the
@@ -822,16 +773,118 @@ impl CloudVmSessionLauncher {
             payload: Some(payload_json),
         };
         let ops = OperationsStore::new(&self.pool);
-        ops.intend_lease_and_enqueue(&params, &op).await.map_err(|e| match e {
+        let enqueued = if reserved {
+            ops.enqueue(&op).await
+        } else {
+            let (params, _) = self.intent_params(spec, Some(identity.shard_id.clone())).await?;
+            ops.intend_lease_and_enqueue(&params, &op).await
+        };
+        enqueued.map_err(|e| match e {
             ah_local_db::OpError::Db(e) => CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e)),
             other => CloudLaunchError::Substrate(ah_vm::VmError::Other(other.to_string())),
         })?;
         info!(
             lease_id = %lease_id,
             operation_id = %identity.operation_id,
-            "M4: committed `creating` lease + create op in one txn (§5 fenced-effect path)"
+            reserved,
+            "M4: committed `creating` lease + create op (§5 fenced-effect path)"
         );
         Ok(identity.operation_id.clone())
+    }
+
+    /// The `creating` intent ([`IntendParams`]) for `spec`'s instance lease,
+    /// and the isolation decision it records (Durable-Execution-State-and-HA
+    /// §2 I1, M7, M10).
+    ///
+    /// Resolves the isolation boundary and emits the documented co-tenancy
+    /// warning when the operator opted into sharing untrusted tenants (M10),
+    /// runs the placement policy when a multi-cloud fleet is wired (M7), and
+    /// records both, with the launch's base image, on the lease attributes, so
+    /// every session durably carries its posture and the substrate it was
+    /// placed on. `shard_id` is the shard the outbox path fences the create
+    /// op with; the inline path records none.
+    async fn intent_params(
+        &self,
+        spec: &VmLaunchSpec,
+        shard_id: Option<String>,
+    ) -> Result<(IntendParams, IsolationDecision), CloudLaunchError> {
+        let decision = self.decide_and_warn(spec).await;
+        let mut attributes_json = decision.to_attributes_json();
+        if let Some(placement) = self.compute_placement()? {
+            if let (Some(obj), Some(p)) = (
+                attributes_json.as_object_mut(),
+                placement.to_attributes_json().as_object(),
+            ) {
+                for (k, v) in p {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Self::record_base_image(&mut attributes_json, spec);
+        let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
+            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
+                "serialize isolation attributes: {e}"
+            )))
+        })?;
+        let params = IntendParams {
+            lease_id: Self::lease_id_for(spec),
+            org_id: self.identity.org_id.clone(),
+            // Org-level lease (NULL team_id): the launcher's `identity.team_id`
+            // is the shard/org scoping key, not an acting team. NULL ⇒
+            // org-level; we no longer overload team_id with it (OT5 follow-up).
+            team_id: None,
+            orchestrator: self.cloud_id().to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: Some(spec.vm_name.clone()),
+            session_group_id: None,
+            shard_id,
+            region: self.identity.region.clone(),
+            attributes: Some(attributes),
+        };
+        Ok((params, decision))
+    }
+
+    /// Durable-Execution-State-and-HA §2 **I1, ahead of the token**: commit
+    /// the `creating` intent of `spec`'s instance lease and return its id,
+    /// before the handler mints the bootstrap token that names it
+    /// ([`VmSessionLauncher::reserve_instance_lease`]). `spec.bootstrap_jwt`
+    /// is empty here; the lease id derives from the `jti` alone.
+    ///
+    /// The intent records the shard the later create op is fenced with, so
+    /// [`Self::launch_via_outbox`] only adds the op. A reservation that is
+    /// never launched stays `creating` with no substrate resource, which is
+    /// the crash-after-intent case the reconciler resolves by tag; the handler
+    /// releases it through [`VmSessionLauncher::teardown`] when it gives up.
+    pub async fn reserve_lease(&self, spec: &VmLaunchSpec) -> Result<String, CloudLaunchError> {
+        let identity = self.fencing_identity(Self::create_operation_id_for(spec)).await?;
+        let (params, _) = self.intent_params(spec, Some(identity.shard_id.clone())).await?;
+        LeaseStore::new(&self.pool).intend(&params).await?;
+        info!(
+            lease_id = %params.lease_id,
+            orchestrator = %self.cloud_id(),
+            "committed the `creating` instance lease before its bootstrap token (I1)"
+        );
+        Ok(params.lease_id)
+    }
+
+    /// Whether `lease_id` was reserved ahead of its launch
+    /// ([`Self::reserve_lease`]): `false` when no lease row exists, `true`
+    /// when it is `creating` with goal `running`. Any other row refuses the
+    /// create ([`CloudLaunchError::LeaseNotCreatable`]): a reservation the
+    /// handler (or a concurrent stop) already tore down must never get a
+    /// substrate resource.
+    async fn reserved_lease(&self, lease_id: &str) -> Result<bool, CloudLaunchError> {
+        let Some(lease) = LeaseStore::new(&self.pool).get(lease_id).await? else {
+            return Ok(false);
+        };
+        if lease.state == LeaseState::Creating && lease.desired == DesiredState::Running {
+            return Ok(true);
+        }
+        Err(CloudLaunchError::LeaseNotCreatable {
+            lease_id: lease_id.to_string(),
+            state: lease.state.as_str().to_string(),
+            desired: lease.desired.as_str().to_string(),
+        })
     }
 
     /// **Production launch path (§5 / M4).** Resolve the launch's canonical
@@ -1530,6 +1583,25 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
         self.launcher_for(spec).await?.launch(spec).await
     }
 
+    /// An orchestrator that cannot be resolved (no credentials, an unknown id)
+    /// reserves nothing: the launch that follows fails on it exactly as it
+    /// did before leases were reserved. Only a lease-store failure fails the
+    /// reservation.
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        let launcher = match self.launcher_for(spec).await {
+            Ok(launcher) => launcher,
+            Err(error) => {
+                debug!(
+                    vm_id = %spec.vm_name,
+                    %error,
+                    "no cloud launcher resolves for this launch; reserving no lease"
+                );
+                return Ok(None);
+            }
+        };
+        VmSessionLauncher::reserve_instance_lease(launcher.as_ref(), spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,
@@ -1565,6 +1637,25 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
         self.launch_via_outbox(spec).await.map(|_| ()).map_err(|e| {
             format!(
                 "cloud launch for orchestrator '{}' (vm '{}'): {e}",
+                spec.vm_orchestrator, spec.vm_name
+            )
+        })
+    }
+
+    /// §2 I1 ahead of the token: commit the session's `creating` lease and
+    /// name it, so the bootstrap token carries it
+    /// ([`CloudVmSessionLauncher::reserve_lease`]).
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        if !is_cloud_orchestrator(&spec.vm_orchestrator) {
+            return Err(format!(
+                "CloudVmSessionLauncher: expected a cloud orchestrator id in {CLOUD_ORCHESTRATOR_IDS:?}; \
+                 got '{}'",
+                spec.vm_orchestrator
+            ));
+        }
+        self.reserve_lease(spec).await.map(Some).map_err(|e| {
+            format!(
+                "cloud lease intent for orchestrator '{}' (vm '{}'): {e}",
                 spec.vm_orchestrator, spec.vm_name
             )
         })

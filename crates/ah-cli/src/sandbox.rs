@@ -4948,6 +4948,13 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     // only the endpoint directories named here stay visible in its directory.
     "AH_RECORDER_IPC_SOCKET",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's notification sink
+    // (`ah_core::expected_events_client::NOTIFICATION_SINK_ENV`): the
+    // recorder listens there, outside the sandbox, and the request capture
+    // inside connects to it, because it cannot bind the notification socket
+    // in a read-only endpoint directory (specs/LLM-Request-Capture.md § "The
+    // notification sink").
+    "AH_NOTIFICATION_SINK_SOCKET",
     // The headless safety-prompt gate (milestone S4 of
     // specs/Agent-Safety-Prompts.md § "The headless surface cannot be a server
     // inside the sandbox"). The party that answers a headless safety prompt

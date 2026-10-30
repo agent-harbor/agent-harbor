@@ -36,6 +36,8 @@ ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# The recorder's request-capture notification sink listens on it.
+ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
 # Agent Notification Channel M6 (TUI injection): the recorder claims its
 # session's queued events (`ah-notification-routing`) in the daemon database
@@ -115,7 +117,6 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
-ah-ipc = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }

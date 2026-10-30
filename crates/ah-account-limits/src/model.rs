@@ -199,10 +199,17 @@ stored_enum! {
         OpenRouter => "openrouter",
         /// DeepSeek.
         DeepSeek => "deepseek",
-        /// Moonshot (Kimi).
+        /// Moonshot's Kimi API Platform, the pay-as-you-go developer product
+        /// (`platform.moonshot.ai`): a prepaid balance.
         Moonshot => "moonshot",
+        /// Moonshot's Kimi Code membership, the coding-plan subscription
+        /// (`api.kimi.ai/coding`; milestone AL32). A separate product from
+        /// [`Self::Moonshot`], whose endpoints refuse its key.
+        KimiCode => "kimi-code",
         /// Z.ai (GLM coding plan).
         Zai => "zai",
+        /// MiniMax (Token Plan; milestone AL29).
+        Minimax => "minimax",
         /// Qwen OAuth.
         Qwen => "qwen",
         /// No known limit provider: an agent that is not collected (Amp, the
@@ -396,10 +403,19 @@ stored_enum! {
         /// them); only the collectors' own reading of an OpenCode payload
         /// gives it (`account_ref_for` in `ah-credentials`; milestone AL20).
         DeepSeek => "deepseek",
-        /// The Kimi platform's API (`api.moonshot.ai`): a Kimi API key.
+        /// The Kimi API Platform (`api.moonshot.ai`): a pay-as-you-go Kimi
+        /// API key.
         Moonshot => "moonshot",
+        /// The Kimi Code membership's Anthropic-compatible API
+        /// (`api.kimi.ai/coding`): a key minted in the Kimi Code console
+        /// (milestone AL32), read from an OpenCode payload's `kimi-code`
+        /// member.
+        KimiCode => "kimi-code",
         /// Z.ai's API (`api.z.ai`): a Z.ai (GLM Coding Plan) API key.
         Zai => "zai",
+        /// MiniMax's API: a MiniMax Token Plan API key (milestone AL29), read
+        /// from an OpenCode payload like the three above.
+        Minimax => "minimax",
     }
 }
 
@@ -493,6 +509,21 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
                 family: F::Zai,
                 auth: ApiKey,
             }) if agent == AgentSoftware::Opencode => LimitProvider::Zai,
+            // OpenCode's Kimi Code membership key (milestone AL32;
+            // `auth.json` `kimi-code`, this product's own member, since
+            // models.dev lists none for it), under the same OpenCode-only
+            // rule. Not `moonshot`: the platform's balance endpoint refuses a
+            // membership key.
+            Some(CredentialShape {
+                family: F::KimiCode,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::KimiCode,
+            // OpenCode's MiniMax key (milestone AL29; `auth.json` `minimax`,
+            // the models.dev id), under the same OpenCode-only rule.
+            Some(CredentialShape {
+                family: F::Minimax,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Minimax,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -870,6 +901,8 @@ mod tests {
             (F::DeepSeek, LimitProvider::DeepSeek),
             (F::Moonshot, LimitProvider::Moonshot),
             (F::Zai, LimitProvider::Zai),
+            (F::Minimax, LimitProvider::Minimax),
+            (F::KimiCode, LimitProvider::KimiCode),
         ] {
             assert_eq!(
                 limit_provider_for(A::Opencode, Some(api_key(family))),

@@ -10,6 +10,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::time::Duration;
 
 use ah_cli::daemon::footprint::{FootprintArgs, FootprintReport};
@@ -57,8 +60,9 @@ fn seeded_daemon_db() -> &'static std::path::Path {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn footprint_command_emits_valid_json() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let prev_inproc = std::env::var(INPROC_ENV_VAR).ok();
     let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
     let prev_ctrl = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();

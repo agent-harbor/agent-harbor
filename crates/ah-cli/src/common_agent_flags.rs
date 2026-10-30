@@ -436,9 +436,9 @@ pub struct CommonAgentFlags {
     /// `ah session new`) so prepending `ah` to an existing command runs directly in
     /// the current working copy with minimal impact. Pass `--working-copy auto`
     /// (or `cow-overlay` / `worktree`) to provision an isolated working copy.
-    /// Accepted values: `in-place|auto|cow-overlay|worktree`. The legacy alias
-    /// `isolated` is still accepted for backward compatibility and decodes to
-    /// `auto`.
+    /// Accepted values: `in-place|auto|cow-overlay|worktree`; `auto` and
+    /// `isolated` name the same mode (a CoW overlay, else a worktree, never in
+    /// place).
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
@@ -449,12 +449,23 @@ pub struct CommonAgentFlags {
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
     /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
     /// requested but only Git qualifies, the orchestrator falls back to a
-    /// worktree and emits a diagnostic.
+    /// worktree and emits a diagnostic. `disable` takes no workspace
+    /// snapshots; with `--working-copy in-place` no workspace is prepared at
+    /// all.
     /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 
-    /// Controls whether third-party agents run with an Agent Harbor managed HOME.
+    /// Whose HOME the agent runs with: an Agent Harbor managed one
+    /// (`isolated`, the default) or the caller's own (`host`).
+    ///
+    /// With `host` the agent keeps its own configuration and login. A stored
+    /// account (`--account`, or one the selection policy chooses without
+    /// prompting) is projected without writing the caller's HOME, and needs
+    /// `--no-sandbox`. `ah <agent> --no-sandbox --working-copy in-place
+    /// --fs-snapshots disable --home-isolation host` runs the agent as if it
+    /// were run directly, still recorded and monitored. See
+    /// `specs/CLI/direct-launchers.md` § "Host-home launches".
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
@@ -527,15 +538,28 @@ pub struct CommonAgentFlags {
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
 
-    /// Disable AHR session recording (recording is ON by default)
+    /// Disable AHR session recording (recording is ON by default).
+    ///
+    /// The agent then runs without the recorder: no recording, no session
+    /// viewer, and no watch for a login prompt or a silent one-shot agent.
     #[arg(long)]
     pub no_record: bool,
 
     /// Disable Agent Harbor monitoring features while preserving basic launch/recording.
+    ///
+    /// Turns off live anti-halting supervision, request capture (and the token
+    /// usage derived from it) and command-trace snapshots.
     #[arg(long = "no-monitoring")]
     pub no_monitoring: bool,
 
-    /// Disable the session viewer overlay (viewer is ON by default)
+    /// Disable the session viewer overlay (viewer is ON by default).
+    ///
+    /// The session is still recorded, headless, and the agent's TUI draws on
+    /// the terminal directly. The viewer is also left out with
+    /// `--non-interactive`, in a detached run and without a terminal. In the
+    /// viewer every key it does not keep goes to the agent, Esc included; F10
+    /// closes the session (stops the agent), and under the Agent Harbor tmux
+    /// layout F1 switches to the dashboard without stopping it.
     #[arg(long)]
     pub no_viewer: bool,
 

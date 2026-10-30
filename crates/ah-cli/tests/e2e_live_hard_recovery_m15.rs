@@ -100,6 +100,9 @@
 //! the Nix dev shell provisions a launchable Chromium there and deliberately not
 //! on macOS.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
 mod inbound_email_support;
 #[path = "../../ah-rest-server/tests/login_mailboxes_support/mod.rs"]
@@ -1122,6 +1125,7 @@ impl Tally {
 /// (`issues/2026-10-23-login-adapters-hard-code-the-fixture-endpoint-paths.org`);
 /// that is a reported failure, not a pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn e2e_live_unattended_relogin_all_providers() {
     // Tier 2b: an account is runnable when all of its hard refs are decrypted.
     let decision = hard_live_gate_from_env();
@@ -1217,6 +1221,7 @@ fn invented_secrets(entries: &[(&str, &str)]) -> InventedHardSecrets {
 /// Every roster account has a route or is plainly unwired; nothing that is
 /// wired lacks the pieces the pipeline needs.
 #[test]
+#[serial_test::parallel(env)]
 fn test_every_roster_account_has_a_production_route() {
     let registry = TestAccountsRegistry::embedded();
     for account in &registry.accounts {
@@ -1250,6 +1255,7 @@ fn test_every_roster_account_has_a_production_route() {
 /// An unwired provider HARD-FAILS (it can never be mistaken for a recovery), and
 /// the failure happens before any secret is read or process started.
 #[test]
+#[serial_test::parallel(env)]
 fn test_unwired_provider_hard_fails_loudly() {
     let secrets = invented_secrets(&[("mystery-password", "fixture-password-1234")]);
     let error = live_recovery("mystery", &secrets).err().expect("no route");
@@ -1263,6 +1269,7 @@ fn test_unwired_provider_hard_fails_loudly() {
 
 /// A present hard secret with an unconfigured endpoint is a hard failure.
 #[test]
+#[serial_test::parallel(env)]
 fn test_missing_runner_configuration_is_a_hard_failure() {
     let secrets = invented_secrets(&[
         ("codex-password", "fixture-password-1234"),
@@ -1285,6 +1292,7 @@ fn test_missing_runner_configuration_is_a_hard_failure() {
 /// a soft credential or an arbitrary file, and a name that merely resembles one
 /// is refused.
 #[test]
+#[serial_test::parallel(env)]
 fn test_hard_secret_source_refuses_anything_but_hard_references() {
     let dir = tempfile::tempdir().unwrap();
     for name in [
@@ -1330,6 +1338,7 @@ fn test_hard_secret_source_refuses_anything_but_hard_references() {
 /// A source can be built only from a RUNNING decision of the hard tier: not from
 /// a skipped one, nor from the Tier-2a or full-tier decisions.
 #[test]
+#[serial_test::parallel(env)]
 fn test_hard_secrets_need_a_running_hard_gate() {
     let registry = TestAccountsRegistry::embedded();
     let dir = tempfile::tempdir().unwrap();
@@ -1365,6 +1374,7 @@ fn test_hard_secrets_need_a_running_hard_gate() {
 /// Gemini is classified operator-required without launching anything, and the
 /// tally never counts that as a recovery.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gemini_is_operator_required_and_never_a_recovery() {
     let recovery = Recovery {
         id: "gemini".into(),
@@ -1401,6 +1411,7 @@ async fn test_gemini_is_operator_required_and_never_a_recovery() {
 /// Quarantined is never a pass; a hard failure fails even beside a recovery; a
 /// recovery that never met a challenge does not prove Tier 2b on the live run.
 #[test]
+#[serial_test::parallel(env)]
 fn test_verdict_keeps_the_three_valued_semantics() {
     let proof = |n| Proof {
         challenges_answered: n,
@@ -1455,6 +1466,7 @@ fn test_verdict_keeps_the_three_valued_semantics() {
 /// The output scanner finds a planted secret, reports its index and not its
 /// value, and ignores values too short to be meaningful.
 #[test]
+#[serial_test::parallel(env)]
 fn test_leak_scanner_detects_a_planted_secret() {
     let secrets = vec!["short".to_string(), "fixture-planted-secret-77".to_string()];
     assert_eq!(
@@ -1469,6 +1481,7 @@ fn test_leak_scanner_detects_a_planted_secret() {
 
 /// The Claude plan puts no secret on any argv: the mailbox key is a file.
 #[test]
+#[serial_test::parallel(env)]
 fn test_claude_route_plan_has_no_secret_on_argv() {
     let claude = ClaudeLive {
         server_url: "https://hub.example.test".into(),
@@ -1669,6 +1682,7 @@ mod hermetic {
     /// soft credential is replaced by the recovery, and no hard secret reaches
     /// any output or the test's log -- for each provider with an M2 adapter.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn e2e_hermetic_hard_recovery_solves_totp_unattended_and_refreshes_cached_credentials() {
         let log = TestLog::new("tier2b-hermetic-recovery");
         let mut tally = Tally::default();
@@ -1768,6 +1782,7 @@ mod hermetic {
     /// failure (never quarantined, never a pass), nothing issued, and the stale
     /// cached credential left exactly as it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn e2e_hermetic_hard_recovery_fails_closed_without_or_with_a_wrong_seed() {
         let log = TestLog::new("tier2b-hermetic-fail-closed");
         for (label, factor) in [
@@ -1886,7 +1901,9 @@ mod hermetic {
     /// solves the vendor's TOTP step from THAT sealed seed -- the operator's
     /// real sequence: enroll once, recover unattended forever after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(env)]
     async fn e2e_hermetic_hard_recovery_with_totp_seed_enrolled_via_m17() {
+        let _env = env_snapshot::EnvSnapshot::take();
         let log = TestLog::new("tier2b-hermetic-m17");
         let home = home();
         let server = start_server(&home).await;

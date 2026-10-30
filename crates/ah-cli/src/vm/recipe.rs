@@ -12945,7 +12945,28 @@ mod tests { fn actual_test() {} }
                 .windows(marker.len())
                 .position(|window| window == marker)
                 .unwrap_or_else(|| panic!("missing known terminal test boundary in {path}"));
-            let expected_prefix_len = marker_index + 1;
+            // The boundary is the start of the ATTRIBUTE RUN that ends at
+            // `#[cfg(test)]`, not the `#[cfg(test)]` line itself.
+            // `ah_rust_production_source` cuts at `attribute_run_boundary` on
+            // purpose: an attribute sitting above `#[cfg(test)]` belongs to the
+            // test module and is test-only. `lima.rs` carries
+            // `#[allow(clippy::disallowed_methods)]` there, 37 bytes, which is
+            // exactly what `marker_index + 1` alone over-counted (67173 against
+            // the extractor's correct 67136). Walking the run back keeps this
+            // expectation derived from each file instead of from the shape the
+            // other five happen to have.
+            let mut expected_prefix_len = marker_index + 1;
+            while expected_prefix_len > 0 {
+                let line_end = expected_prefix_len - 1;
+                let line_start = source[..line_end]
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |index| index + 1);
+                if !source[line_start..line_end].trim_ascii().starts_with(b"#[") {
+                    break;
+                }
+                expected_prefix_len = line_start;
+            }
             let actual_prefix = ah_rust_production_source(source);
             assert_eq!(
                 actual_prefix.len(),

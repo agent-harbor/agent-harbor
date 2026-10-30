@@ -124,7 +124,9 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
         "openrouter",
         "deepseek",
         "moonshot",
+        "kimi-code",
         "zai",
+        "minimax",
         "qwen",
     ],
     collection_paths: ACCOUNT_LIMITS_COLLECTION_PATHS,
@@ -300,6 +302,14 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
         SurfaceSpec {
             id: "zai.quota_limit",
             provider: "zai",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        // Milestone AL29: MiniMax's Token Plan remains
+        // (`UsageEndpoint::MinimaxRemains`). Appended, server first.
+        SurfaceSpec {
+            id: "minimax.remains",
+            provider: "minimax",
             collection_paths: USAGE_BODY_PATHS,
             variants: &["v1"],
         },

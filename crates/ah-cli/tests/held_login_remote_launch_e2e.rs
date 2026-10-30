@@ -854,6 +854,58 @@ async fn launch_as(
     sandboxed_under: Option<&HostNames>,
     log: &mut TestLog,
 ) -> Launch {
+    launch_with(
+        device,
+        agent,
+        account,
+        binary,
+        run,
+        extra_env,
+        agent_args,
+        sandboxed_under,
+        LaunchOptions::default(),
+        log,
+    )
+    .await
+}
+
+/// How [`launch_with`] departs from the usual test launch.
+struct LaunchOptions {
+    /// Pass the test's fixed `--model` for agents that get one (OpenCode,
+    /// agy, Copilot CLI). Off, the launch chooses the model itself.
+    test_model: bool,
+    /// The provider keys the operator has exported ([`OPERATOR_KEYS`]).
+    operator_keys: &'static [(&'static str, &'static str)],
+    /// Launch as `ai --ah-lite` does: the direct launcher with
+    /// `--home-isolation host`, the caller's HOME being the device's scratch
+    /// one (`_AH_TEST_HOME`).
+    host_home: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            test_model: true,
+            operator_keys: OPERATOR_KEYS,
+            host_home: false,
+        }
+    }
+}
+
+/// [`launch_as`] with `options`.
+#[allow(clippy::too_many_arguments)]
+async fn launch_with(
+    device: &Device,
+    agent: &str,
+    account: &str,
+    binary: &Path,
+    run: &str,
+    extra_env: &[(&str, &str)],
+    agent_args: &[&str],
+    sandboxed_under: Option<&HostNames>,
+    options: LaunchOptions,
+    log: &mut TestLog,
+) -> Launch {
     let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
     let mut command = match sandboxed_under {
         Some(names) => names.command(ah),
@@ -931,6 +983,17 @@ async fn launch_as(
     } else if sandboxed_under.is_some() {
         // The default launch: `ah <agent>` sandboxes by default on Linux.
         command.arg(agent).args(["--fs-snapshots", "disable"]);
+    } else if options.host_home {
+        // `ai --ah-lite`: the direct launcher on the caller's own HOME, which
+        // is the device's scratch HOME (`_AH_TEST_HOME`, below), never the
+        // real one of the user running the tests.
+        command.arg(agent).args([
+            "--no-sandbox",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+        ]);
     } else if agent_args.is_empty() {
         command.args(["agent", "start", "--agent", agent]);
     } else {
@@ -957,6 +1020,7 @@ async fn launch_as(
         // agy selects its model from the Cloud Code catalog; the test
         // server lists its deterministic fixture model.
         .args(match (agent, account) {
+            _ if !options.test_model => &[][..],
             ("agy", _) => &["--model", "agent-harbor-test"][..],
             // OpenCode on a held ChatGPT login runs an `openai/` model (its
             // ChatGPT plugin rewrites the request to chatgpt.com); on a Zen
@@ -971,15 +1035,17 @@ async fn launch_as(
         })
         // Only `ah agent start` takes `--session-id` and `--prompt`; the
         // direct launcher takes the prompt as its positional argument.
-        .args(if sandboxed_under.is_none() && !passes_agent_args {
-            vec![
-                "--session-id".to_string(),
-                format!("ses-held-login-{run}"),
-                "--prompt".to_string(),
-            ]
-        } else {
-            Vec::new()
-        })
+        .args(
+            if sandboxed_under.is_none() && !passes_agent_args && !options.host_home {
+                vec![
+                    "--session-id".to_string(),
+                    format!("ses-held-login-{run}"),
+                    "--prompt".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+        )
         .arg("Reply with one short sentence.")
         .args(if passes_agent_args {
             &["--"][..]
@@ -1027,8 +1093,11 @@ async fn launch_as(
     if agent == "agy" {
         command.env("AH_ANTIGRAVITY_BINARY", binary);
     }
-    for (name, value) in OPERATOR_KEYS {
+    for (name, value) in options.operator_keys {
         command.env(name, value);
+    }
+    if options.host_home {
+        command.env("_AH_TEST_HOME", &device.home);
     }
     for (name, value) in extra_env {
         command.env(name, value);
@@ -1428,8 +1497,21 @@ fn real_agent(override_var: &str, name: &str) -> Result<(PathBuf, String), Strin
         None => which::which(name)
             .map_err(|_| format!("`{name}` is not on PATH and {override_var} is unset"))?,
     };
+    // The version probe runs the real agent too: with a cleared environment
+    // and a temporary HOME, so it can read no login or configuration of the
+    // operator's (`~/.claude.json`, `~/.codex`, ...) and has no route to a
+    // provider credential.
+    let home = tempfile::tempdir().map_err(|error| format!("version probe HOME: {error}"))?;
     let output = Command::new(&path)
         .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("{} does not run: {error}", path.display()))?;
@@ -3235,6 +3317,148 @@ async fn e2e_real_opencode_runs_on_a_held_chatgpt_login_and_its_refresh_never_re
     );
 }
 
+/// The operator keys of a host that exports no OpenAI key (the fleet's
+/// macOS host of UXFIX 8): Agent Harbor's environment-keyed OpenCode model
+/// policy then names no model.
+const OPERATOR_KEYS_WITHOUT_OPENAI: &[(&str, &str)] = &[
+    ("CODEX_API_KEY", "sk-fake-operator-exported-codex-key"),
+    ("XAI_API_KEY", "xai-fake-operator-exported-key"),
+];
+
+/// UXFIX 8 / decision Q106: the real OpenCode, launched in remote mode on a
+/// held ChatGPT login with no `--model` and no OpenAI key exported, runs
+/// Agent Harbor's `openai/` policy model, and its turn reaches the simulated
+/// ChatGPT backend with the held login; nothing reaches the OpenCode Zen
+/// gateway (`opencode.ai`), where the proxy does not present the account.
+/// Two devices:
+///
+/// - a **fresh configuration** (empty scratch HOME and XDG directories);
+/// - launched as `ai --ah-lite` does (`--home-isolation host`, the caller's
+///   HOME being the scratch one through `_AH_TEST_HOME`), where the
+///   operator's OpenCode configuration and state choose an **OpenCode Zen
+///   model** (`opencode.json` `model`, `model.json` recents). Agent Harbor
+///   used to leave a configured model alone, and the proxy refused the
+///   turn on `opencode.ai`.
+///
+/// Both assert the pinned model in OpenCode's output. In this hermetic run
+/// (bundled model catalogue) OpenCode's own default on the fresh device is
+/// an `openai` model, which the proxy would accept, so the output check is
+/// what fails there without Q106.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_on_a_fresh_configuration_runs_the_held_chatgpt_logins_provider() {
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_on_a_fresh_configuration");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let policy_model = ah_domain_types::model_defaults::provider_model("openai");
+
+    for (run, zen_recent) in [("opencode-fresh", false), ("opencode-zen-host-home", true)] {
+        let device = Device::new(&server, &proxy);
+        log.check(
+            files_under(&[&device.home, &device.state])
+                .iter()
+                .all(|file| !file.to_string_lossy().contains("opencode")),
+            format!("{run}: the device starts with no OpenCode configuration or state"),
+        );
+        if zen_recent {
+            // OpenCode's TUI state, where the launch's OpenCode reads it
+            // (`XDG_STATE_HOME`) and where a managed home copies it from.
+            let recents = r#"{"recent":[{"providerID":"opencode","modelID":"big-pickle"}],"favorite":[],"variant":{}}"#;
+            for dir in [
+                device.state.join("opencode"),
+                device.home.join(".local/state/opencode"),
+            ] {
+                std::fs::create_dir_all(&dir).expect("state dir");
+                std::fs::write(dir.join("model.json"), recents).expect("model.json");
+            }
+            // And OpenCode's global configuration choosing it.
+            let config = device.home.join(".config/opencode");
+            std::fs::create_dir_all(&config).expect("config dir");
+            std::fs::write(
+                config.join("opencode.json"),
+                r#"{"$schema":"https://opencode.ai/config.json","model":"opencode/big-pickle"}"#,
+            )
+            .expect("opencode.json");
+        }
+        let inferences_before = sim.inferences().len();
+        let launched = launch_with(
+            &device,
+            "opencode",
+            HELD_CODEX,
+            &opencode,
+            run,
+            OPENCODE_HERMETIC_ENV,
+            &[],
+            None,
+            LaunchOptions {
+                test_model: false,
+                operator_keys: OPERATOR_KEYS_WITHOUT_OPENAI,
+                host_home: zen_recent,
+            },
+            &mut log,
+        )
+        .await;
+        log_records(&mut log, &sim, &proxy);
+        let gateway = sim.gateway_requests();
+        log.check(
+            launched.status.success(),
+            format!(
+                "{run}: the real opencode launch succeeded ({})",
+                launched.status
+            ),
+        );
+        log.check(
+            launched.stdout.contains(SIM_ANSWER_TEXT),
+            format!("{run}: opencode printed the simulated model's answer"),
+        );
+        log.check(
+            // OpenCode names the session's model in its header on stderr.
+            launched.stderr.contains(&format!("\u{b7} {policy_model}\n")),
+            format!("{run}: opencode ran Agent Harbor's openai/{policy_model}"),
+        );
+        log.check(
+            sim.inferences().iter().skip(inferences_before).any(|record| {
+                record.method == "POST"
+                    && record.path == "/backend-api/codex/responses"
+                    && record.status == 200
+                    && record.chatgpt_account_id.as_deref()
+                        == Some(rotating_provider::CHATGPT_ACCOUNT_ID)
+            }),
+            format!(
+                "{run}: opencode's model request reached chatgpt.com/backend-api/codex with the \
+                 held login"
+            ),
+        );
+        log.check(
+            gateway.is_empty(),
+            format!(
+                "{run}: nothing reached the OpenCode Zen gateway: {:?}",
+                gateway
+                    .iter()
+                    .map(|record| format!("{} {} {}", record.method, record.path, record.status))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        log.check(
+            !launched.stdout.contains("is not presented to")
+                && !launched.stderr.contains("is not presented to"),
+            format!("{run}: the proxy refused no request for another provider"),
+        );
+        let tunnelled = locally_tunnelled_hosts(&launched);
+        log.line(format!("{run}: refused local tunnels: {tunnelled:?}"));
+        log.check(
+            !tunnelled.iter().any(|host| opencode_login_host(host)),
+            format!("{run}: no host that carries the login was tunnelled around the proxy"),
+        );
+    }
+}
+
 /// G5 (2): the real OpenCode, launched in remote mode on an OpenCode Zen key
 /// account of the proxy host, runs with the placeholder `opencode` entry
 /// and completes its turn on the simulated gateway's `/zen/v1/responses`;
@@ -4029,12 +4253,34 @@ fn claude_env_reporter(dir: &Path, claude: &Path) -> (PathBuf, PathBuf) {
             report = shell_words::quote(&report.to_string_lossy())
         ));
     }
+    // Claude Code's auto-updater switch (decision Q104), apart from the
+    // credential variables: [`updater_report`].
+    lines.push_str(&format!(
+        "echo \"DISABLE_AUTOUPDATER=${{DISABLE_AUTOUPDATER-unset}}\" >> {updater}\n",
+        updater = shell_words::quote(&updater_report(&report).to_string_lossy())
+    ));
     lines.push_str(&format!(
         "exec {claude} \"$@\"\n",
         claude = shell_words::quote(&claude.to_string_lossy())
     ));
     ah_test_process_tree::write_executable(&script, lines).expect("claude wrapper");
     (script, report)
+}
+
+/// Where [`claude_env_reporter`] records, per run, the value of
+/// `DISABLE_AUTOUPDATER` (or `unset`).
+fn updater_report(report: &Path) -> PathBuf {
+    report.with_extension("updater")
+}
+
+/// Whether the last run [`claude_env_reporter`] recorded had Claude Code's
+/// auto-updater disabled (`DISABLE_AUTOUPDATER=1`).
+fn reported_updater_disabled(report: &Path) -> bool {
+    std::fs::read_to_string(updater_report(report))
+        .unwrap_or_default()
+        .lines()
+        .last()
+        == Some("DISABLE_AUTOUPDATER=1")
 }
 
 /// The credential variables of the last run [`claude_env_reporter`]
@@ -4366,6 +4612,7 @@ fn host_home_tui_script(
     claude: &Path,
     account: &str,
     runtime: &Path,
+    claude_env: &[(&str, &str)],
 ) -> PathBuf {
     let quote = |value: &str| shell_words::quote(value).into_owned();
     let path = |value: &Path| quote(&value.to_string_lossy());
@@ -4409,7 +4656,7 @@ fn host_home_tui_script(
         vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
     }
     vars.extend(
-        CLAUDE_HERMETIC_ENV
+        claude_env
             .iter()
             .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
     );
@@ -4438,6 +4685,11 @@ struct TuiRun {
     seen: String,
     /// The credential variables Claude Code ran with.
     agent_env: HashMap<String, String>,
+    /// The relay's tunnel log (decision Q104): one JSON line per request it
+    /// answered.
+    tunnels: Vec<Value>,
+    /// Whether Claude Code ran with `DISABLE_AUTOUPDATER=1`.
+    updater_disabled: bool,
 }
 
 /// Run the real Claude Code TUI through `ah claude` (the `ai --ah-lite`
@@ -4454,14 +4706,25 @@ async fn run_real_claude_tui(
     proxy: &Proxy,
     account: &str,
     prompt: Option<&str>,
+    claude_env: &[(&str, &str)],
 ) -> TuiRun {
     let device = Device::new(server, proxy);
+    // The real Claude Code runs with `--home-isolation host`, so its HOME is
+    // the device's: a temporary directory, never the operator's home, whose
+    // `~/.claude` and `~/.claude.json` it would otherwise read and write.
+    let operator_home = std::env::var_os("HOME").map(PathBuf::from);
+    assert!(
+        device.home.starts_with(std::env::temp_dir())
+            && operator_home.as_deref().is_none_or(|home| !home.starts_with(&device.home)),
+        "the real Claude Code's HOME must be a temporary directory: {}",
+        device.home.display()
+    );
     seed_device_claude_login(&device);
     let root = work.join(format!("tui-{account}"));
     std::fs::create_dir_all(&root).expect("tui root");
     let (claude, env_report) = claude_env_reporter(&root, real);
     let runtime = tempfile::Builder::new().prefix("ahq98").tempdir_in("/tmp").expect("runtime");
-    let script = host_home_tui_script(&device, &root, &claude, account, runtime.path());
+    let script = host_home_tui_script(&device, &root, &claude, account, runtime.path(), claude_env);
     let tmux = PrivateTmux::start(runtime.path(), &script);
     let mut seen = String::new();
     let composer =
@@ -4503,10 +4766,15 @@ async fn run_real_claude_tui(
     log.line(format!(
         "{account}: Claude Code's credential variables: {agent_env:?}"
     ));
+    let tunnels = relay_tunnel_log(&device);
+    let updater_disabled = reported_updater_disabled(&env_report);
+    log.line(format!("{account}: the relay's tunnel log: {tunnels:?}"));
     TuiRun {
         banner,
         seen,
         agent_env,
+        tunnels,
+        updater_disabled,
     }
 }
 
@@ -4562,6 +4830,7 @@ async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
         &proxy,
         CLAUDE_SETUP_ACCOUNT,
         Some("Reply with one short sentence."),
+        CLAUDE_HERMETIC_ENV,
     )
     .await;
     log.check(
@@ -4612,6 +4881,7 @@ async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
         &proxy,
         CLAUDE_KEY_ACCOUNT,
         None,
+        CLAUDE_HERMETIC_ENV,
     )
     .await;
     log.check(
@@ -6993,4 +7263,464 @@ async fn e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review() {
         let _ = std::fs::remove_file(&config_marker);
         let _ = std::fs::remove_file(&json_marker);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The real agy TUI on a Google login the proxy serves (FC4 UXFIX 7)
+// ---------------------------------------------------------------------------
+
+/// agy's interstitial before it is signed in (agy 1.3.5 and 1.4.9), which it
+/// draws on the alternate screen.
+const AGY_NOT_SIGNED_IN: &str = "You are currently not signed in";
+/// agy's sign-in menu, which follows the interstitial when signing in takes
+/// longer than agy waits.
+const AGY_LOGIN_MENU: &str = "Select login method";
+/// The last line of agy's session screen (its composer's hint).
+const AGY_COMPOSER: &str = "? for shortcuts";
+
+/// The device user's own agy state in their HOME, as on a host where agy has
+/// been used: onboarding done, settings, and a login of the user's own (a fake
+/// test value, which a remote-mode launch must neither present nor need).
+fn seed_device_agy_state(device: &Device) {
+    let cli = device.home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(cli.join("cache")).expect("agy cache dir");
+    std::fs::write(
+        cli.join("cache/onboarding.json"),
+        json!({
+            "consumerOnboardingComplete": true,
+            "enterpriseOnboardingComplete": false,
+            "onboardingComplete": true,
+        })
+        .to_string(),
+    )
+    .expect("onboarding");
+    std::fs::write(
+        cli.join("settings.json"),
+        json!({ "toolPermission": "always-proceed", "allowNonWorkspaceAccess": true }).to_string(),
+    )
+    .expect("settings");
+    std::fs::write(
+        cli.join("antigravity-oauth-token"),
+        json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "ya29.fake-device-users-own-login",
+                "token_type": "Bearer",
+                "refresh_token": "1//fake-device-users-own-refresh",
+                "expiry": (chrono::Utc::now() + chrono::Duration::days(365)).to_rfc3339(),
+            },
+        })
+        .to_string(),
+    )
+    .expect("own login");
+}
+
+/// A shell command running `ah agy` interactively on `device` as `ai
+/// --ah-lite agy` does (`--no-sandbox --working-copy in-place --fs-snapshots
+/// disable --home-isolation host`, recorded, so in the session viewer), on
+/// the proxy's Google login, with only the device's environment; it then
+/// prints `AH-EXITED <status>` and keeps the pane open.
+fn interactive_agy_script(device: &Device, agy: &Path) -> String {
+    let quote = private_tmux::shell_quote;
+    let mut vars: Vec<(&str, String)> = vec![
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", device.home.display().to_string()),
+        // `_AH_TEST_HOME` makes the device's HOME the caller's own home, so
+        // a host-home launch runs there and never in the real one.
+        ("_AH_TEST_HOME", device.home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            device.home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            device.home.join(".local/share").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            device.home.join(".cache").display().to_string(),
+        ),
+        ("XDG_STATE_HOME", device.state.display().to_string()),
+        ("AH_HOME", device.ah_home.display().to_string()),
+        (
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy").display().to_string(),
+        ),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR",
+            device.relay_out.display().to_string(),
+        ),
+        // As in `launch_as`: the adapter runs `AH_ANTIGRAVITY_BINARY`.
+        ("AH_AGY_BINARY", agy.display().to_string()),
+        ("AH_ANTIGRAVITY_BINARY", agy.display().to_string()),
+        ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1".to_string()),
+        ("TERM", "xterm-256color".to_string()),
+    ];
+    for keep in ["USER", "LOGNAME", "AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(keep) {
+            vars.push((keep, value));
+        }
+    }
+    let env: Vec<String> =
+        vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
+    format!(
+        "cd {work} && env -i {env} {ah} agy --no-sandbox --working-copy in-place \
+         --fs-snapshots disable --home-isolation host --account {account} \
+         --model agent-harbor-test 2>{stderr}; echo AH-EXITED $?; sleep 600",
+        work = quote(&device.work.display().to_string()),
+        env = env.join(" "),
+        ah = quote(env!("CARGO_BIN_EXE_ah")),
+        account = AGY_GOOGLE,
+        stderr = quote(&device.dir.path().join("ah-agy.stderr").display().to_string()),
+    )
+}
+
+/// What one interactive agy run showed.
+struct AgyTuiRun {
+    /// The screen once agy's session was up.
+    session: String,
+    /// The screen once the simulated answer was on it.
+    answered: Result<String, String>,
+    /// Every screen polled that showed agy's session (its composer) and also
+    /// the interstitial or the sign-in menu.
+    stale: Vec<String>,
+}
+
+/// Drive the real agy TUI in a private tmux pane: wait for its session
+/// screen, submit a prompt, wait for the simulated answer. Every screen is
+/// checked for the interstitial left on the session screen.
+fn drive_interactive_agy(script: &str, tmux_dir: &Path) -> Result<AgyTuiRun, String> {
+    let tmux = private_tmux::PrivateTmux::start(tmux_dir, "agy", script, 160, 45);
+    let stale: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let watch = |screen: &str| {
+        if screen.contains(AGY_COMPOSER)
+            && (screen.contains(AGY_NOT_SIGNED_IN) || screen.contains(AGY_LOGIN_MENU))
+        {
+            stale.borrow_mut().push(screen.to_string());
+        }
+    };
+    let session = tmux
+        .wait_until(STEP_TIMEOUT * 2, &watch, |screen| {
+            screen.contains(AGY_COMPOSER) || screen.contains("AH-EXITED")
+        })
+        .map_err(|screen| format!("agy's session screen never appeared; screen:\n{screen}"))?;
+    if session.contains("AH-EXITED") {
+        return Err(format!("the launch ended; screen:\n{session}"));
+    }
+    // agy finishes signing in and loading its catalogue after the first
+    // session screen; watch a while before typing.
+    let _ = tmux.wait_until(Duration::from_secs(5), &watch, |_| false);
+    tmux.type_text("Reply with one short sentence.");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let answered = tmux.wait_until(STEP_TIMEOUT, &watch, |screen| {
+        screen.contains(AGY_ANSWER_TEXT)
+    });
+    let stale = stale.into_inner();
+    Ok(AgyTuiRun {
+        session,
+        answered,
+        stale,
+    })
+}
+
+/// FC4 UXFIX 7 (HL19 of
+/// `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`,
+/// `specs/ah-agent-record.md` § 7.2): an interactive `ai --ah-lite agy` (`ah
+/// agy --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host`, recorded) in remote mode on the proxy host's
+/// Google login, in a private tmux pane, with the device user's own agy
+/// state in the caller's HOME (`_AH_TEST_HOME`, never the real one).
+///
+/// agy draws "You are currently not signed in. Signing in..." (and, when
+/// signing in takes a while, its sign-in menu) on the alternate screen, then
+/// leaves it and draws its session on the main screen. The recorder strips
+/// the switches; until HL19 it ignored the leave too, so the
+/// interstitial stayed above agy's signed-in session. The session screen
+/// must never show it, a submitted prompt must be answered, and every
+/// upstream request must carry the proxy's own access token, never the
+/// placeholder or the device user's login.
+///
+/// Mocks: as for every test of this file (the Google simulator, the Cloud
+/// Code test server, the relay's local-tunnel seam); agy, `ah`, the recorder
+/// and the proxy are real.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    if !private_tmux::tmux_available() {
+        missing_agent("tmux is not installed");
+        return;
+    }
+    let (agy, version) = match real_agent("AH_AGY_BINARY", "agy") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real agy CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_real_agy_tui_on_a_proxy_google_login");
+    log.line(format!("agy: {} ({version})", agy.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    // The stored access token stays valid: the proxy presents it as it is.
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    // agy asks for a conversation title besides the turn itself.
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "agy", AGY_ANSWER_TEXT, 8).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let client = ah_agents::antigravity::agy_google_oauth_client_from_binary(&agy)
+        .expect("the agy binary embeds a Google OAuth client secret");
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_google_oauth_client(AGY_GOOGLE, &client).await;
+    let device = Device::new(&server, &proxy);
+    seed_device_agy_state(&device);
+    // A short directory for the tmux socket.
+    let tmux_dir = tempfile::Builder::new().prefix("ahux7").tempdir_in("/tmp").expect("tmux dir");
+
+    let script = interactive_agy_script(&device, &agy);
+    let tmux_path = tmux_dir.path().join("agy");
+    let driven = tokio::task::spawn_blocking(move || drive_interactive_agy(&script, &tmux_path))
+        .await
+        .expect("drive the TUI");
+    log_records(&mut log, &sim, &proxy);
+    let run = match driven {
+        Ok(run) => run,
+        Err(failure) => log.fail(format!(
+            "{failure}\nah stderr:\n{}",
+            std::fs::read_to_string(device.dir.path().join("ah-agy.stderr")).unwrap_or_default()
+        )),
+    };
+    log.line(format!("== the session screen\n{}", run.session));
+    // The evidence a reviewer reads in the run's output.
+    eprintln!("== the session screen\n{}", run.session);
+    for screen in &run.stale {
+        log.line(format!(
+            "== a session screen with the interstitial\n{screen}"
+        ));
+    }
+    log.check(
+        run.stale.is_empty(),
+        format!(
+            "no screen of agy's session showed \"{AGY_NOT_SIGNED_IN}\" or \"{AGY_LOGIN_MENU}\" \
+             ({} did; the first:\n{})",
+            run.stale.len(),
+            run.stale.first().map(String::as_str).unwrap_or("")
+        ),
+    );
+    match &run.answered {
+        Ok(screen) => {
+            log.line(format!("== after the prompt\n{screen}"));
+            log.check(
+                !screen.contains(AGY_NOT_SIGNED_IN),
+                "the answered screen does not say agy is not signed in",
+            );
+        }
+        Err(screen) => log.fail(format!("no simulated answer on the screen:\n{screen}")),
+    }
+    let requests: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.style == Style::Google)
+        .collect();
+    log.check(
+        requests.iter().any(|record| {
+            record.path.starts_with("/v1internal:streamGenerateContent") && record.status == 200
+        }),
+        "agy's turn reached the simulated Cloud Code",
+    );
+    log.check(
+        !requests.is_empty()
+            && requests.iter().all(|record| {
+                record.authorization.starts_with("Bearer google-at-")
+                    && !record.authorization.contains(PLACEHOLDER)
+                    && !record.authorization.contains("fake-device-users-own")
+            }),
+        format!(
+            "every request upstream carried the proxy's access token, never the placeholder or \
+             the device user's login: {:?}",
+            requests.iter().map(|record| &record.authorization).collect::<Vec<_>>()
+        ),
+    );
+}
+
+/// The requests Claude Code 2.1.312 makes on a claude.ai subscription that
+/// the proxy refused before decision Q104 (`remote_proxy_path_refused`), as
+/// `(method, path)`.
+const CLAUDE_Q104_CONNECTOR_REQUESTS: &[(&str, &str)] = &[
+    ("POST", "/api/artifacts/mcp"),
+    ("GET", "/mcp-registry/v0/servers"),
+    ("GET", "/api/frame/contract/latest"),
+];
+
+/// Decision Q104, with the real Claude Code TUI in the fleet's environment:
+/// `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host` (the `ai --ah-lite claude` composition) on the
+/// proxy host's held claude.ai login and on its setup token, without the
+/// hermetic switches that turn Claude Code's non-essential traffic,
+/// telemetry and auto-updater off (only the relay's local-tunnel seam keeps
+/// the run off the network). For each account:
+///
+/// - a submitted prompt is answered through the proxy, whose model requests
+///   upstream carry the account's credential, never a placeholder or the
+///   user's own login;
+/// - none of the claude.ai connector requests Claude Code makes on a
+///   subscription ([`CLAUDE_Q104_CONNECTOR_REQUESTS`]) is refused
+///   `remote_proxy_path_refused`, and those it made were forwarded;
+/// - the relay's tunnel log (`relay-tunnels.jsonl`) records every request
+///   Claude Code made through it: every provider tunnel opened, and the only
+///   refusals the hosts the test seam keeps off the network, each with its
+///   host and code;
+/// - Claude Code runs with its auto-updater disabled by the launch itself
+///   (`DISABLE_AUTOUPDATER=1`), which the environment given to `ah` does not
+///   set.
+///
+/// `AH_CLAUDE_BINARY` picks the Claude Code (the fleet's 2.1.312 reproduces
+/// the operator's report); `AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing
+/// binary into a failure. Mocks: the rotating provider and the test server
+/// behind it, as for every test of this file; the agent and `ah` are real.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal()
+ {
+    let name = "e2e_real_claude_tui_in_the_fleet_environment";
+    let Some((real, version)) = real_claude() else {
+        return;
+    };
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        missing_agent(&format!("{name}: tmux is not installed"));
+        return;
+    }
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {} ({version})", real.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    // The fleet's environment: no `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+    // `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING` or `DISABLE_AUTOUPDATER`.
+    let fleet_env: &[(&str, &str)] = &[
+        (
+            llm_api_proxy::remote::relay::REFUSE_LOCAL_TUNNELS_TEST_ENV,
+            "1",
+        ),
+        ("AH_DISABLE_KEYCHAIN_FALLBACK", "1"),
+    ];
+    for account in [HELD_CLAUDE, CLAUDE_SETUP_ACCOUNT] {
+        let sent = sim.inferences().len();
+        let refused_before = path_refusals(&proxy).len();
+        let run = run_real_claude_tui(
+            &mut log,
+            work.path(),
+            &real,
+            &server,
+            &proxy,
+            account,
+            Some("Reply with one short sentence."),
+            fleet_env,
+        )
+        .await;
+        log_records(&mut log, &sim, &proxy);
+        let requests = claude_model_requests(&sim, sent);
+        log.check(
+            requests.iter().any(|(status, _, _)| *status == 200)
+                && requests.iter().all(|(_, _, authorization)| {
+                    !authorization.contains(PLACEHOLDER)
+                        && !authorization.contains("fake-device-users-own-login")
+                }),
+            format!("{account}: the model requests reached the provider with the account's credential: {requests:?}"),
+        );
+        let refused: Vec<String> = path_refusals(&proxy).into_iter().skip(refused_before).collect();
+        log.line(format!("{account}: paths the proxy refused: {refused:?}"));
+        for (method, path) in CLAUDE_Q104_CONNECTOR_REQUESTS {
+            log.check(
+                !refused.iter().any(|line| {
+                    line.contains(&format!("method={method}"))
+                        && line.contains(&format!("path={path}"))
+                }),
+                format!("{account}: {method} {path} is not refused"),
+            );
+        }
+        let tunnels = &run.tunnels;
+        log.check(
+            tunnels
+                .iter()
+                .any(|line| line["host"] == "api.anthropic.com" && line["outcome"] == "tunnelled"),
+            format!("{account}: the relay's tunnel log records the provider tunnels"),
+        );
+        log.check(
+            tunnels.iter().all(|line| {
+                line["outcome"] == "tunnelled"
+                    || (line["route"] == "device"
+                        && line["code"] == "remote_relay_tunnel_refused"
+                        && line["host"].as_str().is_some_and(|host| !host.is_empty()))
+            }),
+            format!(
+                "{account}: the relay refused nothing but the hosts the test seam keeps off the \
+                 network, each logged with its host and code: {tunnels:?}"
+            ),
+        );
+        log.check(
+            run.updater_disabled,
+            format!("{account}: Claude Code ran with DISABLE_AUTOUPDATER=1, set by the launch"),
+        );
+    }
+    // The forwarded connector requests (vacuity: the TUI did make them).
+    let forwarded: Vec<String> = proxy
+        .capture_log()
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}",
+                entry["method"].as_str().unwrap_or(""),
+                entry["path"].as_str().unwrap_or("")
+            )
+        })
+        .filter(|request| {
+            CLAUDE_Q104_CONNECTOR_REQUESTS
+                .iter()
+                .any(|(method, path)| request == &format!("{method} {path}"))
+        })
+        .collect();
+    log.line(format!("forwarded connector requests: {forwarded:?}"));
+    log.check(
+        !forwarded.is_empty(),
+        "Claude Code made at least one of the connector requests, and the proxy forwarded it",
+    );
+}
+
+/// The proxy's `remote_proxy_path_refused` log lines, without colour.
+fn path_refusals(proxy: &Proxy) -> Vec<String> {
+    proxy
+        .output()
+        .lines()
+        .map(strip_ansi)
+        .filter(|line| line.contains("remote_proxy_path_refused"))
+        .collect()
+}
+
+/// Every line of the relay tunnel logs (decision Q104) under `device`'s
+/// relay output directory.
+fn relay_tunnel_log(device: &Device) -> Vec<Value> {
+    files_under(&[device.relay_out.as_path()])
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME)
+        })
+        .flat_map(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }

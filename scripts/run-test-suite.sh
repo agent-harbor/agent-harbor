@@ -573,12 +573,33 @@ if [[ -n "${_wt_root:-}" ]]; then
     "$_inherited_log_file" == "$_inherited_test_tmpdir/ah-logs/agent-harbor.log") ]]; then
     export AH_LOG_FILE="$AH_TEST_TMPDIR/ah-logs/agent-harbor.log"
   fi
+  # The per-user cache, data and state roots, which `AH_HOME` does not move
+  # either: the VM image cache (`vm-images/index.json`) and build work dirs
+  # (`vm-work/`) live under `$XDG_CACHE_HOME/agent-harbor`, and other stores
+  # under `$XDG_DATA_HOME` / `$XDG_STATE_HOME` (falling back to `~/.cache`,
+  # `~/.local/share`, `~/.local/state`). An inherited value is not kept: on a
+  # Windows host with a user-wide `XDG_CACHE_HOME=%LOCALAPPDATA%` that inherited
+  # value is the developer's real profile, which the VM build tests filled
+  # with `ah-macos-tahoe-smoke` index entries. A run that wants other roots
+  # names them for the suite explicitly with `AH_TEST_XDG_CACHE_HOME`,
+  # `AH_TEST_XDG_DATA_HOME` or `AH_TEST_XDG_STATE_HOME`.
+  #
+  # `XDG_CONFIG_HOME` is left alone: Agent Harbor's own configuration is
+  # already isolated by `AH_HOME` (the first step of the user-config
+  # resolution), while git, gh and nix read their configuration there, and
+  # tests that commit or fetch need the developer's.
+  export XDG_CACHE_HOME="${AH_TEST_XDG_CACHE_HOME:-$AH_TEST_TMPDIR/xdg-cache}"
+  export XDG_DATA_HOME="${AH_TEST_XDG_DATA_HOME:-$AH_TEST_TMPDIR/xdg-data}"
+  export XDG_STATE_HOME="${AH_TEST_XDG_STATE_HOME:-$AH_TEST_TMPDIR/xdg-state}"
   mkdir -p \
     "$AH_HOME" \
     "$(dirname "$AH_DAEMON_CONTROL_SOCK")" \
     "$AH_SOCKET_DIR" \
     "$AH_SANDBOX_CHROOT_STAGING" \
-    "$(dirname "$AH_LOG_FILE")"
+    "$(dirname "$AH_LOG_FILE")" \
+    "$XDG_CACHE_HOME" \
+    "$XDG_DATA_HOME" \
+    "$XDG_STATE_HOME"
   echo "AH_HOME=$AH_HOME"
   echo "AH_DAEMON_PID_FILE=$AH_DAEMON_PID_FILE"
   echo "AH_DAEMON_CONTROL_SOCK=$AH_DAEMON_CONTROL_SOCK"
@@ -586,6 +607,9 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "AH_SOCKET_DIR=$AH_SOCKET_DIR"
   echo "AH_SANDBOX_CHROOT_STAGING=$AH_SANDBOX_CHROOT_STAGING"
   echo "AH_LOG_FILE=$AH_LOG_FILE"
+  echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+  echo "XDG_DATA_HOME=$XDG_DATA_HOME"
+  echo "XDG_STATE_HOME=$XDG_STATE_HOME"
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────
@@ -645,11 +669,21 @@ probe_agent_binary() {
   fi
 }
 
-probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
-  "OpenCode binary pre-flight"
+# A wrapper started from inside a run (the cargo-test-catalog checks start
+# dozens) inherits the outer run's results: each incompatibility variable the
+# outer probe set, and this marker that it probed. `opencode-local --version`
+# alone took 3s of a bare 7.4s wrapper run on hms (2026-10-29, load ~65), and
+# up to its 5s bound under load. Measured on the ten wrapper-spawning checks in
+# nextest_resource_config_tests at load 60-68: without this, three of them hit
+# their 60s budget; with it, the slowest took 41s.
+if [[ -z "${AH_TEST_AGENT_BINARY_PROBES_DONE:-}" ]]; then
+  probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
+    "OpenCode binary pre-flight"
 
-probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
-  "Grok Build CLI binary pre-flight"
+  probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
+    "Grok Build CLI binary pre-flight"
+  export AH_TEST_AGENT_BINARY_PROBES_DONE=1
+fi
 
 # ── Pre-flight: FUSE runtime availability ────────────────────────────────
 # Most macOS developers do NOT have macFUSE installed (it needs a system

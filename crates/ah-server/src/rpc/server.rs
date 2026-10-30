@@ -16,10 +16,11 @@ use ah_core::control_plane_wire::{
     MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
     MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
     PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
-    SaveDraftResponse, SendPromptResponse, SessionStreamFramePush, SetMcpConfigPathResponse,
-    StopTaskResponse, SubscribeAckResponse, SubscribeSessionEventsRequest,
-    SubscribeSessionEventsResponse, TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
-    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE, UnsubscribeSessionEventsResponse,
+    SaveDraftResponse, SendPromptResponse, SessionRouteResponse, SessionStreamFramePush,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
+    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -35,6 +36,7 @@ use ah_rest_client::{RestClient, auth::AuthConfig};
 
 use crate::adaptive_stream::ElevatedFrame;
 use crate::server_pool::ServerConnectionStatus;
+use crate::session_router::{SessionOperation, SessionRequest, SessionRouteReply};
 use crate::upstream::{RemoteSessionsSnapshot, UpstreamBroker};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -776,9 +778,10 @@ fn mint_ui_credential(
 /// The production daemon's control-socket surface: everything
 /// [`serve_control_socket_with_remote_tunnel_and_fleet`] serves, plus SDS5's
 /// `MintUiCredential` for the attested `control_peer`, plus
-/// Federated-Remote-Daemon M1's `GetServerConnections` and M2's
+/// Federated-Remote-Daemon M1's `GetServerConnections`, M2's
 /// `SubscribeSessionEvents` / `UnsubscribeSessionEvents` / `GetRemoteSessions`
-/// from `upstream`.
+/// and M3's routed `GetSession` / `StopSession` / `SendSessionPrompt` /
+/// `GetSessionDiff` / `GetSessionTimeline` from `upstream`.
 pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
@@ -926,40 +929,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                     )
                     .await;
 
-                    // Drop the Arc<Mutex<_>> wrapping the writer so we can
-                    // unwrap to the raw write half and reunite with the
-                    // reader. There are no outstanding clones of `writer`
-                    // because `OpenSessionSocketTunnel` is dispatched inline
-                    // (no spawned subscription tasks share the writer at
-                    // this point in the loop).
-                    let writer = match Arc::try_unwrap(writer) {
-                        Ok(mu) => mu.into_inner(),
-                        Err(_arc) => {
-                            warn!(
-                                "session-socket tunnel: writer Arc has outstanding clones; aborting tunnel handoff"
-                            );
-                            return Ok(());
-                        }
-                    };
-                    let control_stream: BoxedIpcStream = reader.unsplit(writer);
-
-                    // Bridge bytes between the follower (control stream) and
-                    // the resolved executor session socket — a local UDS or a
-                    // remote QUIC bidi stream, transparently. Either direction
-                    // closing tears down the tunnel.
-                    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
-                    let (mut exec_r, mut exec_w) = tokio::io::split(target);
-
-                    let c_to_e = async move {
-                        let _ = tokio::io::copy(&mut ctrl_r, &mut exec_w).await;
-                        let _ = exec_w.shutdown().await;
-                    };
-                    let e_to_c = async move {
-                        let _ = tokio::io::copy(&mut exec_r, &mut ctrl_w).await;
-                        let _ = ctrl_w.shutdown().await;
-                    };
-
-                    tokio::join!(c_to_e, e_to_c);
+                    bridge_control_stream(reader, writer, target, "session-socket tunnel").await;
                     return Ok(());
                 }
                 Err(err) => {
@@ -978,6 +948,38 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             }
         }
 
+        // Self-Hosted-Fleet M13: a routed terminal attach. On a `remote`
+        // reply the connection becomes the attached terminal, exactly like a
+        // session-socket tunnel; any other reply keeps it in request mode.
+        if let ControlRequest::AttachSessionTerminal(r) = &req {
+            let request_id = r.request_id;
+            // The tunnel takes the connection's writer for itself, which it
+            // cannot while an elevated subscription's forwarder shares it.
+            let (result, target) = if Arc::strong_count(&writer) > 1 {
+                (
+                    Err("attach on a control connection of its own (this one has \
+                         subscriptions)"
+                        .to_string()),
+                    None,
+                )
+            } else {
+                attach_session_terminal(r, upstream.as_ref()).await
+            };
+            send(
+                &writer,
+                ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+                    request_id,
+                    result_json: encode_route_result(result),
+                }),
+            )
+            .await;
+            if let Some(target) = target {
+                bridge_control_stream(reader, writer, target, "remote terminal attach").await;
+                return Ok(());
+            }
+            continue;
+        }
+
         dispatch(
             req,
             task_manager.clone(),
@@ -988,6 +990,70 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             upstream.as_ref(),
         )
         .await;
+    }
+}
+
+/// Hand the control connection over to a raw byte tunnel to `target`: once
+/// the reply that announced it is written, every byte the peer sends goes to
+/// `target` and every byte `target` produces goes to the peer, until either
+/// side closes. Shared by `OpenSessionSocketTunnel` (a local or executor
+/// session socket) and Self-Hosted-Fleet M13's `AttachSessionTerminal` (a
+/// remote session's terminal on its server).
+async fn bridge_control_stream(
+    reader: tokio::io::ReadHalf<BoxedIpcStream>,
+    writer: Arc<Mutex<ControlWriter>>,
+    target: BoxedIpcStream,
+    what: &str,
+) {
+    // Unwrap the shared writer to reunite it with the reader. Both callers
+    // run inline in the connection loop and check that no subscription
+    // forwarder holds a clone, so this succeeds; if it ever did not, the
+    // tunnel is abandoned rather than interleaved with pushes.
+    let writer = match Arc::try_unwrap(writer) {
+        Ok(mu) => mu.into_inner(),
+        Err(_arc) => {
+            warn!("{what}: the connection's writer is shared; aborting the handoff");
+            return;
+        }
+    };
+    let control_stream: BoxedIpcStream = reader.unsplit(writer);
+
+    // Either direction closing tears the tunnel down.
+    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
+    let (mut target_r, mut target_w) = tokio::io::split(target);
+    let peer_to_target = async move {
+        let _ = tokio::io::copy(&mut ctrl_r, &mut target_w).await;
+        let _ = target_w.shutdown().await;
+    };
+    let target_to_peer = async move {
+        let _ = tokio::io::copy(&mut target_r, &mut ctrl_w).await;
+        let _ = ctrl_w.shutdown().await;
+    };
+    tokio::join!(peer_to_target, target_to_peer);
+    debug!("{what} ended");
+}
+
+/// Self-Hosted-Fleet M13: resolve and open the terminal an
+/// `AttachSessionTerminal` asks for. The stream is `Some` exactly when the
+/// reply is `remote`.
+async fn attach_session_terminal(
+    request: &ah_core::control_plane_wire::AttachSessionTerminalRequest,
+    upstream: Option<&UpstreamBroker>,
+) -> (Result<SessionRouteReply, String>, Option<BoxedIpcStream>) {
+    let Some(upstream) = upstream else {
+        return (Err(SERVER_POOL_UNCONFIGURED.to_string()), None);
+    };
+    let options: crate::upstream::TerminalAttachOptions =
+        match serde_json::from_slice(&request.options_json) {
+            Ok(options) => options,
+            Err(error) => return (Err(format!("decode the attach options: {error}")), None),
+        };
+    let session_id = String::from_utf8_lossy(&request.session_id).to_string();
+    let server = String::from_utf8_lossy(&request.server).to_string();
+    let server = (!server.is_empty()).then_some(server);
+    match upstream.open_terminal(&session_id, server.as_deref(), options).await {
+        Ok((reply, stream)) => (Ok(reply), stream),
+        Err(error) => (Err(error), None),
     }
 }
 
@@ -1622,8 +1688,99 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 }
             }
         }
+        // Federated-Remote-Daemon M3: routed session operations.
+        ControlRequest::GetSession(r) => {
+            let id = r.request_id;
+            let request = routed_request(&r.session_id, &r.server, Ok(SessionOperation::Get));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSession(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::StopSession(r) => {
+            let id = r.request_id;
+            let reason = String::from_utf8_lossy(&r.reason).to_string();
+            let operation = SessionOperation::Stop {
+                reason: (!reason.is_empty()).then_some(reason),
+            };
+            let request = routed_request(&r.session_id, &r.server, Ok(operation));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::StopSession(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SendSessionPrompt(r) => {
+            let id = r.request_id;
+            let operation = serde_json::from_slice(&r.prompt_json)
+                .map(SessionOperation::Prompt)
+                .map_err(|e| format!("decode the SessionPromptRequest: {e}"));
+            let request = routed_request(&r.session_id, &r.server, operation);
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::SendSessionPrompt(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::GetSessionDiff(r) => {
+            let id = r.request_id;
+            let path = String::from_utf8_lossy(&r.path).to_string();
+            let query = if r.query_json.is_empty() {
+                Ok(Default::default())
+            } else {
+                serde_json::from_slice(&r.query_json)
+                    .map_err(|e| format!("decode the SessionFileDiffQuery: {e}"))
+            };
+            let operation = query.map(|query| SessionOperation::Diff {
+                path: (!path.is_empty()).then_some(path),
+                query,
+            });
+            let request = routed_request(&r.session_id, &r.server, operation);
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSessionDiff(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::GetSessionTimeline(r) => {
+            let id = r.request_id;
+            let request = routed_request(&r.session_id, &r.server, Ok(SessionOperation::Timeline));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSessionTimeline(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
         // Answered by the connection loop, which holds the state they need;
         // they never reach here.
+        ControlRequest::AttachSessionTerminal(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(r.request_id, "AttachSessionTerminal is per connection"),
+            )
+            .await;
+        }
         ControlRequest::SubscribeSessionEvents(r) => {
             send(
                 &writer,
@@ -1642,6 +1799,49 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             .await;
         }
     }
+}
+
+/// A [`SessionRequest`] from a routed request's wire fields; `Err` when the
+/// operation's payload did not decode.
+fn routed_request(
+    session_id: &[u8],
+    server: &[u8],
+    operation: Result<SessionOperation, String>,
+) -> Result<SessionRequest, String> {
+    let server = String::from_utf8_lossy(server).to_string();
+    Ok(SessionRequest {
+        session_id: String::from_utf8_lossy(session_id).to_string(),
+        server: (!server.is_empty()).then_some(server),
+        operation: operation?,
+    })
+}
+
+/// Federated-Remote-Daemon M3: run `request` through the routing table and
+/// encode the `Result<SessionRouteReply, String>` the reply carries. A daemon
+/// without an upstream broker answers `Err`, so the caller keeps its local
+/// path.
+async fn route_session(
+    upstream: Option<&UpstreamBroker>,
+    request: Result<SessionRequest, String>,
+) -> Vec<u8> {
+    let result: Result<SessionRouteReply, String> = match (upstream, request) {
+        (None, _) => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+        (Some(_), Err(error)) => Err(error),
+        (Some(upstream), Ok(request)) => upstream.router().route(&request).await,
+    };
+    encode_route_result(result)
+}
+
+/// The `result_json` of a [`SessionRouteResponse`].
+fn encode_route_result(result: Result<SessionRouteReply, String>) -> Vec<u8> {
+    serde_json::to_vec(&result).unwrap_or_else(|e| {
+        // A reply is plain data; this cannot fail, but never leave the
+        // caller without an answer.
+        serde_json::to_vec(&Err::<SessionRouteReply, String>(format!(
+            "encode the routed session reply: {e}"
+        )))
+        .unwrap_or_default()
+    })
 }
 
 /// One connection's elevated session subscriptions, by subscription id. Each

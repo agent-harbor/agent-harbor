@@ -255,6 +255,19 @@ impl HealthArgs {
         #[cfg(unix)]
         let leaks_report = leaks::collect().await;
 
+        // Executor-Enrollment §3.1.1: whether the account agent sessions run
+        // as here can become root, and so read an executor identity key on this
+        // host. Informational, never fatal to the exit status.
+        let session_root =
+            tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+                .await
+                .unwrap_or_else(|error| {
+                    ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                        None,
+                        format!("the probe did not complete: {error}"),
+                    )
+                });
+
         // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
         let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
         if let Err(error) = &proxy_trust_checks {
@@ -315,6 +328,10 @@ impl HealthArgs {
                     "local_state".to_string(),
                     serde_json::to_value(&local_state).unwrap_or_default(),
                 );
+                map.insert(
+                    "session_root".to_string(),
+                    serde_json::to_value(&session_root).unwrap_or_default(),
+                );
                 #[cfg(unix)]
                 map.insert(
                     "leaks".to_string(),
@@ -364,6 +381,10 @@ impl HealthArgs {
             }
             print!("{}", environment::format_human(&environment_caps));
             print!("{}", local_state::format_human(&local_state));
+            print!(
+                "{}",
+                crate::server::session_root_probe::format_human(&session_root)
+            );
             #[cfg(unix)]
             print!("{}", leaks::format_human(&leaks_report));
             match &proxy_trust_checks {

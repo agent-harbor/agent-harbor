@@ -427,6 +427,28 @@ impl PlaceholderDescriptor {
         }
     }
 
+    /// The OpenCode provider id a device's OpenCode reaches this login
+    /// through: `openai` for a held ChatGPT login and `xai` for a held
+    /// SuperGrok login (the families of decision Q39), the gateway or Copilot
+    /// provider of an OpenCode key; the provider whose models the session
+    /// must run (decision Q106). `None` for a login OpenCode cannot use.
+    pub fn opencode_provider(&self) -> Option<&str> {
+        use crate::opencode_login::{OPENAI_PROVIDER, XAI_PROVIDER};
+        match self {
+            Self::CodexChatgpt { .. } => Some(OPENAI_PROVIDER),
+            Self::GrokOidc { .. } => Some(XAI_PROVIDER),
+            Self::OpencodeKey { provider } => Some(provider.as_str()),
+            Self::AgyGoogle { .. }
+            | Self::GeminiGoogle {}
+            | Self::Amp { .. }
+            | Self::ClaudeAiOauth { .. }
+            | Self::ClaudeOauthToken {}
+            | Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {} => None,
+        }
+    }
+
     /// The agent whose login this is.
     pub fn agent(&self) -> AgentSoftware {
         match self {
@@ -1449,6 +1471,55 @@ mod tests {
             AgentSoftware::Opencode,
             &json!({"opencode": {"type": "api", "key": "fake-zen"}})
         ));
+    }
+
+    /// Q106: the provider whose models a device's OpenCode runs is the one its
+    /// placeholder login is filed under (the only key of
+    /// `OPENCODE_AUTH_CONTENT`): `openai` for a held ChatGPT login, `xai` for
+    /// a held SuperGrok login, the key's own for a gateway or Copilot key, and
+    /// none for a login OpenCode cannot use.
+    #[test]
+    fn opencode_provider_is_the_provider_of_the_opencode_login() {
+        let mut descriptors = vec![
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None,
+            },
+            PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".into(),
+                client_id: "fake-client".into(),
+            },
+            PlaceholderDescriptor::agy_google(),
+            PlaceholderDescriptor::GeminiGoogle {},
+            PlaceholderDescriptor::Amp { oauth: false },
+            PlaceholderDescriptor::ClaudeOauthToken {},
+            PlaceholderDescriptor::Copilot {},
+        ];
+        descriptors.extend(OPENCODE_KEY_PROVIDERS.iter().map(|provider| {
+            PlaceholderDescriptor::OpencodeKey {
+                provider: (*provider).into(),
+            }
+        }));
+        for descriptor in descriptors {
+            let content = descriptor.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME);
+            let keys: Option<Vec<String>> = content
+                .as_ref()
+                .map(|content| content.as_object().expect("object").keys().cloned().collect());
+            assert_eq!(
+                descriptor.opencode_provider().map(|provider| vec![provider.to_string()]),
+                keys,
+                "{}",
+                descriptor.shape()
+            );
+        }
+        assert_eq!(
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None
+            }
+            .opencode_provider(),
+            Some("openai")
+        );
     }
 
     /// G6: an Amp account's descriptor names Amp's session-scoped hosts; the

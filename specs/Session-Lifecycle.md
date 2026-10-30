@@ -143,6 +143,14 @@ anywhere in the product surface. A recorder or raw terminal connection is still 
 structured-prompt consumer, and it never acknowledges a structured frame on a consumer's
 behalf; it is a second, weaker transport, not a substitute acknowledgement.
 
+**A structured-prompt consumer that stops still answers for what it took.** When its
+launcher ends (a headless turn that fails at once ends the session right after the
+prompt that started it), the consumer stops reading new frames but first acknowledges
+every frame it already read: `delivered` for one it dispatched to the agent, and an
+ambiguous outcome for one it queued and never dispatched. It never closes the connection
+on a frame it took without answering it, because the sender can then only report
+`delivery_uncertain` for a prompt the agent in fact received.
+
 This makes delivery **liveness-agnostic to the caller**. The caller does not need to know
 whether an agent process is alive, or which kind of launcher started it; the `Session`
 decides whether to push -- over the structured consumer or the terminal -- or to resume.
@@ -168,6 +176,46 @@ switch-os materialization) has nothing to run non-interactively and opens the se
 interactively, waiting for input. The resumed process is a new `RunningAgent` adopted by the same
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
+
+**The workspace a resume branches from.** A resumed session continues from its own workspace,
+never from the repository it was made from. The snapshot provider is the one that made the
+workspace when the session's recorded working-copy mode names it (`git_worktree` is the Git
+provider's); otherwise it is detected from the workspace's path.
+- On the Git and Btrfs providers the resume snapshots the dormant workspace with that provider
+  and branches the resumed workspace from the snapshot: a Git worktree for Git, a copy-on-write
+  clone for Btrfs. ZFS keeps its durable brancher.
+- A workspace that no longer exists, or that the provider cannot snapshot, refuses the resume with
+  the provider's reason. The session stays `Dormant` (a parked one stays due), and the server
+  keeps serving. A resume never ends the server.
+
+**The relaunch runs as the first launch did.** It gets the same sandbox, tool allow-list,
+Extensions, model and the task's LLM provider (endpoint and credential), through the same code
+path.
+- The session record stores the provider's endpoint, API style and model, never a configured
+  credential.
+- The credential is sealed in the device vault when the session is created, as a session
+  credential that is never synced
+  ([Credential-Threat-Model.md](Credential-Threat-Model.md) control 14).
+- A relaunch after a server restart, which has no key in memory, opens it from the vault. A vault
+  that does not unlock, or holds no entry for the session, refuses the relaunch with the reason.
+  It never starts without the key or with another credential.
+- The entry is removed when the session completes, fails (a launch refused before it started
+  included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it, so
+  resuming a session that already completed, after a restart, is refused for want of its key.
+- The removal is made at the one point every status write passes, the server's session lifecycle
+  journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
+  (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
+  also forgets the entry of every session that is gone or has ended (while it was down, or by
+  another process).
+- A session's end reaches its durable event log about a second before its row (measured 0.6 to
+  1.1 s); the REST API reports the end from the event meanwhile. A daemon stopped in between
+  leaves the row `running`. At the next start, before the remaining `running` rows are marked
+  `stopped` (`Dormant`), a `running` row whose latest status event is `completed`, `failed` or
+  `cancelled` takes that status, ended at that event's time
+  (`ah_rest_server::startup_reconciliation`). So a session that finished is not made resumable,
+  the API reports the same end before and after the restart, and the start-up pass above removes
+  its entry. A session interrupted while it ran (its latest status event not terminal) is
+  `Dormant` as before.
 
 **Preserving the session's `associated_account` across fork, crash restore, and resume** ✓
 (Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements),

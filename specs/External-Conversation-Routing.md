@@ -1046,6 +1046,18 @@ through a different `MessageHandler`. It needs:
 - A persistent **session-level pinned workspace** so multi-turn
   conversations don't re-ask. Stored on the M0 idle-window
   `session_id` so the existing 30-min clustering still applies.
+- **☐ Stale conversation resumption via Fork-from-Main-Manager (`FM-AREQ27`)**:
+  While a conversation thread is active within the 30-minute stickiness window
+  (`conversation-stickiness-secs`) and the workspace's canonical Manager session has
+  not rolled over, follow-up turns stay sticky to the conversation's Manager fork.
+  When a user resumes a conversation thread that has been idle beyond the stickiness
+  window (or after the canonical Manager has received `ah agent monitor` updates or
+  performed a zero-compaction rolling restart), continuing inside the old fork would
+  miss recent fleet/spec state and hit an expired prompt cache. Instead, the router
+  **forks the latest state of the canonical Manager session** (`FM-AREQ25`) and injects
+  a reference to the old conversation (`prior_session_id`, transcript path, and the
+  last $M$ turns inline) so the resumed conversation acts on the newest Workspace
+  Index, Manager Behavior Files, and Manager Journal with a warm cache.
 
 This is a meaty piece; it gets its own milestone file when the work
 starts. The Telegram-Chat M2 `AckHandler` and conversation dispatch stay as

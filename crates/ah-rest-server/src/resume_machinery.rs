@@ -55,10 +55,10 @@ use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
 };
-use ah_fs_snapshots::resource_provider::zfs_identity::{
-    ZFS_BRANCH_MARKER, zfs_clone_owning_branch,
-};
-use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
+use ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER;
+#[cfg(any(all(feature = "zfs", unix), test))]
+use ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_owning_branch;
+use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef, WorkingCopyMode};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
 use ah_rest_api_contract::SessionLogLevel;
@@ -90,6 +90,11 @@ pub struct ResumeContext {
     /// Absolute path to the session's workspace (the filesystem the fork
     /// snapshot is branched from).
     pub workspace_path: PathBuf,
+    /// The snapshot provider the session's workspace was made with, when its
+    /// recorded working-copy mode names one ([`workspace_provider_for_mode`]):
+    /// a Git worktree is branched by the Git provider whatever file system it
+    /// is on. `None` lets the provider be detected from the workspace's path.
+    pub workspace_provider: Option<SnapshotProviderKind>,
     /// The persisted AHR event stream, in order — the canonical history the
     /// resumed process continues from.
     pub history: Vec<RestSessionEvent>,
@@ -118,17 +123,103 @@ impl ResumeContext {
         let agent_name = software.cli_arg().to_string();
         let agent_type = agent_type_for_name(&agent_name);
         let workspace_path = PathBuf::from(&internal.session.workspace.mount_path);
+        let workspace_provider =
+            workspace_provider_for_mode(&internal.session.workspace.snapshot_provider);
         Self {
             session_id: session_id.to_string(),
             resume_generation,
             agent_type,
             agent_name: Some(agent_name),
             workspace_path,
+            workspace_provider,
             history,
             observed_timeline: internal.observed_timeline.clone(),
             queued_messages,
         }
     }
+}
+
+/// The snapshot provider a session's recorded working-copy mode
+/// (`WorkspaceInfo::snapshot_provider`) says its workspace was made with, when
+/// it says one: `git_worktree` (the CLI's `worktree`) is the Git provider's
+/// (`provision_workspace` passes `--fs-snapshots git` for it). Every other mode
+/// leaves the provider to detection.
+pub fn workspace_provider_for_mode(mode: &str) -> Option<SnapshotProviderKind> {
+    match mode {
+        "git_worktree" | "worktree" => Some(SnapshotProviderKind::Git),
+        _ => None,
+    }
+}
+
+/// The working-copy mode a provider branches a resumed session's workspace
+/// in: a Git worktree for Git, a copy-on-write clone for Btrfs.
+fn resume_branch_mode(kind: &SnapshotProviderKind) -> WorkingCopyMode {
+    match kind {
+        SnapshotProviderKind::Git => WorkingCopyMode::Worktree,
+        _ => WorkingCopyMode::CowOverlay,
+    }
+}
+
+/// The brancher a resume on the Git or Btrfs provider uses: it snapshots the
+/// dormant session's own workspace with that provider, which records what
+/// the provider needs to branch from it (`shadow_repo`, `snapshot_path`), and
+/// branches the resumed workspace from that snapshot. The reference the
+/// forker passes in names no snapshot ([`starting_snapshot_ref`]); before
+/// this brancher it reached these providers as is, and the Btrfs provider
+/// panicked on it while the Git provider refused it, so no dormant session on
+/// either could be woken. A workspace that is gone, or that the provider
+/// cannot snapshot, refuses the resume with the provider's reason.
+fn own_workspace_brancher(
+    provider: Arc<dyn FsSnapshotProvider>,
+    workspace: PathBuf,
+    session_id: String,
+) -> ah_core::session_forker::SessionWorkspaceBrancher {
+    Arc::new(move |_unused_reference, _requested_mode| {
+        let provider = Arc::clone(&provider);
+        let workspace = workspace.clone();
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let kind = provider.kind();
+                let mode = resume_branch_mode(&kind);
+                if !workspace.is_dir() {
+                    return Err(ah_fs_snapshots::Error::provider(format!(
+                        "the dormant session's workspace {} no longer exists",
+                        workspace.display()
+                    )));
+                }
+                let own = ah_fs_snapshots::PreparedWorkspace {
+                    exec_path: workspace,
+                    working_copy: mode,
+                    provider: kind,
+                    cleanup_token: String::new(),
+                };
+                let label = format!("resume {session_id}");
+                let snapshot = provider.snapshot_now(&own, Some(&label))?;
+                provider.branch_from_snapshot(&snapshot, mode)
+            })
+            .await
+            .map_err(|error| {
+                ah_fs_snapshots::Error::provider(format!(
+                    "the resume branch worker failed: {error}"
+                ))
+            })?
+        })
+    })
+}
+
+/// The production [`KindProviderFactory`]: [`ah_fs_snapshots::provider_for_kind`].
+pub fn production_kind_provider_factory() -> KindProviderFactory {
+    Arc::new(|workspace: &std::path::Path, kind: SnapshotProviderKind| {
+        ah_fs_snapshots::provider_for_kind(workspace, kind.clone())
+            .map(Arc::from)
+            .map_err(|e| {
+                RunningAgentError::Transport(format!(
+                    "no {kind:?} snapshot provider for workspace {}: {e}",
+                    workspace.display()
+                ))
+            })
+    })
 }
 
 /// The `kind` of the `Orchestration` event that records how a restore
@@ -243,6 +334,19 @@ pub trait ResumeLauncher: Send + Sync {
 /// provider that branches into a real temp workspace.
 pub type ProviderFactory =
     Arc<dyn Fn(&std::path::Path) -> RunningAgentResult<Arc<dyn FsSnapshotProvider>> + Send + Sync>;
+
+/// Factory that resolves the snapshot provider of a given kind for a session's
+/// workspace ([`ResumeContext::workspace_provider`]). Production uses
+/// [`ah_fs_snapshots::provider_for_kind`]; without one the
+/// [`ProviderFactory`] is used for every workspace.
+pub type KindProviderFactory = Arc<
+    dyn Fn(
+            &std::path::Path,
+            SnapshotProviderKind,
+        ) -> RunningAgentResult<Arc<dyn FsSnapshotProvider>>
+        + Send
+        + Sync,
+>;
 
 /// Factory that resolves an [`AgentExecutor`] by name for the `import_session`
 /// step. Defaults to [`ah_agents::agent_by_name`] in production; tests inject a
@@ -672,6 +776,7 @@ impl RunningAgent for ZfsOwnedRunningAgent {
 /// runs the full recipe and returns the adopted handle.
 pub struct ProductionResumeMachinery {
     provider_factory: ProviderFactory,
+    kind_provider_factory: Option<KindProviderFactory>,
     launcher: Arc<dyn ResumeLauncher>,
     zfs_allocator: Arc<dyn ZfsResumeAllocator>,
     zfs_substrate: Arc<dyn ZfsResumeSubstrate>,
@@ -695,6 +800,7 @@ impl ProductionResumeMachinery {
     pub fn new(provider_factory: ProviderFactory, launcher: Arc<dyn ResumeLauncher>) -> Self {
         Self {
             provider_factory,
+            kind_provider_factory: None,
             launcher,
             zfs_allocator: Arc::new(ProductionZfsResumeAllocator),
             zfs_substrate: Arc::new(ProductionZfsResumeSubstrate),
@@ -727,11 +833,19 @@ impl ProductionResumeMachinery {
         let mut machinery = Self::new(
             provider_factory,
             Arc::new(crate::session_delivery::BridgeLauncher::new(controller)),
-        );
+        )
+        .with_kind_provider_factory(production_kind_provider_factory());
         machinery.owner_liveness = Some(Arc::new(PersistedSessionLiveness {
             store: session_store,
         }));
         machinery
+    }
+
+    /// Resolve a workspace's provider by the kind its session recorded
+    /// ([`ResumeContext::workspace_provider`]) through `factory`.
+    pub fn with_kind_provider_factory(mut self, factory: KindProviderFactory) -> Self {
+        self.kind_provider_factory = Some(factory);
+        self
     }
 
     /// Override the executor factory used for the `import_session` step. Tests
@@ -814,10 +928,14 @@ impl ProductionResumeMachinery {
     fn build_forker(
         &self,
         workspace: &std::path::Path,
+        workspace_provider: Option<SnapshotProviderKind>,
         session_id: &str,
         resume_generation: &str,
     ) -> RunningAgentResult<(SessionForker, Arc<Mutex<Option<ZfsResumeOwnership>>>)> {
-        let provider = (self.provider_factory)(workspace)?;
+        let provider = match (workspace_provider, &self.kind_provider_factory) {
+            (Some(kind), Some(factory)) => factory(workspace, kind)?,
+            _ => (self.provider_factory)(workspace)?,
+        };
         let ownership = Arc::new(Mutex::new(None));
         let mut forker = SessionForker::new(provider.clone());
         if provider.kind() == SnapshotProviderKind::Zfs {
@@ -887,6 +1005,15 @@ impl ProductionResumeMachinery {
                     })
                 });
             forker = forker.with_workspace_brancher(brancher);
+        } else if matches!(
+            provider.kind(),
+            SnapshotProviderKind::Git | SnapshotProviderKind::Btrfs
+        ) {
+            forker = forker.with_workspace_brancher(own_workspace_brancher(
+                provider.clone(),
+                workspace.to_path_buf(),
+                session_id.to_string(),
+            ));
         }
         register_default_writers(&mut forker);
         for (ty, writer) in &self.extra_writers {
@@ -946,8 +1073,12 @@ impl ProductionResumeMachinery {
         // 0. A surviving-but-unmounted ZFS clone is durable state; re-mount it
         //    before resolving the provider against its path.
         ctx.workspace_path = self.remount_unmounted_clone(ctx.workspace_path).await?;
-        let (forker, zfs_ownership) =
-            self.build_forker(&ctx.workspace_path, &ctx.session_id, &ctx.resume_generation)?;
+        let (forker, zfs_ownership) = self.build_forker(
+            &ctx.workspace_path,
+            ctx.workspace_provider.clone(),
+            &ctx.session_id,
+            &ctx.resume_generation,
+        )?;
 
         // 1. Reconstruct the canonical history the resumed process continues from.
         let timeline = reconstruct_timeline(&ctx);
@@ -1239,11 +1370,14 @@ fn unmounted_clone_backing<'a>(workspace: &Path, rows: &'a [ZfsListRow]) -> Opti
 /// snapshot plus the AH identity the daemon compares before adopting an
 /// existing clone (`ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lifecycle`;
 /// `ah:lease-expires` must be locally set and positive).
+// Read by the ZFS re-adoption path (`zfs` feature, Unix) only.
+#[cfg(all(feature = "zfs", unix))]
 const ZFS_CLONE_IDENTITY_PROPERTIES: &str =
     "origin,ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle";
 
 /// The identity a surviving AH ZFS clone carries in its own properties, read
 /// back so the re-adoption request matches the dataset exactly.
+#[cfg(any(all(feature = "zfs", unix), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ZfsCloneIdentity {
     origin: String,
@@ -1259,6 +1393,7 @@ struct ZfsCloneIdentity {
 /// to a parent dataset, and the daemon rightly refuses to adopt on it. The
 /// `ah:branch` must agree with the branch id in the clone's name, so a
 /// mislabelled dataset is never adopted on the strength of its name alone.
+#[cfg(any(all(feature = "zfs", unix), test))]
 fn parse_zfs_clone_identity(clone: &str, output: &str) -> anyhow::Result<ZfsCloneIdentity> {
     let mut values: std::collections::HashMap<&str, (&str, &str)> =
         std::collections::HashMap::new();
@@ -1317,6 +1452,7 @@ fn parse_zfs_clone_identity(clone: &str, output: &str) -> anyhow::Result<ZfsClon
 
 /// The daemon's reply to a clone adoption: the clone's mountpoint, which must
 /// be a usable absolute path (never `-`, `none` or `legacy`).
+#[cfg(any(all(feature = "zfs", unix), test))]
 fn adopted_clone_mountpoint(clone: &str, mountpoint: Option<&str>) -> anyhow::Result<PathBuf> {
     mountpoint
         .map(str::trim)

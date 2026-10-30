@@ -748,6 +748,7 @@ async fn insert_poisoned_task_session_with_branch(
         .session_store
         .insert_session(
             InternalSession {
+                extras_request: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
@@ -5474,6 +5475,118 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
     assert_eq!(summary["available"], 1);
     assert_eq!(summary["byOs"]["unknown"]["total"], 1);
     assert_eq!(summary["byOs"]["unknown"]["available"], 1);
+
+    handle.abort();
+}
+
+/// K2a (Executor-Enrollment §3.1.1): the executor listing says whether each
+/// executor's session account can become root, from what the executor
+/// reported in its Hello's feature inventory, and an executor that reports
+/// nothing (one that predates the label) is listed as `unknown`.
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_reports_the_session_root_label() {
+    use ah_domain_types::executor_features::session_root::{SessionRootAccess, SessionRootReport};
+
+    let mut log = TestLog::new("session-root-label-inventory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let org = "11111111-1111-1111-1111-111111111111";
+    let now = chrono::Utc::now().timestamp();
+    let nodes = ServerNodeStore::new(state.db.pool());
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    let svids = IssuedSvidStore::new(state.db.pool());
+    let features = ah_local_db::ExecutorFeaturesStore::new(state.db.pool());
+    nodes
+        .register("gateway-root", "test", "internal-gateway-root")
+        .await
+        .expect("register gateway node");
+
+    let reported = SessionRootReport {
+        access: SessionRootAccess::Yes,
+        account: Some("agent".to_string()),
+        via: Some("sudo".to_string()),
+        detail: Some("sudo: (ALL) NOPASSWD: ALL".to_string()),
+    };
+    for (executor_id, serial, advertised) in [
+        ("root-reporting", "c1", vec![reported.to_feature()]),
+        ("predates-label", "c2", Vec::new()),
+    ] {
+        svids
+            .record_issued(&IssuedSvidRow {
+                serial_hex: serial.to_string(),
+                tenant: org.to_string(),
+                team_id: None,
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.to_string(),
+                spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+                session: None,
+            })
+            .await
+            .expect("record active executor SVID");
+        gateways
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                executor_id,
+                org,
+                "gateway-root",
+                300,
+                serial,
+            )
+            .await
+            .expect("claim authorized executor gateway");
+        features
+            .replace_features_for_org(executor_id, org, &advertised)
+            .await
+            .expect("record the Hello's feature inventory");
+    }
+
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .bearer_auth(create_jwt_token(Some(org)))
+        .send()
+        .await
+        .expect("list executors");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("executor inventory json");
+    log.record(serde_json::to_string_pretty(&body).expect("serialize inventory log"));
+    let items = body["items"].as_array().expect("executor items");
+    let find = |id: &str| {
+        items
+            .iter()
+            .find(|executor| executor["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from the inventory: {body}"))
+            .clone()
+    };
+
+    let root = find("root-reporting");
+    assert_eq!(root["sessionRoot"]["access"], "yes", "{root}");
+    assert_eq!(root["sessionRoot"]["via"], "sudo", "{root}");
+    assert_eq!(root["sessionRoot"]["account"], "agent", "{root}");
+    let silent = find("predates-label");
+    assert_eq!(
+        silent["sessionRoot"]["access"], "unknown",
+        "an executor that reports nothing is listed as unknown: {silent}"
+    );
+    // The label is informational: both executors are listed and usable.
+    assert_eq!(root["capabilities"]["entitled"], true, "{root}");
+    assert_eq!(silent["capabilities"]["entitled"], true, "{silent}");
 
     handle.abort();
 }

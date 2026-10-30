@@ -449,3 +449,286 @@ async fn device_relay_tunnels_non_provider_connect_locally() {
         "the provider request carried the injected key, so it went through the remote proxy",
     );
 }
+
+/// The relay's tunnel log (decision Q104) of the run whose output directory
+/// is `out_dir`: one JSON object per request the relay answered.
+fn tunnel_log(out_dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(out_dir.join(llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// A loopback `host:port` nothing listens on: a target the device cannot
+/// reach, as a sandboxed relay cannot reach any non-provider host.
+async fn closed_loopback_target() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    addr
+}
+
+/// Decision Q104: every request the device relay refuses is logged on the
+/// relay, with its target, route and reason: a `CONNECT` it cannot open
+/// from the device (`remote_relay_tunnel_failed`) and a refusal it relays
+/// from the remote proxy (the proxy's own code). The log is a file in the
+/// launch's directory, the relay names each refusal on its stderr once the
+/// agent has exited, and the proxy logs the refusal it answered too. Before
+/// Q104 neither refusal left a line anywhere but the relay's stderr (the
+/// agent's terminal), and the local one none at all: Claude Code reported
+/// both only as `ERR_PROXY_TUNNEL`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_logs_every_refused_tunnel_with_its_host_and_reason() {
+    let mut log = TestLog::new("device_relay_logs_every_refused_tunnel_with_its_host_and_reason");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+    let unreachable = closed_loopback_target().await;
+
+    // ---- a target the device cannot reach ----
+    let first = work.path().join("unreachable-target");
+    std::fs::create_dir_all(&first).expect("dir");
+    let run = run_relay(
+        &first,
+        &proxy,
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &["--tunnel-target".to_string(), unreachable.to_string()],
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.report["tunnel"]["status_line"]
+            .as_str()
+            .is_some_and(|line| line.contains(" 502 ")),
+        format!(
+            "the relay refused the unreachable target 502: {}",
+            run.report["tunnel"]
+        ),
+    );
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!("the provider request was served: {}", run.report["request"]),
+    );
+    let seen = provider.next_request(&mut log).await;
+    log.check(
+        seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
+        "the provider request carried the proxy host's key",
+    );
+    let out_dir = first.join("relay-out");
+    let lines = tunnel_log(&out_dir);
+    log.line(format!("tunnel log: {lines:?}"));
+    let target = unreachable.to_string();
+    log.check(
+        lines.iter().any(|line| {
+            line["method"] == "CONNECT"
+                && line["target"] == target.as_str()
+                && line["host"] == "127.0.0.1"
+                && line["route"] == "device"
+                && line["outcome"] == "refused"
+                && line["status"] == 502
+                && line["code"] == "remote_relay_tunnel_failed"
+                && line["detail"].as_str().is_some_and(|detail| !detail.is_empty())
+        }),
+        "the tunnel log names the refused target, its route and its reason",
+    );
+    log.check(
+        lines.iter().any(|line| {
+            line["target"] == "api.anthropic.com:443"
+                && line["route"] == "remote_proxy"
+                && line["outcome"] == "tunnelled"
+                && line["status"] == 200
+        }),
+        "the tunnel log names the provider tunnel too, as opened",
+    );
+    log.check(
+        run.output.contains(&format!(
+            "device relay: refused 1 request(s) the agent made: 127.0.0.1 \
+             (remote_relay_tunnel_failed) x1; every tunnel is logged in {}",
+            out_dir.join(llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME).display()
+        )),
+        "once the agent exits, the relay names the refusal and the log on its stderr",
+    );
+    let log_text = std::fs::read_to_string(
+        out_dir.join(llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME),
+    )
+    .unwrap_or_default();
+    log.check(
+        !log_text.contains(VALID_TOKEN) && !log_text.contains(&session),
+        "the tunnel log carries neither the device token nor the capture session",
+    );
+
+    // ---- a refusal the remote proxy answers ----
+    let second = work.path().join("unknown-session");
+    std::fs::create_dir_all(&second).expect("dir");
+    let bogus_session = "0190f1d2-3a4b-7c5d-8e6f-0123456789ab";
+    let run = run_relay(
+        &second,
+        &proxy,
+        &ca_path,
+        bogus_session,
+        VALID_TOKEN,
+        &[],
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.report["request"]["status"] != 200,
+        format!(
+            "the provider request was refused: {}",
+            run.report["request"]
+        ),
+    );
+    let lines = tunnel_log(&second.join("relay-out"));
+    log.line(format!("tunnel log: {lines:?}"));
+    log.check(
+        lines.iter().any(|line| {
+            line["target"] == "api.anthropic.com:443"
+                && line["route"] == "remote_proxy"
+                && line["outcome"] == "refused"
+                && line["status"] == 403
+                && line["code"] == "remote_proxy_capture_session_rejected"
+        }),
+        "the relay logs the proxy's refusal with the proxy's code",
+    );
+    log.check(
+        run.output
+            .contains("api.anthropic.com (remote_proxy_capture_session_rejected) x1"),
+        "the relay names the proxy's refusal on its stderr",
+    );
+    log.check(
+        proxy.output().contains("refused a request naming an unusable capture session"),
+        "the proxy logs the refusal it answered",
+    );
+}
+
+/// Decision Q104: the claude.ai connector requests Claude Code 2.1.312 makes
+/// on a subscription login (`POST /api/artifacts/mcp`, `GET
+/// /mcp-registry/v0/servers`, `GET /api/frame/contract/latest`) are served
+/// through the relay and the proxy with the proxy host's credential, each on
+/// a `CONNECT` of its own, while a neighbouring path is still refused and
+/// logged with its host, method and path. Before Q104 the three were refused
+/// `remote_proxy_path_refused`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_serves_claude_subscription_connector_requests() {
+    let mut log = TestLog::new("device_relay_serves_claude_subscription_connector_requests");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+    let served = [
+        ("POST", "/api/artifacts/mcp"),
+        ("GET", "/mcp-registry/v0/servers"),
+        ("GET", "/api/frame/contract/latest"),
+    ];
+    let mut args: Vec<String> = Vec::new();
+    for (method, path) in served.iter().chain([&("POST", "/api/artifacts/other")]) {
+        args.push("--extra-request".to_string());
+        args.push(format!("{method}:{path}"));
+    }
+    let run = run_relay(
+        work.path(),
+        &proxy,
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &args,
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!("/v1/messages was served: {}", run.report["request"]),
+    );
+    let extra = run.report["extra_requests"].as_array().cloned().unwrap_or_default();
+    log.check(
+        extra.len() == 4,
+        format!("four connector requests were sent: {extra:?}"),
+    );
+    for (index, (method, path)) in served.iter().enumerate() {
+        log.check(
+            extra.get(index).is_some_and(|answer| {
+                answer["method"] == *method && answer["path"] == *path && answer["status"] == 200
+            }),
+            format!("{method} {path} was served: {:?}", extra.get(index)),
+        );
+    }
+    let refused = extra.get(3).cloned().unwrap_or_default();
+    let body: Value =
+        serde_json::from_str(refused["body"].as_str().unwrap_or_default()).unwrap_or_default();
+    log.check(
+        refused["status"] == 403
+            && body["error"] == "remote_proxy_path_refused"
+            && body["path"] == "/api/artifacts/other",
+        format!("a neighbouring path is refused: {refused}"),
+    );
+    // What reached the provider: the inference request and the three
+    // connector requests, each with the proxy host's credential.
+    let mut targets = Vec::new();
+    for _ in 0..4 {
+        let seen = provider.next_request(&mut log).await;
+        log.check(
+            seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
+            format!("{} carried the proxy host's key", seen.request_line()),
+        );
+        targets.push(format!(
+            "{} {}",
+            seen.request_line().split_whitespace().next().unwrap_or_default(),
+            seen.target()
+        ));
+    }
+    sleep(Duration::from_millis(200)).await;
+    let late: Vec<String> =
+        provider.drain().iter().map(|seen| seen.request_line().to_string()).collect();
+    log.check(
+        late.is_empty(),
+        format!("nothing else reached the provider: {late:?}"),
+    );
+    targets.sort();
+    let mut expected: Vec<String> = served
+        .iter()
+        .map(|(method, path)| format!("{method} {path}"))
+        .chain(["POST /v1/messages".to_string()])
+        .collect();
+    expected.sort();
+    log.check(targets == expected, format!("the provider saw {targets:?}"));
+    log.check(
+        plain(&proxy.output()).lines().any(|line| {
+            line.contains("path=/api/artifacts/other")
+                && line.contains("method=POST")
+                && line.contains("host=api.anthropic.com")
+                && line.contains("remote_proxy_path_refused")
+        }),
+        "the proxy logs the refused path with its code",
+    );
+    let lines = tunnel_log(&work.path().join("relay-out"));
+    log.check(
+        lines
+            .iter()
+            .filter(|line| line["target"] == "api.anthropic.com:443" && line["status"] == 200)
+            .count()
+            == 5,
+        format!("each request had a tunnel of its own, all opened: {lines:?}"),
+    );
+}
+
+/// `text` without ANSI SGR sequences (the proxy's log is coloured).
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

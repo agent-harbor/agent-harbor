@@ -72,11 +72,13 @@ pub use agent_injection::{
 };
 pub use agent_session_anti_halting::{
     AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, LOOP_DETECTED, LadderOutcome,
-    PROCESS_TIMEOUT, ReminderPublished, STALL_CONCLUDED, THINKING_STALL, behaviour_correlation_id,
-    behaviour_event, behaviour_summary, evidence_follow_up, loop_detected_kind,
-    process_timeout_event, process_timeout_kind, process_timeout_summary,
-    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
-    stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
+    PROCESS_TIMEOUT, PROXY_SILENCE, ProductionProxySilenceNotifier, ProxySilence,
+    ProxySilenceNotifier, ReminderPublished, STALL_CONCLUDED, SilencePublished, THINKING_STALL,
+    behaviour_correlation_id, behaviour_event, behaviour_summary, evidence_follow_up,
+    loop_detected_kind, process_timeout_event, process_timeout_kind, process_timeout_summary,
+    proxy_silence_correlation_id, proxy_silence_event, proxy_silence_kind, proxy_silence_summary,
+    register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
+    stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

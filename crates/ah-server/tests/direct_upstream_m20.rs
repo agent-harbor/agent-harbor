@@ -94,6 +94,16 @@ impl LocalSessions for RunningSessions {
             body: serde_json::Value::Null,
         }
     }
+    async fn logs(
+        &self,
+        _session_id: &str,
+        _query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::Value::Null,
+        }
+    }
     async fn subscribe_pty(
         &self,
         _session_id: &str,

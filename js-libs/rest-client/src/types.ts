@@ -6409,6 +6409,122 @@ export interface LoginCapabilitiesResponse {
   notice?: string;
   /** The autonomy level applied when "keep signed in" is checked. */
   defaultAutonomy: LoginAutonomy;
+  /**
+   * The ways to add an account, most preferred first. Absent from an older
+   * server: read absence as an empty list (specs/Account-Onboarding.md).
+   */
+  onboardingMethods?: OnboardingMethod[];
+}
+
+/**
+ * How an onboarding method obtains a credential. Mirrors the Rust
+ * `OnboardingMethodKind`; a kind the server does not know arrives as
+ * `unsupported`. A client must also treat any other string as unsupported,
+ * because a newer server may add kinds.
+ */
+export type OnboardingMethodKind =
+  | 'api_key'
+  | 'setup_token'
+  | 'oauth_device'
+  | 'cli_login'
+  | 'browser_session'
+  | 'unsupported';
+
+/** The credential kind a method produces. Mirrors `ah_credentials::CredentialKind`. */
+export type OnboardingCredentialKind =
+  | 'static-key'
+  | 'long-lived-issued-token'
+  | 'rotating-token'
+  | 'browser-session';
+
+/** Where the sealed credential lives; derived from the credential kind. */
+export type OnboardingCustody = 'shared' | 'executor-scoped';
+
+/** One input an onboarding method collects. */
+export interface OnboardingField {
+  /** Stable field name sent back in the submission (`api_key`, `group_id`). */
+  name: string;
+  /** Human label. */
+  label: string;
+  /** Whether the submission must carry a non-blank value. */
+  required: boolean;
+  /** A secret is never rendered, logged or returned. */
+  secret: boolean;
+  /** Advisory client-side sanity pattern; the server's probe is the real check. */
+  pattern?: string;
+  /** Where the user finds this value on the provider's dashboard. */
+  helpUrl?: string;
+}
+
+/** One provider the Add-account picker lists. Mirrors the Rust `LoginProviderSummary`. */
+export interface LoginProviderSummary {
+  /** The canonical provider key (`claude`, `minimax`, …). */
+  provider: string;
+  /** Human display name. */
+  displayName: string;
+  /** The kind of the provider's preferred onboarding method. */
+  preferredMethod?: OnboardingMethodKind;
+}
+
+/** `GET /api/v1/login-capabilities` response: every provider the server can onboard. */
+export interface LoginProvidersResponse {
+  providers: LoginProviderSummary[];
+}
+
+/**
+ * `POST /api/v1/accounts` request: add an account with a key-shaped method
+ * (specs/Account-Onboarding.md OB5). `fields` carries the method's declared
+ * fields by name, secrets included; the server never echoes them. Mirrors the
+ * Rust `CreateAccountRequest`.
+ */
+export interface CreateAccountRequest {
+  /** The provider (`kimi`, `kimi-platform`, `zai`, `minimax`). */
+  provider: string;
+  /** The method (`api_key`); the provider's preferred one when absent. */
+  method?: string;
+  /** The account label; the provider key when absent. */
+  label?: string;
+  /** The method's fields by name (`api_key`, `group_id`). */
+  fields: Record<string, string>;
+  /** Check the key with the provider first (default true). */
+  probe?: boolean;
+  /** Replace a different key already stored under the label. */
+  replace?: boolean;
+}
+
+/** How a submitted key was checked. Mirrors the Rust `AccountProbeView`. */
+export type AccountProbeView =
+  | { status: 'verified'; windows: number; limitsKnown: boolean }
+  | { status: 'unverified' }
+  | { status: 'unchanged' };
+
+/** `POST /api/v1/accounts` response; never contains a field value. */
+export interface CreateAccountResponse {
+  label: string;
+  provider: string;
+  accountId: string;
+  method: string;
+  credentialKind: string;
+  probe: AccountProbeView;
+  changed: boolean;
+}
+
+/** One way to add an account for a provider. Mirrors the Rust `OnboardingMethod`. */
+export interface OnboardingMethod {
+  /** How the credential is obtained. */
+  kind: OnboardingMethodKind;
+  /** The credential kind this method produces. */
+  credentialKind: OnboardingCredentialKind;
+  /** Where the credential is sealed. */
+  custody: OnboardingCustody;
+  /** Whether front ends default to this method (exactly one per provider). */
+  preferred?: boolean;
+  /** What the provider's dashboard calls the credential. */
+  label: string;
+  /** The page that mints the credential (re-mint and upgrade guidance). */
+  helpUrl?: string;
+  /** The inputs to collect, in display order. */
+  fields?: OnboardingField[];
 }
 
 /** Response body for `POST /api/v1/login-requests`. */
@@ -8136,6 +8252,21 @@ export interface AccountLimitRefusedRequest {
 }
 
 /** One account's limits. */
+/**
+ * An account's plan read by the subscription model (AL31). Mirrors the Rust
+ * `AccountSubscriptionView`.
+ */
+export interface AccountSubscriptionView {
+  /** The family (`grok`, `cursor`, `google`, `moonshot` (the Kimi API Platform), `zai`, `minimax`). */
+  family: string;
+  /** The tier's canonical id when the model knows it (`x.premium_plus`). */
+  tier?: string;
+  /** The tier exactly as the provider stated it, kept even when unknown. */
+  raw_tier?: string;
+  /** The surfaces one subscription entitles, when observed. */
+  surfaces?: string[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
@@ -8143,6 +8274,8 @@ export interface AccountLimits {
   name: string;
   limit_provider: string;
   plan_tier: string | null;
+  /** `plan_tier` read by the subscription model (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   signed_in: string;
   availability: AccountAvailability;
   windows: AccountLimitWindow[];
@@ -8450,6 +8583,8 @@ export interface AccountCredentialsUpdated {
   account_id: string;
   signed_in: string;
   plan_tier: string | null;
+  /** The subscription view after the change (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   availability: AccountAvailability;
   credentials: AccountCredentialFacts[];
   /** AL4b; absent from servers that predate it. */

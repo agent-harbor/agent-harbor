@@ -654,18 +654,44 @@ serving after it. The phases are ordered around that step:
    default 120 s). Past it the coordinator aborts: it kills the successor, the
    predecessor was never signalled and keeps serving with its PID file intact,
    and the activation pointer is unchanged.
-2. **Commit.** The successor records `committed` in the hand-over record and
-   signals the predecessor, atomically with respect to a coordinator abort.
+2. **Commit.** The successor signals the predecessor and records `committed`
+   in the hand-over record, atomically with respect to a coordinator abort.
    The record is `<pid file>.handover` (JSON: `successor_pid`,
    `predecessor_pid`, `phase`, `updated_at_ms`, `detail`). Every
    read-modify-write of it holds an exclusive `flock` on
    `<pid file>.handover-lock`, so either the abort is recorded first and the
-   successor never signals, or the commit is recorded first and the
-   coordinator does not kill the successor. Phases: `preparing`, `aborted`,
-   `failed-before-commit`, `committed`, `draining`, `starting`, `serving`,
+   successor never signals, or the successor signals first and the
+   coordinator does not kill it. Under the lock, held throughout, the
+   successor records `signalling`, sends the signal, and then records
+   `committed` if the signal was delivered or `failed-before-commit` if it
+   failed (`kill()` returning `EPERM`, for example). `committed` is therefore
+   never visible, not even to a coordinator polling the record without the
+   lock, for a predecessor that was not asked to drain. A failed signal ends
+   the hand-over before commit: the predecessor keeps its PID file and keeps
+   serving, the activation pointer is unchanged, and the successor exits
+   without having touched the database. `signalling` is in doubt: a record
+   stays there only if the successor died while signalling or could not
+   record the outcome. The coordinator then neither kills the successor (the
+   signal may have been delivered) nor publishes the pointer (it may not
+   have been); it reports the state when the successor exits, or at the
+   takeover backstop. A successor that has delivered the signal takes over
+   even if it cannot record `committed`; its later phases then show the
+   commit. If it cannot record those either, the predecessor letting go of
+   its PID file (or exiting) while the record reads `signalling` is the
+   proof: a predecessor that was not signalled keeps both, so the
+   coordinator then treats the hand-over as committed and publishes the
+   pointer. Phases: `preparing`, `aborted`, `failed-before-commit`,
+   `signalling`, `committed`, `draining`, `starting`, `serving`,
    `failed-after-commit`. A record counts only for the hand-over whose
    successor and predecessor pids it names, so a stale record of an earlier
-   attempt (a crashed successor) is ignored by both sides.
+   attempt (a crashed successor) is ignored by both sides. A coordinator of a
+   build before `signalling` existed reads that phase as a malformed record,
+   which it treats as absent; the lock still keeps it from aborting while the
+   successor signals. A successor of such a build records `committed` before
+   signalling, so a failed signal there can still be seen as a commit
+   (issue
+   [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org),
+   Defect C).
 3. **Bounded drain.** The successor waits until the predecessor has exited,
    or has removed its PID file and released its instance lock (it may then
    still be tearing its runtime down, which does not delay the takeover). The
@@ -688,16 +714,47 @@ serving after it. The phases are ordered around that step:
    (before anything slow, so a client that finds no PID file meanwhile sees a
    running daemon and does not start a second one), publishes the salvage-window extension (Phase 4b
    below), migrates the database, binds the advertised sockets, writes its PID
-   file (recording `serving`) and signals readiness. If it fails after commit
-   it records `failed-after-commit`.
+   file (recording `serving`) and signals readiness. Only what accepting
+   connections needs is awaited before the PID file; per-session and
+   per-ledger-row work (the local resource reconciler's startup passes) runs in
+   the background ([Auto-Daemonization.md](Auto-Daemonization.md) § _Startup:
+   what the PID file waits for_). While starting, the record's `detail` names
+   the startup step the successor is in (`startup step: <step> (began <n>s into
+startup)`). If it fails after commit it records `failed-after-commit`.
 5. **Coordinator wait.** After commit the coordinator never kills the
    successor: the predecessor is already shutting down, so a killed successor
    would leave no daemon. It waits for the takeover or for the successor to
    exit, with a backstop (`AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS`, default
-   600 s) that is reported, not acted on. Every failure names the phase that
-   stalled and who, if anyone, is serving: the predecessor (PID file intact),
-   another daemon, or nobody (the next `ah` command starts a fresh daemon).
-   The activation pointer is published only after a takeover.
+   600 s, counted from the spawn and never shorter than the prepare budget)
+   that is reported, not acted on. Every failure names the phase (and startup
+   step) that stalled and who, if anyone, is serving: the predecessor (PID file
+   intact), another daemon, a daemon that holds the instance lock without a PID
+   file yet (`ah` commands wait for it, each up to the 120 s discovery timeout,
+   and then fail rather than start a second one), or
+   nobody (the next `ah` command starts a fresh daemon). A report never says
+   that no daemon is running while one holds the instance lock. When the
+   backstop expires with the successor still running, the command exits
+   non-zero and says that the successor is left running, which step it is in,
+   that no daemon serves yet, where its log is (the daemon log, `daemon.log` in
+   the standard log directory, which the successor writes like an auto-spawned
+   daemon), and that stopping it makes the next `ah` command start a fresh
+   daemon.
+6. **Activation pointer.** Commit makes the activation the successor's. The
+   coordinator publishes the activation pointer (`current.json`) as soon as it
+   sees `committed` (or a later phase), which the successor records only once
+   the drain signal was delivered, or sees the predecessor let go while the
+   record reads `signalling`, and not after the takeover, so a
+   coordinator that stops waiting
+   at its backstop, or is interrupted, cannot leave the running daemon and the
+   pointer naming different versions. It publishes again after the takeover
+   (idempotent); if that publication fails it restores the previous pointer and
+   hands the daemon back to the previous generation, as before. A hand-over
+   that ends before commit (abort, `failed-before-commit`, a failed drain
+   signal included) or in doubt (`signalling`, while the predecessor still
+   holds its PID file) leaves the pointer unchanged.
+   After a `failed-after-commit` the pointer names the new version
+   too: the predecessor is gone either way, so new processes resolve the
+   version the operator activated.
 
 A successor that predates the record never writes one. The coordinator then
 treats the predecessor having released its PID file (or exited) as evidence
@@ -1201,8 +1258,9 @@ The generic command is safe for activation hooks:
 - If a live old daemon is present, it starts
   `${installedVersionDir}/bin/ah server start --upgrade-from <pid-file>` and
   passes the old advertised sockets from the PID file. The command publishes
-  `current.json` only after the successor daemon has taken over the PID file; a
-  successor failure before takeover leaves the previous current pointer intact.
+  `current.json` once the successor has committed the hand-over (asked the old
+  daemon to drain), and again after it has taken over the PID file; a hand-over
+  that ends before commit leaves the previous current pointer intact.
 - The successor daemon receives package-manager-neutral `AH_ACTIVATION_STORE`,
   `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL`, and optional
   `AH_RUNTIME_GC_ROOT` environment.

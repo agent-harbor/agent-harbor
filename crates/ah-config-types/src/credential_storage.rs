@@ -375,6 +375,13 @@ pub struct CredentialsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<crate::llm_policy::CredentialRoutingConfig>,
 
+    /// `[credentials.account-policy.<account>]`: account-centric repository
+    /// policy (`specs/Fleet-Account-Repo-Policy.md` P1, FP3): where each
+    /// account may see code. Every layer only narrows; see
+    /// [`crate::account_policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_policy: Option<crate::account_policy::AccountPolicyTable>,
+
     /// `[credentials.switching]`: the rate/usage-limit wait-out threshold of the
     /// automated credential switcher (`RAR-AREQ8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

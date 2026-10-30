@@ -278,6 +278,18 @@ DESCRIPTION
                                           channel and pipes it to you.
     3. A share permalink / token         → `ah session join` semantics.
 
+  With no server named (no `--server`, `--remote-server`, `--api-base-url` or
+  configured `remote-server`), case 2 is the local daemon's: a running daemon
+  that does not hold the session itself is asked to attach it
+  (`AttachSessionTerminal` on its control socket). When the session runs on
+  one of its connected `[servers.<name>]`, the daemon opens that server's
+  terminal WebSocket with the entry's credential (its `ah login` session or
+  API key, which never reaches this command) and the attach reads and writes
+  the terminal over the control connection; a session on an offline server
+  fails with that server's connection state, and a session nobody knows falls
+  through to case 3 with an error naming the servers asked
+  ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
+
   Case 2 requires a server (`ah login`, or `--remote-server`); the machine
   running the session does NOT need a public address, an SSH daemon, or an open
   inbound port. Its executor already holds an outbound connection to the
@@ -760,6 +772,16 @@ ah session logs <SESSION_ID> [OPTIONS]
 
 DESCRIPTION
   Stream or tail session logs.
+
+  The logs are the session's log entries and, for a session run under a
+  terminal, its terminal output as text, one line per rendered terminal line,
+  in time order (`GET /api/v1/sessions/{id}/logs`, REST-Service/API.md § Logs
+  and Events). An interactive agent writes no log entry of its own — it talks
+  to its user through its terminal — so its logs are what its screen showed.
+  Through a server, a session that runs on another machine (a direct session)
+  has its logs asked of that machine; while it cannot be reached the command
+  fails with `origin_unreachable` instead of printing nothing. Without --json
+  and --follow, a session with no log output at all says so on stderr.
 
 OPTIONS
   -f, --follow   Follow log output
@@ -1371,6 +1393,12 @@ Transport selection:
   follower protocol verbatim. This is the route to a session launched directly
   from a terminal, whose recorder serves no session socket.
 
+- **Through the local daemon (remote sessions).** With no explicit target and
+  no session socket on this machine, a running daemon is asked where the
+  session runs; a session on a connected server is viewed read-only through
+  the daemon's elevated stream of it (its PTY frames; typed keys are dropped).
+  See [Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering).
+
 If no transport reaches the session, `ah session view` exits with an error that
 names each route it tried, before opening the viewer.
 
@@ -1452,6 +1480,14 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
+
+**Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
+configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
+(and `attach`, see above) first ask a running local daemon where the session runs; a session on a
+connected server is served over the daemon's pooled connection to it and printed
+exactly as a local one, a session on an offline server fails with that server's
+connection state, and everything else takes the path described here
+([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
@@ -1632,6 +1668,26 @@ session?", which is a question about the ledger, and a reader who needs to know
 what is _running_ must not read the count as that. The two coincide for every
 `ah`-mediated fan-out and can differ for an agent that brought its own.
 
+<a id="observed-sub-agents"></a>
+
+#### Observed sub-agents
+
+☐ Proposed (2026-10-23). The gap described above — a worker an agent starts through
+its own tooling is not in the DAG — is closed for display, not for control.
+`ah session tree --observed` adds, under each session, the sub-agents its
+third-party agent started for itself, as leaves marked `observed`:
+
+- they are recognized from the session's captured LLM traffic (the sub-agent marker
+  the proxy already reads, such as Claude Code's `x-claude-code-agent-id`) and from
+  the agent's native session files (sub-agent transcripts);
+- each shows its agent-given name or description, its state (active while its
+  requests continue, ended when its transcript closes) and its token usage;
+- they are not sessions: they have no id that `ah session` commands accept and cannot
+  be prompted or stopped; `--json` gives them `"kind": "observed"`.
+
+The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
+([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+
 #### Branching / Forking Agent-Native Sessions
 
 When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
@@ -1697,6 +1753,126 @@ command waits for the fork to end. When it expires, the fork is cancelled and
 released, nothing is printed to stdout, and the command exits with an error. The
 fork mechanism per agent is specified in
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
+
+### Planned Changes: Manager Visibility
+
+☐ Proposed (2026-10-21). A manager that learns what sessions are doing by scraping
+their terminals spends its context on noise and still misreads them: a dim
+suggested prompt looks like typed input, a pane outlives the work it showed, and a
+session that finished everything it could while waiting on three decisions looks
+the same as one that failed. These commands give managers
+([Manager-Agent.md → Reading structured status](../Manager-Agent.md#reading-structured-status-not-screens))
+and the operator the same facts as records. Each is concise by default, takes
+`--json`, and works on any session the caller can see, local or on any connected
+server.
+
+<a id="ah-session-status"></a>
+
+#### ah session status
+
+```text
+ah session status <SESSION_ID>... [OPTIONS]
+
+DESCRIPTION
+  Structured status of a session, derived from what the substrate records:
+  nothing in it is written by a model for this command.
+
+OPTIONS
+  --review          Also print the task's review record (spec changes, tests,
+                    implementation details, key source files), as the WebUI
+                    review sidebar shows it
+  --children        Include each sub-session's one-line status
+  --json            Machine-readable output
+```
+
+| Field               | Derived from                                                                                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goal`              | The session's description, else the first line of its task prompt                                                                                                                           |
+| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                     |
+| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                        |
+| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                       |
+| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                    |
+| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                              |
+| `last_landed`       | The newest commit of the session reachable from a tracked branch ([Workspace Feed](../Workspace-Feed.md)), with its subject and time; and the count of the session's commits not yet landed |
+| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                           |
+| `manager`           | The campaign manager that launched or owns it                                                                                                                                               |
+
+A session's **stored summary** is a one-line status for sessions without a plan,
+written with `ah session summary <SESSION_ID> --set <TEXT>` by the session itself
+or by its manager (the Summary refresh situation of
+[Manager-Agent-Invocations.md](../Manager-Agent-Invocations.md#-summary-refresh)).
+It is a durable record with its own timestamp, never generated on read.
+
+#### ah session transcript
+
+```text
+ah session transcript <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  The session's conversation: the prompts it received (with their senders),
+  the agent's messages, the questions it asked and the answers it got. Tool
+  calls are one line each (name, target, exit status), or omitted.
+  `ah session logs` is the raw output stream; this is the readable dialogue.
+
+OPTIONS
+  --turns <N>            Only the last N turns (default: 10)
+  --since <TIME|EVENT>   Only turns after a time or a session event id
+  --no-tools             Omit tool-call lines
+  --questions            Only questions and their answers
+  --json                 One object per turn
+```
+
+The agent's words are framed as external content, under the same banner as the
+agent-written sections of `ah session report`.
+
+#### ah session diff (additions)
+
+```text
+  --base                 Diff from the commit the session started from to its
+                         current state, committed and uncommitted
+  --landed               Only the changes of the session's commits that are
+                         reachable from a tracked branch
+  --commits              List the session's commits instead of a diff, each
+                         marked landed, pushed or local
+```
+
+#### ah session list (additions)
+
+```text
+  --waiting              Only sessions with an open inbox item, oldest first
+  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
+  --executor <ID>        Only sessions placed on that executor
+  --managers             Only manager sessions (fleet and campaign managers)
+```
+
+<a id="ah-session-rewind"></a>
+
+#### ah session rewind (`FM-AREQ31`)
+
+```text
+ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [OPTIONS]
+
+DESCRIPTION
+  Rewind a session's conversation history and working tree snapshot to a clean
+  earlier checkpoint or commit, discarding subsequent turns and uncommitted or
+  superseded branch work, and optionally deliver an updated premise prompt so
+  the session resumes from the clean state.
+
+  Used by the Manager Agent when an upstream spec/AREQ change, operator
+  distillation, or sibling campaign invalidates the premise an in-flight worker
+  was building on, avoiding sunk-cost continuation on an obsolete trajectory.
+
+OPTIONS
+  --to <COMMIT|CHECKPOINT_ID>
+                         Target git commit SHA or Agent Harbor filesystem/turn
+                         checkpoint ID to restore.
+  --prompt <TEXT>        Prompt delivered immediately after rewind (e.g. citing
+                         the updated spec or AREQ and instructing the agent how
+                         to proceed from the restored state).
+  --keep-branch-backup   Preserve the pre-rewind git ref under
+                         refs/ah-rewound/<session-id>/<timestamp> (default: true).
+  --json                 Machine-readable output.
+```
 
 ---
 

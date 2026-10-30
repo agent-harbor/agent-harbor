@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * The **site-side half** of the immutable release contract (TPWI M13
  * deliverables 3-5; spec lines 3084-3111).

@@ -266,3 +266,156 @@ pub async fn reset_credential(
     let outcome = provider(&state)?.reset(&owner, &id).await.map_err(map_provider_error)?;
     Ok(Json(outcome))
 }
+
+/// The status an onboarding refusal answers with. No message carries a key:
+/// the library's messages name fields and dashboards only.
+fn map_add_account_error(err: crate::credentials_provider::AddAccountError) -> ServerError {
+    use crate::credentials_provider::AddAccountError;
+    use ah_credentials::onboarding::OnboardError;
+    match err {
+        AddAccountError::Unsupported(msg) => ServerError::ServiceUnavailable(msg),
+        AddAccountError::Forbidden(msg) => ServerError::Forbidden(msg),
+        AddAccountError::Onboard(error) => {
+            let message = error.to_string();
+            match error {
+                OnboardError::MissingField { .. } => ServerError::BadRequest(message),
+                OnboardError::KeyRefused { .. } => ServerError::UnprocessableEntity(message),
+                OnboardError::ProbeUnavailable { .. } => ServerError::ServiceUnavailable(message),
+                OnboardError::LabelTaken { .. } | OnboardError::AliasTaken { .. } => {
+                    ServerError::Conflict(message)
+                }
+                // The endpoint passes no pre-seal step; one failing is a server fault.
+                OnboardError::BeforeSeal(_) => ServerError::Internal(message),
+                // Storage errors can name paths; the detail goes to the log only.
+                OnboardError::Credentials(_) => {
+                    tracing::warn!("POST /api/v1/accounts: storing the account failed");
+                    ServerError::Internal("storing the account failed".to_string())
+                }
+            }
+        }
+    }
+}
+
+/// The contract view of an onboarding outcome.
+fn account_response(
+    outcome: ah_credentials::onboarding::OnboardOutcome,
+) -> ah_rest_api_contract::CreateAccountResponse {
+    use ah_credentials::onboarding::ProbeStatus;
+    use ah_rest_api_contract::AccountProbeView;
+    ah_rest_api_contract::CreateAccountResponse {
+        label: outcome.label,
+        provider: outcome.provider.to_string(),
+        account_id: outcome.account_id,
+        method: outcome.method.to_string(),
+        credential_kind: outcome.credential_kind.to_string(),
+        probe: match outcome.probe {
+            ProbeStatus::Verified {
+                windows,
+                limits_known,
+            } => AccountProbeView::Verified {
+                windows,
+                limits_known,
+            },
+            ProbeStatus::Unverified => AccountProbeView::Unverified,
+            ProbeStatus::Unchanged => AccountProbeView::Unchanged,
+        },
+        changed: outcome.changed,
+    }
+}
+
+/// `POST /api/v1/accounts` — add an account with a key-shaped onboarding
+/// method (`specs/Account-Onboarding.md` OB5): the provider's descriptor
+/// decides the fields, the key is checked with the provider, and it is stored
+/// only if accepted. The response and every error carry no field value.
+pub async fn create_account(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(request): Json<ah_rest_api_contract::CreateAccountRequest>,
+) -> ServerResult<(
+    axum::http::StatusCode,
+    Json<ah_rest_api_contract::CreateAccountResponse>,
+)> {
+    let owner = resolve_owner(&team_ctx, &principal)?;
+    let caps = crate::handlers::login::login_capabilities_for(&request.provider);
+    let submission = crate::handlers::login::key_submission(
+        &caps,
+        request.method.as_deref(),
+        request.label.as_deref(),
+        request.fields,
+        request.probe,
+        request.replace,
+    )
+    .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    let outcome = provider(&state)?
+        .add_key_account(&owner, submission)
+        .await
+        .map_err(map_add_account_error)?;
+    let status = if outcome.changed {
+        axum::http::StatusCode::CREATED
+    } else {
+        axum::http::StatusCode::OK
+    };
+    Ok((status, Json(account_response(outcome))))
+}
+
+#[cfg(test)]
+mod create_account_tests {
+    use super::*;
+    use crate::credentials_provider::AddAccountError;
+    use ah_credentials::onboarding::OnboardError;
+
+    /// One refusal and the check its mapped status must pass.
+    type StatusCase = (AddAccountError, fn(&ServerError) -> bool);
+
+    /// OB5: each refusal answers its status, and a storage failure's detail
+    /// (which can name a path) stays out of the response.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn refusals_map_to_their_statuses() {
+        let cases: Vec<StatusCase> = vec![
+            (
+                AddAccountError::Onboard(OnboardError::MissingField {
+                    provider: "minimax",
+                    field: "group_id".into(),
+                    help_url: "https://platform.minimax.io",
+                }),
+                |e| matches!(e, ServerError::BadRequest(m) if m.contains("group_id")),
+            ),
+            (
+                AddAccountError::Onboard(OnboardError::KeyRefused {
+                    provider: "kimi",
+                    help_url: "https://platform.moonshot.ai",
+                }),
+                |e| matches!(e, ServerError::UnprocessableEntity(_)),
+            ),
+            (
+                AddAccountError::Onboard(OnboardError::LabelTaken {
+                    provider: "zai",
+                    label: "glm".into(),
+                }),
+                |e| matches!(e, ServerError::Conflict(_)),
+            ),
+            (
+                AddAccountError::Onboard(OnboardError::ProbeUnavailable {
+                    provider: "zai",
+                    detail: "timeout".into(),
+                }),
+                |e| matches!(e, ServerError::ServiceUnavailable(_)),
+            ),
+            (
+                AddAccountError::Onboard(OnboardError::Credentials(
+                    ah_credentials::error::Error::Encryption("/secret/path".into()),
+                )),
+                |e| matches!(e, ServerError::Internal(m) if !m.contains("/secret/path")),
+            ),
+            (AddAccountError::Forbidden("no".into()), |e| {
+                matches!(e, ServerError::Forbidden(_))
+            }),
+        ];
+        for (error, expected) in cases {
+            let label = format!("{error:?}");
+            assert!(expected(&map_add_account_error(error)), "{label}");
+        }
+    }
+}

@@ -168,7 +168,9 @@ pub struct CaMetadata {
 #[derive(Clone)]
 pub struct ProxyCa {
     cert_pem: String,
-    key_pem: String,
+    /// Zeroed when the CA is dropped: `ah` holds the device CA only until it
+    /// has handed the key to the proxy (decision Q108).
+    key_pem: Zeroizing<String>,
     metadata: CaMetadata,
     key_source: KeySource,
 }
@@ -697,7 +699,7 @@ impl CaStateDir {
         }
         Ok(ProxyCa {
             cert_pem,
-            key_pem: key_pem.to_string(),
+            key_pem: Zeroizing::new(key_pem.to_string()),
             metadata,
             key_source,
         })
@@ -947,7 +949,7 @@ impl CaStateDir {
         }
         Ok(ProxyCa {
             cert_pem: generated.cert_pem.clone(),
-            key_pem: generated.key_pem.clone(),
+            key_pem: Zeroizing::new(generated.key_pem.clone()),
             metadata,
             key_source: if key_in_store {
                 KeySource::OsStore

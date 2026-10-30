@@ -931,8 +931,11 @@ fn render_status_bar(
     // "<key> Switch to AH TUI" segment docked at the far-right edge of the status
     // bar. Native sessions never carry a passive ACP label, so the slot is only
     // ever the interactive switch affordance.
+    // Otherwise the live recorder's passive close-session hint, if any.
     let (slot_label, slot_clickable): (&str, bool) = if view_model.show_switch_affordance {
         (view_model.switch_affordance_label.as_str(), true)
+    } else if let Some(hint) = view_model.close_session_hint.as_deref() {
+        (hint, false)
     } else {
         ("", false)
     };

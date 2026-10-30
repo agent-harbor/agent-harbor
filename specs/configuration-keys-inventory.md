@@ -497,6 +497,43 @@ Configuration keys (under `[monitoring]`; both security-critical):
 
 **Subsystem Config Type**: `MonitoringConfig`
 
+### 6f. Session Silence Detection (ah-command-trace-server, llm-api-proxy, ah-tui crates)
+
+**Primary Crate**: `ah-command-trace-server` (`ProxySilenceSettings`, `settings_notices`);
+passed to the proxy by `ah-cli`'s capture launcher, detected by `llm-api-proxy`
+(`silence`), decided and recorded by the recorder (`ah agent record`)
+
+Configuration keys (under `[anti_halting.proxy_silence]`; `on_silence` is
+security-critical, the other three are not). The underscore spelling is the only
+one accepted, because the policy floor matches the literal dotted path:
+
+- `anti_halting.proxy_silence.enabled` (boolean, default `false`) - Watch the session for
+  silence: when the proxy has seen no LLM request for `threshold`, classify the silence by
+  how the last exchange ended and raise one incident per silent period
+  - **CLI** (proxy): `--proxy-silence-threshold` (its presence is the switch)
+  - **Sources**: Halt-Discovery.md §"Session silence detection", Configuration.md
+    §"`[anti_halting.proxy_silence]` Section"
+- `anti_halting.proxy_silence.threshold` (duration text, default `"10m"`) - How long without
+  an LLM request before the session counts as silent; needs a unit, a bare number is refused
+  - **CLI** (proxy): `--proxy-silence-threshold`
+  - **Sources**: Halt-Discovery.md §"Session silence detection"
+- `anti_halting.proxy_silence.on_silence` (`"notify"` | `"investigate"`, default `"notify"`) -
+  What to do with a silence incident; `investigate` launches an investigating session
+  (Halt-Discovery H4, not implemented yet and reported as such). **Security-critical**:
+  the lattice is `investigate` → `notify` with `notify` the safe rung, so only a trusted
+  scope may ask for `investigate`
+  - **CLI** (proxy): `--proxy-silence-on` (passed only for an action this build performs)
+  - **Sources**: Halt-Discovery.md §"Session silence detection", §"Investigation of
+    silent sessions", Configuration.md §"Security-critical keys and the monotonic policy
+    floor"
+- `anti_halting.proxy_silence.unattended_only` (boolean, default `true`) - Suppress a
+  `turn_ended` silence in an attended session; a human who typed after the turn ended
+  suppresses it in any case
+  - **CLI** (proxy): `--proxy-silence-unattended-only`
+  - **Sources**: Halt-Discovery.md §"Session silence detection"
+
+**Subsystem Config Type**: `ProxySilenceSettings` (inside `AntiHaltingSettings`)
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -518,8 +555,8 @@ Configuration keys:
   tenant repositories from; empty by default, so only globally routable addresses are
   reached. A malformed entry stops the server.
   - **Sources**: Configuration.md §"`[workspace-feed]` Section (server)",
-    Hosted-Tenant-Isolation.md §"The server's network position", Coordinator-Agent.md
-    §"What it is fed"
+    Hosted-Tenant-Isolation.md §"The server's network position", Workspace-Feed.md
+    §"What the feed carries"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
 

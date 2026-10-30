@@ -153,10 +153,26 @@ async fn registry_accounts(
             AccountRows {
                 agent: account.agent.cli_arg().to_string(),
                 name: account.name.clone(),
-                registry_provider: Some(limit_provider_for(
-                    account.agent,
-                    ah_credentials::account_limits::registry_shape(account),
-                )),
+                registry_provider: Some(
+                    match limit_provider_for(
+                        account.agent,
+                        ah_credentials::account_limits::registry_shape(account),
+                    ) {
+                        // An agent that fronts several providers (OpenCode,
+                        // Goose) names none in its registry metadata, so a
+                        // freshly sealed coding-plan key would read as "no
+                        // limit source" until its first window. The stored
+                        // payload knows from the moment it is sealed
+                        // (`stored_limit_provider`, the collectors' own
+                        // answer).
+                        LimitProvider::Unknown => {
+                            ah_credentials::account_limits::stored_limit_provider(config, account)
+                                .await
+                                .unwrap_or(LimitProvider::Unknown)
+                        }
+                        known => known,
+                    },
+                ),
                 vault_credentials: vault_credentials_of(config, account, this_device.as_deref()),
                 created_at_ms: Some(account.created.timestamp_millis()),
                 ..AccountRows::default()
@@ -524,6 +540,24 @@ fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
     }
 }
 
+/// An account's plan read by the subscription model (AL31): the family of
+/// its limit provider and its tier, known by name or kept verbatim. `None`
+/// for a provider without a modelled subscription family.
+fn subscription_view(
+    limit_provider: &str,
+    plan_tier: Option<&str>,
+) -> Option<ah_rest_api_contract::AccountSubscriptionView> {
+    let view = ah_subscriptions::account_plan::plan_view(limit_provider, plan_tier)?;
+    Some(ah_rest_api_contract::AccountSubscriptionView {
+        family: view.family_name().to_string(),
+        tier: view.tier_name().map(str::to_string),
+        raw_tier: plan_tier.map(str::trim).filter(|plan| !plan.is_empty()).map(str::to_string),
+        // The surfaces one subscription entitles come from the Grok
+        // subscriptions adapter (Subscription-Model SM2), not yet wired.
+        surfaces: Vec::new(),
+    })
+}
+
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
@@ -538,6 +572,7 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         name: rows.name.clone(),
         limit_provider: limit_provider.as_str().to_string(),
         plan_tier: rows.plan_tier(),
+        subscription: subscription_view(limit_provider.as_str(), rows.plan_tier().as_deref()),
         signed_in: rows.signed_in().as_str().to_string(),
         availability: availability_view(&rows.availability(now_ms)),
         // Milestone AL27: the banked resets, by the contract's one rule over
@@ -1243,6 +1278,10 @@ impl Feed {
                     account_id: account_id.clone(),
                     signed_in: rows.signed_in().as_str().to_string(),
                     plan_tier: rows.plan_tier(),
+                    subscription: subscription_view(
+                        rows.limit_provider().as_str(),
+                        rows.plan_tier().as_deref(),
+                    ),
                     availability: account_availability.clone(),
                     credential_summary: Some(credential_summary(rows)),
                     credentials: rows.facts.iter().map(facts_view).collect(),
@@ -1279,6 +1318,33 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AL31: the plan is read by the subscription model: a known tier by its
+    /// canonical id, an unknown one kept verbatim, and no view for a
+    /// provider without a modelled subscription family.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_subscription_view_names_known_tiers_and_keeps_unknown_ones() {
+        let premium = subscription_view("xai", Some("X Premium+")).expect("grok");
+        assert_eq!(premium.family, "grok");
+        assert_eq!(
+            premium.tier.as_deref(),
+            Some("x.premium_plus"),
+            "the model's canonical id, stable on the wire"
+        );
+        assert_eq!(premium.raw_tier.as_deref(), Some("X Premium+"));
+        assert!(premium.surfaces.is_empty(), "surfaces wait for SM2");
+
+        let plus = subscription_view("minimax", Some(" Plus ")).expect("minimax");
+        assert_eq!(plus.family, "minimax");
+        assert_eq!(plus.tier, None, "not a tier the model knows");
+        assert_eq!(plus.raw_tier.as_deref(), Some("Plus"), "kept, trimmed");
+
+        let no_plan = subscription_view("cursor", None).expect("cursor");
+        assert_eq!((no_plan.tier, no_plan.raw_tier), (None, None));
+
+        assert_eq!(subscription_view("anthropic", Some("max")), None);
+    }
 
     /// AL-INVALID-FIX: the rows of a setup-token account whose verify
     /// recorded `invalid` an hour before a turn the proxy relayed three

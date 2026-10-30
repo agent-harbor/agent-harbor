@@ -466,6 +466,37 @@ for line in sys.stdin:
         command.kill_on_drop(true);
         command
     };
+    // Start the private daemon before the launch is timed. A detached launch
+    // brings the local daemon up before it registers its session
+    // (`detach::register_launch_session`), and on this fixture's empty home
+    // that is a cold start of a debug daemon: both SQLite databases migrated
+    // from genesis and every background subsystem started before it signals
+    // readiness. Measured at 0dac57104 and at its pre-baad940ab baseline
+    // c4dd8fd36 alike, that start is 23-46 s of a 40-56 s launch at load
+    // 70-115, and it grows with load, so under a loaded full suite it alone
+    // could exhaust the launch's 90 s. With the daemon already up the launch
+    // took 4-10 s. The daemon's start is not what this test is about, so it
+    // gets its own, generous budget, and the launch's budget measures the
+    // launch.
+    let warm_up = tokio::time::timeout(
+        Duration::from_secs(300),
+        command(&["session", "list", "--json"]).output(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the private daemon did not start within 300 s; daemon log={}",
+            daemon.log_file().display()
+        )
+    })
+    .unwrap();
+    log_output(&log, "daemon warm-up", &warm_up);
+    assert!(
+        warm_up.status.success() && daemon.pid_file().exists(),
+        "the private daemon must be running before the launch is timed: {}; daemon log={}",
+        String::from_utf8_lossy(&warm_up.stderr),
+        daemon.log_file().display()
+    );
     let output = tokio::time::timeout(
         Duration::from_secs(90),
         command(&[
@@ -483,7 +514,14 @@ for line in sys.stdin:
         .output(),
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|_| {
+        panic!(
+            "`ah session new --detach` did not return within 90 s with the daemon already \
+             running; log={} daemon log={}",
+            log.display(),
+            daemon.log_file().display()
+        )
+    })
     .unwrap();
     log_output(&log, "launch", &output);
     assert!(

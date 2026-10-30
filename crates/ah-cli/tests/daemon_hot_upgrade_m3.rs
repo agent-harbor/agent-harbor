@@ -103,6 +103,16 @@ impl M3Env {
             .env("AH_DAEMON_DB_PATH", &self.daemon_db_path)
             .env("AH_ACTIVATION_STORE", &self.activation_store)
             .env("AH_DAEMON_PAYLOAD_VERSION", "unset")
+            // Keep the daemons away from host-wide state: the standard log
+            // directory (a hot-upgrade successor writes `daemon.log` there) and
+            // the host's real ZFS pool and mounts, which the resource
+            // reconciler and the leak GC would otherwise inventory under the
+            // default deployment id. Nothing these tests check depends on
+            // either subsystem.
+            .env("XDG_DATA_HOME", self.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", self.root.join("xdg-state"))
+            .env("AH_FS_RECONCILE_ENABLED", "0")
+            .env("AH_LEAK_GC_ENABLED", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

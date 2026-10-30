@@ -121,6 +121,19 @@ struct HostPolicy {
 /// (issues a device token), every billing, rate-limit-reset and organisation
 /// endpoint, the cloud-session, Remote Control, Files and skills APIs and
 /// the admin API of the bundled SDK.
+///
+/// Claude Code 2.1.312 on a claude.ai subscription login (decision Q104, the
+/// connectors its subscription projection enables, observed in the
+/// real-binary run): the built-in `claude-artifacts` MCP server
+/// (`/api/artifacts/mcp`, Claude Pages and Docs; `POST`, and the `GET` and
+/// `DELETE` of the same MCP Streamable HTTP endpoint,
+/// <https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http>),
+/// the artifacts' frame contract (`GET /api/frame/contract/latest`), the
+/// MCP registry listing (`GET /mcp-registry/v0/servers`, which Claude Code
+/// fetches without a credential: a public read) and the organisation's
+/// referral eligibility (`GET /api/oauth/organizations/*/referral/eligibility`,
+/// a read). Each is exactly one path; nothing else under `/api/artifacts`,
+/// `/api/frame` or `/mcp-registry` is allowed.
 const ANTHROPIC: &[Rule] = &[
     rule(POST, "/v1/messages"),
     rule(POST, "/v1/messages/count_tokens"),
@@ -150,6 +163,10 @@ const ANTHROPIC: &[Rule] = &[
     rule(GET | POST, "/api/eval-authed/*"),
     rule(GET, "/api/hello"),
     rule(GET, "/api/web/domain_info"),
+    rule(GET | POST | DELETE, "/api/artifacts/mcp"),
+    rule(GET, "/api/frame/contract/latest"),
+    rule(GET, "/mcp-registry/v0/servers"),
+    rule(GET, "/api/oauth/organizations/*/referral/eligibility"),
 ];
 
 /// `api.openai.com`: Codex 0.162.1 and OpenCode 1.19.0 with an OpenAI API
@@ -1165,6 +1182,80 @@ mod tests {
         ));
         // A host without an allowlist allows nothing.
         assert!(!is_allowed("example.com", "POST", "/v1/messages"));
+    }
+
+    /// Decision Q104: the claude.ai connector requests Claude Code 2.1.312
+    /// makes on a subscription login are allowed exactly; their neighbours,
+    /// other methods and paths a `*` could be made to span are not.
+    #[test]
+    fn claude_subscription_connector_rules_are_exact() {
+        let org = "00000000-0000-4000-8000-00000000c1a1";
+        for (method, path) in [
+            ("POST", "/api/artifacts/mcp".to_string()),
+            ("GET", "/api/artifacts/mcp".to_string()),
+            ("DELETE", "/api/artifacts/mcp".to_string()),
+            ("GET", "/api/frame/contract/latest".to_string()),
+            ("HEAD", "/mcp-registry/v0/servers".to_string()),
+            ("GET", "/mcp-registry/v0/servers".to_string()),
+            (
+                "GET",
+                format!("/api/oauth/organizations/{org}/referral/eligibility"),
+            ),
+        ] {
+            assert!(
+                is_allowed("api.anthropic.com", method, &path),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("PUT", "/api/artifacts/mcp".to_string()),
+            ("PATCH", "/api/artifacts/mcp".to_string()),
+            ("POST", "/api/artifacts".to_string()),
+            ("POST", "/api/artifacts/mcp/extra".to_string()),
+            ("POST", "/api/artifacts/other".to_string()),
+            ("GET", "/api/artifacts/mcp/".to_string()),
+            ("POST", "/api/frame/contract/latest".to_string()),
+            ("GET", "/api/frame/contract/v1".to_string()),
+            ("GET", "/api/frame/frames".to_string()),
+            ("POST", "/mcp-registry/v0/servers".to_string()),
+            ("GET", "/mcp-registry/v0/servers/x".to_string()),
+            ("GET", "/mcp-registry/v0".to_string()),
+            ("GET", "/mcp-registry/v1/servers".to_string()),
+            (
+                "POST",
+                format!("/api/oauth/organizations/{org}/referral/eligibility"),
+            ),
+            ("POST", format!("/api/oauth/organizations/{org}/referral")),
+            (
+                "GET",
+                format!("/api/oauth/organizations/{org}/referral/codes"),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations/a/b/referral/eligibility".to_string(),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations//referral/eligibility".to_string(),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations/%2e%2e/referral/eligibility".to_string(),
+            ),
+            ("GET", "/api/artifacts/%6dcp".to_string()),
+        ] {
+            assert!(
+                !is_allowed("api.anthropic.com", method, &path),
+                "{method} {path}"
+            );
+        }
+        // The rules are Anthropic's only.
+        assert!(!is_allowed("api.openai.com", "POST", "/api/artifacts/mcp"));
+        assert!(!is_allowed(
+            "chatgpt.com",
+            "GET",
+            "/mcp-registry/v0/servers"
+        ));
     }
 
     /// Decision Q100: grok's session reports and its tokenizer are allowed

@@ -1077,18 +1077,25 @@ impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
     }
 }
 
+/// The credentials configuration of a resolved CLI configuration, shared by
+/// `ah credentials` and `ah accounts`.
+pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<CredentialsConfig> {
+    let mut credentials_config = CredentialsConfig::from_resolved_config(
+        &config.resolved_json,
+        config::base_config_dir(&config.paths),
+    )?;
+
+    // Ensure AH_HOME override in tests still works for storage resolution
+    if credentials_config.base_config_dir.is_none() {
+        credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
+    }
+    Ok(credentials_config)
+}
+
 impl CredentialsArgs {
     /// Execute the credential command set.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
-        let mut credentials_config = CredentialsConfig::from_resolved_config(
-            &config.resolved_json,
-            config::base_config_dir(&config.paths),
-        )?;
-
-        // Ensure AH_HOME override in tests still works for storage resolution
-        if credentials_config.base_config_dir.is_none() {
-            credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
-        }
+        let credentials_config = credentials_config_for(config)?;
 
         match self.command {
             CredentialCommands::Mint {
@@ -4208,7 +4215,7 @@ fn credential_line(
 /// its recorded server first — a registration left behind would never expire
 /// on the server (`specs/Email-Login-Link-Forwarding.md` § "CLI") — then
 /// remove the account. A failed revoke stops here unless `force`.
-async fn remove_account_revoking_first(
+pub(crate) async fn remove_account_revoking_first(
     cli_config: &ConfigResult,
     config: &CredentialsConfig,
     identifier: &str,

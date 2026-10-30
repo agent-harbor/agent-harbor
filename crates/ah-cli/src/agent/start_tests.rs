@@ -1365,6 +1365,8 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
         log_path.display()
     );
 
+    // THIS checkout's dev shell is active: the hook exported AH_DEV_SHELL_ROOT
+    // pointing at this worktree, so the launcher must run Just directly.
     std::fs::write(&log_path, "inside-shell\n").expect("reset wrapper regression log");
     let inside = std::process::Command::new(&launcher)
         .arg("verify")
@@ -1373,6 +1375,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
         .env("PATH", &path)
         .env("HOME", fixture.path())
         .env("IN_NIX_SHELL", "impure")
+        .env("AH_DEV_SHELL_ROOT", &repo_root)
         .env("AH_TEST_WRAPPER_LOG", &log_path)
         .output()
         .expect("run just launcher inside Nix shell");
@@ -1387,8 +1390,44 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
     assert_eq!(
         inside_log,
         "inside-shell\nreal-just <verify>\n",
-        "an existing Nix shell must execute Just directly; fake nix={}; log={}",
+        "this checkout's dev shell (AH_DEV_SHELL_ROOT matches) must execute Just directly; fake nix={}; log={}",
         fake_nix.display(),
+        log_path.display()
+    );
+
+    // A FOREIGN workspace's Nix shell leaked in: IN_NIX_SHELL is set but
+    // AH_DEV_SHELL_ROOT names another checkout. The launcher must NOT trust the
+    // bare marker -- it must re-enter THIS worktree's flake, otherwise Just
+    // evaluates CARGO_TARGET_DIR against a repo-local, cold `target`. Regression
+    // for issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-....
+    std::fs::write(&log_path, "foreign-shell\n").expect("reset foreign-shell log");
+    let foreign = std::process::Command::new(&launcher)
+        .arg("verify")
+        .current_dir(&repo_root)
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", fixture.path())
+        .env("IN_NIX_SHELL", "impure")
+        .env("AH_DEV_SHELL_ROOT", "/nonexistent/other/workspace")
+        .env("AH_TEST_WRAPPER_LOG", &log_path)
+        .output()
+        .expect("run just launcher under a foreign Nix shell");
+    assert!(
+        foreign.status.success(),
+        "foreign-shell launcher failed: status={:?}, stderr={}; log={}",
+        foreign.status,
+        String::from_utf8_lossy(&foreign.stderr),
+        log_path.display()
+    );
+    let foreign_log = std::fs::read_to_string(&log_path).expect("read foreign-shell log");
+    assert!(
+        foreign_log.starts_with("foreign-shell\nnix"),
+        "a foreign Nix shell must still make the launcher re-enter this worktree's flake: {foreign_log:?}; log={}",
+        log_path.display()
+    );
+    assert!(
+        foreign_log.contains(&format!(" <{}>", repo_root.display())),
+        "re-entry must target this worktree flake, not the foreign one: {foreign_log:?}; log={}",
         log_path.display()
     );
 }
@@ -16866,6 +16905,7 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
 /// `--allowed-tools` takes one JSON array; anything else is a usage error and
 /// never "no list" (which would launch the agent with every tool).
 #[test]
+#[serial_test::parallel(env)]
 fn allowed_tools_parse_as_one_json_array_or_are_refused() {
     assert_eq!(
         parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
@@ -16897,6 +16937,7 @@ fn allowed_tools_parse_as_one_json_array_or_are_refused() {
 /// host address; any other endpoint is unchanged.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
     let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
     assert_eq!(

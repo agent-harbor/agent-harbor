@@ -584,6 +584,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::PriorityChanged(_) => "PriorityChanged",
         SessionEvent::LlmTraffic(_) => "LlmTraffic",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
+        SessionEvent::ProxySilence(_) => "ProxySilence",
     }
 }
 

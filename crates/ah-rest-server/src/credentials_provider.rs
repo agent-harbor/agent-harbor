@@ -214,6 +214,23 @@ pub struct ResetOutcome {
     pub reset: bool,
 }
 
+/// Why [`CredentialsProvider::add_key_account`] refused
+/// (`specs/Account-Onboarding.md` OB5). No variant carries a key.
+#[derive(Debug, thiserror::Error)]
+pub enum AddAccountError {
+    /// This provider does not add accounts (the in-memory test double, a
+    /// server without a registry).
+    #[error("{0}")]
+    Unsupported(String),
+    /// The owner may not add accounts to this store.
+    #[error("{0}")]
+    Forbidden(String),
+    /// The probe-then-seal refused (missing field, refused key, unreachable
+    /// provider, label taken, storage failure).
+    #[error(transparent)]
+    Onboard(#[from] ah_credentials::onboarding::OnboardError),
+}
+
 /// The local credentials provider the M12 REST handlers call.
 ///
 /// Every method is owner-scoped: a provider must only ever return, mutate, or act
@@ -224,6 +241,20 @@ pub trait CredentialsProvider: Send + Sync {
     /// Per-executor health/metadata for every credential owned by `owner`.
     /// NEVER returns plaintext.
     async fn list(&self, owner: &CredentialOwner) -> Vec<CredentialHealthView>;
+
+    /// `POST /api/v1/accounts`: check a submitted key with its provider, then
+    /// store it for `owner` (`ah_credentials::onboarding::onboard_key`). The
+    /// default refuses: only a provider over a real registry adds accounts.
+    async fn add_key_account(
+        &self,
+        owner: &CredentialOwner,
+        submission: ah_credentials::onboarding::KeySubmission,
+    ) -> Result<ah_credentials::onboarding::OnboardOutcome, AddAccountError> {
+        let _ = (owner, submission);
+        Err(AddAccountError::Unsupported(
+            "this server's credential store does not add accounts".to_string(),
+        ))
+    }
 
     /// Health/metadata for one owned credential, or `None` when it is not
     /// visible to `owner`.
