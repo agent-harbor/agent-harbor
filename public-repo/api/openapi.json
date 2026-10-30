@@ -6062,6 +6062,16 @@
             "type": "boolean",
             "description": "Whether to allow sharing the desktop session with other agents."
           },
+          "allowedTools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The tools the session's agent CLI may use, and nothing else\n(`specs/REST-Service/API.md` § \"Per-task tool allow-list\").\n\n`None` (the field omitted) keeps the launch as it always was: the\nlauncher starts the agent CLI with its permission prompts bypassed, so\nthe agent holds every tool its CLI has. `Some(list)` starts it with\nexactly `list`: each entry is a tool name or a permission rule in the\nagent CLI's own vocabulary (for Claude Code a built-in tool such as\n`Read`, a path-scoped rule such as `Edit(./report/**)`, or an MCP tool\n`mcp__<server>__<tool>`), the prompts are NOT bypassed, and a call the\nlist does not allow is refused without asking anyone. An empty list\nallows no tool at all.\n\nOnly agents whose launcher maps the list onto the CLI's own allow-list\naccept it (today `claude`); a task that sets it for any other agent is\nrefused with `400` rather than run with more authority than it asked\nfor."
+          },
           "budget": {
             "oneOf": [
               {
@@ -7771,6 +7781,10 @@
                 "$ref": "#/components/schemas/OverlayInfo"
               }
             ]
+          },
+          "sessionRoot": {
+            "$ref": "#/components/schemas/SessionRootReport",
+            "description": "Whether the account this executor runs agent sessions as can become\nroot (Executor-Enrollment.md §3.1.1, the `session.root_access`\nfeature): an informational exposure label that no placement rule\nreads. `access` is `\"unknown\"` when the executor does not report it\n(one that predates the label, or a row with no advertised features)."
           },
           "snapshotCapabilities": {
             "type": "array",
@@ -10436,6 +10450,48 @@
           }
         }
       },
+      "LlmProxyCustodianHealth": {
+        "type": "object",
+        "description": "What the proxy host reports about the custodian's unattended sync and the\nlimit view it reads (decisions Q75 and Q86). States and times only.",
+        "required": [
+          "limit_view",
+          "custodian_sync"
+        ],
+        "properties": {
+          "custodian_sync": {
+            "type": "string",
+            "description": "`ok`, `stale` (no success within 15 minutes), `failing` (the last run\nfailed) or `never` (no run recorded)."
+          },
+          "custodian_sync_succeeded_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the custodian's sync last succeeded."
+          },
+          "limit_view": {
+            "type": "string",
+            "description": "`fresh`, `stale` (`limit_view_stale`: older than 15 minutes; its load\nis ignored) or `missing` (`limit_view_missing`)."
+          },
+          "limit_view_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last sync did with the view, when it says\n(`no_sync_server`, `sync_server_unreachable`)."
+          },
+          "limit_view_written_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the view the proxy reads was written."
+          }
+        },
+        "additionalProperties": false
+      },
       "LlmProxyDeviceState": {
         "type": "object",
         "description": "A device's proxy access after a revoke or allow.",
@@ -10651,6 +10707,17 @@
           "updated_at"
         ],
         "properties": {
+          "custodian": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyCustodianHealth",
+                "description": "The health of the custodian's unattended sync and of the limit view\nit leaves for the proxy (`specs/Vault-Account-Registry.md` decision\nQ75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).\nAbsent when the store is not a vault device's."
+              }
+            ]
+          },
           "held_accounts": {
             "type": "array",
             "items": {
@@ -10712,6 +10779,17 @@
           "name_constraints"
         ],
         "properties": {
+          "custodian": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyCustodianHealth",
+                "description": "The health of the custodian's unattended sync and of the limit view\nit leaves for the proxy (`specs/Vault-Account-Registry.md` decision\nQ75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).\nAbsent when the store is not a vault device's."
+              }
+            ]
+          },
           "held_accounts": {
             "type": "array",
             "items": {
@@ -14102,6 +14180,13 @@
             ],
             "description": "The **named, versioned** confinement profile this session runs under.\n\nFree-form on purpose: profiles are named artifacts with per-OS conformance\nevidence (`specs/Sandbox-Profiles.md`), so the set is open and an unknown\nname must be a *refusal at the gate that cares*, not a parse error that\nstops the whole config from loading.\n\nA third-party BYOS grant accepts exactly one value here —\n`third_party_native_minimal_v1` — and the generic modes above are rejected\nin its favour. See\n[`crate::policy_floor::THIRD_PARTY_SANDBOX_PROFILE`].\n\nKey: `sandbox.profile`"
           },
+          "read-only-workspace": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Mount the session's workspace read-only inside the sandbox.\n\nThe workspace is bound read-only onto itself after the writable areas\nare opened (`readonly-bind-mounts`), so nothing the agent runs can\nchange it; `rw-paths` outside it stay writable, which is where an\nagent that only reports writes its report. Meant for a session that\nreads a repository and changes nothing in it (an investigation). With\n`mode: static` (default-deny for writes) the agent then writes only to\nits `rw-paths`, the private `/tmp` and its own managed home.\n\nCLI: `--read-only-workspace`\n\nDefault: false"
+          },
           "rw-paths": {
             "type": "array",
             "items": {
@@ -14373,6 +14458,16 @@
                   "null"
                 ],
                 "description": "AgentHarborFS branch backing this session's writable fork workspace."
+              },
+              "allowedTools": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "The per-task tool allow-list this session's agent CLI was launched\nwith (`CreateTaskRequest::allowed_tools`), as the server applies it.\n\nAbsent when the task set none: the agent then holds every tool of its\nCLI. Reported so a dispatcher can read back the authority a session\nactually runs under rather than the one it meant to request."
               },
               "baseSnapshot": {
                 "oneOf": [
@@ -16670,6 +16765,52 @@
               }
             ],
             "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmTrafficEvent",
+                "description": "One chunk of a captured LLM request or response (HD-AREQ5,\n`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Appended\nafter every earlier variant so their SSZ union indices are unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_traffic"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "One chunk of a captured LLM request or response (HD-AREQ5,\n`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Appended\nafter every earlier variant so their SSZ union indices are unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmTrafficCapReachedEvent",
+                "description": "The session's LLM traffic capture reached its size cap and stopped."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_traffic_cap_reached"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session's LLM traffic capture reached its size cap and stopped."
           }
         ]
       },
@@ -17485,6 +17626,18 @@
             },
             "description": "Request-side prompt-cache facts (EP14): the cache directives the request\ncarried and its prefix fingerprint chain, as the JSON of\n`ah_llm_cost::CacheObservation`. Carried as JSON because the observation\nis versioned by its own `schemaVersion` and read by the cost reports,\nnot by the wire contract."
           },
+          "exchangeId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The captured exchange this request is (`specs/Halt-Discovery.md` §\n\"LLM traffic capture in AHR\"): the `exchangeId` of the\n[`SessionLlmTrafficEvent`]s that hold its full request and response,\nwhen the session captured its LLM traffic. `None` otherwise."
+          },
           "providerHost": {
             "type": [
               "array",
@@ -17600,6 +17753,113 @@
                 "description": "Behind an `Arc`: the usage superset is the bulk of this event, and\n`SessionEvent` is sized by its largest variant (EP14 grew it past\n`clippy::large_enum_variant`). SSZ encodes `Arc<T>` exactly as `T`."
               }
             ]
+          }
+        }
+      },
+      "SessionLlmTrafficCapReachedEvent": {
+        "type": "object",
+        "description": "The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the\ncapture stopped, and no later exchange of the session is in the AHR file\n(`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Recorded once.",
+        "required": [
+          "capturedBytes",
+          "maxBytes",
+          "droppedExchangeId",
+          "timestamp"
+        ],
+        "properties": {
+          "capturedBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Traffic captured before the cap, in bytes.",
+            "minimum": 0
+          },
+          "droppedExchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The first exchange that was not captured. UTF-8."
+          },
+          "maxBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configured cap, in bytes.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionLlmTrafficEvent": {
+        "type": "object",
+        "description": "One chunk of one part (the request or the response) of one LLM exchange\nthe proxy captured (`specs/Halt-Discovery.md` § \"LLM traffic capture in\nAHR\", HD-AREQ5).\n\nA part is split into chunks so that no single notification or AHR record\nhas to hold a whole multi-megabyte body; the chunks of a part share its\n`exchangeId` and `part`, are numbered from 0, and concatenate to the\nredacted body. Chunk 0 also carries the part's [`LlmTrafficHead`] as JSON.\nA streamed response is its event sequence: the SSE text, or the WebSocket\nframes one per line.\n\nEverything here was redacted before it was written: credential headers\nlose their values and credential material in bodies is replaced by\n`[REDACTED:<detector>]` markers.",
+        "required": [
+          "exchangeId",
+          "part",
+          "chunkIndex",
+          "chunkCount",
+          "body",
+          "timestamp"
+        ],
+        "properties": {
+          "body": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "This chunk of the redacted body. UTF-8."
+          },
+          "chunkCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many chunks the part has.",
+            "minimum": 0
+          },
+          "chunkIndex": {
+            "type": "integer",
+            "format": "int32",
+            "description": "This chunk's position in its part, from 0.",
+            "minimum": 0
+          },
+          "exchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The exchange this chunk belongs to; the `exchangeId` of the linked\n`LlmRequest`, when there is one. UTF-8."
+          },
+          "head": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "On chunk 0, the part's [`LlmTrafficHead`] as JSON; empty on the others."
+          },
+          "part": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`LLM_TRAFFIC_PART_REQUEST`] or [`LLM_TRAFFIC_PART_RESPONSE`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },
@@ -18466,6 +18726,46 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionRootAccess": {
+        "type": "string",
+        "description": "Can the session account become root (or Administrator) without a\ncredential it does not hold?",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
+      "SessionRootReport": {
+        "type": "object",
+        "description": "What an executor reports about its session account's root access.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SessionRootAccess",
+            "description": "The verdict."
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session account the probe examined, when one was resolved."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The probe's one-line explanation of its verdict."
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the account gains root, when it can (`sudo`, `doas`, `uid0`,\n`administrators`)."
           }
         }
       },
@@ -19905,7 +20205,7 @@
               },
               {
                 "$ref": "#/components/schemas/SubSessionSupervisor",
-                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
+                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_NOTIFY_SESSION_ID`, with its deprecated alias\n`AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
               }
             ]
           },

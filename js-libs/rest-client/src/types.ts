@@ -374,6 +374,14 @@ export interface CreateTaskRequest {
    */
   executionProfile?: LaunchExecutionProfile;
   /**
+   * The per-task tool allow-list (`specs/REST-Service/API.md` § "Per-task
+   * tool allow-list"): the agent CLI runs with exactly these tools, in its own
+   * vocabulary, and its permission prompts are not bypassed. Omitted: the
+   * agent holds every tool of its CLI. `[]`: no tool. Accepted only for an
+   * agent whose launcher enforces it (today `claude`); otherwise `400`.
+   */
+  allowedTools?: string[];
+  /**
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras

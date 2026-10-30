@@ -637,12 +637,12 @@ impl UpstreamRequestHooks for AuthHostHooks {
         &'a self,
         _origin_host: &'a str,
         _status: u16,
-        _credential_generation: Option<u64>,
+        _attempt: crate::mitm::UpstreamAttempt<'a>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn record_exchange(&self, capture: &MitmCapture) {
+    fn record_exchange(&self, capture: &MitmCapture, _detour: Option<&str>) {
         self.session.record_exchange(capture, &self.account_label());
     }
 }

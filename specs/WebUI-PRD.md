@@ -1,5 +1,7 @@
 ## WebUI — Product Requirements and UI Specification
 
+<!-- cspell:words underutilization -->
+
 ### Product Summary
 
 The WebUI provides a browser-based experience for creating, monitoring, and managing agent coding sessions backed by the agent-harbor REST Service. It targets:
@@ -52,8 +54,8 @@ a simple, task-focused design with two main areas:
   - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
-    - Clicking the indicator opens the **Input Required Modal** (see below).
-  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right): A toggle button with bell icon and "Auto-show Inbox" label. When active:
+    - Clicking the indicator opens the **Input Required Modal** (see below). ☐ Proposed: the modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
+  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right; ☐ retired with the modal): A toggle button with bell icon and "Auto-show Inbox" label. When active:
     - Any new task that requires input immediately displays the Input Required Modal
     - The toggle glows amber to show auto-show inbox is active
     - After the user addresses all pending input, the modal closes but auto-show inbox stays on --- it re-opens automatically for the next request
@@ -61,6 +63,12 @@ a simple, task-focused design with two main areas:
     - This is a dashboard-only feature --- it does not appear on the task details page
 
   #### Input Required Modal
+
+  > ☐ Proposed for retirement (2026-10-21), replaced by Prev / Next beside the bell
+  > and the question card on the task-details page
+  > ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
+  > Its content — the context panel, the input form, voice input — moves to that
+  > page. The description below is the current behaviour.
 
   A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
   - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via auto-show inbox
@@ -129,6 +137,20 @@ a simple, task-focused design with two main areas:
     - **2--3 tasks (Expanded)**: Medium cards with phase badges, phase-specific panels, 5 activity lines, 15px titles
     - **4+ tasks (Compact)**: Dense cards with inline phase badge, 3 activity lines, 13px titles
     - Draft cards always span full width (not gridded)
+
+<a id="managers-strip"></a>
+
+#### Managers Strip
+
+☐ Proposed (2026-10-21). A single row above the task cards lists every live manager
+session ([Manager-Agent.md → Manager Roles](Manager-Agent.md#manager-roles)): the
+fleet manager first, then each campaign manager. Each chip shows the alias, the plan
+it drives with its progress (`M4/9`), its state (working, waiting on the operator,
+idle) and the plan's `:executive_summary:` on hover. Clicking a chip opens the
+manager's task-details page, where the operator talks to it through the ordinary
+Instructions Card; a terminal icon on the chip copies
+`ah session attach @<alias> --split none` for opening it in a multiplexer window.
+The TUI dashboard shows the same row ([TUI-Dashboard-MVP.md](TUI-Dashboard-MVP.md)).
 
 #### Task States
 
@@ -547,6 +569,7 @@ The task description supports context-aware autocomplete following the TUI speci
 Clicking on any task card navigates to a task-specific details page (route-linked), preserving browser history for back/forward navigation:
 
 - **Header**: Task ID, status, repository, agent, timestamps, duration
+- ☐ **Inbox context** (when the page was reached through **Next**, or a session of the task waits for the operator): a strip under the header with the selector's explanation line and position ("2 of 5"); for a session the operator is [unfamiliar](Inbox-Prioritization.md#the-operators-memory-of-a-session) with, the executive summary above the timeline; and the waiting item's question card — with the manager's draft when there is one — docked above the Instructions Card, so it is answered in place
 - **Layout**: Header plus a three-column design with collapsible sidebars
   - **Header**: Contains sidebar toggle buttons and session breadcrumbs
     - **Left Toggle**: VS Code-style sidebar icon (left edge of header bar), toggles task list panel
@@ -647,6 +670,7 @@ Clicking on any task card navigates to a task-specific details page (route-linke
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
+    - ☐ **Active tree** (proposed 2026-10-23): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
     - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the structured **Activity timeline** (default) and a **live Terminal** panel showing the session's raw native TUI. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
@@ -791,7 +815,9 @@ Clicking on any task card navigates to a task-specific details page (route-linke
           - **Screen Reader Support**: Proper ARIA labels and announcements
           - **High Contrast Mode**: Support for accessibility color schemes
           - **Mobile Responsiveness**: Touch-friendly interface for mobile devices
-  - **Right Column** (collapsible, flexible width): Interactive diff code viewer
+  - **Right Column** (collapsible, flexible width): ☐ the **review sidebar**
+    ([Review sidebar](#review-sidebar)), whose last tab, **Code**, is the
+    interactive diff code viewer described here
     - **Diff Header**: Clickable "N files changed" summary with file list popup
       - **File List Popup**: Shows changed files with status dots, click to scroll to that file's diff
       - **Pin Toggle**: Pin the file list to keep it visible while scrolling
@@ -820,6 +846,59 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       - **Memory Management**: Large file diffs are loaded on-demand
 
 - **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open IDE (positioned in top-right corner)
+
+<a id="review-sidebar"></a>
+
+##### Review Sidebar
+
+☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
+agent work cares about its parts in a fixed order of importance: authoritative requirements
+(`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
+the tests and their state almost always, the architecture often, the code rarely. The right
+column is therefore four tabs in that order, opening on the first that has content:
+
+| Tab                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Spec Changes**           | Structured into three priority tiers at a glance:<br>1. **Authoritative Requirements (`AREQ` Changes — Pinned Top)**: One card per added, modified, or removed `### <NS>-AREQ<n>` requirement (`Authoritative-Requirements.md` or `:origin: developer` blocks in `specs/*.md`), with inline diff, origin badge (`operator-distilled` vs `branch-commit`), and 1-click **Undo / Revert** and **Request Changes** buttons.<br>2. **Wide-Blast-Radius Governance & Behavior Changes (Pinned Second)**: Cards for any edits touching `AGENTS.md`, `CLAUDE.md`, Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role/workflow definitions, with the same 1-click **Undo / Revert** and **Request Changes** affordances.<br>3. **Specification Document Changes**: One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits, plus **Summary ⇄ Diff** toggle and post-hoc **Undo / Request Changes**. | `AREQ` & governance diff extractor; `*** Spec Changes` entries; the spec diff |
+| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `*** Verification`                                                            |
+| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `*** Implementation Details`, `*** Key Source Files`                          |
+| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the session diff                                                              |
+
+- **Post-hoc Undo & Refinement vs. Optional Pre-Approval (`FM-AREQ29`).** Most users prefer
+  seeing distilled or agent-authored `AREQ`, `AGENTS.md`, and spec changes land immediately and
+  having a frictionless way to undo or refine them after the fact:
+  - Clicking **Undo / Revert** on an `AREQ`, behavior-file, or spec card cleanly reverts that
+    specific hunk/commit in Git, records a Manager Journal entry noting the operator revert, and
+    delivers the delta to the Manager via `ah agent monitor`.
+  - Clicking **Request Changes** opens an inline feedback input anchored to that card and forks
+    the Manager session to revise the wording or scope.
+  - When a workspace sets `[manager_agent.distillation] approval = "require-approval"`,
+    distilled updates appear in the same top sections as staged amber cards with a 1-click
+    **Approve & Apply** button alongside **Discard** and **Request Changes**.
+- **Scope.** The milestones the task worked on: for an `ah implement` task, the
+  milestones of its plan that were in progress or completed during the task; a
+  selector narrows to one milestone. A task with no plan shows only **Code**, plus
+  **Spec Changes** (including extracted **AREQ** and **Wide-Blast-Radius** cards) built
+  from the diff's changed files without milestone summaries.
+- **Served** by `GET /api/v1/tasks/{id}/review-record`, which parses the plan at the
+  task's current revision with the shared milestone parser and joins the session
+  diff for the spec diffs and the Code tab. The same record feeds the inbox item
+  page and `ah session status --review`.
+- **The tabs are views of the file.** Nothing in them is written for the view; an
+  empty or stale tab is a defect in the milestones file, which the completion gate
+  catches ([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+
+<a id="no-llm-generated-screens"></a>
+
+##### No LLM-Generated Screens
+
+☐ A hard rule for every surface (WebUI, Electron, TUI, CLI): **no LLM tokens are spent
+to render a screen.** What a view shows is parsed from records — milestones files,
+session events, reports, diffs — or computed deterministically from them. Tokens may
+be spent only to produce a **durable artifact** that agents maintain as part of their
+work and that outlives the view: a plan's `:executive_summary:`, a Spec Changes
+entry, a session's stored summary, a draft answer. A view that would need a model to
+be useful is a sign the record is missing something, and the fix is the record.
 
 #### Task/Session Model & Feedback UI
 
@@ -1532,15 +1611,18 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 
 #### New Endpoints Required
 
-| Endpoint                                    | Method | Purpose                     |
-| ------------------------------------------- | ------ | --------------------------- |
-| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task    |
-| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback       |
-| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request     |
-| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details        |
-| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response             |
-| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content |
-| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete         |
+| Endpoint                                    | Method | Purpose                                                                                                 |
+| ------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------- |
+| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task                                                                                |
+| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback                                                                                   |
+| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request                                                                                 |
+| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details                                                                                    |
+| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response                                                                                         |
+| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content                                                                             |
+| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete                                                                                     |
+| `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
+| `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
+| `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
 
 #### SSE Events
 
@@ -1707,19 +1789,37 @@ command is shown only if it has exactly the `ah credentials enroll --request <id
 > § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
 > the framework-free view model
 > [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
-> (Account-Limits-Dashboard AL5, AL11b). Nav label: **Account limits**.
+> (Account-Limits-Dashboard AL5, AL11b, AL28). Nav label: **Account limits**.
 
-One card per account of the credential registry, with every usage-limit window
-the account's provider enforces and the account's credential expiry. It is not
-a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
-Harbor's own billing usage).
+A dense table with one row per account of the credential registry, and behind
+each row a detail with every usage-limit window the account's provider enforces
+and the account's credential expiry. It is not a tab of the Credentials page,
+and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
 
-- **Order and filters.** Accounts are grouped by limit provider and listed by
-  account id. A **Soonest available** toggle lists every account flat in the
-  four-group availability order (available now and fresh, lowest peak usage
-  first; available now but stale; available at a known time, earliest first;
-  unknown). Filters by provider and by state (available, limited, signed out,
-  stale).
+- **Order and filters (AL28).** A **Sort** control orders the accounts. The
+  default is **5h underutilization**: the accounts whose rolling 5-hour limit
+  is used most slowly compared with linear pacing first, then the accounts with
+  no 5-hour reading, then the depleted ones
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)).
+  The other orders are nearest reset, alphabetical, account age (oldest first),
+  soonest available (the four-group availability order: available now and
+  fresh, lowest peak usage first; available now but stale; available at a
+  known time, earliest first; unknown) and by provider, the only order that
+  groups the accounts, one table per limit provider. The "Account", "5h limit"
+  and "Resets in" column headers select their orders too. The choice is kept
+  in the browser (`localStorage`). Filters by provider and by state
+  (available, limited, signed out, stale).
+- **Dense table (AL28).** One compact row per account
+  ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
+  "Dense table"): the account with its agent, provider and plan; a 5-hour and
+  a weekly bar, each with the percentage and an ideal-burn marker at the
+  elapsed share of the window (green under it, amber over it, red and full
+  when depleted); the compact times to the resets; the bankable resets (a
+  greyed dash for a provider without them, a plain dash for a count not
+  observed yet); and the freshness, age and source of the newest reading, or
+  "Refreshing…" while a refresh runs. The least important columns collapse
+  first on narrow screens. The account's name opens its **row detail**, one at
+  a time (`aria-expanded`, Enter or Space), which holds everything below.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
   `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
   provider gives counts, and a reset countdown that ticks every second against
@@ -1745,7 +1845,7 @@ Harbor's own billing usage).
   yet".
 - **States.** "No limit source" for a provider that exposes no limits (a state,
   not an error); "No limit observed yet" for an account nothing has observed.
-- **Refresh (AL11b).** Each card with a limit source has a **Refresh** button
+- **Refresh (AL11b).** Each row detail with a limit source has a **Refresh** button
   (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
   **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
   `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
@@ -1775,7 +1875,7 @@ Harbor's own billing usage).
   limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
   window sends its `AhUiToken` to `/api/v1/account-limits*`
   (`electron-app/src/main/daemon-ui-token.ts`).
-- **Never a secret.** The cards render only the view model's whitelist
+- **Never a secret.** The rows render only the view model's whitelist
   projection (`toAccountCardModel`), so a token, cookie or seed field on a
   response cannot reach the DOM.
 

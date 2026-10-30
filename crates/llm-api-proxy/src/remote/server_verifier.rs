@@ -281,6 +281,20 @@ impl ServerClient {
         })
     }
 
+    /// `PUT` the registration `body`.
+    async fn put_registration(
+        &self,
+        body: &LlmProxyRegistrationRequest,
+    ) -> Result<reqwest::Response, String> {
+        self.http
+            .put(self.url(REGISTRATION_PATH))
+            .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| format!("registration request: {error}"))
+    }
+
     /// Push the fingerprint report for `metadata`, advertising `proxy_url`,
     /// with the custody fields of the store the proxy serves.
     pub async fn push_registration(
@@ -289,16 +303,37 @@ impl ServerClient {
         metadata: &CaMetadata,
         custody: &RegistrationCustody,
     ) -> Result<LlmProxyRegistration, String> {
-        let body = registration_request(proxy_url, metadata, custody);
-        let response = self
-            .http
-            .put(self.url(REGISTRATION_PATH))
-            .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| format!("registration request: {error}"))?;
-        let status = response.status();
+        let mut body = registration_request(proxy_url, metadata, custody);
+        let mut response = self.put_registration(&body).await?;
+        let mut status = response.status();
+        // A server from before decisions Q75 and Q86 refuses the field it
+        // does not know (the request denies unknown fields; axum answers
+        // `422` quoting serde's "unknown field `custodian`"): the CA report
+        // matters more, so it is sent once more without the custodian's
+        // health. Any other refusal (a newer server refusing a value of the
+        // field, an authorization failure) is reported as it is.
+        if body.custodian.is_some()
+            && matches!(
+                status,
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY | reqwest::StatusCode::BAD_REQUEST
+            )
+        {
+            let text = response.text().await.unwrap_or_default();
+            if text.contains("unknown field `custodian`") {
+                tracing::info!(
+                    "the Agent Harbor server does not take the custodian's health in the \
+                     registration (an older server); reporting without it"
+                );
+                body.custodian = None;
+                response = self.put_registration(&body).await?;
+                status = response.status();
+            } else {
+                return Err(format!(
+                    "registration answered HTTP {status}: {}",
+                    text.chars().take(512).collect::<String>()
+                ));
+            }
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(format!(
@@ -396,6 +431,7 @@ pub fn registration_request(
         vault_device: custody.vault_device.clone(),
         vault_fingerprint: custody.vault_fingerprint.clone(),
         held_accounts: custody.held_accounts.clone(),
+        custodian: custody.custodian.clone(),
     }
 }
 
@@ -696,6 +732,134 @@ pub fn advertised_url(public_name: &super::ca::PublicName, port: u16) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Older-release compatibility (decisions Q75 and Q86): a server from
+    /// before the registration's `custodian` field refuses it (its request
+    /// denies unknown fields, axum answering `422`). The proxy reports again
+    /// without it, so the CA fingerprint report, which devices verify the
+    /// proxy against, still reaches that server.
+    #[tokio::test]
+    async fn an_older_server_refusing_the_custodian_health_still_gets_the_ca_report() {
+        use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::put};
+        /// The registration request as a server from before the field takes it.
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldRequest {
+            url: String,
+            sha256: String,
+            not_after: DateTime<Utc>,
+            rotated_at: DateTime<Utc>,
+            name_constraints: serde_json::Value,
+            #[serde(default)]
+            vault_device: Option<String>,
+            #[serde(default)]
+            vault_fingerprint: Option<String>,
+            #[serde(default)]
+            held_accounts: Vec<serde_json::Value>,
+        }
+        type Seen = Arc<Mutex<Vec<serde_json::Value>>>;
+        async fn register(State(seen): State<Seen>, body: Bytes) -> (StatusCode, String) {
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            seen.lock().unwrap_or_else(|p| p.into_inner()).push(value.clone());
+            match serde_json::from_slice::<OldRequest>(&body) {
+                Err(error) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Failed to deserialize the JSON body into the target type: {error}"),
+                ),
+                Ok(_) => {
+                    let mut answer = value;
+                    answer["updated_at"] = serde_json::json!(Utc::now());
+                    (StatusCode::OK, answer.to_string())
+                }
+            }
+        }
+        let seen: Seen = Arc::default();
+        let app = Router::new().route(REGISTRATION_PATH, put(register)).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ServerClient::new(
+            &format!("http://{address}"),
+            ServiceToken::new("ahps_test_compat_token").expect("token"),
+            None,
+            DEFAULT_SERVER_TIMEOUT,
+        )
+        .expect("client");
+        let metadata = CaMetadata {
+            sha256: "0".repeat(64),
+            not_after: Utc::now(),
+            rotated_at: Utc::now(),
+            name_constraints: super::super::ca::NameConstraintSet {
+                permitted_dns: vec!["chatgpt.com".into()],
+                ..Default::default()
+            },
+        };
+        let custody = RegistrationCustody {
+            vault_device: Some("0a1b2c3d4e5f60718293a4b5c6d7e8f9".into()),
+            vault_fingerprint: Some("1".repeat(64)),
+            held_accounts: Vec::new(),
+            custodian: Some(ah_rest_api_contract::LlmProxyCustodianHealth {
+                limit_view: "missing".into(),
+                limit_view_written_at: None,
+                limit_view_note: None,
+                custodian_sync: "never".into(),
+                custodian_sync_succeeded_at: None,
+            }),
+        };
+        let registered = client
+            .push_registration("https://proxy.example.test:18443", &metadata, &custody)
+            .await
+            .expect("the CA report reaches the older server");
+        assert_eq!(registered.sha256, "0".repeat(64));
+        let seen = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].get("custodian").is_some());
+        assert!(seen[1].get("custodian").is_none());
+        assert_eq!(seen[1]["vault_device"], "0a1b2c3d4e5f60718293a4b5c6d7e8f9");
+        task.abort();
+
+        // A server that knows the field and refuses one of its values
+        // (`400`, naming `custodian.…`) is not an older server: the refusal
+        // is reported, and the registration is not sent again without it.
+        async fn refuse_value(State(seen): State<Seen>, body: Bytes) -> (StatusCode, String) {
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            seen.lock().unwrap_or_else(|p| p.into_inner()).push(value);
+            (
+                StatusCode::BAD_REQUEST,
+                "custodian.limit_view must be fresh, stale or missing".to_string(),
+            )
+        }
+        let refused: Seen = Arc::default();
+        let app = Router::new()
+            .route(REGISTRATION_PATH, put(refuse_value))
+            .with_state(refused.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ServerClient::new(
+            &format!("http://{address}"),
+            ServiceToken::new("ahps_test_compat_token").expect("token"),
+            None,
+            DEFAULT_SERVER_TIMEOUT,
+        )
+        .expect("client");
+        let error = client
+            .push_registration("https://proxy.example.test:18443", &metadata, &custody)
+            .await
+            .expect_err("a refused value is an error");
+        assert!(error.contains("HTTP 400"), "{error}");
+        assert_eq!(
+            refused.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "sent once, never again without the field"
+        );
+        task.abort();
+    }
 
     #[test]
     fn service_token_requires_prefix_and_redacts() {

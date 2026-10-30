@@ -614,6 +614,10 @@ class Profile:
     # Launch-time environment a switch method needs (a documented hook it
     # drives); recorded with the result, which is then not vanilla.
     method_env: dict[str, Callable[[RunContext], dict[str, str]]] = field(default_factory=dict)
+    # `--login-delivery env`: the account-A login handed in the agent's
+    # environment as well as in its file (a launch-time delivery Agent
+    # Harbor uses; recorded with the result, which is then not vanilla).
+    login_env: Callable[[RunContext, Account], dict[str, str]] | None = None
     # The session the `programmatic` method needs: the agent's own embedding
     # interface (Codex's `app-server`, Claude Code's SDK stream).
     programmatic_session: str = "headless"
@@ -1095,19 +1099,29 @@ def grok_answer(probe: "Probe", request: Request) -> Exchange:
 # ---- OpenCode (ChatGPT login) ---------------------------------------------
 
 
+def opencode_login_document(account: Account) -> dict[str, object]:
+    """OpenCode's `auth.json` for `account`'s ChatGPT login, as
+    `opencode auth login` writes it."""
+    return {
+        "openai": {
+            "type": "oauth",
+            "refresh": account.refresh_token,
+            "access": account.access_token,
+            "expires": FAR_FUTURE * 1000,
+            "accountId": account.account_id,
+        }
+    }
+
+
 def opencode_write_login(ctx: RunContext, account: Account) -> None:
-    write_json(
-        ctx.home / ".local" / "share" / "opencode" / "auth.json",
-        {
-            "openai": {
-                "type": "oauth",
-                "refresh": account.refresh_token,
-                "access": account.access_token,
-                "expires": FAR_FUTURE * 1000,
-                "accountId": account.account_id,
-            }
-        },
-    )
+    write_json(ctx.home / ".local" / "share" / "opencode" / "auth.json", opencode_login_document(account))
+
+
+def opencode_login_env(_ctx: RunContext, account: Account) -> dict[str, str]:
+    """The same login in `OPENCODE_AUTH_CONTENT`, which OpenCode reads in
+    place of `auth.json`: how an Agent Harbor remote-mode launch hands
+    OpenCode its placeholder login (Credential-Switching-Shim.md Q4)."""
+    return {"OPENCODE_AUTH_CONTENT": json.dumps(opencode_login_document(account))}
 
 
 def opencode_is_inference(request: Request) -> bool:
@@ -2578,6 +2592,7 @@ register(
         hosts=profile_hosts("chatgpt.com", "auth.openai.com", "api.openai.com", "models.dev", "opencode.ai"),
         login_files=(".local/share/opencode/auth.json",),
         write_login=opencode_write_login,
+        login_env=opencode_login_env,
         unavailable_methods={
             "programmatic": "its server's `PUT /auth/:id` writes the same auth.json the native-file method rewrites",
         },
@@ -2852,7 +2867,36 @@ def netns_command(argv: list[str]) -> list[str]:
         "exec unshare -U "
         f"--map-user={uid} --map-group={gid} -- {inner}"
     )
-    return ["unshare", "-rnm", "--", "sh", "-c", script]
+    # A PID namespace as well, so nothing the agent starts outlives the run.
+    # Agents fork detached helpers (`codex app-server --managed-daemon`, a
+    # D-Bus session bus, a keyring daemon) that escape the process group the
+    # caller signals. Without it they reparent to the host's init and live on,
+    # and every one of them holds a copy of the host mount table from the
+    # moment the namespace was made: a container root filesystem mounted then
+    # stays referenced, so the container's storage can no longer be destroyed.
+    # With the run as PID 1 of its own namespace, the kernel kills every
+    # remaining process when it exits; --kill-child forwards the death of the
+    # outer `unshare` as SIGTERM, which the inner run handles to clean up.
+    #
+    # Slave propagation, not unshare's default private: the namespace then
+    # still receives the host's unmounts, so even while a run is alive it holds
+    # only the mounts the host currently has. A private copy keeps every mount
+    # that existed when it was made, which pins a container stopped meanwhile.
+    # The tmpfs over /run/user/<uid> stays private: slave mounts never
+    # propagate back to the host.
+    return [
+        "unshare",
+        "-rnm",
+        "--propagation=slave",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "--kill-child=SIGTERM",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ]
 
 
 def scrubbed_env() -> dict[str, str]:
@@ -3030,6 +3074,10 @@ def run_inside(args: argparse.Namespace) -> int:
         method_env_factory = profile.method_env.get(args.method)
         if method_env_factory is not None:
             extra_env.update(method_env_factory(ctx))
+        if args.login_delivery == "env":
+            if profile.login_env is None:
+                raise RuntimeError(f"{profile.name}: no login delivery in the environment is defined")
+            extra_env.update(profile.login_env(ctx, accounts["A"]))
         env.update(extra_env)
 
         profile.write_login(ctx, accounts["A"])
@@ -3106,6 +3154,7 @@ def run_inside(args: argparse.Namespace) -> int:
             "max_faults": args.max_faults,
             "session": args.session,
             "write_mode": args.write_mode,
+            "login_delivery": args.login_delivery,
             "next_turn_delay": args.next_turn_delay,
             "network": "unshare -rn (loopback only)",
         },
@@ -3408,6 +3457,7 @@ def run(args: argparse.Namespace) -> int:
     argv += ["--max-faults", str(args.max_faults), "--timeout", str(args.timeout)]
     argv += ["--session", args.session, "--write-mode", args.write_mode]
     argv += ["--next-turn-delay", str(args.next_turn_delay)]
+    argv += ["--login-delivery", args.login_delivery]
     if args.binary:
         argv += ["--binary", str(Path(args.binary).resolve())]
     for item in args.extra_env or []:
@@ -3894,9 +3944,171 @@ def missing_records(
     return missing
 
 
+# The selected strategy per agent and version range
+# (Credential-Switching.md § Selected strategy), the table the switch
+# coordinator reads (`ah_credentials::switch_strategy` embeds it).
+STRATEGY_FILE = RESULTS_DIR / "strategy.toml"
+STRATEGY_SCHEMA = "ah-agent-credential-switching-strategy/v1"
+SWITCHED_OUTCOMES = ("switched-on-first-retry", "switched-on-later-retry")
+
+
+def strategy_version(version: str) -> tuple[int, ...] | None:
+    """A version as the strategy table compares it: the numeric
+    dot-separated components before the first `-` (a commit or build
+    suffix is ignored), trailing zeros dropped so `1.19` equals `1.19.0`.
+    `None` when it is not numeric. The same rule as
+    `ah_credentials::switch_strategy::AgentVersion`."""
+    core = version.strip().removeprefix("v").split("-", 1)[0]
+    if not core or not all(part.isdigit() for part in core.split(".")):
+        return None
+    parts = [int(part) for part in core.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def load_strategy(path: Path) -> list[dict[str, Any]]:
+    """The rows of the strategy table at `path`; raises `ValueError` for
+    another schema."""
+    import tomllib
+
+    data = tomllib.loads(path.read_text())
+    if data.get("schema") != STRATEGY_SCHEMA:
+        raise ValueError(f"{path}: schema {data.get('schema')!r}, expected {STRATEGY_SCHEMA}")
+    return list(data.get("row", []))
+
+
+def strategy_rows_for(rows: list[dict[str, Any]], agent: str, version: str) -> list[dict[str, Any]]:
+    """The rows of `agent` whose inclusive range covers `version`."""
+    key = strategy_version(version)
+    if key is None:
+        return []
+    covering = []
+    for row in rows:
+        if row.get("agent") != agent:
+            continue
+        first, last = strategy_version(str(row.get("first", ""))), strategy_version(str(row.get("last", "")))
+        if first is not None and last is not None and first <= key <= last:
+            covering.append(row)
+    return covering
+
+
+def _switched_safely(record: dict[str, Any] | None) -> bool:
+    """The run showed the new account on a retry (or the next turn) without a
+    refresh grant for the old account or a revocation (decision rules 1-3)."""
+    if record is None or record.get("outcome") not in SWITCHED_OUTCOMES:
+        return False
+    effects = [str(effect) for effect in record.get("side_effects") or []]
+    return not any("revocation" in effect or effect == "refresh grant for account A" for effect in effects)
+
+
+def derived_strategy(records: dict[str, dict[str, Any]]) -> tuple[str | None, str | None]:
+    """The (pending turn, next turn) methods the decision rules of
+    Credential-Switching.md derive from one version's native-file records,
+    keyed by fault. `None` where a record the rule needs is missing."""
+    retryable, credential, next_turn = records.get("retryable"), records.get("401"), records.get("next-turn")
+    if _switched_safely(retryable):
+        pending = "M1"
+    elif _switched_safely(credential):
+        pending = "M1'"
+    elif _switched_safely(next_turn):
+        pending = "M2"
+    elif retryable is None or credential is None:
+        return None, None
+    else:
+        pending = "M6"
+    if next_turn is None:
+        return pending, None
+    adopted = _switched_safely(next_turn)
+    following = {
+        "M1": "M1" if adopted else "M6",
+        "M1'": "M2" if adopted else "M1'",
+        "M2": "M2",
+        "M6": "M6",
+    }[pending]
+    return pending, following
+
+
+def strategy_problems(
+    results_dir: Path,
+    strategy_path: Path,
+    agents_versions: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """What keeps the strategy table from matching the measurements: a
+    pinned or recorded version no row (or more than one) covers, a row whose
+    methods differ from what the decision rules derive from a covered
+    version's records, a row of an agent the probe does not measure."""
+    if agents_versions is None:
+        text = AGENT_VERSIONS_NIX.read_text()
+        agents_versions = {agent: pinned_versions(slug, text) for agent, (slug, _, _) in NIX_AGENTS.items()}
+    try:
+        rows = load_strategy(strategy_path)
+    except (OSError, ValueError) as error:
+        return [f"strategy table: {error}"]
+    problems = [
+        f"strategy table: row of unknown agent {row.get('agent')!r}" for row in rows if row.get("agent") not in NIX_AGENTS
+    ]
+    for agent, pinned in agents_versions.items():
+        by_version: dict[str, dict[str, dict[str, Any]]] = {}
+        for record in load_records(results_dir / f"{agent}.jsonl"):
+            if record.get("method") == "native-file":
+                by_version.setdefault(record["version"], {})[record["fault"]] = record
+        for version in sorted(set(pinned) | set(by_version), key=natural_key):
+            covering = strategy_rows_for(rows, agent, version)
+            if not covering:
+                problems.append(f"{agent} {version}: no row of {strategy_path.name} covers this version")
+                continue
+            if len(covering) > 1:
+                problems.append(f"{agent} {version}: more than one row of {strategy_path.name} covers it")
+                continue
+            row = covering[0]
+            pending, following = derived_strategy(by_version.get(version, {}))
+            if pending is not None and pending != row.get("pending_turn"):
+                problems.append(
+                    f"{agent} {version}: the records select {pending} for the pending turn, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('pending_turn')}"
+                )
+            if following is not None and following != row.get("next_turn"):
+                problems.append(
+                    f"{agent} {version}: the records select {following} for the next turn, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('next_turn')}"
+                )
+            # The status M1 answers with is the one the agent was measured
+            # retrying: a row may not name another.
+            measured_status = (by_version.get(version, {}).get("retryable") or {}).get("fault_status")
+            if measured_status and measured_status != row.get("retryable_status"):
+                problems.append(
+                    f"{agent} {version}: the records were faulted with retryable status {measured_status}, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('retryable_status')}"
+                )
+            # The status M1' answers with (decision Q1) is the credential
+            # error the agent was measured re-reading its login on, and only
+            # a row that selects M1' may name one.
+            selects_m1_prime = "M1'" in (row.get("pending_turn"), row.get("next_turn"))
+            credential_status = row.get("credential_status")
+            measured_credential = (by_version.get(version, {}).get("401") or {}).get("fault_status")
+            if selects_m1_prime and credential_status is None:
+                problems.append(
+                    f"{agent} {version}: the row {row.get('first')}..{row.get('last')} selects M1' "
+                    "but names no credential_status"
+                )
+            elif not selects_m1_prime and credential_status is not None:
+                problems.append(
+                    f"{agent} {version}: the row {row.get('first')}..{row.get('last')} names "
+                    f"credential_status {credential_status} without selecting M1'"
+                )
+            elif selects_m1_prime and measured_credential and measured_credential != credential_status:
+                problems.append(
+                    f"{agent} {version}: the records were faulted with credential status {measured_credential}, "
+                    f"the row {row.get('first')}..{row.get('last')} says {credential_status}"
+                )
+    return problems
+
+
 def check_coverage(args: argparse.Namespace) -> int:
     missing = missing_records(Path(args.results_dir))
-    if not missing:
+    problems = strategy_problems(Path(args.results_dir), Path(args.strategy))
+    if not missing and not problems:
         print("ok")
         return 0
     for agent, versions in missing.items():
@@ -3905,6 +4117,15 @@ def check_coverage(args: argparse.Namespace) -> int:
         print(
             f"  remedy: just probe-agent-credential-switch-versions {agent} {','.join(versions)}"
             " (then commit agent-credential-switching/ and update the agent's spec section)"
+        )
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(
+            "  remedy: measure the version (just probe-agent-credential-switch-versions <agent> <versions>),"
+            " then extend or add the agent's row in agent-credential-switching/strategy.toml to the"
+            " selection the decision rules give, and update the agent's spec section and"
+            " Credential-Switching.md § Selected strategy"
         )
     return 1
 
@@ -3945,6 +4166,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("headless", "interactive", "app-server", "sdk"),
         default="headless",
         help="Headless one-shot run, or the agent's TUI driven through a private tmux server.",
+    )
+    run_parser.add_argument(
+        "--login-delivery",
+        choices=("file", "env"),
+        default="file",
+        help=(
+            "Diagnosis: `env` also hands the account-A login in the agent's environment "
+            "(OpenCode's OPENCODE_AUTH_CONTENT, as a remote-mode launch does); "
+            "the result is marked not vanilla."
+        ),
     )
     run_parser.add_argument(
         "--extra-env",
@@ -3994,6 +4225,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fail when a pinned agent version has no credential-switch measurement.",
     )
     coverage_parser.add_argument("--results-dir", default=str(RESULTS_DIR))
+    coverage_parser.add_argument("--strategy", default=str(STRATEGY_FILE))
 
     sub.add_parser("list", help="List agents and the switch methods the probe implements.")
     return parser.parse_args(argv)

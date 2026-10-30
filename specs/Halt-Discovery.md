@@ -294,6 +294,71 @@ and error that already refuse raw body capture (`ahr_raw_body_capture_forbidden`
 The captured traffic is readable with the AHR tooling, which the investigator
 uses.
 
+### How the capture works
+
+- **Where the decision is made.** Both keys are security-critical
+  ([Configuration.md § `[monitoring]`](Configuration.md#monitoring-section)):
+  `record-llm-traffic-in-ahr` is `BoolSafe(false)`, so a repository cannot turn
+  it on by itself. The launcher reads the floored value and passes
+  `--record-llm-traffic-in-ahr` / `--llm-traffic-max-bytes` to the capture
+  proxy it starts (`raw-tls-mitm-launch`); the forwarding proxy
+  (`llm-api-proxy proxy`) takes the same flags from whoever starts it. Each
+  resolves them against the session trust class before any side effect:
+  under a third-party grant the launch is refused with
+  `ahr_raw_body_capture_forbidden` (`AhrTrafficCapture::resolve`). The
+  recorder also drops any traffic it receives in a granted session.
+- **What is captured.** Every exchange on the proxy's routes: one HTTP request
+  and its response, or one Responses-WebSocket turn (its `response.create`
+  frame and the server frames up to the turn's terminal event, one per line).
+  Requests are captured as they go upstream, after the proxy's own request
+  stages, so a shielded body is stored shielded. Bodies are copied as they
+  stream past, never held back, so the capture changes no timing the agent
+  sees. An exchange that breaks off (the stream fails, the agent disconnects,
+  a turn never ends) is stored with `incomplete: true`, since an interrupted
+  exchange is the evidence a halt investigation most needs. A body that is
+  not text after decoding its `Content-Encoding` (gzip, deflate) is not
+  stored, only noted, because it cannot be scanned for credentials.
+- **Redaction** (`ah_credentials::traffic_redaction`), in the proxy before the
+  exchange leaves the process and again in the recorder: the values of the
+  exchange's own credential headers wherever they occur, `Bearer`/`Basic`
+  tokens, the secret-shielding detectors (credential-format signatures, the
+  entropy heuristic, `password = …` assignments), and the whole value of any
+  header whose name marks credential material. Each value becomes a
+  `[REDACTED:<detector>]` marker that carries no part of it. JSON bodies are
+  redacted string by string, decoded, so an escaped line break cannot hide a
+  secret from a line-anchored detector. The entropy heuristic alone spares a
+  provider's object ids (`resp_…`, `msg_…`, `call_…`, `toolu_…`): they are
+  random by design and are what a reader follows a conversation by; a
+  signature, a known credential value or an assignment still redacts them.
+- **AHR events.** The proxy publishes each part (request, response) in chunks
+  of at most 256 KiB on the notification socket; the recorder writes each as an
+  `LlmTraffic` session event (`exchangeId`, `part`, `chunkIndex`/`chunkCount`,
+  the part's head on chunk 0, the body chunk). The `LlmRequest` of every
+  captured inference call carries the same `exchangeId` in its `capture`.
+  Where the proxy path emits no `LlmRequest` of its own for a call (the
+  forwarding proxy's Responses API, over HTTP and WebSocket), the captured
+  exchange emits it, read from the exchange the way the MITM reads its own.
+- **The cap** counts the redacted bytes stored per recorded session. The
+  exchange that would pass it is not stored; one `LlmTrafficCapReached` event
+  records the bytes captured, the cap and the first dropped exchange, and
+  nothing more is captured. The session itself is unaffected. The proxy
+  enforces the cap over its own lifetime, which also bounds what it buffers;
+  every chunk carries the cap and its exchange's size, and the recorder, which
+  lives for the whole session, enforces it again over the session, so a proxy
+  that restarts mid-session does not start the count over.
+- **Tooling.** `ah agent replay <file.ahr> --print-llm-traffic [--json]`
+  reassembles the exchanges, joins each to its `LlmRequest`, reports missing
+  chunks and the cap notice (`ah_recorder::llm_traffic`, the library the
+  investigator uses).
+
+#### Coverage notes
+
+- Redaction is defence in depth: an undeclared secret that matches no
+  signature, is too short for the entropy heuristic and is not assigned to a
+  secret-naming key can survive. That is why the capture is opt-in, trusted
+  scopes only, and refused for third-party grants.
+- The capture tests run on Linux. macOS is H5's.
+
 ## Testing
 
 - **Overload absorption** drives the real Codex binary against the scenario

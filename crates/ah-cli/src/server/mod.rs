@@ -51,6 +51,12 @@ pub mod in_vm_local_services;
 // Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
 // hub over the enrollment's SVID-authenticated connection.
 pub mod recording_credentials;
+// Batch K1 — the enrollment daemon renews the SVID it redeemed itself, and
+// tells the gateway over the live connection.
+pub mod svid_renewal;
+// Batch K2a — whether the account agent sessions run as can become root, the
+// informational label of Executor-Enrollment §3.1.1 (`Hello`, `ah health`).
+pub mod session_root_probe;
 // Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
 // session on an enrolled executor (`ResumeAgent`).
 pub mod archived_resume_executor;

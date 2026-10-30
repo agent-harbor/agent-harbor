@@ -453,12 +453,30 @@ export interface BankedResetsModel {
 }
 
 /**
+ * The limit providers that have bankable resets (AL27; spec § "Banked
+ * resets"): Codex (`openai-chatgpt`, its banked count) and Claude
+ * (`anthropic`, its usable grant).
+ */
+const BANKABLE_RESET_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'openai-chatgpt']);
+
+/**
+ * Whether accounts of `limitProvider` have bankable resets, so that an
+ * account of it without a reading is "not observed yet" rather than "no such
+ * feature" (spec § WebUI dashboard, "Dense table", the Bankable column).
+ */
+export function providerHasBankableResets(limitProvider: string): boolean {
+  return BANKABLE_RESET_PROVIDERS.has(limitProvider);
+}
+
+/**
  * The account's bankable resets at `nowMs` (AL27), by the contract's rule
  * (`AccountResetCredits::of`): the banked-reset row of `windows`, whose
  * count must be a whole number of at least 0. The row is read rather than
  * `reset_credits`, so that a `window_updated` event (which updates only the
  * windows) moves it; the served field stands in when the windows lack the
- * row. `null` for an account whose provider reported no such feature.
+ * row. `null` for an account with no such reading: one whose provider has no
+ * such feature, or (see {@link providerHasBankableResets}) one whose provider
+ * has it and whose count was not observed yet.
  */
 export function bankedResetsOf(
   account: AccountLimits,
@@ -1189,9 +1207,17 @@ export interface AccountCardModel {
    * (its banked count) and Claude (usable now, or the next availability):
    * the field the AL-WEBUI-DENSE "Bankable resets" column renders, as its
    * `label` (`3 banked`, `1 available`, `next: 18:00`). 0 is a reading;
-   * `null` when the provider or the account has no such feature.
+   * `null` when there is no reading: `bankableSupported` says whether that
+   * is "no such feature" or "not observed yet".
    */
   bankableResets: BankedResetsModel | null;
+  /**
+   * Whether the account has bankable resets: it has a reading, or its
+   * provider has the feature ({@link providerHasBankableResets}). With
+   * `bankableResets` `null`, `true` means "no reset count observed yet" and
+   * `false` "this provider reports no bankable resets".
+   */
+  bankableSupported: boolean;
   /** The dense row's 5-hour bar (AL28), from the account-wide window; `null` without one. */
   fiveHour: LimitBarModel | null;
   /** The dense row's weekly bar (AL28), from the account-wide window; `null` without one. */
@@ -2008,6 +2034,7 @@ export function toAccountCardModel(
     credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
     bankableResets,
+    bankableSupported: bankableResets !== null || providerHasBankableResets(account.limit_provider),
     fiveHour: toLimitBarModel(account.windows, 'rolling_5h', nowMs, options),
     weekly: toLimitBarModel(account.windows, 'weekly', nowMs, options),
     pacing,

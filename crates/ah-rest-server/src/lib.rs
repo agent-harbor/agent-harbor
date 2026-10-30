@@ -45,6 +45,7 @@ pub mod conversation_export;
 pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
+pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;
@@ -127,6 +128,8 @@ pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_index;
+pub mod session_lifecycle;
 pub(crate) mod session_prompt;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
@@ -155,6 +158,7 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+pub mod terminal_logs;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]

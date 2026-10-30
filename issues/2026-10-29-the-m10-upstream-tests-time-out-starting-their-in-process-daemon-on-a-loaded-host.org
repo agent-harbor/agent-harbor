@@ -1,0 +1,46 @@
+#+TITLE: The M10 upstream tests j2 and j3 time out starting their in-process daemon on a loaded host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 2a8e51c3c and the same tree with Self-Hosted-Fleet M20, a shared 32-core Linux host at load average 25-65
+  :area: crates/ah-cli/tests/daemon_upstream.rs (make_inproc_daemon), crates/ah-server/src/recorder.rs (DaemonSessionClient::open_for_tests), crates/ah-server/src/client.rs (wait_for_pid_file)
+  :END:
+
+* Observed
+
+  =j2_in_order_delivery_to_mock_server= and =j3_network_drop_then_resume=
+  (=cargo nextest run -p ah-cli --test daemon_upstream=) fail with
+  =timed out waiting for daemon PID file at …/daemon.pid= after 5 s. Run back
+  to back, six times each, on the base and on the M20 branch at the same load:
+
+  | test | base 2a8e51c3c | with M20 |
+  |------+----------------+----------|
+  | j2   | 5 of 6 failed  | 6 of 6   |
+  | j3   | 1 of 6 failed  | 0 of 6   |
+
+  j2 is the first test of the binary to start a daemon, so it pays the
+  cold start; j3, started second, usually passes.
+
+* Expected
+
+  The tests pass on a loaded host: the in-process daemon's start is bounded
+  by what the test asserts (in-order and lossless delivery), not by a fixed
+  5 s deadline for the PID file.
+
+* Evidence
+
+  - The panic is the =unwrap= of =DaemonSessionClient::open_for_tests= at
+    crates/ah-cli/tests/daemon_upstream.rs:296; the error is
+    =wait_for_pid_file= in crates/ah-server/src/client.rs.
+  - The in-process daemon runs with =no_rest: true=, so Self-Hosted-Fleet
+    M20's upstream (which needs the REST state) is not constructed in these
+    tests; the failure rate is the same without it.
+
+* Related
+
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20 (where the
+    comparison was made).
+  - specs/Auto-Daemonization.md § AHR streaming upstream (what J2 and J3
+    verify).

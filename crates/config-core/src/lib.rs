@@ -8,6 +8,7 @@
 //! All operations work on serde_json::Value for field-agnostic processing.
 
 pub mod account_policy_store;
+pub mod cli_value;
 pub mod enforcement;
 pub mod env;
 pub mod extract;
@@ -490,7 +491,9 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
 /// layers are processed lowest-precedence first, and once a key is pinned by a
 /// layer it is masked out of every higher-precedence layer, so it cannot be
 /// reintroduced. When two layers pin the same key, the more-foundational
-/// (lower-precedence) pin wins.
+/// (lower-precedence) pin wins. An untrusted layer (`repo`, `repo-user`) may
+/// pin only the non-security-critical keys it sets; the rest of its declared
+/// pins are recorded in `Provenance::refused_pins` (see `layer_pins`).
 pub fn load_all_with_injected(
     paths: &paths::Paths,
     cli_layer: Option<&J>,
@@ -832,19 +835,20 @@ pub fn load_all_with_workspace_file(
             .or_insert(tier);
 
         // 1. Mask keys already pinned by more-foundational layers. Before
-        //    removing each pinned key, capture any *differing* value this
-        //    higher layer set for it: that override is being dropped by the
-        //    foundational pin, and `--explain`/`--explain-security` surface it
-        //    (requested vs effective). A value that merely agrees with the
-        //    pinned value is not recorded (it is not a would-be override).
+        //    removing each pinned key, capture every *differing* value this
+        //    higher layer set at or beneath it: that override is being dropped
+        //    by the foundational pin, and `--explain`/`--explain-security`
+        //    surface it (requested vs effective). A value that merely agrees
+        //    with the pinned value is not recorded (it is not a would-be
+        //    override).
         let mut masked_layer = layer.clone();
+        let mut dropped = std::collections::BTreeMap::new();
         for key in pinned.keys() {
-            if let Some(dropped_val) = leaf_at(layer, key) {
-                if leaf_at(&json, key).as_ref() != Some(&dropped_val) {
-                    prov.dropped.entry(key.clone()).or_default().push((scope, dropped_val));
-                }
-            }
+            dropped_leaves(layer, key, &json, &mut dropped);
             enforcement::remove_dotted(&mut masked_layer, key);
+        }
+        for (key, value) in dropped {
+            prov.dropped.entry(key).or_default().push((scope, value));
         }
 
         // 2. Merge and record provenance for what survived.
@@ -858,10 +862,10 @@ pub fn load_all_with_workspace_file(
             json: masked_layer.clone(),
         });
 
-        // 3. Register this layer's own pins. The lowest pinner wins, so only
-        //    insert keys not already pinned by a foundation layer.
-        let enforcement = enforcement_from_layer(layer);
-        for key in enforcement.keys {
+        // 3. Register this layer's own pins — for an untrusted layer, only
+        //    those it may declare (see `layer_pins`). The lowest pinner wins,
+        //    so only insert keys not already pinned by a foundation layer.
+        for key in layer_pins(layer, scope, tier, &mut prov.refused_pins) {
             prov.enforced.insert(key.clone());
             pinned.entry(key.clone()).or_insert(scope);
             prov.pinned_by.entry(key).or_insert(scope);
@@ -1003,6 +1007,112 @@ fn enforcement_from_layer(system_json: &J) -> enforcement::Enforcement {
         }
     }
     enforcement::Enforcement { keys: set }
+}
+
+/// Collect into `out` every value `layer` sets at or beneath the pinned path
+/// `pin` that differs from the merged value `merged` already holds there: the
+/// overrides the pin is about to mask out of this layer. A pin on a table drops
+/// every leaf under it, and each is keyed by its own dotted path, so a leaf two
+/// pins cover (a table and a key in it) is collected once.
+fn dropped_leaves(
+    layer: &J,
+    pin: &str,
+    merged: &J,
+    out: &mut std::collections::BTreeMap<String, J>,
+) {
+    let Some(masked) = value_at(layer, pin) else {
+        return;
+    };
+    let mut leaves = std::collections::BTreeMap::new();
+    collect_leaves(masked, pin, &mut leaves);
+    for (key, value) in leaves {
+        if leaf_at(merged, &key).as_ref() != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+}
+
+/// The value at a dotted path (a leaf or a table), if set.
+fn value_at<'a>(v: &'a J, dotted: &str) -> Option<&'a J> {
+    dotted.split('.').try_fold(v, |cur, part| cur.get(part))
+}
+
+/// The pins `layer`, occupying `scope` at trust `tier`, binds the layers above
+/// it with. `tier` is the tier the loader recorded for this layer, not the
+/// scope's base tier: a workspace file is untrusted unless its revision earned
+/// the configured tier (`Provenance::layer_tiers`).
+///
+/// A configured or invoking-user layer's declared `enforced` paths are applied
+/// as written, including a path the layer leaves unset (a pin at the default —
+/// `specs/Configuration.md` recommends exactly that for `agent-session-user`
+/// at the system or user scope).
+///
+/// An **untrusted** layer (`repo`, `repo-user`, a workspace file at an
+/// unenrolled revision) may pin only what it sets (`specs/Configuration.md`
+/// §"Non-overridable pins (generalized)": a layer pins "any key it sets"). Each
+/// declared path is narrowed to the leaves the layer itself sets at or beneath
+/// it, so a repository can neither pin a key it leaves unset nor, by pinning a
+/// table, mask the table's other keys out of the database repository layer, the
+/// environment, `--config` and flags — vetoing their values without stating
+/// any of its own. A narrowed leaf that is, or
+/// lies within, a security-critical key is not pinned either: the monotonic
+/// floor decides those from every scope's request, and a pin would hide a
+/// stricter request from a higher layer before the floor saw it. Everything not
+/// applied is recorded in `refused`.
+fn layer_pins(
+    layer: &J,
+    scope: Scope,
+    tier: ConfigScopeTier,
+    refused: &mut Vec<provenance::RefusedPin>,
+) -> std::collections::BTreeSet<String> {
+    use provenance::{PinRefusal, RefusedPin, path_covers};
+
+    let declared = enforcement_from_layer(layer).keys;
+    match tier {
+        ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => return declared,
+        ConfigScopeTier::Untrusted => {}
+    }
+    let mut set = std::collections::BTreeMap::new();
+    collect_leaves(layer, "", &mut set);
+    // The top-level `enforced` array is the pin list itself, not a value.
+    set.remove("enforced");
+
+    let mut pins = std::collections::BTreeSet::new();
+    let mut refuse = |key: &str, reason| {
+        let refusal = RefusedPin {
+            key: key.to_owned(),
+            scope,
+            reason,
+        };
+        if !refused.contains(&refusal) {
+            refused.push(refusal);
+        }
+    };
+    for pin in declared {
+        let mut covers_any = false;
+        for leaf in set.keys().filter(|leaf| path_covers(&pin, leaf)) {
+            covers_any = true;
+            if touches_security_critical_key(leaf) {
+                refuse(leaf, PinRefusal::SecurityCritical);
+            } else {
+                pins.insert(leaf.clone());
+            }
+        }
+        if !covers_any {
+            refuse(&pin, PinRefusal::SetsNothing);
+        }
+    }
+    pins
+}
+
+/// Whether the dotted `key` is a security-critical key, a table containing
+/// one, or a path inside one.
+fn touches_security_critical_key(key: &str) -> bool {
+    use ah_config_types::policy_floor::SecurityCriticalKey;
+    SecurityCriticalKey::ALL.iter().any(|critical| {
+        provenance::path_covers(key, critical.dotted())
+            || provenance::path_covers(critical.dotted(), key)
+    })
 }
 
 #[cfg(test)]
@@ -1375,6 +1485,32 @@ mod tests {
 
         let json = loader::parse_toml_to_json(invalid_toml).unwrap();
         assert!(loader::validate_against_schema(&json).is_err());
+    }
+
+    /// `validate_against_schema` names each failing key and never quotes the
+    /// value: `jsonschema`'s own message, which it used to return, embedded
+    /// the instance (`{"storage":"ghp_…"} is not valid under any of the
+    /// schemas…`), and a configuration value may be a secret.
+    #[test]
+    fn schema_validation_errors_name_the_key_and_never_quote_the_value() {
+        const SECRET: &str = "ghp_SECRETTOKEN123";
+        let json = serde_json::json!({
+            "ui": SECRET,
+            "credentials": { "storage": SECRET },
+            "plugin-host": { "memory-max-bytes": 68_719_476_737_u64 },
+        });
+        let error = format!("{:#}", loader::validate_against_schema(&json).unwrap_err());
+        assert!(
+            !error.contains(SECRET),
+            "the error quotes the value: {error}"
+        );
+        assert!(
+            !error.contains("68719476737"),
+            "the error quotes the value: {error}"
+        );
+        for key in ["ui", "credentials", "plugin-host.memory-max-bytes"] {
+            assert!(error.contains(key), "{key} is not named: {error}");
+        }
     }
 
     /// Verifies that nested objects are merged recursively, preserving existing keys

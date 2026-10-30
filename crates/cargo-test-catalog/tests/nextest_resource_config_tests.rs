@@ -155,7 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
-    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
+    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
@@ -237,6 +237,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-cli",
         cargo_target_args: &["--test", "executor_gateway_org_lease"],
         nextest_target: "ah-cli::executor_gateway_org_lease",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/hosted_executor_identity.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "hosted_executor_identity"],
+        nextest_target: "ah-cli::hosted_executor_identity",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-cli/tests/hosted_executor_workspace.rs",
@@ -844,6 +850,146 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         path: "crates/ah-remote-session-daemon/tests/m3_command_exec.rs",
         filter_fragments: &["package(ah-remote-session-daemon) & binary(m3_command_exec)"],
+    },
+    CoveredPtySource {
+        // The terminal takeover test runs the relayed agent on a real openpty
+        // pair (`spawn_relayed_on_a_terminal`).
+        path: "crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs",
+        filter_fragments: &[
+            "package(ah-agents)",
+            "test(/command_trace_bridge::live_anti_halting::tests::test_a_takeover_on_a_terminal_/)",
+        ],
+    },
+    CoveredPtySource {
+        // The two takeover tests drive a background process on an openpty pair.
+        path: "crates/ah-background-proc/src/manager.rs",
+        filter_fragments: &[
+            "package(ah-background-proc) & test(/^manager::tests::test_takeover_terminal_/)",
+        ],
+    },
+    CoveredPtySource {
+        // `run_on_pty` runs `ah` on an openpty pair for the interactive prompts.
+        path: "crates/ah-cli/tests/credentials_email_forwarding.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // `run_ah_on_pty` drives the held-login prompts on an openpty pair.
+        path: "crates/ah-cli/tests/held_login_custody_e2e.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // One settlement test starts a real `PassthroughRecorder`.
+        path: "crates/ah-cli/tests/sub_session_reporting.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)",
+        ],
+    },
+    CoveredPtySource {
+        // The private tmux server the real-TUI tests type into; the only
+        // binary that uses it whole is `codex_hook_trust_e2e`.
+        path: "crates/ah-cli/tests/common/private_tmux.rs",
+        filter_fragments: &["package(ah-cli) & binary(codex_hook_trust_e2e)"],
+    },
+    CoveredPtySource {
+        // Three real-TUI tests (Codex on a held login, agy and Claude on
+        // proxy logins) run in private tmux servers; the rest of the binary
+        // drives no terminal.
+        path: "crates/ah-cli/tests/held_login_remote_launch_e2e.rs",
+        filter_fragments: &[
+            "package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // Drives the live recorder's agent inside a real tmux session.
+        path: "crates/ah-cli/tests/recorder_terminal_input_e2e.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // `ah_on_pty` drives the vault prompts on an openpty pair.
+        path: "crates/ah-cli/tests/vault_account_credentials_e2e.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // `run_on_terminal` runs the traced `ah` under a native PTY. Moved out
+        // of the `command-trace-e2e` group (which the broad PTY override
+        // follows, so it would otherwise win) into the PTY pool, with the same
+        // 4 x 60s budget.
+        path: "crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs",
+        filter_fragments: &[
+            "package(ah-command-trace-e2e-tests) & binary(host_home_credential_capture)",
+        ],
+    },
+    CoveredPtySource {
+        // The TIOCSTI-style probes need a controlling terminal (openpty).
+        path: "crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs",
+        filter_fragments: &["package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)"],
+    },
+];
+
+/// A PTY-backed test source whose resource control is a SERIALIZED group
+/// other than [`PTY_GROUP`], chosen for it on purpose and sized there.
+///
+/// These run real coding agents for tens of minutes (or the launcher's tmux
+/// sessions next to its proxy/agent fork tree, or a private daemon per case),
+/// and their overrides already serialize them under `acp-spawn-heavy` or
+/// `daemon-spawn-heavy` (max-threads = 1) with a budget derived from measured
+/// runs. Moving them into the two-slot PTY pool would
+/// hold one of its slots for up to 80 minutes. A serialized group still bounds
+/// the PTY load they add: at most one per such group runs beside the pool's two.
+#[derive(Debug)]
+struct SerializedPtySource {
+    path: &'static str,
+    group: &'static str,
+    filter_fragments: &'static [&'static str],
+}
+
+const PTY_SOURCES_IN_SERIALIZED_GROUPS: &[SerializedPtySource] = &[
+    SerializedPtySource {
+        // Its passthrough case launches `ah agent record --passthrough`,
+        // which allocates the recorder PTY; every case cold-starts a private
+        // daemon, which is why the whole binary is in `daemon-spawn-heavy`.
+        path: "crates/ah-cli/tests/direct_session_activity.rs",
+        group: "daemon-spawn-heavy",
+        filter_fragments: &["direct_session_activity"],
+    },
+    SerializedPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs",
+        group: "acp-spawn-heavy",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalogue)",
+        ],
+    },
+    SerializedPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs",
+        group: "acp-spawn-heavy",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario) & binary(claude_safety_prompts_layered)",
+        ],
+    },
+    SerializedPtySource {
+        // Inspects the task's tmux windows (`Command::new("tmux")`).
+        path: "tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs",
+        group: "acp-spawn-heavy",
+        filter_fragments: &["package(launcher-commands-e2e)"],
+    },
+    SerializedPtySource {
+        // Inspects the task's tmux windows (`Command::new("tmux")`).
+        path: "tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs",
+        group: "acp-spawn-heavy",
+        filter_fragments: &["package(launcher-commands-e2e)"],
     },
 ];
 
@@ -6532,6 +6678,152 @@ fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
     }
 }
 
+/// `scripts/run-test-suite.sh` fails a run that left a Git worktree in the
+/// real Agent Harbor cache (`scripts/check-real-git-worktrees.sh`). Test
+/// launches prepared Git workspaces of the agent-harbor checkout itself in
+/// the developer's `~/.cache/ah/git-worktrees` and an early return left them
+/// there, ~100 MB each, registered in the checkout's `git worktree list`.
+///
+/// The "real" cache is `.cache` of a scratch home named by `HOME` and
+/// `_AH_TEST_HOME`, so this test never touches the developer's cache. The
+/// wrapper runs in a scratch repository, which is "this checkout" to the
+/// guard.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let other_repo = temp.path().join("other-repository");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+    for repo in [&fake_repo, &other_repo] {
+        fs::create_dir_all(repo).expect("create repository");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output =
+                Command::new("git").args(args).current_dir(repo).output().expect("run git");
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        }
+    }
+
+    let run = |label: &str, home: &Path, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("HOME", home)
+            .env("_AH_TEST_HOME", home)
+            .env("OTHER_REPOSITORY", &other_repo)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-real-git-worktrees-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let add = |repo: &str, name: &str| {
+        format!(
+            "git -C \"{repo}\" worktree add -q --detach \
+             \"$HOME/.cache/ah/git-worktrees/{name}\" HEAD"
+        )
+    };
+
+    // An entry that was there before the run is neither reported nor removed.
+    let home = temp.path().join("home");
+    let cache = home.join(".cache/ah/git-worktrees");
+    fs::create_dir_all(&cache).expect("create the stand-in cache");
+    let existing = cache.join("ah_1_1_0_main");
+    let output = Command::new("git")
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&existing)
+        .arg("HEAD")
+        .current_dir(&fake_repo)
+        .output()
+        .expect("seed an existing worktree");
+    assert!(output.status.success(), "seed failed: {output:?}");
+
+    // A run that leaves no new entry passes.
+    let (output, log) = run(
+        "quiet",
+        &home,
+        "ls \"$HOME/.cache/ah/git-worktrees\" >/dev/null",
+    );
+    assert!(
+        output.status.success(),
+        "a run that left no worktree must pass; log={}",
+        log.display()
+    );
+
+    // A worktree a concurrent run of another repository left is named but
+    // does not fail this run.
+    let foreign = cache.join("ah_3_3_0_main");
+    let (output, log) = run("foreign", &home, &add("$OTHER_REPOSITORY", "ah_3_3_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a worktree registered in another repository must not fail the run; log={}",
+        log.display()
+    );
+    assert!(
+        stderr.contains(&foreign.canonicalize().expect("foreign entry").display().to_string()),
+        "the foreign worktree must be named; log={}",
+        log.display()
+    );
+
+    // A worktree of this checkout the run left behind fails it, named, while
+    // the command itself succeeded; nothing is removed.
+    let leaked = cache.join("ah_2_2_0_main");
+    let (output, log) = run("leaked", &home, &add(".", "ah_2_2_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a run that left a worktree of this checkout must fail; log={}",
+        log.display()
+    );
+    let canonical = |path: &Path| path.canonicalize().expect("entry exists").display().to_string();
+    assert!(
+        stderr.contains("ERROR: the test run left Git worktrees")
+            && stderr.contains(&canonical(&leaked)),
+        "the failure must name the leaked worktree; log={}",
+        log.display()
+    );
+    assert!(
+        !stderr.contains(&format!("{} (", canonical(&existing))),
+        "an entry from before the run must not be reported; log={}",
+        log.display()
+    );
+    for entry in [&existing, &leaked, &foreign] {
+        assert!(
+            entry.join(".git").is_file(),
+            "the guard must not remove {}; log={}",
+            entry.display(),
+            log.display()
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {
@@ -7508,9 +7800,24 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     );
 }
 
+/// How long a barrier in `simultaneous_run_test_suite_exits_leave_cleanup_unblocked`
+/// waits before it gives up. The waits used to be wall clocks of 10s (the test,
+/// for both wrappers' startup cleanup) and 500 x 10ms (the wrappers and the
+/// exit fixture), which a loaded host outran: startup cleanup is a `ps`,
+/// `mount` and temp-root sweep, and on 2026-10-27 at load ~140 one wrapper was
+/// still in it after 10s while its sibling tests took 30-60s each. The bound is
+/// below the test's nextest budget so that a wedge reports here, with the log.
+const SIMULTANEOUS_EXIT_BARRIER_BOUND: Duration = Duration::from_secs(50);
+
 /// Two wrappers that leave together must unregister before their exit scans.
 /// Otherwise each can observe the other owner, suppress broad cleanup, and
 /// then remove both registry records without reclaiming an unmarked child.
+///
+/// The three waits here (the test for both wrappers to finish startup cleanup,
+/// each wrapper for the release, and each exit scan for the other owner) are
+/// barriers: they end when the event happens, not after a fixed time.
+/// [`SIMULTANEOUS_EXIT_BARRIER_BOUND`] only stops a wedged run, and a
+/// wrapper that exits early still fails at once.
 ///
 /// @tag process-lifecycle
 /// @tag nested-cargo
@@ -7567,17 +7874,18 @@ fn simultaneous_run_test_suite_exits_leave_cleanup_unblocked() {
 set -euo pipefail
 [[ -f "$AH_SIMULTANEOUS_EXIT_PHASE" ]] || exit 0
 : >"$AH_SIMULTANEOUS_CLEANUP_BARRIER/$AH_TEST_SUITE_RUN_ID"
-for _attempt in $(seq 1 500); do
+while :; do
   owner_count=$(find "$AH_SIMULTANEOUS_CLEANUP_BARRIER" -mindepth 1 -maxdepth 1 -type f | wc -l)
   [[ "$owner_count" -ge 2 ]] && break
+  (( SECONDS < {barrier_secs} )) || exit 78
   sleep 0.01
 done
-[[ "$owner_count" -ge 2 ]] || exit 78
 printf '7101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-simultaneous/ah-home/server.pid --control-sock {}/.aht-{hash}/run-simultaneous/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-simultaneous/sockets/task-manager.sock\n'
 "#,
             temp.path().display(),
             temp.path().display(),
             temp.path().display(),
+            barrier_secs = SIMULTANEOUS_EXIT_BARRIER_BOUND.as_secs(),
         ),
     )
     .unwrap_or_else(|error| {
@@ -7591,22 +7899,24 @@ printf '7101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{h
         .unwrap_or_else(|error| panic_with_log(&format!("make fixture executable: {error}"), &log));
 
     let wrapper = root.join("scripts/run-test-suite.sh");
-    let wrapper_command = r#"
+    let wrapper_command = format!(
+        r#"
 set -euo pipefail
 : >"$1"
-for _attempt in $(seq 1 500); do
-  [[ -f "$2" ]] && break
+until [[ -f "$2" ]]; do
+  (( SECONDS < {barrier_secs} )) || exit 79
   sleep 0.01
 done
-[[ -f "$2" ]]
 : >"$3"
-"#;
+"#,
+        barrier_secs = SIMULTANEOUS_EXIT_BARRIER_BOUND.as_secs(),
+    );
     let spawn_wrapper = |label: &str, ready: &Path| {
         let mut command = Command::new(&wrapper);
         command
             .arg("bash")
             .arg("-c")
-            .arg(wrapper_command)
+            .arg(&wrapper_command)
             .arg(label)
             .arg(ready)
             .arg(&go)
@@ -7635,7 +7945,7 @@ done
     let ready_b = temp.path().join("wrapper-b-ready");
     let mut wrapper_a = spawn_wrapper("wrapper-a", &ready_a);
     let mut wrapper_b = spawn_wrapper("wrapper-b", &ready_b);
-    let readiness_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let readiness_deadline = std::time::Instant::now() + SIMULTANEOUS_EXIT_BARRIER_BOUND;
     while !(ready_a.is_file() && ready_b.is_file())
         && std::time::Instant::now() < readiness_deadline
     {
@@ -8322,7 +8632,11 @@ fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
     let default_filter = filter_for_group(&config, "default", PTY_GROUP);
 
     let discovered = discover_pty_test_sources(&root);
-    let covered: BTreeSet<&'static str> = COVERED_PTY_SOURCES.iter().map(|s| s.path).collect();
+    let covered: BTreeSet<&'static str> = COVERED_PTY_SOURCES
+        .iter()
+        .map(|s| s.path)
+        .chain(PTY_SOURCES_IN_SERIALIZED_GROUPS.iter().map(|s| s.path))
+        .collect();
     let unaccounted: Vec<_> = discovered
         .iter()
         .filter(|path| !covered.contains(path.as_str()))
@@ -8332,9 +8646,41 @@ fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
     assert!(
         unaccounted.is_empty(),
         "found PTY/terminal-heavy test sources that are not listed in \
-         COVERED_PTY_SOURCES and therefore may be missing nextest resource control:\n{}",
+         COVERED_PTY_SOURCES (or PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may \
+         be missing nextest resource control:\n{}",
         unaccounted.join("\n")
     );
+
+    for source in PTY_SOURCES_IN_SERIALIZED_GROUPS {
+        assert!(
+            root.join(source.path).exists(),
+            "serialized PTY source no longer exists: {}",
+            source.path
+        );
+        let max_threads = config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(source.group))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer);
+        assert_eq!(
+            max_threads,
+            Some(1),
+            "PTY source {} relies on {} being serialized",
+            source.path,
+            source.group
+        );
+        let group_filter = filter_for_group(&config, "default", source.group);
+        for fragment in source.filter_fragments {
+            assert!(
+                group_filter.contains(fragment),
+                "PTY source {} is missing selector fragment in {}:\n{fragment}",
+                source.path,
+                source.group
+            );
+        }
+    }
 
     for source in COVERED_PTY_SOURCES {
         assert!(
@@ -8887,14 +9233,28 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
             let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
             let searchable = searchable_test_source(&relative, &source)
                 .expect("platform integration source must be searchable");
-            let directly_mutates =
-                direct_mutation_markers.iter().any(|marker| searchable.contains(marker));
+            // A marker that is a name must be found in CODE. Source-reading
+            // tests quote the functions they inspect: TPWI M26's
+            // `tpwi_m26_declared_bounds` and `tpwi_m26_unit7_declared_or_enforced`
+            // assert that `"pub async fn boot_hosted_cell("` carries a gate, and
+            // matched `boot_hosted_cell` without opening a database (the first
+            // passes a `postgres://` URL that "must never be opened"). A marker
+            // that contains a literal (`crypto_executor: "ah_crypto_executor"`)
+            // is still looked for in the source as written.
+            let code = blank_string_literals(&searchable);
+            let directly_mutates = direct_mutation_markers.iter().any(|marker| {
+                if marker.contains('"') {
+                    searchable.contains(marker)
+                } else {
+                    code.contains(marker)
+                }
+            });
             // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
             // unless the target proves it only constructs SQLite URLs; this makes a
             // newly added database target fail closed even if it uses a novel
             // PostgreSQL environment-variable or helper name.
             let generic_postgres_migration =
-                searchable.contains("run_migrations(") && !searchable.contains("\"sqlite:");
+                code.contains("run_migrations(") && !searchable.contains("\"sqlite:");
             if directly_mutates || generic_postgres_migration {
                 let binary = path
                     .file_stem()
@@ -9080,8 +9440,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
 
         // `cargo metadata` performs no build; `--offline` keeps it from probing
         // the network for a registry it does not need.
-        let metadata_output = Command::new("cargo")
-            .current_dir(root)
+        let metadata_output = nested_cargo(root)
             .args([
                 "metadata",
                 "--format-version",
@@ -9119,8 +9478,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
         // force a full recompile of these targets instead of reusing the
         // artifacts the surrounding suite has already produced — the opposite of
         // what this memoization is for.
-        let list_output = Command::new("cargo")
-            .current_dir(root)
+        let list_output = nested_cargo(root)
             .args([
                 "nextest",
                 "list",
@@ -9197,8 +9555,7 @@ fn pgcrypto_authority_resolution(
     // nextest REJECTS alongside `--binaries-metadata`, because with both metadata
     // documents supplied it runs no cargo command to configure. That rejection is
     // the contract confirming the build has been elided.
-    let output = Command::new("cargo")
-        .current_dir(root)
+    let output = nested_cargo(root)
         .args([
             "nextest",
             "show-config",
@@ -9268,9 +9625,94 @@ fn write_pgcrypto_nextest_resolution_log(
     )
 }
 
+/// A `cargo` for a nested invocation from inside a test, run in `root`.
+///
+/// It drops the variables Cargo and nextest set for THIS test process
+/// (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, ...). They describe
+/// `cargo-test-catalog`, not anything the nested cargo builds, and a build
+/// script that reads one is rebuilt when it changes: `ring`'s `build.rs` emits
+/// `rerun-if-env-changed` for every variable it reads, `CARGO_MANIFEST_DIR`
+/// among them, and Cargo compares that against its OWN environment. So a
+/// nested `cargo nextest list` saw `CARGO_MANIFEST_DIR` set where the outer
+/// build had none, rebuilt `ring` and everything above it (`rustls`, `reqwest`,
+/// `sqlx`, the `ah-*` crates), and the next build outside a test rebuilt them
+/// back. Measured 2026-10-28 with `CARGO_LOG=cargo::core::compiler::fingerprint`:
+/// `EnvVarChanged { name: "CARGO_MANIFEST_DIR", old_value:
+/// Some(".../crates/cargo-test-catalog"), new_value: None }`. That rebuild is
+/// what the `e2e_*` checks spent 400-600s on, warm or not.
+fn nested_cargo(root: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    command.current_dir(root);
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("CARGO_PKG_")
+            || matches!(
+                name,
+                "CARGO_MANIFEST_DIR"
+                    | "CARGO_MANIFEST_PATH"
+                    | "CARGO_CRATE_NAME"
+                    | "CARGO_BIN_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_TARGET_TMPDIR"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// Not a check: the body of the `prebuild-nested-cargo-catalog-targets` nextest
+/// setup script (`scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh`).
+/// It runs, once and before any test starts, exactly the nested cargo
+/// invocations the `e2e_*` tests in this file make, so that each of those
+/// tests finds its targets built and spends its budget on the check rather
+/// than on a cold compile. Ignored, so a normal run never executes it.
+#[test]
+#[ignore = "run by the prebuild-nested-cargo-catalog-targets nextest setup script"]
+fn prebuild_nested_cargo_catalog_targets() {
+    let root = workspace_root();
+    let started = std::time::Instant::now();
+    let check = |what: &str, result: io::Result<Output>| {
+        let output = result.unwrap_or_else(|err| panic!("{what}: failed to start: {err}"));
+        // The setup script's log names how long each stage took.
+        eprintln!("prebuild: {what} done at {:?}", started.elapsed());
+        assert!(
+            output.status.success(),
+            "{what}: {}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    check(
+        "layer-4 budget list",
+        run_nextest_list_for_layer4_budget_test(&root),
+    );
+    check(
+        "production nix evaluation list",
+        run_nextest_list_for_production_nix_evaluation_family(&root),
+    );
+    // One profile is enough: the build does not depend on it.
+    check(
+        "passthrough_recorder group semantics",
+        run_nextest_test_group_semantics_check(
+            &root,
+            "default",
+            "ah-command-trace-e2e-tests",
+            "passthrough_recorder",
+            COMMAND_TRACE_PASSTHROUGH_SELECTOR,
+        ),
+    );
+    // Panics with its own log on failure.
+    pgcrypto_resolution_metadata(&root);
+    eprintln!(
+        "prebuild: shared-pgcrypto targets done at {:?}",
+        started.elapsed()
+    );
+}
+
 fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
-    Command::new("cargo")
-        .current_dir(root)
+    nested_cargo(root)
         .args([
             "nextest",
             "list",
@@ -9290,8 +9732,7 @@ fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
 }
 
 fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Result<Output> {
-    Command::new("cargo")
-        .current_dir(root)
+    nested_cargo(root)
         .args([
             "nextest",
             "list",
@@ -9329,8 +9770,7 @@ fn run_nextest_test_group_semantics_check(
     // ~1 s, which is well within budget regardless of contention.  The
     // assertions below still validate the live nextest config because
     // show-config reads `.config/nextest.toml` independent of build state.
-    Command::new("cargo")
-        .current_dir(root)
+    nested_cargo(root)
         .env("CARGO_INCREMENTAL", "0")
         .args([
             "nextest",
@@ -9552,6 +9992,15 @@ fn discover_pty_test_sources(root: &Path) -> BTreeSet<String> {
             }
 
             let source = fs::read_to_string(&path).ok()?;
+            // Stripping comments only removes text, so a file whose raw source
+            // has no marker cannot have one afterwards. Checking that first
+            // spares the comment-stripped copy for nearly every one of the
+            // ~5 300 files (160 MB) this walks.
+            if !PTY_SOURCE_MARKERS.iter().any(|marker| source.contains(marker))
+                && !uses_terminal_executor_create_terminal(&source)
+            {
+                return None;
+            }
             let searchable = searchable_test_source(&relative, &source)?;
             let searchable = searchable.as_str();
             let uses_known_pty_marker =
@@ -9625,6 +10074,106 @@ fn searchable_test_source(relative: &str, source: &str) -> Option<String> {
         return Some(strip_line_comments(source));
     }
     None
+}
+
+/// `source` with the contents of every string literal replaced by spaces (the
+/// quotes stay), so a scan for a NAME does not match text that only mentions
+/// it. Handles escapes, raw strings (`r"…"`, `r#"…"#`, `br"…"`) and char
+/// literals (`'"'`), and leaves lifetimes alone. Newlines inside a literal are
+/// kept, so line structure survives.
+fn blank_string_literals(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let ident = |at: usize| chars[at].is_alphanumeric() || chars[at] == '_';
+        // Raw string: `r` (or `br`, whose `b` was copied as an ordinary
+        // character), optional `#`s, then `"`.
+        let raw_prefix = c == 'r'
+            && (i == 0 || !ident(i - 1) || (chars[i - 1] == 'b' && (i == 1 || !ident(i - 2))));
+        if raw_prefix {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == '#' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                let hashes = j - i - 1;
+                out.extend(&chars[i..=j]);
+                let mut k = j + 1;
+                while k < chars.len() {
+                    if chars[k] == '"'
+                        && chars.len() - (k + 1) >= hashes
+                        && chars[k + 1..k + 1 + hashes].iter().all(|&h| h == '#')
+                    {
+                        break;
+                    }
+                    out.push(blank(chars[k]));
+                    k += 1;
+                }
+                let end = (k + 1 + hashes).min(chars.len());
+                out.extend(&chars[k.min(chars.len())..end]);
+                i = end;
+                continue;
+            }
+        }
+        if c == '"' {
+            out.push('"');
+            let mut k = i + 1;
+            while k < chars.len() && chars[k] != '"' {
+                if chars[k] == '\\' && k + 1 < chars.len() {
+                    out.push(' ');
+                    out.push(blank(chars[k + 1]));
+                    k += 2;
+                    continue;
+                }
+                out.push(blank(chars[k]));
+                k += 1;
+            }
+            if k < chars.len() {
+                out.push('"');
+            }
+            i = k + 1;
+            continue;
+        }
+        if c == '\'' {
+            // `'\x'`, `'\u{..}'` or `'x'` is a char literal; anything else
+            // (`'a` in `&'a str`) is a lifetime.
+            if i + 1 < chars.len() && chars[i + 1] == '\\' {
+                let mut k = i + 2;
+                while k < chars.len() && chars[k] != '\'' {
+                    k += 1;
+                }
+                out.push_str("' '");
+                i = k + 1;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                out.push_str("' '");
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn blank_string_literals_hides_quoted_names_and_keeps_code() {
+    let source = concat!(
+        "let a = boot_hosted_cell(&x);\n",
+        "assert!(text.contains(\"pub async fn boot_hosted_cell(\"));\n",
+        "let q = '\"'; let r = r#\"run_migrations(\"#; fn f<'a>(s: &'a str) {}\n",
+        "let e = \"esc \\\" run_migrations(\";\n",
+    );
+    let code = blank_string_literals(source);
+    assert_eq!(code.matches("boot_hosted_cell").count(), 1, "{code}");
+    assert!(!code.contains("run_migrations"), "{code}");
+    assert!(code.contains("fn f<'a>(s: &'a str) {}"), "{code}");
+    assert_eq!(code.lines().count(), source.lines().count());
 }
 
 fn known_terminal_backend_source(relative: &str) -> bool {

@@ -526,17 +526,24 @@ mod tests {
             |log| {
                 const ROLE: &str = "AH_CONTAIN_SCOPED_STATE_TEST";
                 if std::env::var_os(ROLE).is_none() {
+                    let name = "session_adoption_and_signal_deferral_restore_prior_state";
                     let (status, output) = crate::test_log::rerun(
                         module_path!(),
-                        "session_adoption_and_signal_deferral_restore_prior_state",
+                        name,
                         &[(ROLE, std::ffi::OsStr::new("child"))],
                         Duration::from_secs(10),
                     )?;
-                    log.line(output);
+                    log.line(&output);
                     ensure!(
                         log,
                         status.is_some_and(|status| status.success()),
                         "scoped process state restored: {status:?}"
+                    );
+                    let judged = crate::test_log::ran_exactly_once(&output, module_path!(), name);
+                    ensure!(
+                        log,
+                        judged.is_ok(),
+                        "the re-run did not run exactly `{name}` once: {judged:?}"
                     );
                     return Ok(());
                 }

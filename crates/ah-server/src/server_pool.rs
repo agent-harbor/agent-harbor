@@ -642,6 +642,16 @@ impl ServerConnectionPool {
         servers.get(name).map(|slot| slot.status.clone())
     }
 
+    /// A handle that does not keep the pool alive: the background work layered
+    /// on the pool (Federated-Remote-Daemon M2's lifecycle sync and elevated
+    /// streams) holds one, so dropping the last [`ServerConnectionPool`] still
+    /// closes every connection.
+    pub fn downgrade(&self) -> WeakServerConnectionPool {
+        WeakServerConnectionPool {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     /// Stop every connection and the catalog watch. The pool stays usable: a
     /// later [`Self::reconcile`] connects again.
     pub fn shutdown(&self) {
@@ -655,6 +665,20 @@ impl ServerConnectionPool {
         for task in self.inner.background.lock().expect("background lock").drain(..) {
             task.abort();
         }
+    }
+}
+
+/// A [`ServerConnectionPool`] handle that does not keep it alive
+/// ([`ServerConnectionPool::downgrade`]).
+#[derive(Clone)]
+pub struct WeakServerConnectionPool {
+    inner: Weak<PoolInner>,
+}
+
+impl WeakServerConnectionPool {
+    /// The pool, while any strong handle to it is left.
+    pub fn upgrade(&self) -> Option<ServerConnectionPool> {
+        self.inner.upgrade().map(|inner| ServerConnectionPool { inner })
     }
 }
 
@@ -1152,7 +1176,7 @@ fn classify(err: &RestClientError) -> Ending {
 /// chain, server errors from their status and title. A renewal's own message
 /// is a user-facing sentence that never contains a credential
 /// ([`CredentialRenewal`]).
-fn describe_error(err: &RestClientError) -> String {
+pub(crate) fn describe_error(err: &RestClientError) -> String {
     match err {
         RestClientError::Http(http) => {
             let what = if http.is_connect() {

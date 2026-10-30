@@ -166,6 +166,10 @@ members = [
   # distribution, and the downgrade-resistance chain that must complete before
   # any DEK or credential material is released.
   "crates/ah-iwa-executor",
+  # SDS13 proof of concept: per-OS app binding of sensitive-store read keys
+  # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
+  # broker and the Secret Service negative control.
+  "crates/ah-key-custody",
   "crates/ah-lib-loader",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
@@ -746,6 +750,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+# The ECDSA primitive behind rcgen's and rustls's default provider; used
+# directly for executor SVID renewal's proof of possession.
+ring = "0.17"
 rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
@@ -1035,6 +1042,17 @@ opt-level = 3
 
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
+
+# `cargo-test-catalog`'s nextest-config guards scan every Rust source in the
+# repository (~5 300 files, 160 MB) for PTY and PostgreSQL markers. `str::contains`
+# is generic, so it is compiled into this crate: at opt-level 0 one marker scan
+# over the tree took 4.7s and the whole PTY scan 45-59s of CPU, which timed the
+# two PTY guards out at nextest's 60s on a loaded host (hms, 2026-10-28). At
+# opt-level 2 the scan takes 2.0s and the crate's test build 41s instead of
+# 25s; opt-level 1 did not help (4.6s per marker). Only this crate is affected:
+# nothing depends on it.
+[profile.dev.package.cargo-test-catalog]
+opt-level = 2
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

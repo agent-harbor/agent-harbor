@@ -526,6 +526,19 @@ impl RestTarget {
         path: &str,
         body: Option<&B>,
     ) -> Result<(StatusCode, String)> {
+        let (status, _, text) = self.send_json_typed(method, path, body).await?;
+        Ok((status, text))
+    }
+
+    /// [`Self::send_json_status`], also returning the answer's
+    /// `Content-Type` (when it has one), for callers that must tell a JSON
+    /// answer from a page some other handler served at the same path.
+    pub async fn send_json_typed<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Option<String>, String)> {
         let url = self.url(path)?;
         let body = body.map(serde_json::to_value).transpose().context("encode the request body")?;
         let response = self
@@ -538,8 +551,13 @@ impl RestTarget {
             })
             .await?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
         let text = response.text().await.context("failed to read REST response")?;
-        Ok((status, text))
+        Ok((status, content_type, text))
     }
 
     async fn request_json<T: DeserializeOwned, B: Serialize>(

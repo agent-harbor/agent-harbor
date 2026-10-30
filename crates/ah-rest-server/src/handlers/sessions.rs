@@ -109,11 +109,17 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // the id, state, and request and always returns 410 Gone without acting on
     // a resource. An ordinary-session lookup must not replace that retirement
     // response with resource-dependent behavior.
+    // A direct session's registration (Self-Hosted-Fleet M20) addresses a
+    // session this server does not hold yet: creating it is the route's job.
+    // Its handler authorizes it itself — single-user servers only, and only
+    // the session's recorded origin may register it again
+    // (`handlers::direct_sessions`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
+            | "/api/v1/sessions/:id/direct"
     ) {
         return false;
     }
@@ -1232,6 +1238,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
         SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -1390,6 +1398,17 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::PriorityChanged(event) => {
             format!("Priority changed: {} -> {}", event.from, event.to)
         }
+        SessionEvent::LlmTraffic(event) => format!(
+            "LLM traffic: {} {} chunk {}/{}",
+            String::from_utf8_lossy(&event.exchange_id),
+            String::from_utf8_lossy(&event.part),
+            event.chunk_index + 1,
+            event.chunk_count
+        ),
+        SessionEvent::LlmTrafficCapReached(event) => format!(
+            "LLM traffic capture stopped at its cap ({} of {} bytes)",
+            event.captured_bytes, event.max_bytes
+        ),
     }
 }
 
@@ -2643,6 +2662,7 @@ fn legacy_internal_session_from_summary(
     };
 
     let mut internal = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
@@ -2698,6 +2718,7 @@ fn legacy_internal_session_from_summary(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -3806,6 +3827,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
@@ -3855,6 +3877,7 @@ pub async fn create_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4765,6 +4788,35 @@ async fn resolve_hosted_branch_snapshot(
     Ok(snapshot)
 }
 
+/// A branch or fork of a session that runs under a tool allow-list
+/// (`Session::allowed_tools`) inherits the list; refuse it where the child
+/// could not run under it: a child agent whose launcher cannot enforce it, or
+/// a hosted branch, whose executor launch carries no list.
+pub(crate) fn refuse_branching_an_allow_listed_session(
+    parent: &Session,
+    child_agent: &AgentChoice,
+    hosted: bool,
+) -> ServerResult<()> {
+    if parent.allowed_tools.is_none() {
+        return Ok(());
+    }
+    if hosted {
+        return Err(ServerError::BadRequest(
+            "a session under a tool allow-list (allowedTools) cannot be branched onto an \
+             executor, whose launch does not carry the list"
+                .to_string(),
+        ));
+    }
+    if !child_agent.agent.software.supports_tool_allow_list() {
+        return Err(ServerError::BadRequest(format!(
+            "a session under a tool allow-list (allowedTools) cannot be branched to agent '{}', \
+             whose launcher cannot enforce it",
+            child_agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
 /// Branch a hosted session (`Hosted-Tenant-Isolation.md` §"Hosted session
 /// placement", "Branches"): the parent's executor forks the parent's workspace
 /// at the snapshot it holds, into a new workspace beside the parent's, with an
@@ -4926,10 +4978,14 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -5270,6 +5326,10 @@ async fn create_session_branch_from_request(
     .await?;
 
     if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted branch launches on an executor whose `ExecuteAgent` carries
+        // no tool allow-list (task creation refuses one for a hosted session):
+        // refused here, before anything is forked on the executor.
+        refuse_branching_an_allow_listed_session(&parent.session, &parent.session.agent, true)?;
         // A hosted branch runs on its parent's executor, forked there from the
         // parent's snapshot, which that executor holds.
         return create_hosted_session_branch(
@@ -5337,6 +5397,7 @@ async fn create_session_branch_from_request(
         .as_ref()
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    refuse_branching_an_allow_listed_session(&parent.session, &child_agent, false)?;
 
     // The parent's history is seeded for the agent the child runs, before the
     // branch is recorded: a branch whose history cannot be seeded is refused,
@@ -5450,11 +5511,15 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
 
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -6434,6 +6499,39 @@ async fn get_session_diff_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
+    // that registered it; that machine's daemon answers the diff over its
+    // reverse stream (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = match state
+            .daemon_channels
+            .request_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let status = axum::http::StatusCode::from_u16(answer.status)
+            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        if !status.is_success() {
+            return Ok((status, Json(answer.body)).into_response());
+        }
+        let diff: SessionDiffResponse = serde_json::from_value(answer.body).map_err(|err| {
+            ServerError::Internal(format!(
+                "the session's machine answered a malformed diff: {err}"
+            ))
+        })?;
+        return Ok(redacted_json_response(diff, policy));
+    }
 
     // M15 executor-routing path. The router returning `None` (no opinion)
     // or `Some(Local)` both fall through to the existing local-only
@@ -9583,6 +9681,32 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's terminal is on the machine
+    // that registered it, so its logs — its terminal output among them — are
+    // asked of that machine's daemon over its reverse stream, as its diff is
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6). While the
+    // machine cannot be reached the answer is `503 origin_unreachable`: what
+    // it uploaded holds no terminal output — an ended interactive session's
+    // would be its `[exit]` line alone — and an empty or partial list would
+    // read as "the session printed nothing".
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return match state
+            .daemon_channels
+            .request_logs(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await
+        {
+            Ok(answer) => relay_direct_session_logs(answer),
+            Err(err) => Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
+        };
+    }
+
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
         let scope = crate::executor_presence::PresenceScope::for_request(
             state.config.deployment_mode,
@@ -9611,6 +9735,10 @@ pub async fn get_session_logs(
             .filter_map(session_event_log_entry)
             .collect();
     }
+    // An interactive agent writes no log entries of its own — a session
+    // that ended has only its `[exit]` lines — because it talks to its user
+    // through its terminal: that output is its log.
+    logs = merge_session_log_sources(logs, load_terminal_log_entries(&state, &session_id).await);
     apply_log_query(&mut logs, &query);
 
     Ok(Json(SessionLogsResponse {
@@ -9618,6 +9746,61 @@ pub async fn get_session_logs(
         next_page: None,
     })
     .into_response())
+}
+
+/// The answer a direct session's origin gave to a logs request, relayed: its
+/// refusal as it is, its logs once they are known to be logs.
+fn relay_direct_session_logs(
+    answer: ah_rest_api_contract::DaemonDiffAnswer,
+) -> ServerResult<Response> {
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        return Ok((status, Json(answer.body)).into_response());
+    }
+    let logs: SessionLogsResponse = serde_json::from_value(answer.body).map_err(|err| {
+        ServerError::Internal(format!(
+            "the session's machine answered malformed logs: {err}"
+        ))
+    })?;
+    Ok(Json(logs).into_response())
+}
+
+/// A session's terminal output as log lines
+/// ([`crate::terminal_logs::terminal_log_entries`]), from the recording its
+/// live recorder writes, else the `recording.ahr` held for it. Empty when
+/// neither holds output; an unreadable recording is logged and skipped.
+async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
+    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    if let Some(dir) = state.config.recordings_dir.as_deref() {
+        if let Ok(Some(path)) = crate::handlers::recording_rpc::held_recording_path(dir, session_id)
+        {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        for path in candidates {
+            match crate::terminal_logs::terminal_log_entries(&path) {
+                Ok(entries) if !entries.is_empty() => return entries,
+                Ok(_) => {}
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    path = %path.display(),
+                    error = %error,
+                    "cannot read the session's terminal recording for its logs"
+                ),
+            }
+        }
+        Vec::new()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
@@ -11530,6 +11713,46 @@ pub async fn stream_session_terminal(
     // it.
     gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
 
+    // Self-Hosted-Fleet M20: a direct session runs on the machine that
+    // registered it, and is attached over that machine's reverse stream
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let (cols, rows) = query.viewport();
+        let request = ah_connectivity::control_messages::AttachSessionTerminal {
+            session_id: session_id.clone(),
+            execution_id: None,
+            mode: query.attach_mode().to_string(),
+            backlog: query.backlog.clone(),
+            cols,
+            rows,
+            connection_epoch: None,
+        };
+        let attached = match state
+            .daemon_channels
+            .open_attach(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                request,
+            )
+            .await
+        {
+            Ok(attached) => attached,
+            Err(crate::daemon_channel::AttachRefusal::Refused(err)) => {
+                return Ok(attach_refusal_response(&err));
+            }
+            Err(crate::daemon_channel::AttachRefusal::Channel(err)) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        let can_inject = !query.is_observer();
+        return Ok(ws.on_upgrade(move |socket| async move {
+            relay_terminal_ws_direct(socket, attached, can_inject).await;
+        }));
+    }
+
     // Fleet-Connect M10: route BEFORE reaching for the local recorder.
     //
     // A session on an enrolled executor is attached over that executor's own
@@ -12132,6 +12355,71 @@ async fn relay_terminal_ws_remote(
         _ = downstream => {}
         _ = upstream => {}
     }
+}
+
+/// Self-Hosted-Fleet M20: pump an attached WebSocket to a direct session's
+/// attachment on the daemon that runs it.
+///
+/// Downstream is the daemon's streamed answer, re-chunked so each WebSocket
+/// message carries one whole frame exactly as [`relay_terminal_ws_remote`]
+/// does; upstream goes down the daemon's reverse stream. Read-only is enforced
+/// here and again on the daemon.
+async fn relay_terminal_ws_direct(
+    socket: WebSocket,
+    attached: crate::daemon_channel::DirectAttachment,
+    can_inject: bool,
+) {
+    let crate::daemon_channel::DirectAttachment {
+        ok: _,
+        leading,
+        mut body,
+        done,
+        input,
+    } = attached;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let downstream = async move {
+        let mut carried = leading;
+        loop {
+            while let Some(frame) = take_leading_frame(&mut carried) {
+                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                    return;
+                }
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => carried.extend_from_slice(&chunk),
+                Some(Err(_)) | None => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let upstream = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => break,
+                _ => continue,
+            };
+            if !can_inject {
+                continue;
+            }
+            if !input.send(&bytes) {
+                break;
+            }
+        }
+        // Dropping `input` tells the daemon the client went away.
+        drop(input);
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    // Ends the daemon's POST.
+    let _ = done.send(());
 }
 
 /// Test hook for [`pty_to_sse`].
@@ -13373,6 +13661,270 @@ mod tests {
         );
     }
 
+    /// A branch of a session that runs under a tool allow-list runs under it
+    /// too: the list is read back from the parent's stored record and the
+    /// child's record carries it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branched_session_inherits_parent_tool_allow_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let parent_id = "allow-listed-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ? WHERE id = ?")
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(r#"{"allowed_tools":["Read","Edit(./report/**)"]}"#)
+            .bind(parent_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let parent = state.session_store.get_session(parent_id).await.unwrap().expect("parent");
+        assert_eq!(
+            parent.session.allowed_tools,
+            Some(vec!["Read".to_string(), "Edit(./report/**)".to_string()]),
+            "the parent's stored list reads back"
+        );
+        let snapshot = state
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("allow-list-branch-point".to_string()),
+                org_id: Some(tenant.org_id().as_str().to_string()),
+            })
+            .unwrap();
+        let child = create_session_branch_from_request(
+            &state,
+            &tenant,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some(snapshot.id),
+                name: Some("allow-list-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect("branch an allow-listed parent");
+        let child = state.session_store.get_session(&child.id).await.unwrap().expect("child");
+        assert_eq!(child.session.allowed_tools, parent.session.allowed_tools);
+    }
+
+    /// The branch handler refuses, at its call site, a branch of an
+    /// allow-listed session whose child agent cannot enforce the list (the
+    /// child runs the parent's agent, here codex), and the same branch of a
+    /// claude parent is admitted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_handler_refuses_a_child_agent_that_cannot_enforce_the_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        for (parent_id, software) in [
+            ("allow-listed-codex-parent", AgentSoftware::Codex),
+            ("allow-listed-claude-parent", AgentSoftware::Claude),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            let agent = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: "m".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            };
+            sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ?, agent_config = ? WHERE id = ?")
+                .bind(workspace.path().to_string_lossy().as_ref())
+                .bind(r#"{"allowed_tools":["Read"]}"#)
+                .bind(serde_json::to_string(&agent).unwrap())
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let snapshot = state
+                .agentharborfs_snapshots
+                .create_snapshot(CreateAgentHarborFsSnapshot {
+                    workspace_path: workspace.path().to_string_lossy().to_string(),
+                    session_id: Some(parent_id.to_string()),
+                    branch_id: None,
+                    name: Some(format!("{parent_id}-point")),
+                    org_id: Some(tenant.org_id().as_str().to_string()),
+                })
+                .unwrap();
+            let outcome = create_session_branch_from_request(
+                &state,
+                &tenant,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id),
+                    name: Some(format!("{parent_id}-child")),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await;
+            match software {
+                AgentSoftware::Codex => {
+                    let refused = outcome.expect_err("a codex child of an allow-listed parent");
+                    assert!(
+                        refused.to_string().contains("cannot be branched to agent 'codex'"),
+                        "{refused}"
+                    );
+                }
+                _ => {
+                    outcome.expect("a claude child of an allow-listed parent is admitted");
+                }
+            }
+        }
+    }
+
+    /// In a hosted deployment the branch handler refuses an allow-listed
+    /// parent before it reaches the executor (whose launch carries no list);
+    /// a parent without a list goes on to the hosted branch path, which here
+    /// fails for want of an executor, with a different error.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_hosted_branch_handler_refuses_an_allow_listed_parent() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        assert!(
+            crate::hosted_workspace::served_by_executors(&state),
+            "a hosted deployment"
+        );
+        let org = TenantContext::new(
+            ah_local_db::TenantId::new("44444444-4444-4444-8444-444444444444").unwrap(),
+        );
+        let team = ah_local_db::TeamId::new("55555555-5555-4555-8555-555555555555").unwrap();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted', 'active') ON CONFLICT(id) DO NOTHING")
+            .bind(org.org_id().as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'T', 't', 'active')",
+        )
+        .bind(team.as_str())
+        .bind(org.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let mut errors = Vec::new();
+        for (parent_id, runtime_config) in [
+            (
+                "hosted-allow-listed-parent",
+                r#"{"allowed_tools":["Read"]}"#,
+            ),
+            ("hosted-plain-parent", r#"{}"#),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                org.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sessions SET team_id = ?, workspace_path = ?, runtime_config = ? WHERE id = ?")
+                .bind(team.as_str())
+                .bind("/srv/hosted/workspace")
+                .bind(runtime_config)
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let refused = create_session_branch_from_request(
+                &state,
+                &org,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some("snap".to_string()),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await
+            .expect_err("no executor serves this test, so neither branch is created");
+            errors.push(refused.to_string());
+        }
+        assert!(
+            errors[0].contains("cannot be branched onto an executor"),
+            "{}",
+            errors[0]
+        );
+        assert!(!errors[1].contains("tool allow-list"), "{}", errors[1]);
+    }
+
+    /// Where a branch child could not run under its parent's list, the branch
+    /// is refused: a child agent that cannot enforce it, or a hosted branch.
+    #[test]
+    fn branching_an_allow_listed_session_is_refused_where_the_child_could_not_enforce_it() {
+        let parent = crate::handlers::session_continuation::tests_support_session();
+        let claude = parent.agent.clone();
+        let mut codex = claude.clone();
+        codex.agent.software = AgentSoftware::Codex;
+        assert!(
+            refuse_branching_an_allow_listed_session(&parent, &codex, true).is_ok(),
+            "no list"
+        );
+        let mut bounded = parent.clone();
+        bounded.allowed_tools = Some(vec!["Read".to_string()]);
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, false).is_ok());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &codex, false).is_err());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, true).is_err());
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
@@ -13626,6 +14178,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            extras_request: None,
             session: parent_session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -13776,6 +14329,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -14075,6 +14629,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14225,6 +14780,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14567,6 +15123,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            extras_request: None,
             session: test_session(
                 "second-precision-live-timeline",
                 SessionStatus::Running,

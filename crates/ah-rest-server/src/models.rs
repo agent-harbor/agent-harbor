@@ -221,6 +221,42 @@ pub struct InternalSession {
     /// succeeds. `None` for single-host tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
+    /// The task's Extensions request (`CreateTaskRequest::extras`), stored with
+    /// the session so that every launch of it delivers the same Extensions: the
+    /// first launch, a relaunch after the session was parked (a rate-limit wait
+    /// tears the agent down), and a relaunch after the server restarted. `None`
+    /// when the task named no Extension. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras_request: Option<StoredExtrasRequest>,
+}
+
+/// A session's stored Extensions request ([`InternalSession::extras_request`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StoredExtrasRequest {
+    /// The request as the task sent it.
+    Request {
+        /// The request.
+        request: ah_rest_api_contract::ExtrasRequest,
+    },
+    /// A request was stored but cannot be read back. A launch of the session
+    /// is refused with this reason rather than run without the Extensions the
+    /// task asked for.
+    Unreadable {
+        /// Why it could not be read.
+        error: String,
+    },
+}
+
+impl StoredExtrasRequest {
+    /// What a task's `extras` stores: nothing for an absent or empty request.
+    pub fn from_task_request(extras: Option<&ah_rest_api_contract::ExtrasRequest>) -> Option<Self> {
+        extras
+            .filter(|request| **request != ah_rest_api_contract::ExtrasRequest::default())
+            .map(|request| Self::Request {
+                request: request.clone(),
+            })
+    }
 }
 
 impl InternalSession {
@@ -370,6 +406,10 @@ struct PersistedSessionRuntimeParts {
     org_id: Option<String>,
     project_id: Option<String>,
     starting_point_selection: Option<StartingPointSelection>,
+    /// The task's tool allow-list ([`Session::allowed_tools`]).
+    allowed_tools: Option<Vec<String>>,
+    /// The task's Extensions request ([`InternalSession::extras_request`]).
+    extras_request: Option<StoredExtrasRequest>,
 }
 
 fn default_runtime_config() -> RuntimeConfig {
@@ -417,6 +457,30 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(allowed_tools) = session.allowed_tools.as_ref() {
+            map.insert(
+                "allowed_tools".to_string(),
+                serde_json::json!(allowed_tools),
+            );
+        }
+        // The request itself, not the wrapper: what was stored is what a later
+        // read checks. An unreadable one is kept as it was read (its raw value is
+        // not known here), so it stays unreadable rather than becoming "none".
+        match internal.extras_request.as_ref() {
+            Some(StoredExtrasRequest::Request { request }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            Some(StoredExtrasRequest::Unreadable { error }) => {
+                map.insert(
+                    "extras_request".to_string(),
+                    serde_json::json!({ "unreadable": error }),
+                );
+            }
+            None => {}
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -457,6 +521,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let output = value
         .get("output")
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
+    let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
+    let extras_request = persisted_extras_request(value.get("extras_request"));
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -465,6 +531,64 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         org_id,
         project_id,
         starting_point_selection,
+        allowed_tools,
+        extras_request,
+    }
+}
+
+/// Read a persisted Extensions request back, failing CLOSED like
+/// [`persisted_allowed_tools`]: absent is no request, and a present value that
+/// is not an `ExtrasRequest` is [`StoredExtrasRequest::Unreadable`], which
+/// refuses the session's launch, never "no Extensions".
+fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtrasRequest> {
+    let value = match raw {
+        None | Some(serde_json::Value::Null) => return None,
+        Some(value) => value,
+    };
+    if let Some(error) = value.get("unreadable").and_then(|e| e.as_str()) {
+        return Some(StoredExtrasRequest::Unreadable {
+            error: error.to_string(),
+        });
+    }
+    // `ExtrasRequest` admits unknown fields and defaults every one, so an
+    // object of the wrong shape would read as the empty request: require an
+    // object whose keys are the request's own.
+    let known = value.as_object().is_some_and(|object| {
+        object.keys().all(|key| matches!(key.as_str(), "with" | "without" | "roles"))
+    });
+    match serde_json::from_value::<ah_rest_api_contract::ExtrasRequest>(value.clone()) {
+        Ok(request) if known => Some(StoredExtrasRequest::Request { request }),
+        Ok(_) => Some(StoredExtrasRequest::Unreadable {
+            error: "the stored Extensions request has fields an Extensions request does not"
+                .to_string(),
+        }),
+        Err(error) => Some(StoredExtrasRequest::Unreadable {
+            error: format!("the stored Extensions request cannot be read: {error}"),
+        }),
+    }
+}
+
+/// Read a persisted tool allow-list back, failing CLOSED.
+///
+/// The other persisted parts fall back to a default when they cannot be read,
+/// which for them only loses detail. An allow-list that could not be read
+/// must not fall back to "none set", because that relaunches the agent with
+/// every tool of its CLI. A present but unreadable value (not an array of
+/// strings) is therefore read as the empty list: the agent may use no tool.
+fn persisted_allowed_tools(raw: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match raw {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<Vec<String>>(value.clone()).unwrap_or_else(|error| {
+                tracing::warn!(
+                    component = "ah-rest-server",
+                    operation = "persisted_allowed_tools",
+                    %error,
+                    "the persisted tool allow-list cannot be read; the session gets no tools"
+                );
+                Vec::new()
+            }),
+        ),
     }
 }
 
@@ -986,6 +1110,14 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         false
     }
 
+    /// The journal of this store's session lifecycle changes
+    /// (Federated-Remote-Daemon M2), the source of
+    /// `GET /api/v1/session-lifecycle/events`. `None` (the default): the store
+    /// records none, and the endpoint answers 501.
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        None
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -1041,7 +1173,17 @@ pub(crate) fn session_matches_tenant(
     org_id: &str,
     allow_unscoped: bool,
 ) -> bool {
-    match session.org_id.as_deref() {
+    org_matches_tenant(session.org_id.as_deref(), org_id, allow_unscoped)
+}
+
+/// [`session_matches_tenant`] for a session whose organization is
+/// `session_org_id` (a lifecycle record carries only that).
+pub(crate) fn org_matches_tenant(
+    session_org_id: Option<&str>,
+    org_id: &str,
+    allow_unscoped: bool,
+) -> bool {
+    match session_org_id {
         Some(session_tenant_id)
             if allow_unscoped && is_legacy_unscoped_session_tenant(session_tenant_id) =>
         {
@@ -1105,6 +1247,9 @@ pub struct InMemorySessionStore {
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
     /// Told of every published event ([`SessionStore::add_event_observer`]).
     event_observers: SessionEventObservers,
+    /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
+    /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
+    lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
 }
 
 impl InMemorySessionStore {
@@ -1116,6 +1261,7 @@ impl InMemorySessionStore {
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
             event_observers: SessionEventObservers::default(),
+            lifecycle: Default::default(),
         }
     }
 
@@ -1128,6 +1274,7 @@ impl InMemorySessionStore {
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
             event_observers: SessionEventObservers::default(),
+            lifecycle: Default::default(),
         }
     }
 }
@@ -1143,6 +1290,10 @@ impl SessionStore for InMemorySessionStore {
     fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
         self.event_observers.add(observer);
         true
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
     }
 
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
@@ -1236,10 +1387,14 @@ impl SessionStore for InMemorySessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority,
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session,
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -1251,6 +1406,8 @@ impl SessionStore for InMemorySessionStore {
                 let mut sessions = self.sessions.write().await;
                 sessions.insert(session_id.clone(), internal_session.clone());
                 drop(sessions);
+                // The in-memory store has no teams: every session is org-level.
+                self.lifecycle.session_created(&internal_session.session, Some(None));
 
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
@@ -1279,6 +1436,7 @@ impl SessionStore for InMemorySessionStore {
         let mut sessions = self.sessions.write().await;
         sessions.insert(session_id.clone(), session.clone());
         drop(sessions);
+        self.lifecycle.session_created(&session.session, Some(None));
 
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
@@ -1330,9 +1488,11 @@ impl SessionStore for InMemorySessionStore {
             .get_mut(session_id)
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
         if !session.session.status.is_terminal() {
+            let previous = session.session.status.clone();
             session.session.status = status;
             session.session.ended_at = Some(Utc::now());
             session.touch();
+            self.lifecycle.session_updated(&session.session, Some(&previous), Some(None));
         }
         Ok(())
     }
@@ -1352,6 +1512,7 @@ impl SessionStore for InMemorySessionStore {
         let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
         sessions.insert(session_id.to_string(), session.clone());
         drop(sessions);
+        self.lifecycle.session_updated(&session.session, previous.as_ref(), Some(None));
 
         if let Some(prev_status) = previous {
             if prev_status != session.session.status {
@@ -1369,10 +1530,13 @@ impl SessionStore for InMemorySessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        {
-            let mut sessions = self.sessions.write().await;
-            sessions.remove(session_id);
-        }
+        let removed = self.sessions.write().await.remove(session_id);
+        self.lifecycle.session_removed(
+            session_id,
+            removed.as_ref().map(|removed| &removed.session),
+            None,
+            Some(None),
+        );
         self.inspection.remove(session_id).await?;
         self.broadcasters.write().await.remove(session_id);
         self.parent_registry.write().await.retain(|child_id, parent_ids| {
@@ -1804,6 +1968,9 @@ pub struct DatabaseSessionStore {
     /// Told of every published event ([`SessionStore::add_event_observer`]);
     /// shared with the stores built over the same runtime state.
     event_observers: SessionEventObservers,
+    /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
+    /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
+    lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -1952,6 +2119,13 @@ impl Drop for UncommittedSessionCache {
 }
 
 impl DatabaseSessionStore {
+    /// The owning-team scope this process recorded for `session_id`, for a
+    /// lifecycle record (`None` when it recorded none: the feed then asks the
+    /// store when a team-scoped caller needs it).
+    async fn lifecycle_team_scope(&self, session_id: &str) -> crate::session_lifecycle::TeamScope {
+        self.session_team_ids.read().await.get(session_id).cloned()
+    }
+
     /// The fallible half of [`SessionStore::insert_session_for_team`], after
     /// the caches are published: the session's events and its row (with its
     /// launch parameters, in one transaction). Returns as soon as the row
@@ -2046,6 +2220,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2102,6 +2277,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2135,6 +2311,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
             event_observers: self.event_observers.clone(),
+            lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
@@ -2552,12 +2729,14 @@ impl DatabaseSessionStore {
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
                 priority: record.priority,
+                allowed_tools: persisted.allowed_tools.clone(),
             },
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
+            extras_request: persisted.extras_request,
         }
     }
 
@@ -2649,8 +2828,16 @@ impl DatabaseSessionStore {
         // tracker reads each session on its first live event.
         let mut sessions = self.sessions.write().await;
         let current = sessions.get(session_id).cloned().unwrap_or(cached_session);
+        let previous_status = current.session.status.clone();
         let refreshed = Self::merge_cached_session_with_persisted(current, persisted_session);
         sessions.insert(session_id.to_string(), refreshed.clone());
+        drop(sessions);
+        // A status another writer put in the durable row (an executor of its
+        // own process) reaches the lifecycle feed when this process sees it.
+        if previous_status != refreshed.session.status {
+            let team = self.lifecycle_team_scope(session_id).await;
+            self.lifecycle.session_updated(&refreshed.session, Some(&previous_status), team);
+        }
         Ok(refreshed)
     }
 
@@ -3519,6 +3706,10 @@ impl SessionStore for DatabaseSessionStore {
         true
     }
 
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
+    }
+
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         matches!(
             self.database_access,
@@ -3631,6 +3822,9 @@ impl SessionStore for DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session: Session {
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
@@ -3691,6 +3885,7 @@ impl SessionStore for DatabaseSessionStore {
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                         priority,
+                        allowed_tools: request.allowed_tools.clone(),
                     },
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -3832,6 +4027,10 @@ impl SessionStore for DatabaseSessionStore {
                     return Err(error);
                 }
                 uncommitted.committed();
+                self.lifecycle.session_created(
+                    &internal_session.session,
+                    Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
+                );
                 self.record_session_git(&internal_session.session).await;
 
                 session_ids.push(session_id.clone());
@@ -3884,6 +4083,10 @@ impl SessionStore for DatabaseSessionStore {
         match result {
             Ok(()) => {
                 uncommitted.committed();
+                self.lifecycle.session_created(
+                    &session.session,
+                    Some(team.map(|team| team.as_str().to_string())),
+                );
                 self.record_session_git(&session.session).await;
                 Ok(())
             }
@@ -3930,6 +4133,10 @@ impl SessionStore for DatabaseSessionStore {
         }
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id, session.events.clone());
+        self.lifecycle.session_created(
+            &session.session,
+            Some(team.map(|team| team.as_str().to_string())),
+        );
         Ok(())
     }
 
@@ -4094,6 +4301,7 @@ impl SessionStore for DatabaseSessionStore {
             return Ok(());
         }
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
+        let previous_status = snapshot.session.status.clone();
         let mut terminal = snapshot.session;
         terminal.status = status.clone();
         self.record_session_git(&terminal).await;
@@ -4107,11 +4315,16 @@ impl SessionStore for DatabaseSessionStore {
             )
             .await?;
         if changed {
+            let mut published = terminal;
+            published.ended_at = Some(ended_at);
             if let Some(cached) = self.sessions.write().await.get_mut(session_id) {
                 cached.session.status = status;
                 cached.session.ended_at = Some(ended_at);
                 cached.touch();
+                published = cached.session.clone();
             }
+            let team = self.lifecycle_team_scope(session_id).await;
+            self.lifecycle.session_updated(&published, Some(&previous_status), team);
         }
         Ok(())
     }
@@ -4233,6 +4446,8 @@ impl SessionStore for DatabaseSessionStore {
             }
             session_store.update(&record).await?;
         }
+        let team = self.lifecycle_team_scope(session_id).await;
+        self.lifecycle.session_updated(&session.session, previous_status.as_ref(), team);
 
         if previous_status
             .as_ref()
@@ -4292,7 +4507,7 @@ impl SessionStore for DatabaseSessionStore {
             sessions.remove(session_id)
         };
         self.session_task_ids.write().await.remove(session_id);
-        self.session_team_ids.write().await.remove(session_id);
+        let removed_team = self.session_team_ids.write().await.remove(session_id);
         self.remotely_placed_session_ids.write().await.remove(session_id);
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
@@ -4307,6 +4522,12 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
+        self.lifecycle.session_removed(
+            session_id,
+            removed_session.as_ref().map(|removed| &removed.session),
+            Some(tenant.org_id().as_str().to_string()),
+            removed_team,
+        );
         Ok(())
     }
 
@@ -4909,6 +5130,139 @@ mod tests {
         file: File,
     }
 
+    /// The list a session is created with is written to its row and read back
+    /// from the row, not only from a store's in-memory copy (a relaunch, a
+    /// restarted server and a branch read the row).
+    #[test]
+    fn a_sessions_tool_allow_list_is_stored_in_its_row() {
+        let tools = vec!["Read".to_string(), "Edit(./report/**)".to_string()];
+        let mut session = crate::handlers::session_continuation::tests_support_internal_session();
+        session.session.allowed_tools = Some(tools.clone());
+        let record = DatabaseSessionStore::record_for_insert(&session, None).unwrap();
+        let read_back = DatabaseSessionStore::record_to_internal_session(record, None);
+        assert_eq!(
+            read_back.session.allowed_tools,
+            Some(tools.clone()),
+            "the row carries the list"
+        );
+        let mut plain = session.clone();
+        plain.session.allowed_tools = None;
+        let record = DatabaseSessionStore::record_for_insert(&plain, None).unwrap();
+        assert_eq!(
+            DatabaseSessionStore::record_to_internal_session(record, None)
+                .session
+                .allowed_tools,
+            None
+        );
+    }
+
+    /// A task's Extensions request is stored with its session and read back
+    /// from the record, and an unreadable one stays unreadable through it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_stored_extensions_request_survives_the_session_record() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        let mut task = test_request(None);
+        task.extras = Some(request.clone());
+        let id = store.create_session(&task).await?.pop().expect("session id");
+        // A fresh store over the same database reads the record, not a cache.
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut internal = reread.get_session(&id).await?.expect("session");
+        assert_eq!(
+            internal.extras_request,
+            Some(StoredExtrasRequest::Request { request })
+        );
+        internal.extras_request = Some(StoredExtrasRequest::Unreadable {
+            error: "lost".to_string(),
+        });
+        reread.update_session(&id, &internal).await?;
+        let again = DatabaseSessionStore::new(Arc::clone(&db));
+        assert_eq!(
+            again.get_session(&id).await?.expect("session").extras_request,
+            Some(StoredExtrasRequest::Unreadable {
+                error: "lost".to_string()
+            })
+        );
+        let plain = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        assert_eq!(
+            DatabaseSessionStore::new(Arc::clone(&db))
+                .get_session(&plain)
+                .await?
+                .expect("session")
+                .extras_request,
+            None
+        );
+        Ok(())
+    }
+
+    /// A stored Extensions request reads back as stored, and fails CLOSED: a
+    /// value that is not an Extensions request, or one marked unreadable, is
+    /// `Unreadable` (the launch is refused), never "no Extensions".
+    #[test]
+    fn a_persisted_extensions_request_reads_back_and_fails_closed() {
+        assert_eq!(persisted_extras_request(None), None);
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::Value::Null)),
+            None
+        );
+        let request = ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        };
+        assert_eq!(
+            persisted_extras_request(Some(&serde_json::to_value(&request).unwrap())),
+            Some(StoredExtrasRequest::Request {
+                request: request.clone()
+            })
+        );
+        for bad in [
+            serde_json::json!("probe-ext"),
+            serde_json::json!({ "with": 7 }),
+            serde_json::json!({ "extensions": ["probe-ext"] }),
+            serde_json::json!({ "unreadable": "lost" }),
+        ] {
+            assert!(
+                matches!(
+                    persisted_extras_request(Some(&bad)),
+                    Some(StoredExtrasRequest::Unreadable { .. })
+                ),
+                "{bad} must read as unreadable"
+            );
+        }
+
+        // The writer and the reader agree, through the stored session record:
+        // `a_stored_extensions_request_survives_the_session_record`.
+    }
+
+    /// A persisted tool allow-list reads back as written, an absent one as
+    /// none, and one that cannot be read as the EMPTY list (no tools), never
+    /// as "none set", which would relaunch the agent with every tool.
+    #[test]
+    fn a_persisted_tool_allow_list_reads_back_and_fails_closed() {
+        assert_eq!(persisted_allowed_tools(None), None);
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::Value::Null)),
+            None
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!(["Read", "Edit(./r/**)"]))),
+            Some(vec!["Read".to_string(), "Edit(./r/**)".to_string()])
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!("Read"))),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            persisted_allowed_tools(Some(&serde_json::json!([1, 2]))),
+            Some(Vec::new())
+        );
+    }
+
     impl TestLog {
         fn new(name: &str) -> anyhow::Result<Self> {
             let path = std::env::temp_dir().join(format!(
@@ -5307,6 +5661,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 
@@ -6665,6 +7020,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
+            extras_request: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
@@ -6725,6 +7081,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                allowed_tools: None,
             },
             logs: Vec::new(),
             events: Vec::new(),

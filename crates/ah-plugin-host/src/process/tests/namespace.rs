@@ -286,7 +286,8 @@ fn a_hidepid_proc_makes_a_dead_tree_unprovable_and_orphaned_children_are_killed(
 
 /// In the test's own namespace: run test `name` again, with `env` added (its
 /// inner role), inside a fresh user + PID + mount namespace with its own
-/// plain `/proc`, and require it to pass.
+/// plain `/proc`, and require it to pass — as exactly one passed test, so a
+/// stale `name` that selects nothing fails instead of passing vacuously.
 fn run_in_own_namespace(log: &UnitLog, name: &str, env: &[(&str, &str)]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let module = module_path!();
@@ -350,6 +351,15 @@ fn run_in_own_namespace(log: &UnitLog, name: &str, env: &[(&str, &str)]) -> Resu
         log,
         status.is_some_and(|status| status.success()),
         "the inner run failed (see its output above)"
+    );
+    // libtest also exits successfully when `--exact` selects nothing (a test
+    // renamed without updating `name`), so require that exactly this test ran
+    // and passed.
+    let judged = crate::test_log::exactly_one_passed(&text, &test);
+    ensure!(
+        log,
+        judged.is_ok(),
+        "the inner run did not run exactly `{test}` once: {judged:?}"
     );
     Ok(())
 }

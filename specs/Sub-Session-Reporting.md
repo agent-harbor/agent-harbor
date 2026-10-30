@@ -49,13 +49,21 @@ A launch is a **sub-session launch** when, at the moment the launcher assembles
 the agent's prompt (outside any sandbox), either holds:
 
 - the launching environment names a session waiting on it —
-  `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID` (the order of
+  `AH_NOTIFY_SESSION_ID` (deprecated alias `AH_SUPERVISOR_SESSION_ID`), else an
+  enclosing `AH_SESSION_ID` (the order of
   `session_progress::resolve_recipient_session`); or
 - the session row is created with non-empty `parent_session_ids` (SDK
   `create_sub_session`, `ah review` reviewers, ah-lib fan-outs).
 
 Every sub-session launch records its parent in `parent_session_ids`, so the
-session tree and this decision come from the same fact. "Is a sub-session" is a
+session tree and this decision come from the same fact. The launch exports the
+first of those parents to the agent as `AH_PARENT_SESSION_ID` — the session a
+blocker message names — and does **not** write the notification recipient
+(`AH_NOTIFY_SESSION_ID`), which keeps the value the launch inherited: a
+reviewer's parent is its review-run node, while its notifications belong to the
+agent that ran `ah review`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The parent
+and the notification recipient are two variables"). "Is a sub-session" is a
 resolved launch fact, not task input; the fragment below is therefore selected
 the way any configuration-conditioned fragment is (Enabled-Practices.md: system
 text is "a function of the resolved configuration"). A fork inherits its
@@ -74,7 +82,11 @@ fixtures), otherwise prepended to the first user turn. In substance:
    Write it to `$AH_SESSION_REPORT_FILE`, and end with it as your final message
    too.
 2. **Shape.** First line `outcome: done | partial | blocked | failed` and one
-   sentence. Then, as they apply: commits (sha and subject, branch, pushed or
+   sentence. ☐ A `blocked` outcome is followed by a line
+   `waiting_on: operator | reviewer | resource | dependency` naming what would
+   unblock it — `blocked` is not `failed`: a session that landed everything it
+   could and waits on decisions has not failed, and a manager must not report it
+   as such. Then, as they apply: commits (sha and subject, branch, pushed or
    not); what changed and why; verification — the exact commands, their
    results and the commit they ran against; what you could **not** verify and
    why (static-only is not verified); open items; artifact paths.
@@ -85,7 +97,7 @@ fixtures), otherwise prepended to the first user turn. In substance:
    can provide (credentials, identity, a decision, a dependency you cannot
    fetch), raise it while you are running — a question, or `ah agent issue`
    for a confirmed defect — and wait rather than ending. With an upstream
-   server, use `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker>"`.
+   server, use `ah agent command message "$AH_PARENT_SESSION_ID" --message "<blocker>"`.
    In a local sandbox this command uses the launch's carried Unix endpoint;
    its host forwards only to the fixed parent through the existing server handler.
    Peer replies are asynchronous; `--await` does not park for a parent agent.
@@ -201,7 +213,16 @@ a launched session that raises a blocker is waiting for you.
   no outcome — and printed in Agent Harbor's spelling
   as what the agent reports ("the agent reports outcome partial"), so no agent prose reaches a
   substrate-labelled summary. Agent Harbor's annotations travel there too, as
-  short labels ("Agent Harbor notes: 3 uncommitted files in /repo").
+  short labels ("Agent Harbor notes: 3 uncommitted files in /repo"). The same
+  summary ends with the report's shape clause, and the concise report carries
+  the full shape line ([CLI/session.md § "The shape line"](CLI/session.md#the-shape-line)):
+  how long the agent-written section is and whether the capture cut it, how
+  many files the session changed, how many turns, tool calls, retries and
+  stall warnings it cost, and how large its log is. These extend the triage
+  from one word to a few numbers, so the parent chooses between the concise
+  report, `--detail`, the diff and the log without fetching any of them. Every
+  number is Agent Harbor's own measurement, made at settle and stored with the
+  report; a count it could not observe for that launch reads `n/a`, never `0`.
 
 ## Tests
 
@@ -216,3 +237,7 @@ a launched session that raises a blocker is waiting for you.
 - A sub-session that ends with uncommitted changes, or without a report file,
   gets the corresponding Agent Harbor annotation; one that fails at a provider
   limit names it in `session.finished`.
+- The shape line and the `session.finished` shape clause contain no agent text
+  for any report content (the mutation test that pins the summary against prose
+  covers both); a launch with no event record prints `n/a`, not `0`, for turns
+  and tool calls; a cut final message is marked truncated with its kept length.

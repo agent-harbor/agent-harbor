@@ -646,6 +646,22 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].memory_mb, Some(12_288));
     assert_eq!(launch_calls[0].disk_gb, Some(96));
     assert_eq!(launch_calls[0].base_image.as_deref(), Some(base_image));
+    // Executor-Enrollment §3.1.1: the VM's token is session-scoped, bound to
+    // the session this launch created, so the SVID it redeems never joins the
+    // organization's executor pool.
+    let minted = harness
+        .issuer
+        .validate(&launch_calls[0].bootstrap_jwt)
+        .expect("the launcher's token is the live issuer's");
+    assert_eq!(minted.jti, bootstrap_jti, "the token is the launch's");
+    assert_eq!(
+        minted.session_scope().expect("a known scope"),
+        Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id: None,
+        }),
+        "a per-session VM's token must be scoped to its session"
+    );
     assert_eq!(
         launch_calls[0]
             .starting_point_selection
@@ -700,6 +716,7 @@ async fn rest_endpoint_launches_vm_session() {
         project_id: Some("lr3-test-project".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
+        session: None,
     };
     let probe = harness.issuer.mint(probe_scope).expect("probe mint");
     // The probe JTI is fresh (UUIDv4) — we use it to confirm `validate`
@@ -1710,6 +1727,77 @@ async fn stop_session_tears_down_active_vm_launch_once() {
     );
 }
 
+/// Tearing a VM session down revokes the session-scoped SVIDs of its VM
+/// (Executor-Enrollment §3.1.1: a per-session VM's identity lives no longer
+/// than its session), and only those.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_session_revokes_the_vm_sessions_identity() {
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let ids = session_store.create_session(&stop_task_request()).await.expect("seed session");
+    let session_id = ids[0].clone();
+    let mut seeded = session_store.get_session(&session_id).await.unwrap().unwrap();
+    seeded.session.status = ah_rest_api_contract::SessionStatus::Running;
+    session_store.update_session(&session_id, &seeded).await.unwrap();
+
+    let mut state = deps_into_state_for_stop().await;
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+    state.task_controller = None;
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.vm_session_launcher = StubVmSessionLauncher::new(presence);
+    state.active_vm_session_launches.lock().await.insert(
+        session_id.clone(),
+        vm_launch_spec_for_stop("vm-stop-revoke"),
+    );
+    let service = state.enrollment_service.clone().expect("the mock state runs enrollment");
+    let now = chrono::Utc::now().timestamp();
+    let row = |serial: &str, session: Option<&str>| ah_local_db::IssuedSvidRow {
+        serial_hex: serial.to_string(),
+        tenant: ADMISSION_TEST_TENANT.to_string(),
+        team_id: None,
+        owner_user_id: None,
+        project: None,
+        vm_id: "vm-stop-revoke".to_string(),
+        spiffe_id: "spiffe://ah.local/ah/executor/vm-stop-revoke".to_string(),
+        issued_at: now - 1,
+        expires_at: now + 3_600,
+        revoked_at: None,
+        session: session.map(|session_id| ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id: None,
+        }),
+    };
+    let store = ah_local_db::IssuedSvidStore::new(service.db.pool());
+    store
+        .record_issued(&row("51ab", Some(&session_id)))
+        .await
+        .expect("the VM's SVID");
+    store
+        .record_issued(&row("51cd", Some("another-vm-session")))
+        .await
+        .expect("another session's SVID");
+
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("stop tears down the VM session");
+
+    let own = store.get_by_serial("51ab").await.expect("read").expect("row");
+    let other = store.get_by_serial("51cd").await.expect("read").expect("row");
+    assert!(
+        own.revoked_at.is_some(),
+        "the torn-down session's identity must be revoked"
+    );
+    assert!(
+        other.revoked_at.is_none(),
+        "another session's identity must be left alone"
+    );
+}
+
 /// A minimal `CreateTaskRequest` for seeding the stop companion's session.
 fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     ah_rest_api_contract::CreateTaskRequest {
@@ -1767,6 +1855,7 @@ fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -2171,6 +2260,31 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         );
     }
 
+    // The VM enrolls after that mid-flight teardown revoked the session's
+    // (then still empty) identity (Executor-Enrollment §3.1.1): its
+    // session-scoped SVID must not outlive the post-launch teardown either.
+    let svids = ah_local_db::IssuedSvidStore::new(state.db.pool());
+    let now = chrono::Utc::now().timestamp();
+    svids
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: "5e1a7e".to_string(),
+            tenant: ADMISSION_TEST_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: vm_name.to_string(),
+            spiffe_id: format!("spiffe://ah.local/ah/executor/{vm_name}"),
+            issued_at: now,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: session_id.clone(),
+                lease_id: None,
+            }),
+        })
+        .await
+        .expect("the late-enrolled VM's SVID");
+
     // Unblock launch(): the launcher now acquires the resource. This is
     // the moment the leak would occur without the fix.
     launcher.launch_unblock.notify_one();
@@ -2225,6 +2339,16 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
     assert!(
         state.active_vm_session_launches.lock().await.is_empty(),
         "REST active-launch registry must be drained after mid-launch cancellation"
+    );
+    assert!(
+        svids
+            .get_by_serial("5e1a7e")
+            .await
+            .expect("read")
+            .expect("row")
+            .revoked_at
+            .is_some(),
+        "the post-launch teardown must revoke the identity the VM enrolled after the          mid-flight teardown"
     );
 }
 
@@ -4006,4 +4130,136 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         1,
         "legacy recording parent launch must reach the VM launcher"
     );
+}
+
+// ===========================================================================
+// K2a: the session's instance lease is recorded before its token is minted
+// ===========================================================================
+
+/// Durable-Execution-State-and-HA §2 I1 and Executor-Enrollment §3.1.1: a
+/// launcher that keeps a `session_instance` lease records its intent
+/// **before** the bootstrap token is minted, and the token, then the SVID the
+/// VM redeems with it (`issued_svids.lease_id`), name that lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_names_the_reserved_instance_lease_in_the_token_and_the_svid() {
+    let mut log = TestLog::new("k2a-reserved-instance-lease");
+    let harness = spawn_server(Duration::from_millis(50)).await;
+    harness.launcher.set_instance_lease(Some(Ok(()))).await;
+
+    let vm_name = format!("k2a-lease-vm-{}", Uuid::new_v4().simple());
+    let body = json!({
+        "vm_orchestrator": "tart",
+        "vm_name": vm_name,
+        "agent": "claude",
+        "server_url": "https://127.0.0.1:9443",
+        "server_ca_pin_sha256": "0123456789abcdef",
+        "enrollment_timeout_ms": 5_000,
+    });
+    let client = Client::new();
+    let response = client
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .expect("post launch");
+    assert_eq!(response.status(), 200, "the launch is answered");
+    let payload: Value = response.json().await.expect("json");
+    log.record(format!("launch response: {payload}"));
+    let session_id = payload["session_id"].as_str().expect("session_id").to_string();
+    let jti = payload["bootstrap_jti"].as_str().expect("bootstrap_jti").to_string();
+    let lease_id = format!("lease-{jti}");
+
+    // The lease was reserved once, for this launch, while the launch still
+    // had no token: the intent precedes the mint.
+    let reservations = harness.launcher.recorded_reservation_calls().await;
+    log.record(format!("reservations: {reservations:?}"));
+    assert_eq!(
+        reservations,
+        vec![(jti.clone(), String::new())],
+        "the lease must be reserved exactly once, before the token exists. log={}",
+        log.path().display()
+    );
+
+    // The token the launcher booted the VM with names the lease.
+    let launches = harness.launcher.recorded_launch_calls().await;
+    assert_eq!(launches.len(), 1, "the launcher booted the VM once");
+    let token = launches[0].bootstrap_jwt.clone();
+    let claims = harness.issuer.validate(&token).expect("the live issuer's token");
+    assert_eq!(
+        claims.session_scope().expect("a known scope"),
+        Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.clone(),
+            lease_id: Some(lease_id.clone()),
+        }),
+        "the per-session VM's token must name its session and its instance lease"
+    );
+
+    // The VM redeems it: the issuance records the lease.
+    let enrolled = client
+        .post(format!("{}/api/v1/executors/enroll", harness.base_url))
+        .json(&json!({
+            "method": "jwt_token",
+            "proof": { "token": token },
+            "vm_id": vm_name,
+        }))
+        .send()
+        .await
+        .expect("post enroll");
+    let status = enrolled.status();
+    let enrolled_body = enrolled.text().await.unwrap_or_default();
+    log.record(format!("enroll {status}: {enrolled_body}"));
+    assert_eq!(status, 200, "the VM redeems its token: {enrolled_body}");
+    let issued = ah_local_db::IssuedSvidStore::new(harness.db.pool())
+        .latest_active_for_vm(&vm_name)
+        .await
+        .expect("read the issuance")
+        .expect("the VM's SVID is recorded");
+    assert_eq!(
+        issued.session,
+        Some(ah_local_db::SvidSessionScope {
+            session_id,
+            lease_id: Some(lease_id),
+        }),
+        "issued_svids must bind the per-session VM's SVID to its instance lease"
+    );
+
+    harness.handle.abort();
+}
+
+/// A launch whose instance lease cannot be recorded mints no token and boots
+/// nothing (Durable-Execution-State-and-HA §2 I1).
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_boots_nothing_when_the_instance_lease_cannot_be_recorded() {
+    let harness = spawn_server(Duration::from_millis(0)).await;
+    harness
+        .launcher
+        .set_instance_lease(Some(Err("injected lease store outage".to_string())))
+        .await;
+
+    let response = Client::new()
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&json!({
+            "vm_orchestrator": "tart",
+            "vm_name": "k2a-lease-refused",
+            "agent": "claude",
+            "server_url": "https://127.0.0.1:9443",
+            "server_ca_pin_sha256": "0123456789abcdef",
+            "enrollment_timeout_ms": 1_000,
+        }))
+        .send()
+        .await
+        .expect("post launch");
+    assert_eq!(response.status(), 503, "no lease intent, no launch");
+    let payload: Value = response.json().await.expect("json");
+    assert_eq!(
+        payload["error"].as_str(),
+        Some("lease_intent_failed"),
+        "{payload}"
+    );
+    assert!(
+        harness.launcher.recorded_launch_calls().await.is_empty(),
+        "nothing may boot without its lease"
+    );
+
+    harness.handle.abort();
 }

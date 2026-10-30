@@ -541,7 +541,9 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)
-        | SessionEvent::PriorityChanged(_) => 0,
+        | SessionEvent::PriorityChanged(_)
+        | SessionEvent::LlmTraffic(_)
+        | SessionEvent::LlmTrafficCapReached(_) => 0,
     }
 }
 

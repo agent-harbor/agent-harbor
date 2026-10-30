@@ -78,10 +78,7 @@ bind = "127.0.0.1:0"   # ephemeral port; clients discover via the
                         # runtime socket in $XDG_RUNTIME_DIR.
 
 [credentials]
-encryption-enabled = false
-default-accounts = [
-  { agent = "codex", account = "personal" },
-]
+default-accounts = { codex = "personal" }
 ```
 
 ### 1.4 Troubleshooting

@@ -24,6 +24,9 @@ A finding that appears in `fixes_applied` is **not** a reason to say `CONTINUE`.
 already been fixed and committed; counting it again would send the implementer back to
 work that is done, and would hold the milestone open on its own repair.
 
+A review record that misstates a spec change, or a spec change still `approval: pending`,
+is not `COMPLETE`: the operator has not seen what they would be approving.
+
 `COMPLETE` is a recommendation, not a closure. `ah review milestone` runs the integrity
 gates afterwards and will refuse if the deliverables or verification criteria do not hold.
 Do not try to anticipate or work around that gate; if it refuses, the loop keeps working.

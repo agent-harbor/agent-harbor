@@ -176,9 +176,14 @@ database scopes are written by the WebUI and the REST defaults endpoint
 `enable` refuses an Extension that is neither installed nor built in, and either
 command refuses a name the `[extensions]` section reserves
 ([Extensions → Reserved names](../Extensions.md#reserved-names)). Either command
-refuses to write a key that a more foundational scope pins — the pin masks the key
-out of every scope above it, so the written value could never take effect — and
-names the pinning scope as `ah config --explain` reports it. Either command also
+refuses to write (or, with `--clear`, delete) a key that a more foundational scope
+pins — on the key itself, on `[extensions.<NAME>]` or on `[extensions]`; the pin
+masks the key out of every scope above it, so the written value could never take
+effect — with the refusal every configuration writer reports, naming the key, the
+target scope, the pinning scope and the pinned path
+(`Cannot set 'extensions.<NAME>.enabled' in repo scope: it is enforced by the user scope's pin on 'extensions', which a repo value cannot override`;
+[Configuration → Admin-enforced values](../Configuration.md#admin-enforced-values)).
+Either command also
 refuses a write that would make enablement resolution fail for that scope. The
 refusal reports the exclusive-slot, contract, `depends_on` or `conflicts` failure
 with the origins of the keys involved

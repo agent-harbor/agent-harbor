@@ -7037,6 +7037,13 @@ impl ViewModel {
 
                                     settings_state.has_unsaved_changes = false;
 
+                                    // Values a pin kept out of the file: keep the
+                                    // dialog open on its notice naming each pin.
+                                    if !settings_state.unsaved_pinned.is_empty() {
+                                        self.needs_redraw = true;
+                                        return true;
+                                    }
+
                                     // Close modal and restore focus to draft description
                                     self.close_modal(false);
                                     if !self.draft_cards.is_empty() {
@@ -7130,6 +7137,13 @@ impl ViewModel {
                         }
 
                         settings_state.has_unsaved_changes = false;
+
+                        // Values a pin kept out of the file: keep the dialog
+                        // open on its notice naming each pin.
+                        if !settings_state.unsaved_pinned.is_empty() {
+                            self.needs_redraw = true;
+                            return true;
+                        }
 
                         // Close modal and restore focus to draft description
                         self.close_modal(false);
@@ -10594,11 +10608,14 @@ impl ViewModel {
                 }
             }
             MouseAction::SettingsSave => {
-                if let Some(settings_dialog) = &self.settings_dialog {
+                if let Some(settings_dialog) = self.settings_dialog.as_mut() {
                     // TODO: Actually save the settings
                     let _result = settings_dialog.save_to_scope(&self.settings);
-                    // Close the settings dialog
-                    let _ = self.handle_dismiss_overlay();
+                    // Close the settings dialog, unless a pin kept values out of
+                    // the file: then it stays open on its notice naming each pin.
+                    if settings_dialog.unsaved_pinned.is_empty() {
+                        let _ = self.handle_dismiss_overlay();
+                    }
                 }
             }
             MouseAction::SettingsCancel => {

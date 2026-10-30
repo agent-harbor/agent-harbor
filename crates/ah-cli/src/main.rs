@@ -143,7 +143,28 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// methodology, and what is and is not claimed per architecture. The runtime
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
+///
+/// # The plugin-host reaper hook comes first
+///
+/// The first statement is `ah_plugin_host::reaper::main_if_requested()`. On
+/// Linux and macOS every plugin process tree a `PluginHost` supervises — in the
+/// unified daemon and in each foreground Active Proxy, both this binary — is
+/// watched by a small per-generation *reaper* process, and by default
+/// (`ReaperExecutable::CurrentExe`) the reaper is this very executable, started
+/// with the reserved `argv[1]` `ah_plugin_host::reaper::REAPER_ARGUMENT`. The
+/// hook's contract (see `ah_plugin_host::reaper`) is that it runs before the
+/// program starts threads, parses arguments, reads configuration or builds an
+/// async runtime: in reaper mode it never returns (it serves its generation
+/// with raw system calls over an inherited descriptor layout and exits), and
+/// in every other run it only records that the hook is installed and returns
+/// at once, so ordinary startup is unchanged. It therefore precedes the
+/// entrypoint thread, the Tokio runtime, logging and the panic hook. Without
+/// it, an `ah`-embedded `PluginHost` would halt every child on Linux / macOS
+/// with the persistent `containment-unavailable` condition
+/// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
+/// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    ah_plugin_host::reaper::main_if_requested();
     #[cfg(unix)]
     let report_store = std::env::args_os()
         .nth(1)
@@ -610,6 +631,7 @@ async fn run() -> Result<()> {
                     delete,
                     show_origin,
                     user,
+                    cli.repo.as_deref(),
                     cli.config.as_deref(),
                 )
                 .await
@@ -681,7 +703,11 @@ async fn run() -> Result<()> {
                 // when this launch has no session record to store it on.
                 let adopted = args.settle_local_session_priority().await?;
                 adopted.hand_to(&mut args);
-                let result = args.run().await;
+                // Boxed: the launch future is the largest of this dispatch, and
+                // inline it set the debug-build frame of every `ah` command
+                // within kilobytes of the entrypoint stack
+                // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+                let result = Box::pin(args.run()).await;
                 adopted.settle(&result).await;
                 result
             }
@@ -897,7 +923,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::search::run(args, &repo_root).await
+            ah_cli::search::run(args, &repo_root, &config_result.config).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,

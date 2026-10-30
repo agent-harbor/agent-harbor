@@ -49,6 +49,9 @@ pub struct MockControlSessionStore {
     /// exists only in memory, so its inspection is kept there too. A session
     /// with a row keeps its inspection in the row, as on a real server.
     memory_inspections: Arc<ah_local_db::session_git_state::MemoryStore>,
+    /// Federated-Remote-Daemon M2: the lifecycle feed of the mock control
+    /// plane's sessions (it has no teams: every session is org-level).
+    lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
 }
 
 impl MockControlSessionStore {
@@ -71,6 +74,7 @@ impl MockControlSessionStore {
             deployment_mode,
             durable: Arc::new(DurableSessionStatusMirror::new(db, "mock control store")),
             memory_inspections: Arc::default(),
+            lifecycle: Default::default(),
         }
     }
 
@@ -90,7 +94,9 @@ impl MockControlSessionStore {
         };
         let adopted = match tenant.get_session_mut(session_id) {
             Some(cached) if cached.status != persisted => {
+                let previous = cached.status.clone();
                 cached.status = persisted.clone();
+                self.lifecycle.session_updated(cached, Some(&previous), Some(None));
                 true
             }
             _ => false,
@@ -193,9 +199,11 @@ impl SessionStore for MockControlSessionStore {
             if let Some(mut tenant) = self.mock_state.get_tenant_mut(&key) {
                 if let Some(session) = tenant.get_session_mut(id) {
                     if !session.status.is_terminal() {
+                        let previous = session.status.clone();
                         session.status = status;
                         session.ended_at = Some(chrono::Utc::now());
                         session.updated_at = chrono::Utc::now();
+                        self.lifecycle.session_updated(session, Some(&previous), Some(None));
                     }
                 }
             }
@@ -214,6 +222,10 @@ impl SessionStore for MockControlSessionStore {
     // finalization `specs/Session-Lifecycle.md` exists to close.
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         self.durable.session_delivery_pool()
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
     }
 
     fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
@@ -315,6 +327,7 @@ impl SessionStore for MockControlSessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 // Create a broadcast channel for this session so subscribers
@@ -324,6 +337,7 @@ impl SessionStore for MockControlSessionStore {
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
 
                 // Add session and broadcaster to tenant state (single lock acquisition)
+                self.lifecycle.session_created(&session, Some(None));
                 {
                     let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
                     tenant.add_session(session);
@@ -367,6 +381,7 @@ impl SessionStore for MockControlSessionStore {
                 }
             }
             return Ok(Some(InternalSession {
+                extras_request: None,
                 session,
                 logs: Vec::new(),
                 events: Vec::new(),
@@ -428,6 +443,7 @@ impl SessionStore for MockControlSessionStore {
             let _ = tx.send(event.clone());
         }
 
+        self.lifecycle.session_created(&session.session, Some(None));
         {
             let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
             tenant.add_session(session.session);
@@ -490,6 +506,11 @@ impl SessionStore for MockControlSessionStore {
                 None
             };
 
+        if previous_status.is_some() {
+            self.lifecycle
+                .session_updated(&session.session, previous_status.as_ref(), Some(None));
+        }
+
         // Broadcast status change event so ACP gateway connections get notified
         if let Some(prev_status) = previous_status {
             if prev_status != session.session.status {
@@ -513,6 +534,10 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let removed = self.mock_state.get_session_by_id(session_id).map(|(_, session)| session);
+        if removed.is_some() {
+            self.lifecycle.session_removed(session_id, removed.as_ref(), None, Some(None));
+        }
         // O(1) lookup via session index
         if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
             if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
@@ -729,6 +754,7 @@ mod tests {
     fn make_internal_session(session_id: &str) -> InternalSession {
         let now = Utc::now();
         InternalSession {
+            extras_request: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some(DEFAULT_TENANT_ID.to_string()),
@@ -789,6 +815,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                allowed_tools: None,
             },
             logs: Vec::new(),
             events: Vec::new(),

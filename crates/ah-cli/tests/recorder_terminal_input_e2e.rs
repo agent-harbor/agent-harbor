@@ -1,0 +1,976 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Per the Logging Guidelines, test code may use print macros for progress.
+#![allow(clippy::disallowed_methods)]
+#![allow(clippy::print_stderr)]
+#![cfg(target_os = "linux")]
+
+//! Keys typed into the terminal of an `ah <agent> --no-sandbox --working-copy
+//! in-place --fs-snapshots disable --home-isolation host` launch reach the
+//! agent: the composition the fleet's `ai --ah-lite --no-tmux <agent>` runs
+//! (FC4 UXFIX, HL15, HL7 and HL22 of
+//! `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`).
+//! Esc is the agent's on every press while the agent runs; the recorder
+//! closes on `keys:close-session-to-dashboard` (F10) instead
+//! (`specs/ah-agent-record.md` § "Keys in the live recorder").
+//!
+//! The launch runs in a real pseudo-terminal: a pane of a private tmux server
+//! (`tmux -L <unique> -f /dev/null` under its own `TMUX_TMPDIR`, killed when
+//! the test ends, whatever the outcome), and keys are typed with
+//! `tmux send-keys` / `paste-buffer -p` exactly as a terminal delivers them.
+//! The recorder's live viewer reads them from that terminal and writes them to
+//! the agent's PTY.
+//!
+//! * `recorder_delivers_keys_to_the_agent_pty`: a stand-in agent (a shell
+//!   script in raw mode that logs every byte it reads, and enables bracketed
+//!   paste) receives Esc as the session's first key and a second Esc right
+//!   after it (neither ends the session nor shows a prompt of the
+//!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
+//!   multi-line paste; F10 ends the session and is not written to the agent.
+//! * `real_claude_tui_accepts_keys_through_the_recorder` and
+//!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
+//!   and Codex TUIs. Each key's effect must show on the agent's screen: the
+//!   folder-trust dialog moves with the arrows and is confirmed with Enter;
+//!   Esc cancels the model picker; a bracketed paste lands as one multi-line
+//!   input; Ctrl-C clears it.
+//! * `real_claude_placeholder_launch_asks_no_api_key_question`: a launch that
+//!   hands Claude Code a placeholder credential (a custom `--llm-api`
+//!   endpoint without a key, the same carrier as remote LLM proxy mode's
+//!   `ah-proxy-managed`) starts without "Do you want to use this API key?",
+//!   with the caller's HOME and with an isolated one.
+//! * `real_codex_first_esc_closes_the_hooks_review`: the operator's report
+//!   (HL22): Codex's startup "Hooks need review" screen, for a hook the
+//!   scratch HOME's `config.toml` declares and never trusted, closes on the
+//!   first Esc, pressed once.
+//! * `real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes`: the first
+//!   Esc interrupts a running Claude Code turn; Claude Code's own double Esc
+//!   (clear the input) reaches it and the session stays; F10 closes it.
+//!
+//! The real-TUI tests need the binaries (`AH_CLAUDE_BINARY` /
+//! `AH_CODEX_BINARY`, else `claude` / `codex` on `PATH`) and skip with a
+//! message naming the missing one. They never log in: HOME (and
+//! `_AH_TEST_HOME`, `AH_HOME`, `XDG_RUNTIME_DIR`) are temporary directories
+//! with no real credential; Claude Code gets an onboarding-complete
+//! `.claude.json` and no login, Codex a dummy API key in its `auth.json`. No
+//! prompt is submitted except in the turn-interrupt test, whose endpoint is a
+//! local listener; the placeholder test's endpoint is one too.
+//!
+//! Stand-ins, and why: the byte-logging agent observes the exact bytes the
+//! recorder writes, which no real TUI exposes. The turn-interrupt test's
+//! `--llm-api` endpoint accepts connections and never answers: Esc can only
+//! interrupt a turn that is in flight, and a real provider would need a
+//! credential and could finish the turn first. Claude Code itself, the
+//! recorder and the terminal are real. Every test needs `tmux` and skips
+//! without it.
+
+use std::{
+    io::Write as _,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longer than the recorder's double-ESC confirmation window (1 s), so an
+/// Esc typed after another one is a single press again.
+const AFTER_ESC: Duration = Duration::from_millis(1600);
+
+struct TestLog {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah_cli_test_logs");
+        std::fs::create_dir_all(&dir).expect("create log dir");
+        let path = dir.join(format!("{name}-{}.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create log");
+        Self { file, path }
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", text.as_ref());
+    }
+}
+
+/// A private tmux server: its own socket name and `TMUX_TMPDIR`, no
+/// configuration, killed on drop.
+struct TmuxServer {
+    socket: String,
+    tmpdir: PathBuf,
+}
+
+impl TmuxServer {
+    fn command(&self) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .env("TMUX_TMPDIR", &self.tmpdir)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", &self.socket, "-f", "/dev/null"]);
+        command
+    }
+
+    fn start(root: &Path, label: &str, shell_command: &str) -> Self {
+        let tmpdir = root.join("tmux");
+        std::fs::create_dir_all(&tmpdir).expect("tmux dir");
+        let server = Self {
+            socket: format!("ahux-{label}-{}", std::process::id()),
+            tmpdir,
+        };
+        let status = server
+            .command()
+            .args(["new-session", "-d", "-s", "t", "-x", "140", "-y", "40"])
+            .arg(shell_command)
+            .status()
+            .expect("run tmux new-session");
+        assert!(status.success(), "start the private tmux server");
+        server
+    }
+
+    fn screen(&self) -> String {
+        let output = self
+            .command()
+            .args(["capture-pane", "-p", "-t", "t"])
+            .output()
+            .expect("tmux capture-pane");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn keys(&self, keys: &[&str]) {
+        let status = self
+            .command()
+            .args(["send-keys", "-t", "t"])
+            .args(keys)
+            .status()
+            .expect("tmux send-keys");
+        assert!(status.success(), "tmux send-keys {keys:?}");
+    }
+
+    fn type_text(&self, text: &str) {
+        let status = self
+            .command()
+            .args(["send-keys", "-t", "t", "-l", text])
+            .status()
+            .expect("tmux send-keys -l");
+        assert!(status.success(), "tmux send-keys -l");
+    }
+
+    /// Paste `text` as a terminal does: bracketed when the application in the
+    /// pane asked for it (the recorder always does).
+    fn paste(&self, text: &str) {
+        let mut load = self
+            .command()
+            .args(["load-buffer", "-b", "ahux", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("tmux load-buffer");
+        load.stdin
+            .take()
+            .expect("stdin")
+            .write_all(text.as_bytes())
+            .expect("buffer text");
+        assert!(load.wait().expect("load-buffer").success());
+        let status = self
+            .command()
+            .args(["paste-buffer", "-p", "-d", "-b", "ahux", "-t", "t"])
+            .status()
+            .expect("tmux paste-buffer");
+        assert!(status.success(), "tmux paste-buffer");
+    }
+
+    /// Wait until `done` holds for the screen; panics with the screen and
+    /// `what` otherwise.
+    fn wait_for(&self, log: &mut TestLog, what: &str, done: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + SCREEN_TIMEOUT;
+        loop {
+            let screen = self.screen();
+            if done(&screen) {
+                log.line(format!("== {what}: ok\n{screen}"));
+                return screen;
+            }
+            if Instant::now() > deadline {
+                log.line(format!("== {what}: TIMEOUT\n{screen}"));
+                panic!(
+                    "timed out waiting for {what}; screen:\n{screen}\nlog: {}",
+                    log.path.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl TmuxServer {
+    /// Press `key` until `done` holds for the screen. A TUI that has just
+    /// drawn a screen may not be reading keys yet, so the first press waits
+    /// for it to settle and a press that changed nothing is repeated (at
+    /// most three times). Panics with the screen otherwise.
+    fn press_until(
+        &self,
+        log: &mut TestLog,
+        what: &str,
+        key: &str,
+        done: impl Fn(&str) -> bool,
+    ) -> String {
+        std::thread::sleep(Duration::from_millis(800));
+        for attempt in 1..=3 {
+            self.keys(&[key]);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                let screen = self.screen();
+                if done(&screen) {
+                    log.line(format!("== {what}: ok after {attempt} press(es)\n{screen}"));
+                    return screen;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            log.line(format!("== {what}: press {attempt} changed nothing yet"));
+        }
+        let screen = self.screen();
+        log.line(format!("== {what}: FAILED\n{screen}"));
+        panic!(
+            "{what}: no effect of {key}; screen:\n{screen}\nlog: {}",
+            log.path.display()
+        );
+    }
+}
+
+impl Drop for TmuxServer {
+    fn drop(&mut self) {
+        let _ = self.command().arg("kill-server").status();
+    }
+}
+
+fn tmux_available() -> bool {
+    Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// The agent binary under test: `binary_env`, else `name` on `PATH`.
+fn agent_binary(binary_env: &str, name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(binary_env).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    which::which(name).ok()
+}
+
+/// A temporary world for one launch: HOME, AH_HOME, a git working copy and a
+/// short runtime directory (sockets live there).
+struct World {
+    root: tempfile::TempDir,
+    runtime: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temp root");
+        for dir in ["home", "ah-home", "work"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("mkdir");
+        }
+        let work = root.path().join("work");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let status = Command::new("git").args(args).current_dir(&work).status().expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let runtime =
+            tempfile::Builder::new().prefix("ahux").tempdir_in("/tmp").expect("runtime dir");
+        Self { root, runtime }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.path().join("work")
+    }
+
+    /// A script that runs `ah <launcher> <the --ah-lite composition> [extra]
+    /// -- <agent_args>` with the isolated environment, then reports its exit
+    /// status on the screen and keeps the pane open.
+    fn launch_script(
+        &self,
+        launcher: &str,
+        extra_args: &[&str],
+        agent_args: &[&str],
+        env: &[(&str, String)],
+    ) -> String {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
+        let mut vars: Vec<(String, String)> = vec![
+            ("HOME".into(), self.home().display().to_string()),
+            ("_AH_TEST_HOME".into(), self.home().display().to_string()),
+            (
+                "AH_HOME".into(),
+                self.root.path().join("ah-home").display().to_string(),
+            ),
+            (
+                "XDG_RUNTIME_DIR".into(),
+                self.runtime.path().display().to_string(),
+            ),
+            ("TERM".into(), "xterm-256color".into()),
+        ];
+        if let Some(proxy) = ah_test_paths::find_executable("llm-api-proxy") {
+            vars.push(("AH_LLM_API_PROXY_BIN".into(), proxy.display().to_string()));
+        }
+        if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+            vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
+        }
+        vars.extend(env.iter().map(|(key, value)| ((*key).to_string(), value.clone())));
+        let mut script = String::from("#!/usr/bin/env bash\n");
+        script.push_str(&format!(
+            "cd {}\n",
+            quote(&self.work().display().to_string())
+        ));
+        // Nothing of the caller's agent session or credentials leaks in.
+        script.push_str(
+            "unset TMUX TMUX_PANE ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL \
+             CLAUDE_CODE_OAUTH_TOKEN AH_CLAUDE_CREDENTIALS_JSON_FILE OPENAI_API_KEY \
+             CODEX_API_KEY CODEX_HOME OPENAI_BASE_URL CLAUDECODE CLAUDE_CODE_ENTRYPOINT \
+             CLAUDE_CONFIG_DIR AH_REQUEST_CAPTURE AH_REQUEST_CAPTURE_ACTIVE \
+             AH_NOTIFICATION_SOCKET LLM_API_PROXY STACKABLE_HOOKS_LOG RUST_LOG\n",
+        );
+        script
+            .push_str("for v in $(compgen -e | grep -E '^CLAUDE_CODE_'); do unset \"$v\"; done\n");
+        for (key, value) in &vars {
+            script.push_str(&format!("export {key}={}\n", quote(value)));
+        }
+        let mut command = vec![
+            quote(env!("CARGO_BIN_EXE_ah")),
+            launcher.to_string(),
+            "--no-sandbox".into(),
+            "--working-copy".into(),
+            "in-place".into(),
+            "--fs-snapshots".into(),
+            "disable".into(),
+        ];
+        command.extend(extra_args.iter().map(|arg| quote(arg)));
+        command.push("--".into());
+        command.extend(agent_args.iter().map(|arg| quote(arg)));
+        script.push_str(&format!(
+            "{} 2>{}\n",
+            command.join(" "),
+            quote(&self.root.path().join("ah.stderr").display().to_string())
+        ));
+        // On a line of its own: an agent that ends mid-line (Claude Code's
+        // footer) would otherwise wrap the marker across two screen lines.
+        script.push_str("status=$?\nprintf '\\r\\nAH-EXITED %s\\n' \"$status\"\nsleep 600\n");
+        let path = self.root.path().join("launch.sh");
+        std::fs::write(&path, script).expect("write launch script");
+        format!("bash {}", quote(&path.display().to_string()))
+    }
+}
+
+/// The `--ah-lite` composition's isolation flag, for the caller's HOME.
+const HOST_HOME: &[&str] = &["--home-isolation", "host"];
+
+/// A stand-in agent: enables bracketed paste, puts its terminal in raw mode
+/// and appends every byte it reads, as two hex digits, to `$UXFIX_BYTES`.
+const BYTE_LOGGER: &str = r#"#!/usr/bin/env bash
+printf '\033[?2004h'
+echo "BYTE-LOGGER READY"
+# Raw mode (no ICRNL, no ISIG), one byte per read(2). Not bash's `read`,
+# which sets up its own terminal mode (with ICRNL) while it waits.
+stty raw -echo
+while true; do
+  b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ -n "$b" ] || break
+  printf '%s ' "$b" >> "$UXFIX_BYTES"
+  printf 'got %s\r\n' "$b"
+done
+"#;
+
+fn read_bytes(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn wait_for_bytes(path: &Path, log: &mut TestLog, what: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let bytes = read_bytes(path);
+        if bytes.contains(expected) {
+            log.line(format!("{what}: ok ({bytes})"));
+            return;
+        }
+        if Instant::now() > deadline {
+            log.line(format!("{what}: MISSING {expected:?} in {bytes:?}"));
+            panic!(
+                "{what}: the agent's PTY never received {expected:?}; it received {bytes:?}; \
+                 log: {}",
+                log.path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn recorder_delivers_keys_to_the_agent_pty() {
+    if !tmux_available() {
+        eprintln!("SKIP recorder_delivers_keys_to_the_agent_pty: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new("recorder_delivers_keys_to_the_agent_pty");
+    let world = World::new();
+    let agent = world.root.path().join("byte-logger");
+    std::fs::write(&agent, BYTE_LOGGER).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let bytes = world.root.path().join("bytes");
+    std::fs::write(&bytes, "").expect("bytes file");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("UXFIX_BYTES", bytes.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "bytes", &script);
+    tmux.wait_for(&mut log, "the stand-in is ready", |screen| {
+        screen.contains("BYTE-LOGGER READY") || screen.contains("AH-EXITED")
+    });
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "ah ended before any key"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut seen = 0;
+    let mut expect = |log: &mut TestLog, what: &str, keys: &dyn Fn(), expected: &str| {
+        keys();
+        wait_for_bytes(&bytes, log, what, expected);
+        let now = read_bytes(&bytes);
+        assert!(now.len() > seen, "{what}: no new bytes");
+        seen = now.len();
+    };
+    // The first key of the session is Esc, and it reaches the agent; so does
+    // a second one right after it (HL22: Esc is the agent's on every press,
+    // the recorder arms nothing and closes nothing).
+    expect(&mut log, "first Esc", &|| tmux.keys(&["Escape"]), "1b ");
+    std::thread::sleep(Duration::from_millis(300));
+    expect(&mut log, "second Esc", &|| tmux.keys(&["Escape"]), "1b 1b ");
+    std::thread::sleep(AFTER_ESC);
+    let screen = tmux.screen();
+    assert!(
+        !screen.contains("AH-EXITED") && !screen.contains("Press ESC again"),
+        "a double Esc must stay the agent's, with no prompt of the recorder's; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("F10 Close session"),
+        "the status row names the key that closes the session; screen:\n{screen}"
+    );
+    expect(
+        &mut log,
+        "Down",
+        &|| tmux.keys(&["Down"]),
+        "1b 1b 1b 5b 42 ",
+    );
+    expect(&mut log, "Enter", &|| tmux.keys(&["Enter"]), "1b 5b 42 0d ");
+    expect(&mut log, "C-m", &|| tmux.keys(&["C-m"]), "1b 5b 42 0d 0d ");
+    // Alt+x: ESC followed by the key, in one piece.
+    expect(&mut log, "Alt+x", &|| tmux.keys(&["M-x"]), "0d 0d 1b 78 ");
+    expect(&mut log, "Esc", &|| tmux.keys(&["Escape"]), "1b 78 1b ");
+    expect(&mut log, "Ctrl-C", &|| tmux.keys(&["C-c"]), "1b 78 1b 03 ");
+    // A bracketed paste: the agent enabled ESC[?2004h, so the text arrives
+    // wrapped in ESC[200~ … ESC[201~ in one piece, its line breaks inside.
+    expect(
+        &mut log,
+        "paste",
+        &|| tmux.paste("ab\ncd"),
+        // The end marker: ESC [ 2 0 1 ~
+        "1b 5b 32 30 31 7e ",
+    );
+    let after_paste = read_bytes(&bytes);
+    let tail = after_paste.rsplit("1b 5b 32 30 30 7e ").next().unwrap_or_default();
+    assert!(
+        tail.starts_with("61 62 0d 63 64 1b 5b 32 30 31 7e ")
+            || tail.starts_with("61 62 0a 63 64 1b 5b 32 30 31 7e "),
+        "the paste must arrive bracketed with its line break inside: {tail:?}; log: {}",
+        log.path.display()
+    );
+
+    // `keys:close-session-to-dashboard` (F10) closes the recorder and is not
+    // written to the agent.
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "the session ended before F10"
+    );
+    tmux.keys(&["F10"]);
+    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+    assert_eq!(
+        read_bytes(&bytes),
+        after_paste,
+        "F10 is the recorder's, never the agent's; log: {}",
+        log.path.display()
+    );
+}
+
+/// Claude Code's own record of a user who has run it before: onboarding done,
+/// no login, this folder not yet trusted.
+fn seed_claude_home(home: &Path) {
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"numStartups":3,"hasCompletedOnboarding":true,"lastOnboardingVersion":"2.1.300","theme":"dark","bypassPermissionsModeAccepted":true,"autoUpdates":false,"fullscreenUpsellSeenCount":3,"fullscreenDownsellSeenCount":5}"#,
+    )
+    .expect("seed .claude.json");
+}
+
+const PASTE: &str = "uxfix paste line one\nuxfix paste line two\nuxfix paste line three";
+
+fn pasted_as_one_multiline_input(screen: &str) -> bool {
+    [
+        "uxfix paste line one",
+        "uxfix paste line two",
+        "uxfix paste line three",
+    ]
+    .iter()
+    .all(|line| screen.contains(line))
+}
+
+#[test]
+fn real_claude_tui_accepts_keys_through_the_recorder() {
+    let name = "real_claude_tui_accepts_keys_through_the_recorder";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(claude) = agent_binary("AH_CLAUDE_BINARY", "claude") else {
+        eprintln!("SKIP {name}: Claude Code is not installed (AH_CLAUDE_BINARY or claude on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {}", claude.display()));
+    let world = World::new();
+    seed_claude_home(&world.home());
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &["--dangerously-skip-permissions"],
+        &[("AH_CLAUDE_BINARY", claude.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "claude", &script);
+
+    // Folder trust: Down moves to "Yes", Enter confirms it.
+    tmux.wait_for(&mut log, "the trust dialog", |screen| {
+        screen.contains("Yes, I trust this folder")
+    });
+    tmux.press_until(&mut log, "Down selects Yes", "Down", |screen| {
+        screen.contains("❯ Yes, I trust this folder")
+    });
+    tmux.press_until(
+        &mut log,
+        "Enter confirms the trust dialog",
+        "Enter",
+        |screen| {
+            !screen.contains("Yes, I trust this folder") && screen.contains("bypass permissions")
+        },
+    );
+
+    // Esc cancels the model picker.
+    tmux.type_text("/model");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.press_until(&mut log, "/model opens the picker", "Enter", |screen| {
+        screen.contains("Select model")
+    });
+    tmux.press_until(&mut log, "Esc cancels the picker", "Escape", |screen| {
+        !screen.contains("Select model") && screen.contains("Kept model as")
+    });
+    std::thread::sleep(AFTER_ESC);
+
+    // A bracketed paste is one multi-line input; Ctrl-C clears it.
+    tmux.paste(PASTE);
+    tmux.wait_for(
+        &mut log,
+        "the paste arrives as one input",
+        pasted_as_one_multiline_input,
+    );
+    tmux.press_until(&mut log, "Ctrl-C clears the input", "C-c", |screen| {
+        !screen.contains("uxfix paste line") && !screen.contains("AH-EXITED")
+    });
+}
+
+#[test]
+fn real_codex_tui_accepts_keys_through_the_recorder() {
+    let name = "real_codex_tui_accepts_keys_through_the_recorder";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(codex) = agent_binary("AH_CODEX_BINARY", "codex") else {
+        eprintln!("SKIP {name}: Codex is not installed (AH_CODEX_BINARY or codex on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("codex: {}", codex.display()));
+    let world = World::new();
+    // A dummy API key login, so Codex starts at its composer; it is never
+    // used, because no prompt is submitted.
+    let codex_dir = world.home().join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("mkdir .codex");
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-uxfix-dummy-not-a-key"}"#,
+    )
+    .expect("seed auth.json");
+    let script = world.launch_script(
+        "codex",
+        HOST_HOME,
+        &["--dangerously-bypass-approvals-and-sandbox"],
+        &[("AH_CODEX_BINARY", codex.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "codex", &script);
+
+    // Folder trust: the arrows move the selection, Enter confirms it. The
+    // dialog's wording differs between Codex releases ("Trust and continue"
+    // / "Quit" in 0.162, "Yes, continue" / "No, quit" in 0.154).
+    let trust =
+        |screen: &str| screen.contains("Trust and continue") || screen.contains("Yes, continue");
+    tmux.wait_for(&mut log, "the trust dialog", trust);
+    tmux.press_until(
+        &mut log,
+        "Down selects the second choice",
+        "Down",
+        |screen| screen.contains("› 2."),
+    );
+    tmux.press_until(&mut log, "Up selects the first choice", "Up", |screen| {
+        screen.contains("› 1.")
+    });
+    tmux.press_until(
+        &mut log,
+        "Enter confirms the trust dialog",
+        "Enter",
+        |screen| !trust(screen) && screen.contains("OpenAI Codex"),
+    );
+
+    // A bracketed paste is one multi-line input; Ctrl-C clears it.
+    tmux.paste(PASTE);
+    tmux.wait_for(
+        &mut log,
+        "the paste arrives as one input",
+        pasted_as_one_multiline_input,
+    );
+    tmux.press_until(&mut log, "Ctrl-C clears the input", "C-c", |screen| {
+        !screen.contains("uxfix paste line") && !screen.contains("AH-EXITED")
+    });
+
+    // Esc closes the model picker.
+    tmux.type_text("/model");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.press_until(&mut log, "/model opens the picker", "Enter", |screen| {
+        screen.contains("Select Model")
+    });
+    tmux.press_until(&mut log, "Esc closes the picker", "Escape", |screen| {
+        !screen.contains("Select Model") && screen.contains("OpenAI Codex")
+    });
+}
+
+/// Claude Code's question about an `ANTHROPIC_API_KEY` its configuration has
+/// not approved.
+const API_KEY_QUESTION: &str = "Do you want to use this API key";
+
+#[test]
+fn real_claude_placeholder_launch_asks_no_api_key_question() {
+    let name = "real_claude_placeholder_launch_asks_no_api_key_question";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(claude) = agent_binary("AH_CLAUDE_BINARY", "claude") else {
+        eprintln!("SKIP {name}: Claude Code is not installed (AH_CLAUDE_BINARY or claude on PATH)");
+        return;
+    };
+    // The local stand-in endpoint. Nothing is sent to it (no prompt is
+    // submitted); it only has to be an endpoint no real provider is behind.
+    let endpoint = TcpListener::bind("127.0.0.1:0").expect("bind the stand-in endpoint");
+    let url = format!("http://{}", endpoint.local_addr().expect("address"));
+    for (label, isolation) in [("host", "host"), ("isolated", "isolated")] {
+        let mut log = TestLog::new(&format!("{name}-{label}"));
+        log.line(format!("claude: {}", claude.display()));
+        let world = World::new();
+        seed_claude_home(&world.home());
+        let script = world.launch_script(
+            "claude",
+            &["--home-isolation", isolation, "--llm-api", &url],
+            &["--dangerously-skip-permissions"],
+            &[("AH_CLAUDE_BINARY", claude.display().to_string())],
+        );
+        let tmux = TmuxServer::start(world.root.path(), label, &script);
+        let first = tmux.wait_for(&mut log, "the first screen", |screen| {
+            screen.contains("Yes, I trust this folder")
+                || screen.contains(API_KEY_QUESTION)
+                || screen.contains("bypass permissions")
+                || screen.contains("AH-EXITED")
+        });
+        if first.contains("Yes, I trust this folder") {
+            tmux.press_until(&mut log, "Down selects Yes", "Down", |screen| {
+                screen.contains("❯ Yes, I trust this folder")
+            });
+            tmux.press_until(
+                &mut log,
+                "Enter confirms the trust dialog",
+                "Enter",
+                |screen| !screen.contains("Yes, I trust this folder"),
+            );
+        }
+        let screen = tmux.wait_for(&mut log, "the composer or the API key question", |screen| {
+            screen.contains(API_KEY_QUESTION)
+                || screen.contains("bypass permissions")
+                || screen.contains("AH-EXITED")
+        });
+        assert!(
+            !screen.contains(API_KEY_QUESTION) && screen.contains("bypass permissions"),
+            "{label} HOME: Claude Code must start at its composer without asking about an \
+             API key; screen:\n{screen}\nlog: {}",
+            log.path.display()
+        );
+    }
+}
+
+/// A `config.toml` declaring one `UserPromptSubmit` hook the user never
+/// trusted, so Codex opens its startup hooks review
+/// (`codex-rs/tui/src/startup_hooks_review.rs`). No analytics or update
+/// check: nothing leaves the host.
+const CODEX_UNTRUSTED_HOOK_CONFIG: &str = "check_for_update_on_startup = false\n\n\
+     [analytics]\nenabled = false\n\n\
+     [[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\n\
+     type = \"command\"\ncommand = \"true\"\n";
+
+/// Codex's startup hooks review.
+const CODEX_HOOKS_REVIEW: &str = "Hooks need review";
+
+/// The prompt the recorder showed under the double-Esc close it no longer
+/// has (HL7, replaced by HL22).
+const OLD_ESC_PROMPT: &str = "Press ESC again";
+
+#[test]
+fn real_codex_first_esc_closes_the_hooks_review() {
+    let name = "real_codex_first_esc_closes_the_hooks_review";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(codex) = agent_binary("AH_CODEX_BINARY", "codex") else {
+        eprintln!("SKIP {name}: Codex is not installed (AH_CODEX_BINARY or codex on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("codex: {}", codex.display()));
+    let world = World::new();
+    let codex_dir = world.home().join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("mkdir .codex");
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-uxfix-dummy-not-a-key"}"#,
+    )
+    .expect("seed auth.json");
+    std::fs::write(codex_dir.join("config.toml"), CODEX_UNTRUSTED_HOOK_CONFIG)
+        .expect("seed config.toml");
+    // The operator's command line: no agent arguments.
+    let script = world.launch_script(
+        "codex",
+        HOST_HOME,
+        &[],
+        &[("AH_CODEX_BINARY", codex.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "hooks", &script);
+
+    let trust =
+        |screen: &str| screen.contains("Trust and continue") || screen.contains("Yes, continue");
+    let first = tmux.wait_for(&mut log, "the trust dialog or the review", |screen| {
+        trust(screen) || screen.contains(CODEX_HOOKS_REVIEW) || screen.contains("AH-EXITED")
+    });
+    if trust(&first) {
+        tmux.press_until(
+            &mut log,
+            "Enter confirms the trust dialog",
+            "Enter",
+            |screen| !trust(screen),
+        );
+    }
+    tmux.wait_for(&mut log, "the hooks review", |screen| {
+        screen.contains(CODEX_HOOKS_REVIEW) || screen.contains("AH-EXITED")
+    });
+    // Give the review a moment to read keys, then press Esc exactly once.
+    std::thread::sleep(Duration::from_millis(1500));
+    tmux.keys(&["Escape"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let screen = loop {
+        let screen = tmux.screen();
+        if !screen.contains(CODEX_HOOKS_REVIEW) || Instant::now() > deadline {
+            break screen;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    log.line(format!("== after one Esc\n{screen}"));
+    assert!(
+        !screen.contains(CODEX_HOOKS_REVIEW)
+            && screen.contains("OpenAI Codex")
+            && !screen.contains("AH-EXITED"),
+        "one Esc must close Codex's hooks review and leave Codex running; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        !screen.contains(OLD_ESC_PROMPT),
+        "the recorder must not claim Esc; screen:\n{screen}"
+    );
+}
+
+/// Claude Code's record of a user who has run it before and trusts `work`:
+/// onboarding done, no login.
+fn seed_trusting_claude_home(home: &Path, work: &Path) {
+    let work = std::fs::canonicalize(work).expect("canonical work dir");
+    let config = serde_json::json!({
+        "numStartups": 3,
+        "hasCompletedOnboarding": true,
+        "lastOnboardingVersion": "2.1.300",
+        "theme": "dark",
+        "bypassPermissionsModeAccepted": true,
+        "autoUpdates": false,
+        "fullscreenUpsellSeenCount": 3,
+        "fullscreenDownsellSeenCount": 5,
+        "projects": { work.display().to_string(): { "hasTrustDialogAccepted": true } },
+    });
+    std::fs::write(home.join(".claude.json"), config.to_string()).expect("seed .claude.json");
+}
+
+/// A model endpoint that accepts every connection and never answers, so a
+/// submitted turn stays in flight. The thread and its connections live until
+/// the test process ends.
+fn silent_endpoint() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the silent endpoint");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+/// The text on Claude Code's input line (after its `❯` prompt), if shown.
+fn claude_input_line(screen: &str) -> Option<String> {
+    screen
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix('❯'))
+        .map(|rest| rest.trim().to_string())
+}
+
+#[test]
+fn real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes() {
+    let name = "real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(claude) = agent_binary("AH_CLAUDE_BINARY", "claude") else {
+        eprintln!("SKIP {name}: Claude Code is not installed (AH_CLAUDE_BINARY or claude on PATH)");
+        return;
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {}", claude.display()));
+    let world = World::new();
+    seed_trusting_claude_home(&world.home(), &world.work());
+    let url = silent_endpoint();
+    let script = world.launch_script(
+        "claude",
+        &["--home-isolation", "host", "--llm-api", &url],
+        &["--dangerously-skip-permissions"],
+        &[("AH_CLAUDE_BINARY", claude.display().to_string())],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "turn", &script);
+    tmux.wait_for(&mut log, "the composer", |screen| {
+        screen.contains("bypass permissions on") || screen.contains("AH-EXITED")
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+
+    // A turn in flight: the endpoint never answers.
+    tmux.type_text("uxfix turn");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.press_until(&mut log, "Enter submits the turn", "Enter", |screen| {
+        screen.contains("esc to interrupt")
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+
+    // The first Esc of the session, pressed once, interrupts the turn and
+    // gives the prompt back to the input line.
+    tmux.keys(&["Escape"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let screen = loop {
+        let screen = tmux.screen();
+        if !screen.contains("esc to interrupt") || Instant::now() > deadline {
+            break screen;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    log.line(format!("== after the first Esc\n{screen}"));
+    assert!(
+        !screen.contains("esc to interrupt") && !screen.contains("AH-EXITED"),
+        "the first Esc must interrupt Claude Code's turn; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        !screen.contains(OLD_ESC_PROMPT),
+        "the recorder must not claim Esc; screen:\n{screen}"
+    );
+    let screen = tmux.wait_for(&mut log, "the prompt is back on the input line", |screen| {
+        claude_input_line(screen).as_deref() == Some("uxfix turn")
+    });
+    assert!(!screen.contains("AH-EXITED"));
+    std::thread::sleep(AFTER_ESC);
+
+    // Claude Code's own double Esc clears the input: both presses reach it
+    // and the session stays.
+    tmux.keys(&["Escape"]);
+    std::thread::sleep(Duration::from_millis(300));
+    tmux.keys(&["Escape"]);
+    tmux.wait_for(
+        &mut log,
+        "a double Esc clears Claude Code's input",
+        |screen| {
+            claude_input_line(screen).is_some_and(|line| line.is_empty())
+                || screen.contains("AH-EXITED")
+        },
+    );
+    std::thread::sleep(AFTER_ESC);
+    let screen = tmux.screen();
+    log.line(format!("== after the double Esc\n{screen}"));
+    assert!(
+        !screen.contains("AH-EXITED") && !screen.contains(OLD_ESC_PROMPT),
+        "a double Esc is Claude Code's and must not close the recorder; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.contains("F10 Close session"),
+        "the status row names the key that closes the session; screen:\n{screen}"
+    );
+
+    // F10 closes the session and returns to the dashboard.
+    tmux.keys(&["F10"]);
+    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}

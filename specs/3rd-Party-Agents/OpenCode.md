@@ -272,6 +272,13 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   ChatGPT and SuperGrok tokens on `chatgpt.com` and `api.x.ai`. OpenCode's own refresh of a
   placeholder (`POST auth.openai.com/oauth/token` or `auth.x.ai/oauth2/token`, form-encoded) is
   answered by the proxy and never reaches the provider.
+- The device's OpenCode runs a model of the placeholder login's provider
+  (decision Q106 of [Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md#decisions)):
+  an explicit `--model` (Agent Harbor's, or after `--`) stands, and so does a
+  configured or recent model already on that provider; otherwise the launch
+  passes `--model openai/<policy model>` for a held ChatGPT login (`xai/…` for
+  SuperGrok). Without it a fresh OpenCode configuration picks an OpenCode Zen
+  model, which the proxy does not present the account on.
 - Verified with the real OpenCode 1.19.0 on Linux (`held_login_remote_launch_e2e.rs`): a turn on a
   held ChatGPT login with a forced placeholder refresh, and a turn on a Zen key. Hermetic runs set
   `OPENCODE_DISABLE_MODELS_FETCH`, `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_LSP_DOWNLOAD`
@@ -305,8 +312,9 @@ Measured 2026-10-26.
 - **Second-session login** (`opencode auth login`, OpenAI → "ChatGPT Pro/Plus (headless)", Codex's device-code endpoints): completes and writes `auth.json`; the running session's retry carries the new account.
 - **Programmatic:** the server's `PUT /auth/:id` writes the same `auth.json` the native-file switch rewrites.
 - **UI login** (`/connect` while the turn is pending): the dialog opens over the pending turn and the headless login completes, but the pending turn is not retried.
+- **Login in `OPENCODE_AUTH_CONTENT`** (how a remote-mode Agent Harbor launch hands OpenCode its placeholder, [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G5): OpenCode 1.19.0 reads it in place of `auth.json` for the whole session, so a rewritten file is not read; every retry kept the old account (2026-10-27, [Credential-Switching-Measurement.md § Login delivered in the environment](Credential-Switching-Measurement.md#login-delivered-in-the-environment)).
 
-**Selected strategy:** Every measured version: **M1** (rewrite the file, answer `503`).
+**Selected strategy:** Every measured version: **M1** (rewrite the file, answer `503`) where OpenCode reads its login from `auth.json`. A remote-mode launch, which hands the login in `OPENCODE_AUTH_CONTENT`, is substituted (M6) until [Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4 is decided.
 
 **Needs a real test account:** The ChatGPT device approval of the login methods.
 

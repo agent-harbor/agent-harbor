@@ -50,6 +50,7 @@
 //!         session_socket_grace_period: Duration::from_secs(5),
 //!         pty_cols: 120,
 //!         pty_rows: 40,
+//!         ah_binary: None, // the first `ah` on PATH runs `ah sandbox`
 //!     };
 //!
 //!     let mut executor = TerminalCommandExecutor::new(config);
@@ -215,6 +216,14 @@ pub struct TerminalExecConfig {
 
     /// PTY rows (terminal height).
     pub pty_rows: u16,
+
+    /// The `ah` executable whose `ah sandbox` runs a sandboxed command.
+    ///
+    /// `None` resolves the first `ah` on `PATH` when the command is built. A
+    /// caller that must run a specific build (a test exercising the binary built
+    /// from its own checkout, not whichever `ah` the user installed) names it
+    /// here. Ignored when `sandbox_config` is `None`.
+    pub ah_binary: Option<PathBuf>,
 }
 
 impl Default for TerminalExecConfig {
@@ -227,6 +236,7 @@ impl Default for TerminalExecConfig {
             session_socket_grace_period: Duration::from_secs(5),
             pty_cols: 120,
             pty_rows: 40,
+            ah_binary: None,
         }
     }
 }
@@ -658,18 +668,24 @@ impl TerminalCommandExecutor {
             "Wrapping command for sandbox execution"
         );
 
-        // Find the `ah` binary path
-        // First try to find it via which, then fall back to assuming it's in PATH
-        let ah_binary = which::which("ah")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "ah".to_string());
+        // The configured `ah`, else the first one on PATH, else a bare `ah` the
+        // spawn resolves (and reports as not found).
+        let ah_binary = match &self.config.ah_binary {
+            Some(path) => path.to_string_lossy().to_string(),
+            None => which::which("ah")
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "ah".to_string()),
+        };
 
         // Build sandbox arguments
         // We add `--fs-snapshots disable` because the workspace is already prepared at the
         // agent session level. Per-command sandbox execution should only enforce network/process
         // isolation, not re-prepare workspace snapshots which is expensive and causes timeouts.
+        //
+        // The subcommand is the top-level `ah sandbox` (`specs/CLI/sandbox.md`);
+        // the hidden `ah agent sandbox` alias was removed in af473ca23, and an
+        // `ah` without it rejects the whole command line with exit code 2.
         let mut sandbox_args = vec![
-            "agent".to_string(),
             "sandbox".to_string(),
             "--type".to_string(),
             "local".to_string(),
@@ -2908,15 +2924,12 @@ mod tests {
             cmd
         );
 
-        // Args should contain sandbox subcommand and the original command
-        assert!(
-            args.contains(&"agent".to_string()),
-            "Args should contain 'agent': {:?}",
-            args
-        );
-        assert!(
-            args.contains(&"sandbox".to_string()),
-            "Args should contain 'sandbox': {:?}",
+        // The subcommand is the top-level `ah sandbox`; the retired
+        // `ah agent sandbox` spelling makes `ah` reject the command line.
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("sandbox"),
+            "Args should start with the `sandbox` subcommand: {:?}",
             args
         );
         assert!(
@@ -2941,6 +2954,25 @@ mod tests {
             "Args should not have --allow-network yes when disabled: {:?}",
             args
         );
+    }
+
+    /// A configured `ah_binary` runs the sandbox, whatever `ah` is on PATH.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_sandboxed_command_uses_the_configured_ah_binary() {
+        use ah_config_types::sandbox::stable_test_sandbox_config;
+
+        let configured = PathBuf::from("/nonexistent/checkout/target/debug/ah");
+        let executor = TerminalCommandExecutor::new(TerminalExecConfig {
+            sandbox_config: Some(stable_test_sandbox_config()),
+            ah_binary: Some(configured.clone()),
+            ..Default::default()
+        });
+
+        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
+
+        assert_eq!(PathBuf::from(cmd), configured);
+        assert_eq!(args.first().map(String::as_str), Some("sandbox"));
     }
 
     #[cfg(target_os = "linux")]

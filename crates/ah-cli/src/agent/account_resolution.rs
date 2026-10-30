@@ -86,6 +86,13 @@ impl AccountResolutionConfig {
             )
     }
 
+    /// Until when `account` is known to be at a usage limit: a plan window
+    /// reported at its limit whose reset is still ahead, read from
+    /// [`Self::limit_snapshots`] (FC10). `None` when it is not known to be.
+    fn limited_until(&self, account: &Account) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.limit_snapshots.account_limits(account).limited_until(chrono::Utc::now())
+    }
+
     /// Whether the repository policy (or the session's persisted policy)
     /// restricts anything, so that ambient (unregistered) credentials cannot
     /// stand in for a permitted account.
@@ -270,6 +277,18 @@ pub async fn resolve_account(
                     )
                 });
             }
+            // FC10: an account the user named is used even when it is known
+            // to be at a limit (the user asked for it), with a warning saying
+            // so, since the agent will most likely report the limit at once.
+            if let Some(until) = resolution_config.limited_until(&account) {
+                warn!(
+                    "Account '{}' for {:?} is at a usage limit until {}; using it because \
+                     --account named it",
+                    account.name,
+                    account.agent,
+                    until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                );
+            }
             info!(
                 "Using explicitly specified account '{}' for {:?}",
                 account.name, account.agent
@@ -296,6 +315,15 @@ pub async fn resolve_account(
                 warn!(
                     "Task metadata referenced account '{}' for {:?}, which the session's governed repositories do not permit; continuing resolution",
                     account.name, agent
+                );
+            } else if let Some(until) = resolution_config.limited_until(&account) {
+                // FC10: a hint is a preference; it never starts a launch on
+                // an account known to be at a limit. Selection below prefers
+                // any account that is not (and, when every account is, the
+                // one whose limit lifts first).
+                info!(
+                    "Task metadata referenced account '{}' for {:?}, which is at a usage limit until {}; continuing resolution",
+                    account.name, agent, until
                 );
             } else if !has_launch_readable_credential_file(
                 credentials_config,
@@ -342,6 +370,15 @@ pub async fn resolve_account(
                     "Config default account '{}' for {:?} is not permitted by the session's governed repositories, continuing resolution",
                     account.name, agent
                 );
+            } else if let Some(until) = resolution_config.limited_until(&account) {
+                // FC10: a configured default is a preference, never a pin to
+                // an account known to be at a limit. Selection below prefers
+                // any account that is not (and, when every account is, the
+                // one whose limit lifts first).
+                info!(
+                    "Config default account '{}' for {:?} is at a usage limit until {}, continuing resolution",
+                    account.name, agent, until
+                );
             } else if has_launch_readable_credential_file(
                 credentials_config,
                 &account,
@@ -354,9 +391,7 @@ pub async fn resolve_account(
                     account.name, agent
                 );
                 return Ok(ResolvedCredentials::Account(Box::new(account)));
-            }
-
-            if resolution_config.permits(&account) {
+            } else {
                 warn!(
                     "Config default account '{}' for {:?} has no launch-readable credential file, continuing resolution",
                     account.name, agent
@@ -374,7 +409,12 @@ pub async fn resolve_account(
                 );
             } else if &account.agent == agent {
                 default_account_found = true;
-                if has_launch_readable_credential_file(
+                if let Some(until) = resolution_config.limited_until(&account) {
+                    info!(
+                        "Config default account '{}' for {:?} (via alias) is at a usage limit until {}, continuing resolution",
+                        account.name, agent, until
+                    );
+                } else if has_launch_readable_credential_file(
                     credentials_config,
                     &account,
                     "config default alias",
@@ -386,12 +426,12 @@ pub async fn resolve_account(
                         account.name, agent
                     );
                     return Ok(ResolvedCredentials::Account(Box::new(account)));
+                } else {
+                    warn!(
+                        "Config default account '{}' for {:?} resolved via alias but has no launch-readable credential file, continuing resolution",
+                        account.name, agent
+                    );
                 }
-
-                warn!(
-                    "Config default account '{}' for {:?} resolved via alias but has no launch-readable credential file, continuing resolution",
-                    account.name, agent
-                );
             }
         }
 
@@ -483,9 +523,34 @@ pub async fn resolve_account(
                 "Using account '{}' for {:?} ({})",
                 selected.account.name, agent, selected.reason
             );
+            if let crate::agent::credential_selection::SelectionReason::AllAtLimit { .. } =
+                &selected.reason
+            {
+                // FC10: the launch starts on an account known to be at a limit
+                // because every account is; the person launching should know
+                // why the agent is likely to report the limit at once, and
+                // when it lifts. The log above is not on the terminal.
+                notify_all_accounts_at_limit(agent, &selected.account.name, &selected.reason);
+            }
             Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
     }
+}
+
+/// One line on stderr saying that every account of `agent` is at a usage
+/// limit and that `account` was chosen because its limit lifts first
+/// (`reason` is [`crate::agent::credential_selection::SelectionReason::AllAtLimit`],
+/// whose `Display` names the time). Account names only; no credential.
+#[allow(clippy::disallowed_methods)] // a one-line notice for the caller
+fn notify_all_accounts_at_limit(
+    agent: &AgentSoftware,
+    account: &str,
+    reason: &crate::agent::credential_selection::SelectionReason,
+) {
+    eprintln!(
+        "ah: using {} account '{account}': {reason}",
+        agent.cli_arg()
+    );
 }
 
 /// Return whether an implicit account candidate has launch-readable credentials.
@@ -1198,6 +1263,130 @@ mod tests {
                 panic!("Expected Account, got EnvironmentFallback");
             }
         }
+    }
+
+    /// FC10 fixture: one active Claude account whose weekly limit is reached
+    /// (100 %, reset 2 days 22 hours ahead, read 12 minutes ago) and three
+    /// with no data, all with launch-readable credentials. The exhausted
+    /// account is the most recently used one.
+    async fn fc10_registry(
+        config: &CredentialsConfig,
+    ) -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let now = Utc::now();
+        for (age, name) in [
+            "fc10-exhausted",
+            "fc10-no-data-1",
+            "fc10-no-data-2",
+            "fc10-no-data-3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut account = make_account(name, AgentSoftware::Claude, AccountStatus::Active);
+            account.last_used = now - chrono::Duration::hours(age as i64);
+            // The registry refuses an account used before it was created.
+            account.created = account.last_used - chrono::Duration::hours(1);
+            registry.add_account(account.clone()).await.unwrap();
+            write_test_credentials(config, &account).await;
+        }
+        registry.save().await.unwrap();
+        std::sync::Arc::new(ah_credentials::InMemoryLimitSnapshots::new().with_window(
+            AgentSoftware::Claude,
+            "fc10-exhausted",
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(now + chrono::Duration::days(2) + chrono::Duration::hours(22)),
+                window_seconds: Some(604_800),
+                observed_at: now - chrono::Duration::minutes(12),
+                ..ah_credentials::RateLimitInfo::default()
+            },
+        ))
+    }
+
+    fn fc10_resolution(
+        limits: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
+        explicit_account: Option<&str>,
+    ) -> AccountResolutionConfig {
+        AccountResolutionConfig {
+            explicit_account: explicit_account.map(str::to_string),
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            limit_snapshots: limits,
+            persisted_affinity: None,
+        }
+    }
+
+    fn resolved_name(resolved: ResolvedCredentials) -> String {
+        match resolved {
+            ResolvedCredentials::Account(account) => account.name,
+            ResolvedCredentials::EnvironmentFallback => "<environment>".to_string(),
+        }
+    }
+
+    /// FC10, requirements 1 and 3: a launch without `--account` never starts
+    /// on the account known to be at its limit while accounts with no data
+    /// are active, whatever the strategy, and even when that account is the
+    /// configured default (`[credentials] default-accounts`) or a task's
+    /// account hint: a pin is a preference, not a reason to start on a spent
+    /// account. `--account` naming it is the user's explicit choice, and it
+    /// is used.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_launch_skips_an_account_at_its_limit_unless_it_is_named() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        let limits = fc10_registry(&config).await;
+
+        for strategy in [
+            SelectionStrategy::Auto,
+            SelectionStrategy::Default,
+            SelectionStrategy::RoundRobin,
+        ] {
+            config.selection_strategy = strategy;
+            let picked = resolved_name(
+                resolve_account(&config, &fc10_resolution(limits.clone(), None)).await.unwrap(),
+            );
+            assert!(
+                picked.starts_with("fc10-no-data-"),
+                "{strategy:?}: {picked}"
+            );
+        }
+
+        // The configured default is the exhausted account.
+        config.selection_strategy = SelectionStrategy::Auto;
+        config
+            .default_accounts
+            .insert("claude".to_string(), "fc10-exhausted".to_string());
+        let picked = resolved_name(
+            resolve_account(&config, &fc10_resolution(limits.clone(), None)).await.unwrap(),
+        );
+        assert!(
+            picked.starts_with("fc10-no-data-"),
+            "configured default: {picked}"
+        );
+
+        // A task's account hint names it.
+        let mut hinted = fc10_resolution(limits.clone(), None);
+        hinted.task_account_hint = Some("fc10-exhausted".to_string());
+        let picked = resolved_name(resolve_account(&config, &hinted).await.unwrap());
+        assert!(picked.starts_with("fc10-no-data-"), "task hint: {picked}");
+
+        // `--account` names it: used.
+        let picked = resolved_name(
+            resolve_account(
+                &config,
+                &fc10_resolution(limits.clone(), Some("fc10-exhausted")),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(picked, "fc10-exhausted");
     }
 
     /// Verifies effective_agent_for_account returns account's agent type.

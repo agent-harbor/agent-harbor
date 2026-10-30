@@ -84,7 +84,7 @@ PRECOMMIT_CONFIG := ""
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
 # name and the `agentharborfs-winfsp` Windows-friendly alias (see
-# `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
+# `ah sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
 # decoder).  We emit the Windows alias on Windows so bench reports
 # name the transport users actually see (WinFSP), and the canonical
 # kernel-mount name everywhere else.
@@ -3249,7 +3249,7 @@ build-rust-unit-test-binaries:
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
-# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+# The cgroup E2E must never substitute sbx-helper for `ah sandbox`.
 build-cgroup-tests:
     cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
@@ -3266,9 +3266,21 @@ build-network-tests: build-sbx-helper build-network-test-binaries
 
 # Build every binary the Linux sandbox isolation suites drive: sbx-helper, the
 # debugging/overlay/network orchestrators and their probes, and `ah`.
+# `{{CARGO_DEBUG_ENV}}` (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`), which
+# this recipe and `test-sandbox-isolation` below were the only cargo
+# invocations in the `Sandbox isolation` job to go without. Full debuginfo plus
+# an incremental session is what fills a disk: run 40853255413 cleared its
+# target root to 60 GiB free, passed the 20 GiB pre-flight, and then died
+# compiling `ah-rest-server` with
+#
+#   error: failed to write file .../debug/incremental/ah_rest_server-.../
+#   dep-graph.part.bin: No space left on device (os error 28)
+#
+# while `test-plugin-host-namespaces` and
+# `test-delegated-session-native-sandbox`, in the same job, carried it.
 build-sandbox-isolation-tests:
-    cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
-    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{CARGO_DEBUG_ENV}} cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
 
 # Mutation-test the sandbox isolation modules (AH4 part 2). Mutates the
 # filesystem write-policy planner and executor, the mount-API wrappers and the
@@ -3301,14 +3313,14 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah agent sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`. These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -3960,6 +3972,16 @@ webui-build-matrix mode="both":
 webui-admin-build:
     ./scripts/webui-admin-build.sh
 
+# An Extension's MCP server reaches a session under a tool allow-list through
+# the session's own --mcp-config, and no other MCP server does (user
+# configuration, a repository's .mcp.json, the session home); a repository's
+# tracked .mcp.json is left byte-identical; a task naming a missing Extension is
+# refused. Runs a real `ah server` and `ah agent start` with the real Claude
+# Code and a scripted model (see the script's header). AH_BIN names the `ah`
+# binary; ROOT, when set, is the scratch root (never under /tmp).
+t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
+    python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
+
 # Reject floating registry dependencies in deployable WebUI manifests.
 test-dependency-manifest-contract:
     python3 tests/dependency_manifest_contract.py
@@ -4602,10 +4624,13 @@ test-sweep-cargo-target:
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
 
-# DBISO-M1: from a committed snapshot of the working tree, the default `ah`
-# package reports `channel dev` with a checkout id derived from the flake
-# revision and `ah-release` reports `channel release`; from a dirty tree
-# `ah-release` fails to evaluate. Builds the CLI twice with Nix.
+# DBISO-M1: from a committed snapshot of the working tree, `ah` and
+# `agent-harbor` report `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` and `agent-harbor-release` report `channel release`;
+# every Cargo build in each release output's closure (also the aarch64-darwin
+# `agent-harbor-macos-app-release`, by evaluation) is release-channel; from a
+# dirty tree or a `path:` source every release output fails to evaluate.
+# Builds the CLI twice with Nix, plus the release daemons.
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
 
@@ -6501,12 +6526,27 @@ test-vault-pki: identity-services-start
 # `types`/`main` entries of the ones before it, which point into their `dist/`.
 # Building `ah-lib` before `sdk`/`milestones-file` fails on a clean checkout
 # with "Cannot find module '@agent-harbor/sdk'".
+#
+# `embed-protocol` is here because `@agent-harbor/embed` started importing it in
+# M27 (`js-libs-embed-check` records that build order) and nothing added it to
+# this list, which is the ONE place ci.yml's TypeScript matrix builds sibling
+# dists -- its "Build TypeScript packages" step runs exactly this recipe. So
+# every `TypeScript tests | embed` run since has failed to COLLECT, all four
+# suites, on
+#
+#   Error: Failed to resolve entry for package "@agent-harbor/embed-protocol".
+#
+# which is a missing `dist/`, not a test. It belongs here and not in
+# `test-embed` for the reason the `test-typescript` comment gives: rewriting a
+# `dist/` underneath a running vitest produces phantom failures, so the build
+# runs once, before any suite starts.
 build-loop-driver:
-    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
+    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sse-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
+    cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc
     cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
@@ -6635,6 +6675,13 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     epoch="$(git log -1 --format=%ct HEAD)"
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
+    # The dependency first. `@agent-harbor/embed` depends on
+    # `@agent-harbor/embed-protocol`, whose `package.json` resolves to `dist/`,
+    # so `tsc` cannot even resolve the import until the protocol package has
+    # been emitted (TS2307, not a type error). That is the order
+    # `js-libs-embed-check` documents; this recipe was written the day after the
+    # dependency landed and never followed it, so no SDK release has ever built.
+    (cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc)
     (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
     cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
       --dist "{{root-dir}}/js-libs/embed/dist" \

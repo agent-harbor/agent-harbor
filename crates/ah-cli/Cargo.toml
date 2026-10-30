@@ -163,6 +163,10 @@ windows-sys = { version = "0.60", features = [
   # `src/session_file_audit/crash_dumps.rs`.
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Kernel",
+  # K2a: whether the account agent sessions run as belongs to the local
+  # Administrators group (`NetUserGetLocalGroups`), the informational
+  # session-root label. See `src/server/session_root_probe.rs`.
+  "Win32_NetworkManagement_NetManagement",
 ] }
 
 # Windows-only test helper used by
@@ -504,6 +508,10 @@ ah-native-root = { workspace = true }
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+# Plugin Framework X10: `main` calls `ah_plugin_host::reaper::main_if_requested()`
+# first, so the `ah` binary (daemon and foreground proxy alike) serves as its own
+# plugin hosts' per-generation reaper on Linux / macOS.
+ah-plugin-host = { workspace = true }
 # The private command-supervisor re-exec handled in `main` (Unix), and on Linux
 # `process_tree`: stopping what an agent leaves in its branch view
 # (`branch_context::leftovers`).
@@ -788,7 +796,17 @@ h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper-util = { version = "0.1", features = ["client"] }
+# `client` for the hyper client tests; the server features serve the
+# recording proxy of the Federated-Remote-Daemon M3 brokering tests one
+# accepted connection at a time (crates/ah-server/tests/common/recording_proxy.rs).
+hyper-util = { version = "0.1", features = [
+  "client",
+  "server-auto",
+  "tokio",
+  "service",
+  "http1",
+  "http2",
+] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }

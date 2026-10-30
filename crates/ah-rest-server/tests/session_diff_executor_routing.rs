@@ -347,11 +347,13 @@ async fn insert_vm_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     state
         .session_store
         .insert_session(
             InternalSession {
+                extras_request: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),

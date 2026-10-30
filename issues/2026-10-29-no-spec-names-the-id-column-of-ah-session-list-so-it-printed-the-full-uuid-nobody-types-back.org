@@ -1,0 +1,78 @@
+#+TITLE: No specification names the id column of =ah session list=, so it printed the full 36-character UUID while every =ah session= verb accepts the eight-character short form
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress — the =list= rendering is fixed on =fix/ah-session-list-short-id=; the spec clause is open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 38c6f0fa81a
+  :area: crates/ah-cli/src/session_cmd.rs (=format_session_list_row=), crates/ah-cli/src/session_id_resolve.rs, specs/CLI/session.md
+  :END:
+
+* Observed
+
+  At =38c6f0fa81a= the human-readable rows of =ah session list= began with
+  the full session id — =format_session_list_row= in =session_cmd.rs=
+  formatted =session.id= as the first tab-separated column:
+
+  #+begin_example
+  a7342e21-62c3-45fc-9459-c1ae60dcfe47	running	outcome: partial
+  #+end_example
+
+  Every =ah session= verb, however, accepts a unique prefix of at least four
+  characters (=session_id_resolve.rs=, =MIN_PREFIX_LEN=), and the WebUI task
+  feed prints the first eight characters, which the resolver module names as
+  the form "people type ... the way they type a git sha". The CLI already has
+  =short_session_id= (the first eight characters, =SHORT_SESSION_ID_CHARS=)
+  and used it for runtime socket directories and browser profiles, but not
+  for the one listing a user reads ids from. A reader therefore either pasted
+  36 characters or truncated by hand, and the typeable short form the spec
+  describes was never shown by the CLI itself.
+
+  Code read at =38c6f0fa81a=, found by a CLI-surface audit on 2026-10-29.
+
+* Expected
+
+  Not specified. =specs/CLI/session.md= § "ah session list" lists the
+  options and says the output "includes repo name and creation time; output
+  is sorted by creation time (most recent first)", but does not name the id
+  column or its form. § "Session id prefixes" says "The WebUI task feed shows
+  the first eight characters of a session id, so a session id argument
+  resolves git-style", and that every =<SESSION_ID>= argument "accepts a
+  unique prefix of the id, as git accepts an abbreviated sha" — the model the
+  list output should fit, but nothing says the list prints that form.
+
+  Proposed: add a clause to § "ah session list" stating that the human-readable
+  id column prints the short form of the id: the first eight characters of a
+  UUID-shaped id (the WebUI's form), extended only as far as the listing
+  itself needs for the printed ids to be mutually unambiguous and never cut
+  after a =-=; a child id =<uuid>.<suffix>= printed as the shortened parent
+  followed by its whole suffix (the segment-wise form § "Session id prefixes"
+  accepts); any other id (=ses_1=, a branch name) printed in full. The clause
+  should state that the printed id resolves to its session against the ids
+  of the same listing, so a row can be typed back into any verb, and that
+  =--json= and =ah session show= carry the full id, so no machine path loses
+  it.
+
+* Evidence
+
+  The fix on =fix/ah-session-list-short-id= (commit "fix(cli): print a short
+  id in =ah session list= that the session verbs accept") renders the column
+  through =listed_session_id=, which uses the resolver's own =match_session_id=
+  as the oracle against the listed ids, so the printed id round-trips by
+  construction. The unit test
+  =session_list_prints_short_ids_that_round_trip_within_the_listing= asserts
+  that each printed id is a prefix of its full id, that each resolves to its
+  own session against the listing, that the printed ids are distinct, and
+  that the =--json= items and =ah session show= still carry the full id.
+  Two integration tests that grepped the human rows for the full id
+  (=sub_session_reporting.rs=, =oss_session_commands_m5.rs=) now match the
+  first column as a prefix.
+
+  What remains open is the spec clause.
+
+* Related
+
+  - [[file:2026-10-28-no-spec-names-the-session-status-word-the-cli-prints-so-list-and-show-drifted.org]]
+    — the same gap one column over: the spec never named what the status
+    column prints.
+  - =specs/CLI/session.md= § "ah session list", § "Session id prefixes".

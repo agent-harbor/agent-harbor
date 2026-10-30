@@ -109,8 +109,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// sequence). Imported sessions are registered, read and given new
 /// native-file values by the import route and read by the recording routes
 /// (no DELETE: only their session's deletion cascades to them; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
+/// The session index's entries are written, read and deleted (a re-import)
+/// and their blind-index tokens inserted, read and deleted, never updated
+/// (Fleet-Session-Archive.md §4; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
+    ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -150,11 +155,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
 /// tracker persists only off the real-hosted plane, and the per-session prompt
 /// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
 /// EP2), which the local task executor writes and a hosted deployment does not
-/// run. The feed log itself has hosted
+/// run, and the direct sessions' origins (`20261029000100_direct_sessions`),
+/// whose registration route single-user servers alone serve. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
     "agents",
     "runtimes",
     "operations",
@@ -174,6 +180,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
     "account_limit_sync_devices",
     "cache_gap_samples",
     "session_prompt_snapshots",
+    "direct_sessions",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -2345,14 +2352,17 @@ struct RequestDefinerSpec<'a> {
 /// exact pinned `search_path`; a plain non-leakproof function of the spec's
 /// language and volatility with the exact arguments and result; the exact
 /// body; a direct ACL whose only
-/// non-owner entry is the request role's non-grantable EXECUTE (so no PUBLIC);
-/// and effective EXECUTE for the request role but neither the platform worker,
-/// maintenance, nor any of `denied_roles`.
+/// non-owner entry is `grantee`'s non-grantable EXECUTE (so no PUBLIC); and
+/// effective EXECUTE for `grantee` but neither the platform worker,
+/// maintenance, nor any of `denied_roles`. `grantee` is the request role for
+/// every resolver but the gateway's session-placement predicate, which only the
+/// executor-gateway login executes.
 async fn validate_real_hosted_request_definer(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     label: &str,
     spec: &RequestDefinerSpec<'_>,
+    grantee: &str,
     denied_roles: &[&str],
 ) -> Result<()> {
     let function = spec.function;
@@ -2397,7 +2407,7 @@ async fn validate_real_hosted_request_definer(
     .bind(spec.arguments)
     .bind(spec.result)
     .bind(spec.body)
-    .bind(&names.request)
+    .bind(grantee)
     .bind(spec.language)
     .bind(spec.volatility)
     .fetch_one(pool)
@@ -2679,7 +2689,8 @@ const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
 ///   platform audits), exactly the gateway's own constant-true policy applies
 ///   to it, and it holds exactly SELECT, DELETE and UPDATE of the
 ///   claim/result columns;
-/// * the presence resolver's SECURITY DEFINER hardening.
+/// * the presence resolver's SECURITY DEFINER hardening, and the gateway's
+///   session-placement predicate's (executable by the gateway alone).
 ///
 /// A drift here could let one organization read or forge another's executor
 /// enrollment or connection routing, or leave the gateway unable to run. The
@@ -2960,7 +2971,28 @@ async fn validate_real_hosted_executor_gateway_control_plane(
             language: "sql",
             volatility: "s",
         },
+        &names.request,
         &[delivery_worker_role, gateway_role],
+    )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // the same hardening, executable by the gateway login alone.
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway session-placement predicate",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+            language: "sql",
+            volatility: "s",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
     )
     .await
 }
@@ -2989,6 +3021,7 @@ async fn validate_real_hosted_share_grant_resolver(
             language: "sql",
             volatility: "s",
         },
+        &names.request,
         &[delivery_worker_role],
     )
     .await
@@ -3022,6 +3055,7 @@ async fn validate_real_hosted_org_resource_ledger_clear(
             language: "plpgsql",
             volatility: "v",
         },
+        &names.request,
         &[delivery_worker_role, &gateway_role],
     )
     .await
@@ -4673,6 +4707,7 @@ impl DefaultServerDependencies {
             background_db,
             config,
             chat_history_keys,
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials,
             session_store: session_store_trait,
@@ -4706,6 +4741,7 @@ impl DefaultServerDependencies {
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
             sdk_tokens,
             ui_auth: Default::default(),
             data_access,

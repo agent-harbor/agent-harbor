@@ -67,6 +67,17 @@ impl ConfigurationScope {
         }
     }
 
+    /// The configuration scope a save into this scope writes (`None` for the
+    /// read-only system scope).
+    pub fn write_scope(&self) -> Option<config_core::Scope> {
+        match self {
+            ConfigurationScope::User => Some(config_core::Scope::User),
+            ConfigurationScope::Project => Some(config_core::Scope::Repo),
+            ConfigurationScope::RepoUser => Some(config_core::Scope::RepoUser),
+            ConfigurationScope::System => None,
+        }
+    }
+
     /// Check if this scope is writable
     pub fn is_writable(&self) -> bool {
         !matches!(self, ConfigurationScope::System)
@@ -758,6 +769,12 @@ pub struct SettingsDialogState {
     /// Optional save confirmation dialog state when committing settings
     /// to a configuration scope from the footer.
     pub save_confirmation: Option<SaveConfirmationState>,
+    /// The dialog values the last [`Self::save_to_scope`] did not write
+    /// because a pin bound below the selected scope covers them
+    /// (`specs/Configuration.md` §"Admin-enforced values"). Shown in the dialog
+    /// — each names the key, the scope, the pinning scope and the pinned path —
+    /// until the next save; a save that leaves any out keeps the dialog open.
+    pub unsaved_pinned: Vec<config_core::provenance::PinnedWrite>,
 }
 
 impl SettingsDialogState {
@@ -779,6 +796,7 @@ impl SettingsDialogState {
             has_unsaved_changes: false,
             project_root,
             save_confirmation: None,
+            unsaved_pinned: Vec::new(),
         };
 
         // Initialize state from settings
@@ -1431,7 +1449,35 @@ impl SettingsDialogState {
     /// compare-and-swap path (M9): lossless against a concurrent editor,
     /// comment- and format-preserving, symlink- and mode-preserving, with a
     /// `.toml.backup` of the previous file.
-    pub fn save_to_scope(&self, _settings: &Settings) -> Result<(), std::io::Error> {
+    ///
+    /// A dialog value an administrator pinned below the selected scope is not
+    /// written (the merge would discard it), and a cleared dialog value such a
+    /// pin covers is not removed: the file keeps whatever it had for that key.
+    /// Each such value is kept in [`Self::unsaved_pinned`], which the
+    /// dialog shows on screen (key, scope, pinning scope and pinned path) until
+    /// the next save, and logged; see [`Self::save_to_scope_reporting`].
+    pub fn save_to_scope(&mut self, settings: &Settings) -> Result<(), std::io::Error> {
+        self.unsaved_pinned.clear();
+        let refused = self.save_to_scope_reporting(settings)?;
+        for refusal in &refused {
+            tracing::warn!(%refusal, "settings value not saved: the admin-enforced value is in effect");
+        }
+        self.unsaved_pinned = refused;
+        Ok(())
+    }
+
+    /// [`Self::save_to_scope`] without recording the notice: saves, and returns
+    /// one refusal per dialog value a pin bound below the selected scope kept
+    /// out of the file (`specs/Configuration.md` §"Admin-enforced values").
+    ///
+    /// A pinned value is not refused outright — that would block every save
+    /// while any value the dialog shows is pinned — but left out: the other
+    /// values are written, and the pinned key's existing value in the file (if
+    /// any) is left as it is.
+    pub fn save_to_scope_reporting(
+        &self,
+        _settings: &Settings,
+    ) -> Result<Vec<config_core::provenance::PinnedWrite>, std::io::Error> {
         let config_path = self.resolved_config_path().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1439,13 +1485,50 @@ impl SettingsDialogState {
             )
         })?;
 
-        // Validate scope is writable
-        if !self.config_scope.is_writable() {
+        // Validate scope is writable: only the read-only System scope has no
+        // scope to write.
+        let Some(target) = self.config_scope.write_scope() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Cannot write to System scope - it is read-only",
             ));
-        }
+        };
+
+        // The pins of the discovered file layers, as every command loads them
+        // (`discover_paths` resolves the User file exactly as
+        // `resolved_config_path` does).
+        let paths = config_core::paths::discover_paths(self.project_root.as_deref());
+        let pins = config_core::load_all(&paths, None)
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?
+            .provenance;
+        self.save_unpinned_edits(&config_path, target, &pins)
+    }
+
+    /// Write the dialog-owned values `pins` does not refuse in `target` onto
+    /// `config_path`, and return the refusals.
+    ///
+    /// The same rule covers the dialog-owned keys a save **removes** (a cleared
+    /// MCP config path, an emptied default-agents list; [`Self::owned_removals`]):
+    /// a removal a pin covers is not made — the file keeps the key's value —
+    /// and is refused (`delete`) like a pinned edit. The refusals are the
+    /// edits' first, then the removals'.
+    ///
+    /// The refusals are decided once, here, before any write: the patch the
+    /// compare-and-swap commit re-applies after a conflict sets and removes
+    /// only the keys already allowed, so a retry cannot write or delete a
+    /// refused one.
+    fn save_unpinned_edits(
+        &self,
+        config_path: &std::path::Path,
+        target: config_core::Scope,
+        pins: &config_core::provenance::Provenance,
+    ) -> Result<Vec<config_core::provenance::PinnedWrite>, std::io::Error> {
+        let edits = self
+            .owned_edits()
+            .map_err(|e| std::io::Error::other(format!("TOML generation failed: {}", e)))?;
+        let (edits, mut refused) = unpinned_edits(edits, pins, target);
+        let (removals, refused_removals) = unpinned_removals(self.owned_removals(), pins, target);
+        refused.extend(refused_removals);
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = config_path.parent() {
@@ -1455,43 +1538,51 @@ impl SettingsDialogState {
         // Backup existing file
         if config_path.exists() {
             let backup_path = config_path.with_extension("toml.backup");
-            std::fs::copy(&config_path, &backup_path)?;
+            std::fs::copy(config_path, &backup_path)?;
         }
 
         // Every writable scope commits through the compare-and-swap path
         // (Self-Hosted-Fleet M9): never clobbers a change made by a concurrent
         // editor between the base read and the swap. The patch merges the
-        // dialog-owned keys onto whatever is on disk at commit time, so foreign
-        // keys and comments survive even under a race.
+        // allowed dialog-owned keys onto whatever is on disk at commit time, so
+        // foreign keys and comments survive even under a race — and, being a
+        // function of the fixed `edits` / `removals` lists only, it cannot
+        // write or delete a refused key on a retry.
         let patch = |base: &str| -> anyhow::Result<String> {
-            self.patched_document(base).map_err(|e| anyhow::anyhow!(e))
+            Self::patched_document(base, config_path, &edits, &removals)
+                .map_err(|e| anyhow::anyhow!(e))
         };
         config_core::writer::commit_patch_cas(
-            &config_path,
+            config_path,
             &patch,
             &config_core::writer::CasOptions::default(),
         )
         .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
 
-        Ok(())
+        Ok(refused)
     }
 
-    /// Apply the dialog-owned keys onto the existing TOML document `base`,
-    /// preserving every other key, comment and the file's formatting, and
-    /// render the result.
+    /// Apply `edits` (dialog-owned keys) onto the existing TOML document
+    /// `base`, remove the dialog-owned keys in `removals`, and render the
+    /// result, preserving every other key, comment and the file's formatting.
     ///
-    /// This is a pure function of the current file contents, so it is safe to
-    /// re-apply after a compare-and-swap conflict (the signature
-    /// `commit_patch_cas` expects).
-    fn patched_document(&self, base: &str) -> Result<String, String> {
-        let path = self.resolved_config_path().unwrap_or_default();
-        let mut document = config_core::writer::parse_config_document(base, &path)
+    /// This is a pure function of the current file contents and the already
+    /// pin-checked `edits` and `removals`, so it is safe to re-apply after a
+    /// compare-and-swap conflict (the signature `commit_patch_cas` expects).
+    /// `path` only names the file in a parse error.
+    fn patched_document(
+        base: &str,
+        path: &std::path::Path,
+        edits: &[(String, toml::Value)],
+        removals: &[&str],
+    ) -> Result<String, String> {
+        let mut document = config_core::writer::parse_config_document(base, path)
             .map_err(|e| format!("failed to parse existing config: {e:#}"))?;
-        for (key, value) in self.owned_edits()? {
-            config_core::writer::set_dotted_item(&mut document, &key, &value)
+        for (key, value) in edits {
+            config_core::writer::set_dotted_item(&mut document, key, value)
                 .map_err(|e| format!("{e:#}"))?;
         }
-        for key in self.owned_removals() {
+        for key in removals {
             config_core::writer::remove_dotted_item(&mut document, key)
                 .map_err(|e| format!("{e:#}"))?;
         }
@@ -1623,7 +1714,8 @@ impl SettingsDialogState {
     /// REMOVE from the file. The dialog used to rewrite the whole file and so
     /// dropped these implicitly; as a patch it has to delete them, or clearing
     /// the MCP config path or every default agent would not persist (the old
-    /// value would reload on the next start).
+    /// value would reload on the next start). A save makes only the removals
+    /// no pin covers ([`unpinned_removals`]).
     fn owned_removals(&self) -> Vec<&'static str> {
         let mut removals = Vec::new();
         if self.agent.mcp_config_path.is_none() {
@@ -2344,9 +2436,502 @@ impl SettingsDialogState {
     }
 }
 
+/// Split the dialog's `edits` into those written into `target` and one
+/// refusal per edit a pin bound below `target` covers — the key, a table
+/// containing it, or a key inside it
+/// (`config_core::provenance::Provenance::refuse_pinned_write`, the rule every
+/// configuration writer shares). A key under `[general]` is checked by the
+/// name the loader reads it as (`config_core::provenance::loaded_key`). Order
+/// is kept.
+fn unpinned_edits(
+    edits: Vec<(String, toml::Value)>,
+    pins: &config_core::provenance::Provenance,
+    target: config_core::Scope,
+) -> (
+    Vec<(String, toml::Value)>,
+    Vec<config_core::provenance::PinnedWrite>,
+) {
+    let mut kept = Vec::with_capacity(edits.len());
+    let mut refused = Vec::new();
+    for (key, value) in edits {
+        let loaded = config_core::provenance::loaded_key(&key);
+        match pins.refuse_pinned_write("save", loaded, target) {
+            Ok(()) => kept.push((key, value)),
+            Err(refusal) => refused.push(refusal),
+        }
+    }
+    (kept, refused)
+}
+
+/// Split the dialog's `removals` (dialog-owned keys a save deletes from the
+/// file) into those made in `target` and one `delete` refusal per removal a pin
+/// bound below `target` covers — by the same rule as [`unpinned_edits`]
+/// (`config_core::provenance::Provenance::refuse_pinned_write`). A pinned
+/// key is neither overwritten nor deleted: the file keeps its value, and the
+/// refusal is reported whether or not the file has the key, as for an edit.
+/// Order is kept.
+fn unpinned_removals(
+    removals: Vec<&'static str>,
+    pins: &config_core::provenance::Provenance,
+    target: config_core::Scope,
+) -> (Vec<&'static str>, Vec<config_core::provenance::PinnedWrite>) {
+    let mut kept = Vec::with_capacity(removals.len());
+    let mut refused = Vec::new();
+    for key in removals {
+        let loaded = config_core::provenance::loaded_key(key);
+        match pins.refuse_pinned_write("delete", loaded, target) {
+            Ok(()) => kept.push(key),
+            Err(refusal) => refused.push(refusal),
+        }
+    }
+    (kept, refused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pins(entries: &[(&str, config_core::Scope)]) -> config_core::provenance::Provenance {
+        let mut pins = config_core::provenance::Provenance::default();
+        for (key, scope) in entries {
+            pins.pinned_by.insert((*key).to_owned(), *scope);
+        }
+        pins
+    }
+
+    /// THE RULE every configuration writer shares, for the dialog's per-key
+    /// save: an edit a pin bound below the target scope covers — the key, its
+    /// table, a `[general]` key by its loaded name, a key inside a written
+    /// table — is left out and reported; everything else, and an edit under a
+    /// pin bound at or above the target, is kept in order.
+    #[test]
+    fn unpinned_edits_leaves_out_and_reports_what_a_lower_pin_covers() {
+        use toml::Value as V;
+        let edits = vec![
+            ("general.theme".to_owned(), V::String("dark".into())),
+            ("general.font-style".to_owned(), V::String("ascii".into())),
+            ("agent.allow-network".to_owned(), V::Boolean(true)),
+            ("agent.record-sessions".to_owned(), V::Boolean(false)),
+            ("default-agents.agents".to_owned(), V::Array(Vec::new())),
+            (
+                "keyboard.quit".to_owned(),
+                V::Array(vec![V::String("q".into())]),
+            ),
+        ];
+        let pins = pins(&[
+            ("theme", config_core::Scope::System),
+            ("agent.allow-network", config_core::Scope::DbTeam),
+            ("default-agents.agents.0", config_core::Scope::System),
+            ("keyboard", config_core::Scope::User),
+        ]);
+
+        let (kept, refused) = unpinned_edits(edits.clone(), &pins, config_core::Scope::User);
+
+        let keys: Vec<&str> = refused.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["theme", "agent.allow-network", "default-agents.agents"]
+        );
+        assert_eq!(
+            refused[0].to_string(),
+            "Cannot save 'theme' in user scope: it is enforced by the system scope's pin on \
+             'theme', which a user value cannot override"
+        );
+        let kept_keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            kept_keys,
+            [
+                "general.font-style",
+                "agent.record-sessions",
+                "keyboard.quit"
+            ]
+        );
+        // With nothing pinned every edit is kept exactly.
+        let (all, none) =
+            unpinned_edits(edits.clone(), &Default::default(), config_core::Scope::User);
+        assert_eq!(all, edits);
+        assert!(none.is_empty());
+    }
+
+    /// The file a save over pinned dialog values leaves: the pinned key's
+    /// existing value is untouched (not overwritten, not deleted), a pinned key
+    /// the file lacks stays absent, every other dialog value is written, every
+    /// foreign key survives, and each pinned value is reported. Checked for the
+    /// User scope's compare-and-swap commit and the other scopes' atomic write.
+    #[test]
+    fn a_save_leaves_a_pinned_value_as_it_is_and_writes_the_rest() {
+        for (scope, target) in [
+            (ConfigurationScope::User, config_core::Scope::User),
+            (ConfigurationScope::Project, config_core::Scope::Repo),
+            (ConfigurationScope::RepoUser, config_core::Scope::RepoUser),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                "top-level-foreign = \"keep-me\"\n\n[general]\ntheme = \"admin-chosen\"\n\
+                 custom-foreign = \"survives\"\n\n[agent]\nallow-network = false\n\n\
+                 [servers.prod]\nurl = \"https://prod.example.com\"\n",
+            )
+            .expect("seed config");
+            let mut state = SettingsDialogState::new(&Settings::default(), None);
+            state.config_scope = scope;
+            state.general.theme = "mine".to_owned();
+            state.general.high_contrast = true;
+            state.agent.allow_network = true;
+            let pins = pins(&[
+                ("theme", config_core::Scope::System),
+                ("agent.record-sessions", config_core::Scope::System),
+            ]);
+
+            let refused = state.save_unpinned_edits(&path, target, &pins).expect("save");
+
+            let doc: toml::Value =
+                std::fs::read_to_string(&path).expect("read").parse().expect("parse");
+            let general = &doc["general"];
+            assert_eq!(general["theme"].as_str(), Some("admin-chosen"), "{scope:?}");
+            assert_eq!(general["custom-foreign"].as_str(), Some("survives"));
+            assert_eq!(general["high-contrast"].as_bool(), Some(true), "{scope:?}");
+            assert_eq!(
+                doc["agent"]["allow-network"].as_bool(),
+                Some(true),
+                "{scope:?}"
+            );
+            assert!(
+                doc["agent"].get("record-sessions").is_none(),
+                "{scope:?}: a pinned key the file lacks stays absent"
+            );
+            assert_eq!(doc["top-level-foreign"].as_str(), Some("keep-me"));
+            assert_eq!(
+                doc["servers"]["prod"]["url"].as_str(),
+                Some("https://prod.example.com")
+            );
+            let keys: Vec<(&str, config_core::Scope, &str)> = refused
+                .iter()
+                .map(|r| (r.key.as_str(), r.pin_scope, r.pinned.as_str()))
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    ("theme", config_core::Scope::System, "theme"),
+                    (
+                        "agent.record-sessions",
+                        config_core::Scope::System,
+                        "agent.record-sessions"
+                    ),
+                ],
+                "{scope:?}"
+            );
+            assert!(refused.iter().all(|r| r.target == target));
+        }
+    }
+
+    /// THE RULE for the keys a save removes: a removal a pin bound below the
+    /// target scope covers — the key, its table, or a key inside it — is left
+    /// out and reported as a `delete` refusal; one under a pin bound at or
+    /// above the target, or under no pin, is kept, in order.
+    #[test]
+    fn unpinned_removals_leaves_out_and_reports_what_a_lower_pin_covers() {
+        let removals = vec!["agent.mcp-config-path", "default-agents.agents"];
+        let user = config_core::Scope::User;
+
+        for (pinned, scope, refused_keys, kept_keys) in [
+            (
+                "agent.mcp-config-path",
+                config_core::Scope::System,
+                vec!["agent.mcp-config-path"],
+                vec!["default-agents.agents"],
+            ),
+            (
+                "agent",
+                config_core::Scope::System,
+                vec!["agent.mcp-config-path"],
+                vec!["default-agents.agents"],
+            ),
+            (
+                "default-agents.agents.0",
+                config_core::Scope::System,
+                vec!["default-agents.agents"],
+                vec!["agent.mcp-config-path"],
+            ),
+            (
+                "default-agents",
+                config_core::Scope::DbTeam,
+                vec!["default-agents.agents"],
+                vec!["agent.mcp-config-path"],
+            ),
+            // A pin bound by the target scope itself or above it does not
+            // mask the target's value, so the removal is made.
+            (
+                "agent.mcp-config-path",
+                config_core::Scope::User,
+                vec![],
+                vec!["agent.mcp-config-path", "default-agents.agents"],
+            ),
+            (
+                "agent.mcp-config-path",
+                config_core::Scope::Repo,
+                vec![],
+                vec!["agent.mcp-config-path", "default-agents.agents"],
+            ),
+        ] {
+            let (kept, refused) =
+                unpinned_removals(removals.clone(), &pins(&[(pinned, scope)]), user);
+            let keys: Vec<&str> = refused.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(keys, refused_keys, "pin on {pinned} at {scope:?}");
+            assert_eq!(kept, kept_keys, "pin on {pinned} at {scope:?}");
+            for refusal in &refused {
+                assert_eq!(refusal.verb, "delete");
+                assert_eq!(refusal.target, user);
+                assert_eq!(refusal.pinned, pinned);
+                assert_eq!(refusal.pin_scope, scope);
+            }
+        }
+
+        let (kept, refused) = unpinned_removals(
+            removals.clone(),
+            &pins(&[("agent.mcp-config-path", config_core::Scope::System)]),
+            user,
+        );
+        assert_eq!(kept, ["default-agents.agents"]);
+        assert_eq!(
+            refused[0].to_string(),
+            "Cannot delete 'agent.mcp-config-path' in user scope: it is enforced by the system \
+             scope's pin on 'agent.mcp-config-path', which a user value cannot override"
+        );
+        // With nothing pinned every removal is kept exactly.
+        let (all, none) = unpinned_removals(removals.clone(), &Default::default(), user);
+        assert_eq!(all, removals);
+        assert!(none.is_empty());
+    }
+
+    /// A dialog value cleared while a pin bound below the scope covers it:
+    /// the save neither deletes nor overwrites the pinned key — the file keeps
+    /// its value — and reports it, for the User scope's compare-and-swap commit
+    /// and the other scopes' atomic write. The unpinned removal next to it is
+    /// still made, and every foreign key survives. (Passing the dialog's
+    /// removals to the write unfiltered deletes `/admin/mcp.json` here and
+    /// reports nothing.)
+    #[test]
+    fn a_save_does_not_delete_a_cleared_pinned_value_and_reports_it() {
+        for (scope, target) in [
+            (ConfigurationScope::User, config_core::Scope::User),
+            (ConfigurationScope::Project, config_core::Scope::Repo),
+            (ConfigurationScope::RepoUser, config_core::Scope::RepoUser),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                "[agent]\nmcp-config-path = \"/admin/mcp.json\"\nkeep = 1\n\n\
+                 [default-agents]\nagents = [{ software = \"claude\" }]\n",
+            )
+            .expect("seed config");
+            let mut state = SettingsDialogState::new(&Settings::default(), None);
+            state.config_scope = scope;
+            state.agent.mcp_config_path = None;
+            state.active_agents.enabled_agents.clear();
+            let pins = pins(&[("agent.mcp-config-path", config_core::Scope::System)]);
+
+            let refused = state.save_unpinned_edits(&path, target, &pins).expect("save");
+
+            let doc: toml::Value =
+                std::fs::read_to_string(&path).expect("read").parse().expect("parse");
+            assert_eq!(
+                doc["agent"].get("mcp-config-path").and_then(toml::Value::as_str),
+                Some("/admin/mcp.json"),
+                "{scope:?}: the pinned key's value was deleted"
+            );
+            assert_eq!(doc["agent"]["keep"].as_integer(), Some(1), "{scope:?}");
+            assert!(
+                doc.get("default-agents").and_then(|d| d.get("agents")).is_none(),
+                "{scope:?}: the unpinned removal was not made"
+            );
+            let reported: Vec<(&str, &str, config_core::Scope, config_core::Scope, &str)> = refused
+                .iter()
+                .map(|r| {
+                    (
+                        r.verb,
+                        r.key.as_str(),
+                        r.target,
+                        r.pin_scope,
+                        r.pinned.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                reported,
+                [(
+                    "delete",
+                    "agent.mcp-config-path",
+                    target,
+                    config_core::Scope::System,
+                    "agent.mcp-config-path"
+                )],
+                "{scope:?}: the pinned removal is reported"
+            );
+        }
+    }
+
+    /// Every scope commits through the compare-and-swap writer (Self-Hosted-Fleet
+    /// M9), whose patch is re-applied when an editor changes the file inside
+    /// the race window. The re-applied patch sets and removes only the keys the
+    /// pins allowed: the editor's change is kept, the pinned `theme` keeps its
+    /// value and comment, the pinned and cleared `agent.mcp-config-path` is not
+    /// deleted, the unpinned values are written, and both pinned keys are
+    /// reported. Checked at the User, Project and RepoUser scope.
+    #[test]
+    fn a_cas_retry_never_writes_or_deletes_a_pinned_key() {
+        for (scope, target) in [
+            (ConfigurationScope::User, config_core::Scope::User),
+            (ConfigurationScope::Project, config_core::Scope::Repo),
+            (ConfigurationScope::RepoUser, config_core::Scope::RepoUser),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                "# mine\n[general]\ntheme = \"admin-chosen\" # pinned\n\n\
+                 [agent]\nmcp-config-path = \"/admin/mcp.json\"\n",
+            )
+            .expect("seed config");
+            let mut state = SettingsDialogState::new(&Settings::default(), None);
+            state.config_scope = scope;
+            state.general.theme = "mine".to_owned();
+            state.general.high_contrast = true;
+            state.agent.mcp_config_path = None;
+            let pins = pins(&[
+                ("theme", config_core::Scope::System),
+                ("agent.mcp-config-path", config_core::Scope::System),
+            ]);
+
+            let refused = config_core::writer::test_hooks::with_external_edit_before_publish(
+                |file| {
+                    let mut text = std::fs::read_to_string(file).expect("read in the race window");
+                    text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                    std::fs::write(file, text).expect("edit in the race window");
+                },
+                || state.save_unpinned_edits(&path, target, &pins),
+            )
+            .expect("save");
+
+            let text = std::fs::read_to_string(&path).expect("read");
+            let doc: toml::Value = text.parse().expect("parse");
+            assert_eq!(
+                doc["general"]["theme"].as_str(),
+                Some("admin-chosen"),
+                "{scope:?}: the pinned value was overwritten:\n{text}"
+            );
+            assert_eq!(
+                doc["agent"].get("mcp-config-path").and_then(toml::Value::as_str),
+                Some("/admin/mcp.json"),
+                "{scope:?}: the pinned value was deleted:\n{text}"
+            );
+            assert_eq!(
+                doc["general"]["high-contrast"].as_bool(),
+                Some(true),
+                "{scope:?}"
+            );
+            assert_eq!(
+                doc["editor"]["theirs"].as_bool(),
+                Some(true),
+                "{scope:?}: the editor's change was lost:\n{text}"
+            );
+            for kept in ["# mine", "# pinned", "# from an editor"] {
+                assert!(text.contains(kept), "{scope:?}: lost `{kept}`:\n{text}");
+            }
+            let keys: Vec<&str> = refused.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(keys, ["theme", "agent.mcp-config-path"], "{scope:?}");
+        }
+    }
+
+    /// With nothing pinned a cleared dialog value is removed from the file
+    /// (both removals), as upstream's patch save does.
+    #[test]
+    fn a_save_with_no_pins_removes_the_cleared_values() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[agent]\nmcp-config-path = \"/old/mcp.json\"\n\n\
+             [default-agents]\nagents = [{ software = \"claude\" }]\n",
+        )
+        .expect("seed config");
+        let mut state = SettingsDialogState::new(&Settings::default(), None);
+        state.config_scope = ConfigurationScope::User;
+        state.agent.mcp_config_path = None;
+        state.active_agents.enabled_agents.clear();
+
+        let refused = state
+            .save_unpinned_edits(&path, config_core::Scope::User, &Default::default())
+            .expect("save");
+
+        assert!(refused.is_empty());
+        let doc: toml::Value =
+            std::fs::read_to_string(&path).expect("read").parse().expect("parse");
+        assert!(doc["agent"].get("mcp-config-path").is_none());
+        assert!(doc.get("default-agents").and_then(|d| d.get("agents")).is_none());
+    }
+
+    /// A file the save cannot read (here: not UTF-8) fails the save and is
+    /// left byte for byte; only a missing file is read as an empty base.
+    #[test]
+    fn a_save_over_an_unreadable_file_fails_and_leaves_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let bytes = [0xff_u8, 0xfe, b'x', b'\n'];
+        std::fs::write(&path, bytes).expect("seed config");
+        let mut state = SettingsDialogState::new(&Settings::default(), None);
+        state.config_scope = ConfigurationScope::Project;
+
+        let result =
+            state.save_unpinned_edits(&path, config_core::Scope::Repo, &Default::default());
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+    }
+
+    /// A save with nothing pinned writes every dialog value, so the pin check
+    /// does not drop what it should keep.
+    #[test]
+    fn a_save_with_no_pins_writes_every_dialog_value() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\ntheme = \"old\"\n").expect("seed config");
+        let mut state = SettingsDialogState::new(&Settings::default(), None);
+        state.config_scope = ConfigurationScope::User;
+        state.general.theme = "mine".to_owned();
+
+        let refused = state
+            .save_unpinned_edits(&path, config_core::Scope::User, &Default::default())
+            .expect("save");
+
+        assert!(refused.is_empty());
+        let doc: toml::Value =
+            std::fs::read_to_string(&path).expect("read").parse().expect("parse");
+        assert_eq!(doc["general"]["theme"].as_str(), Some("mine"));
+        assert!(doc["agent"].get("record-sessions").is_some());
+    }
+
+    /// The scope a save is checked against is the scope it writes: a pin is
+    /// refused relative to `user`, `repo` or `repo-user`, and the read-only
+    /// system scope writes nothing (so no pin check applies).
+    #[test]
+    fn a_save_is_checked_against_the_scope_it_writes() {
+        assert_eq!(
+            ConfigurationScope::User.write_scope(),
+            Some(config_core::Scope::User)
+        );
+        assert_eq!(
+            ConfigurationScope::Project.write_scope(),
+            Some(config_core::Scope::Repo)
+        );
+        assert_eq!(
+            ConfigurationScope::RepoUser.write_scope(),
+            Some(config_core::Scope::RepoUser)
+        );
+        assert_eq!(ConfigurationScope::System.write_scope(), None);
+    }
 
     /// Verifies settings tab navigation wraps correctly in both directions.
     #[test]

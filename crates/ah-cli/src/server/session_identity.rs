@@ -739,7 +739,7 @@ pub(crate) fn service_daemon_for_test() -> impl Drop {
 /// Which machine service account this daemon runs as
 /// ([`service_account_kind`]). In tests, [`service_daemon_for_test`] can turn
 /// "not a service" into a service, never the reverse.
-fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
+pub(crate) fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
     let probed = service_account_kind();
     #[cfg(test)]
     if !probed.is_service() && TEST_SERVICE_DAEMON.with(std::cell::Cell::get) {

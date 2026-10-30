@@ -79,6 +79,9 @@ struct AuthState {
     /// Every refresh token presented, with its family.
     presented: Vec<(usize, String)>,
     reuse_detected: usize,
+    /// Every request that starts or continues a sign-in: a user-code
+    /// request, a device-token poll and an authorization-code exchange.
+    sign_in_requests: usize,
     counter: usize,
 }
 
@@ -204,6 +207,25 @@ impl FakeCodexAuth {
         auth_json(&answer)
     }
 
+    /// Record `refresh` as the current refresh token of a token family
+    /// signed in before the test (a login a device already stores), issued
+    /// for `(account_id, user_id)`; its refreshes are answered and recorded.
+    pub fn seed_family(&self, refresh: &str, account_id: &str, user_id: &str) {
+        self.state.lock().expect("lock").families.push(Family {
+            current: refresh.to_string(),
+            retired: Vec::new(),
+            revoked: false,
+            account_id: account_id.to_string(),
+            user_id: user_id.to_string(),
+        });
+    }
+
+    /// How many requests started or continued a sign-in (user code, device
+    /// token, authorization-code exchange).
+    pub fn sign_in_requests(&self) -> usize {
+        self.state.lock().expect("lock").sign_in_requests
+    }
+
     /// Every family, in the order they were started.
     pub fn families(&self) -> Vec<Family> {
         self.state.lock().expect("lock").families.clone()
@@ -239,6 +261,7 @@ fn fields(body: &Bytes) -> BTreeMap<String, String> {
 
 async fn usercode(State(state): State<Arc<Mutex<AuthState>>>, body: Bytes) -> Response {
     let mut state = state.lock().expect("lock");
+    state.sign_in_requests += 1;
     if state.device_code_disabled {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
@@ -266,6 +289,7 @@ async fn usercode(State(state): State<Arc<Mutex<AuthState>>>, body: Bytes) -> Re
 async fn device_token(State(state): State<Arc<Mutex<AuthState>>>, body: Bytes) -> Response {
     let fields = fields(&body);
     let mut state = state.lock().expect("lock");
+    state.sign_in_requests += 1;
     let approve_after = state.approve_after_polls;
     let code = state.next("authorization-code");
     let Some(device) = fields
@@ -298,6 +322,7 @@ async fn oauth_token(State(state): State<Arc<Mutex<AuthState>>>, body: Bytes) ->
     let mut state = state.lock().expect("lock");
     match fields.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
+            state.sign_in_requests += 1;
             let code = fields.get("code").cloned().unwrap_or_default();
             let Some(verifier) = state.codes.remove(&code) else {
                 return (

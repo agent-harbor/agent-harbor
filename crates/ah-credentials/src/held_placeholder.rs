@@ -171,6 +171,20 @@ pub enum PlaceholderDescriptor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_limit_tier: Option<String>,
     },
+    /// A static Claude subscription token the proxy presents without custody
+    /// (`{"shape": "claude-oauth-token"}`): a minted setup token, or a stored
+    /// key with the OAuth token prefix. The device's Claude Code runs with
+    /// [`PLACEHOLDER_REFRESH_TOKEN`] in `CLAUDE_CODE_OAUTH_TOKEN`, which puts
+    /// it in subscription mode exactly as the token itself would (Claude Code
+    /// 2.1.300: a claude.ai bearer with no refresh token, so it never
+    /// refreshes and contacts no token host), instead of the remote-mode
+    /// placeholder in `ANTHROPIC_AUTH_TOKEN`, which Claude Code treats as a
+    /// third-party API credential: it labels the session "API Usage Billing"
+    /// and disables the claude.ai connectors of any login it also finds
+    /// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+    /// agent sees). No file is written and nothing names the account.
+    #[serde(rename = "claude-oauth-token")]
+    ClaudeOauthToken {},
     /// A Goose API-key account (`{"shape": "goose-key", "provider":
     /// "anthropic", "model": "…"}`; `specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
     /// § Goose, decision Q53). The device's Goose runs that provider, with
@@ -346,6 +360,7 @@ impl PlaceholderDescriptor {
             Self::ClaudeAiOauth { .. } => Some(ah_domain_types::REMOTE_PROXY_CLAUDE_AUTH_HOST),
             Self::OpencodeKey { .. }
             | Self::Amp { oauth: false }
+            | Self::ClaudeOauthToken {}
             | Self::GooseKey { .. }
             | Self::QwenKey { .. }
             | Self::Copilot {} => None,
@@ -394,8 +409,8 @@ impl PlaceholderDescriptor {
     }
 
     /// The shape's name (`codex-chatgpt`, `grok-oidc`, `agy-google`,
-    /// `gemini-google`, `opencode-key`, `amp`, `claude-ai-oauth`, `goose-key`,
-    /// `qwen-key`, `copilot`).
+    /// `gemini-google`, `opencode-key`, `amp`, `claude-ai-oauth`,
+    /// `claude-oauth-token`, `goose-key`, `qwen-key`, `copilot`).
     pub fn shape(&self) -> &'static str {
         match self {
             Self::CodexChatgpt { .. } => "codex-chatgpt",
@@ -405,9 +420,32 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { .. } => "opencode-key",
             Self::Amp { .. } => "amp",
             Self::ClaudeAiOauth { .. } => "claude-ai-oauth",
+            Self::ClaudeOauthToken {} => "claude-oauth-token",
             Self::GooseKey { .. } => "goose-key",
             Self::QwenKey { .. } => "qwen-key",
             Self::Copilot {} => "copilot",
+        }
+    }
+
+    /// The OpenCode provider id a device's OpenCode reaches this login
+    /// through: `openai` for a held ChatGPT login and `xai` for a held
+    /// SuperGrok login (the families of decision Q39), the gateway or Copilot
+    /// provider of an OpenCode key; the provider whose models the session
+    /// must run (decision Q106). `None` for a login OpenCode cannot use.
+    pub fn opencode_provider(&self) -> Option<&str> {
+        use crate::opencode_login::{OPENAI_PROVIDER, XAI_PROVIDER};
+        match self {
+            Self::CodexChatgpt { .. } => Some(OPENAI_PROVIDER),
+            Self::GrokOidc { .. } => Some(XAI_PROVIDER),
+            Self::OpencodeKey { provider } => Some(provider.as_str()),
+            Self::AgyGoogle { .. }
+            | Self::GeminiGoogle {}
+            | Self::Amp { .. }
+            | Self::ClaudeAiOauth { .. }
+            | Self::ClaudeOauthToken {}
+            | Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {} => None,
         }
     }
 
@@ -420,7 +458,7 @@ impl PlaceholderDescriptor {
             Self::GeminiGoogle {} => AgentSoftware::Gemini,
             Self::OpencodeKey { .. } => AgentSoftware::Opencode,
             Self::Amp { .. } => AgentSoftware::Amp,
-            Self::ClaudeAiOauth { .. } => AgentSoftware::Claude,
+            Self::ClaudeAiOauth { .. } | Self::ClaudeOauthToken {} => AgentSoftware::Claude,
             Self::GooseKey { .. } => AgentSoftware::Goose,
             Self::QwenKey { .. } => AgentSoftware::Qwen,
             Self::Copilot {} => AgentSoftware::Copilot,
@@ -534,7 +572,10 @@ impl PlaceholderDescriptor {
                     return Err(PlaceholderError::InvalidField { field: "provider" });
                 }
             }
-            Self::Amp { .. } | Self::GeminiGoogle {} | Self::Copilot {} => {}
+            Self::Amp { .. }
+            | Self::GeminiGoogle {}
+            | Self::Copilot {}
+            | Self::ClaudeOauthToken {} => {}
             Self::GooseKey { provider, model } => {
                 if crate::endpoint_keys::GooseProvider::from_id(provider).is_none() {
                     return Err(PlaceholderError::InvalidField { field: "provider" });
@@ -589,7 +630,10 @@ impl PlaceholderDescriptor {
             Self::Amp { .. } => "secrets.json",
             // No login file: these run with a placeholder key in the
             // environment.
-            Self::GooseKey { .. } | Self::QwenKey { .. } | Self::Copilot {} => "",
+            Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {}
+            | Self::ClaudeOauthToken {} => "",
             Self::ClaudeAiOauth { .. } => ".credentials.json",
         }
     }
@@ -664,6 +708,7 @@ impl PlaceholderDescriptor {
             | Self::GeminiGoogle {}
             | Self::Amp { .. }
             | Self::ClaudeAiOauth { .. }
+            | Self::ClaudeOauthToken {}
             | Self::GooseKey { .. }
             | Self::QwenKey { .. }
             | Self::Copilot {} => return None,
@@ -766,8 +811,13 @@ impl PlaceholderDescriptor {
             // is written for it.
             Self::Amp { .. } => json!({}),
             // Goose, Qwen Code and Copilot run with a placeholder key in the
-            // environment; no login file is written.
-            Self::GooseKey { .. } | Self::QwenKey { .. } | Self::Copilot {} => json!({}),
+            // environment, and Claude Code on a static subscription token
+            // with the placeholder in `CLAUDE_CODE_OAUTH_TOKEN`; no login
+            // file is written.
+            Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {}
+            | Self::ClaudeOauthToken {} => json!({}),
             Self::ClaudeAiOauth {
                 scopes,
                 subscription_type,
@@ -1011,9 +1061,12 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
                     || token.starts_with(crate::copilot_login::PLACEHOLDER_TOKEN_PREFIX)
             })
         }
-        // Claude Code's `.credentials.json` (or a stored account).
+        // Claude Code's `.credentials.json` (or a stored account), or a
+        // setup-token account holding the placeholder a static subscription
+        // token is presented with (`CLAUDE_CODE_OAUTH_TOKEN`).
         AgentSoftware::Claude => {
             is_placeholder(payload.get("claudeAiOauth").and_then(|oauth| oauth.get("refreshToken")))
+                || is_placeholder(payload.get(crate::login_driver::CLAUDE_SETUP_TOKEN_ENV))
         }
         // cursor-agent's `auth.json` after the proxy answered its exchange
         // (decision Q45; remote launches use the in-memory store, so this is
@@ -1420,6 +1473,55 @@ mod tests {
         ));
     }
 
+    /// Q106: the provider whose models a device's OpenCode runs is the one its
+    /// placeholder login is filed under (the only key of
+    /// `OPENCODE_AUTH_CONTENT`): `openai` for a held ChatGPT login, `xai` for
+    /// a held SuperGrok login, the key's own for a gateway or Copilot key, and
+    /// none for a login OpenCode cannot use.
+    #[test]
+    fn opencode_provider_is_the_provider_of_the_opencode_login() {
+        let mut descriptors = vec![
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None,
+            },
+            PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".into(),
+                client_id: "fake-client".into(),
+            },
+            PlaceholderDescriptor::agy_google(),
+            PlaceholderDescriptor::GeminiGoogle {},
+            PlaceholderDescriptor::Amp { oauth: false },
+            PlaceholderDescriptor::ClaudeOauthToken {},
+            PlaceholderDescriptor::Copilot {},
+        ];
+        descriptors.extend(OPENCODE_KEY_PROVIDERS.iter().map(|provider| {
+            PlaceholderDescriptor::OpencodeKey {
+                provider: (*provider).into(),
+            }
+        }));
+        for descriptor in descriptors {
+            let content = descriptor.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME);
+            let keys: Option<Vec<String>> = content
+                .as_ref()
+                .map(|content| content.as_object().expect("object").keys().cloned().collect());
+            assert_eq!(
+                descriptor.opencode_provider().map(|provider| vec![provider.to_string()]),
+                keys,
+                "{}",
+                descriptor.shape()
+            );
+        }
+        assert_eq!(
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None
+            }
+            .opencode_provider(),
+            Some("openai")
+        );
+    }
+
     /// G6: an Amp account's descriptor names Amp's session-scoped hosts; the
     /// held OAuth login's also its WorkOS token host. Nothing is written
     /// for it on the device.
@@ -1569,6 +1671,44 @@ mod tests {
                 .as_array()
                 .is_some_and(|scopes| scopes.contains(&json!("user:inference")))
         );
+    }
+
+    /// A static Claude subscription token (a minted setup token) is described
+    /// as `claude-oauth-token`: Claude Code only, no file, no token host (it
+    /// never refreshes), and a setup-token account holding its placeholder
+    /// is recognised as placeholder material, so it is never imported.
+    #[test]
+    fn claude_oauth_token_descriptor_is_claude_only_and_writes_nothing() {
+        let token: PlaceholderDescriptor =
+            serde_json::from_value(json!({ "shape": "claude-oauth-token" })).expect("parse");
+        assert_eq!(token, PlaceholderDescriptor::ClaudeOauthToken {});
+        assert_eq!(
+            serde_json::to_value(&token).expect("json"),
+            json!({ "shape": "claude-oauth-token" })
+        );
+        assert!(token.validate_for(AgentSoftware::Claude).is_ok());
+        assert!(token.validate_for(AgentSoftware::Codex).is_err());
+        assert!(token.validate_for(AgentSoftware::Opencode).is_err());
+        assert_eq!(token.auth_host(), None);
+        assert!(token.proxy_hosts().is_empty());
+        assert_eq!(token.native_login(now()), json!({}));
+        assert_eq!(token.native_login_file(), "");
+        assert!(token.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME).is_none());
+        // Nothing beyond the shape is accepted from the proxy.
+        assert!(
+            serde_json::from_value::<PlaceholderDescriptor>(
+                json!({ "shape": "claude-oauth-token", "token": "sk-ant-oat01-x" })
+            )
+            .is_err()
+        );
+        assert!(is_placeholder_login(
+            AgentSoftware::Claude,
+            &json!({ "CLAUDE_CODE_OAUTH_TOKEN": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::Claude,
+            &json!({ "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake-real-token" })
+        ));
     }
 
     /// G9 (decisions Q53-Q55): the Goose, Qwen Code and Copilot descriptors

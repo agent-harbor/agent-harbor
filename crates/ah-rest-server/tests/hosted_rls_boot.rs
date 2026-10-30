@@ -3191,7 +3191,8 @@ async fn hosted_server_refuses_drifted_executor_features_relation() {
 
 /// The hosted executor-gateway control plane (the gateway login,
 /// `server_nodes`, `executor_gateways`, `issued_svids`, the gateway's slice of
-/// `commands` and the presence resolver) is converged by ah-migrate only, so
+/// `commands`, the presence resolver and the gateway's session-placement
+/// predicate) is converged by ah-migrate only, so
 /// the product boot posture check is the only thing that notices drift.
 /// Independent drifts, one at a time, each reverted exactly; each must refuse
 /// the real hosted boot naming what drifted, and the reverted catalog must
@@ -3231,6 +3232,11 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
     let presence = format!(
         "public.{}()",
         ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
+    );
+    let placement = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES
     );
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
     let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
@@ -3437,6 +3443,21 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "executor_gateway_presence",
             format!("GRANT EXECUTE ON FUNCTION {presence} TO {gateway}"),
             format!("REVOKE EXECUTE ON FUNCTION {presence} FROM {gateway}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM PUBLIC"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {request}"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {request}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {gateway}"),
         ),
     ];
     let mut refusals = Vec::new();

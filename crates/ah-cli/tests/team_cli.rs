@@ -505,7 +505,7 @@ async fn verify_ah_team_cli_crud_against_mock() {
 
 #[test]
 fn team_cli_parses_every_subcommand() {
-    use ah_cli::{Cli, Commands, Parser};
+    use ah_cli::Commands;
 
     let cases: &[&[&str]] = &[
         &["ah", "team", "list"],
@@ -551,7 +551,7 @@ fn team_cli_parses_every_subcommand() {
         &["ah", "team", "executor", "revoke", "t", "--executor", "x"],
     ];
     for argv in cases {
-        let cli = Cli::try_parse_from(argv.iter().copied())
+        let cli = ah_cli::try_parse_on_ah_main_stack(argv.iter().copied())
             .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
         assert!(
             matches!(cli.command, Some(Commands::Team(_))),
@@ -561,7 +561,7 @@ fn team_cli_parses_every_subcommand() {
 
     // `--to-team` and `--to-org-level` are mutually exclusive.
     assert!(
-        Cli::try_parse_from([
+        ah_cli::try_parse_on_ah_main_stack([
             "ah",
             "team",
             "workspace",

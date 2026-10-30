@@ -201,6 +201,7 @@ async fn create_task(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;
@@ -827,6 +828,7 @@ async fn record_enrollment(pool: &sqlx::AnyPool, executor_id: &str, owner: Optio
             issued_at: 100,
             expires_at: 10_000_000_000,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the enrollment");

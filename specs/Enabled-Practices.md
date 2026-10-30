@@ -19,7 +19,7 @@
 ## Overview
 
 An enabled practice is a development convention a user opts into: spec-driven
-development, a branching model, a build tool, a persistent Coordinator. Turning
+development, a branching model, a build tool, a persistent Spec Index. Turning
 one on changes how Agent Harbor works for that scope — the instructions its agents
 receive, the schedules the server runs, the defaults its workflow commands use.
 
@@ -52,8 +52,9 @@ presentation label; it grants no additional authority.
 - Let practices own scheduled tasks and persistent agents that are created when
   the practice is enabled and reliably retired however it becomes disabled.
 - Ship a standard set: spec-driven development, feature branches, the agents
-  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, the
-  workspace Coordinator, and the Spec Index agent.
+  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, and
+  the Spec Index agent. (The workspace Coordinator was in this set; it is
+  superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager).)
 - Make `ah repo init` populate practice selections through the same model.
 
 ## User Experience
@@ -305,7 +306,7 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 | `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
 | `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
-| `coordinator`             | —                 | disabled | An accumulating `[[persistent_agents]]` part: the workspace Coordinator (`@coordinator`), with its `context-token-budget`.       |
+| ~~`coordinator`~~         | —                 | —        | Withdrawn (2026-10-21): superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager). Not built.                        |
 | `spec-index`              | —                 | disabled | A maintainer schedule and a materialized `[[persistent_agents]]` part (`@spec-index`) answering `ah spec ask`.                   |
 
 `spec-driven-development` is enabled by default because the guidance it carries
@@ -395,6 +396,10 @@ independent of the branching model. A project overlay may provide a different
 `build-tool` practice; two build-tool providers in one scope are a conflict.
 
 ### The Coordinator practice
+
+Withdrawn (2026-10-21) and not built: the [fleet manager](Manager-Agent.md#the-fleet-manager)
+consumes the [workspace feed](Workspace-Feed.md) and takes over this role. The text
+below records what the practice was to contribute.
 
 `coordinator` contributes one accumulating `[[persistent_agents]]` part,
 instantiated per workspace and aliased `@coordinator`: the

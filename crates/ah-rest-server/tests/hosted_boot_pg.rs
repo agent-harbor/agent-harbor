@@ -355,6 +355,7 @@ async fn seed_live_byo_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -2449,6 +2450,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -6613,6 +6615,7 @@ async fn seed_executor_identity(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .unwrap_or_else(|error| panic!("seed executor identity {executor_id}: {error}"));
@@ -7984,6 +7987,7 @@ async fn seed_live_team_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -8299,6 +8303,7 @@ async fn seed_instance_svid(seed: &AnyPool, serial: &str, org_id: &str, instance
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -10547,6 +10552,7 @@ impl ByoCell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record the executor's issued SVID");
@@ -14985,6 +14991,7 @@ async fn record_executor_svid(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's issued SVID");

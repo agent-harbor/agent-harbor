@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M7 credentials on every executor; desktop interface M13-M17
-  :last_updated: 2026-10-25
+  :last_updated: 2026-10-27
   :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; remote sessions attached to and driven from any supported terminal multiplexer through ah session attach; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS; a desktop workstation (tray, desktop app, WebUI) as the graphical interface to the whole fleet.
-  :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+  :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]]
   :END:
 
   Most milestones are OS-independent and are developed and tested on Linux;
@@ -1361,3 +1361,93 @@
 
 *** Outstanding Tasks
     - None.
+
+** M20: Direct launches on an enrolled host reach the hub (FC4 HUBREG)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3 M5
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   A session launched directly on a fleet host (=ah claude ...=) registered
+   with that host's daemon only, so no other machine could list, show, diff or
+   attach to it through the hub (issue
+   =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=).
+   The requirements are AD-AREQ1 to AD-AREQ5 of specs/Auto-Daemonization.md
+   § Authoritative Requirements (operator decision 2026-10-27); the design is
+   § Daemon as local proxy and fleet connection broker (items 1, 5 and 6) and
+   § AHR streaming upstream of that spec, and the routes are
+   =PUT /api/v1/sessions/{id}/direct=, =GET /api/v1/daemon-channel= and
+   =POST /api/v1/daemon-channel/{requestId}= in specs/REST-Service/API.md.
+   Related, not prerequisites: Federated-Remote-Daemon M2/M3
+   (milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) follow the
+   hub's lifecycle feed and broker view/attach from a workstation; this
+   milestone is what puts a direct launch into the hub that feed reads from.
+
+*** Deliverables
+    - [X] Spec: AD-AREQ1 to AD-AREQ5, the per-server upstream steps of § AHR streaming upstream, the reverse stream (broker item 6) and the three routes.
+    - [X] Hub: the direct-session registration route with a durable origin record (=direct_sessions=, both dialects), the origin check on the recording routes of a direct session, and the reverse stream serving attach and diff of a direct session.
+    - [X] Daemon: per enabled =[servers.*]= entry, a persisted outbox of owed registrations, the session's =events.ahr= uploaded from the server's last acknowledged record over the pool connection (paused while it is down, resumed on reconnect and after a daemon restart), a bounded re-registration on an unknown-session answer, finalize at the end; the reverse stream served from the daemon's own terminal and diff. No =ah login= requirement.
+    - [X] Executor =get_session_diff= no longer answers the default workspace's diff for a session it did not launch.
+    - [X] Logs of an interactive session (HUBLOGS, issue =issues/2026-10-29-ah-session-logs-prints-nothing-for-an-interactive-session-locally-and-through-the-hub.org=): =GET /api/v1/sessions/{id}/logs= merges the terminal output rendered from the session's =recording.ahr= with its log entries; the hub asks a direct session's origin for its logs over the reverse stream (=logs= request), and answers =503 origin_unreachable= while the origin is offline; =ah session logs= says on stderr when a session has no log output. Nothing new is uploaded.
+
+*** Verification
+    - test_name: direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
+      description: A direct launch (`ah claude --detach`, fake agent) on a daemon whose catalog names a real `ah server start` hub by `ah servers add --api-key-file` (no `ah login`) is listed and shown by `--server` from another machine, without its working directory; its diff comes through the hub; a read-write attachment through the hub replays the screen and its keystrokes reach the agent, a read-only one types nothing; another origin's registration is `409` and an upload without or with another device id is `403`; once ended through the hub, `ah session logs --server` answers from the hub and the hub's recording equals the host's.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the recording routes not checking the origin ("an upload from None must be refused: 200 OK"), separately with the diff not asked of the origin, with attach not routed to the origin, and with read-only not enforced on hub and daemon
+    - test_name: sessions_reach_every_hub_across_outages_and_restarts
+      description: Two hubs, the second down at launch: the launch is not slowed, hub A has the session at once and hub B once it is up; hub A is killed mid-session while the session receives three prompts, restarted on the same database, and both hubs' recordings end up equal to the host's.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the hub's startup reconciliation writing a stopped event into an uploaded recording (recordings differ), and separately with the outbox created only for servers online at launch (hub B never gets the session)
+    - test_name: a_session_owed_when_the_daemon_stopped_is_paid_by_the_next_daemon
+      description: A session that ran and ended while the hub was down, on a daemon that then stopped, reaches the hub with its whole recording through the next daemon.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the startup scan of owed outboxes disabled
+    - test_name: a_session_the_server_keeps_losing_is_registered_again_a_bounded_number_of_times
+      description: A server answering every append `404` gets the first registration and three more, then nothing.
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the re-registration bound removed
+    - test_name: a_refused_upload_ends_at_once
+      description: A `403` upload is neither retried nor re-registered.
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with 403 treated as retryable
+    - test_name: a_daemon_without_servers_owes_nothing
+      description: A daemon with no `[servers.*]` entry writes no upstream state for its sessions.
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with an outbox written regardless of the pool
+    - test_name: get_session_diff_of_a_session_that_did_not_run_here_is_not_found
+      description: An executor answers `not_found` for the diff of a session it did not launch instead of its default workspace's diff.
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the default_cwd fallback restored
+    - test_name: only_the_requests_origin_may_answer_it
+      description: A reverse-stream answer from another device than the request's is not delivered; requests for an origin without a live stream fail at once.
+      file: crates/ah-rest-server/src/daemon_channel.rs
+      status: passing 2026-10-29 (on agents 647c32bc2); fails with the origin comparison removed from answer_diff (now answer_json)
+    - test_name: direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub (HUBLOGS)
+      description: The same test, extended: while the interactive agent runs, `ah session logs <id>` on the host and `ah session logs <id> --server hub` from the other machine print the marker it painted on its terminal; once it ended, `--json` logs through the hub still carry it (not only the `[exit]` line); with the host's daemon stopped, `--server hub` logs exit non-zero with `503 origin_unreachable` instead of printing nothing.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: passing 2026-10-29 (on agents aab709b42); fails with the terminal output left out of the local logs ("ah ["session", "logs", <id>] must print the agent's terminal output"), separately with the hub not asking the origin (the `--server hub` assertion), and with an unreachable origin answered by an empty list (the offline assertion)
+    - test_name: an_interactive_agents_screen_is_its_log
+      description: A recording with a coloured banner, a cursor-addressed prompt and an error a second later renders to exactly those three lines, stamped with when each was painted, in time order.
+      file: crates/ah-rest-server/src/terminal_logs.rs
+      status: passing 2026-10-29 (on agents aab709b42); fails with the screen not sampled during the replay (every line stamped with the end time)
+    - test_name: a_logs_request_carries_its_query_and_gets_its_answer
+      description: A reverse-stream `logs` request fails at once without a stream, carries its session and query down a live one, and its origin's answer reaches the asker.
+      file: crates/ah-rest-server/src/daemon_channel.rs
+      status: passing 2026-10-29 (on agents aab709b42)
+
+    - Related suites, 2026-10-28 (Linux, loaded shared host): ah-local-db direct_sessions and migration_policy (with PostgreSQL) pass; ah-rest-server lib daemon_channel/recording/direct_session (40) and session_import_api (20) pass; ah-server direct_upstream, server_connection_pool, uploader_flush_block and recorder tests (48) pass; ah-cli session_attach_placement_m6, fleet_credentials_m7, daemon_server_pool and the M20 suites pass. daemon_upstream j2 and j3 hit the test client's 5 s daemon-start deadline on a loaded host with and without this milestone alike (2026-10-29, back to back at load 25-65: j2 failed 5 of 6 runs on the base and 6 of 6 on the branch, j3 1 of 6 and 0 of 6), so the failure predates it; with `--no-rest` the M20 upstream is not constructed. Clippy (`-D warnings`, all targets) on the touched crates and rustfmt are clean. Review, 2026-10-29, rebased on agents 647c32bc2: the M20 suites, direct_upstream_m20, the lib tests above (203), migration_policy and session_import_api with PostgreSQL (24), fleet_credentials_m7 and daemon_server_pool pass; the bounded re-registration and the stale-recording mutations were reproduced (each fails its test, as listed). session_attach_placement_m6 test_attach_split_modes_each_backend and test_attach_on_zellij_when_answers_precede_the_pane reach the 60-70 s termination on that host on agents alone too. The M20 binary takes 50-60 s per test, so .config/nextest.toml gives it five 60 s periods. j2 and j3: issues/2026-10-29-the-m10-upstream-tests-time-out-starting-their-in-process-daemon-on-a-loaded-host.org.
+
+*** Key Source Files
+    - crates/ah-server/src/direct_upstream.rs - The per-server outbox, upload worker and reverse-stream worker; =AppStateLocalSessions=.
+    - crates/ah-server/src/recorder.rs - The aggregator tells the upstream of each session and event.
+    - crates/ah-cli/src/daemon/runtime.rs - Wiring; the M10 uploader serves an explicit =--remote-server= only.
+    - crates/ah-rest-server/src/handlers/direct_sessions.rs, crates/ah-rest-server/src/daemon_channel.rs - The three routes and the reverse-stream registry.
+    - crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-rest-server/src/handlers/recording.rs - Attach and diff of a direct session; the origin check on uploads.
+    - crates/ah-local-db/src/direct_sessions.rs, crates/ah-local-db/migrations/{,postgres/}20261029000100_direct_sessions.*.sql - The origin record.
+
+*** Outstanding Tasks
+    - The fleet end-to-end check (FC11): from another machine, list, show, logs, diff and attach of a session launched directly on a fleet host, against the fleet hub. For logs (HUBLOGS), an interactive =ai --ah-lite claude= session must show its screen text through =ah session logs <id>= locally and with =--server <hub>=, and fail with =origin_unreachable= once the host's daemon is stopped; the hub and the host both need a build with HUBLOGS (the reverse-stream =logs= request is new on both sides). Needs the hub and the host upgraded to a build with this milestone and a =[servers.<hub>]= entry with =api_key_file= on the host.
+    - Operator question: the upload strips the working directory and prompt from the launch metadata only; the session's other records (its conversation events) are uploaded as recorded and can show both. Its terminal output is not uploaded: a direct launch's terminal is in =recording.ahr=, and its =events.ahr= holds no PTY record (0 in the HUBLOGS run of the M20 test); since HUBLOGS the hub asks the origin for logs on request instead. Confirm that this is what Auto-Daemonization.md § Daemon as local proxy item 6 ("never its working directory or prompt") means, or narrow the upload.

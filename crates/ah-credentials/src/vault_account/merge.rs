@@ -401,11 +401,29 @@ pub fn merge_credential_entries(
     };
     let holder = custody_winner(recorded.holder.as_ref(), incoming.holder.as_ref())
         .map(HolderRecord::custody_only);
+    // Fixed when recorded: nobody changes them, except the holder's
+    // re-authentication of the credential (Q85, "Re-authentication"): same id
+    // and label, a new token family recorded with a later `minted_at` by the
+    // same holder; that version's family, `minted_at` and identity stand.
+    let refamily = |from: &CredentialEntry, to: &CredentialEntry| {
+        from.credential.id == to.credential.id
+            && from.credential.minted_at > to.credential.minted_at
+            && !from.credential.family_sha256.is_empty()
+            && from.holder.as_ref().map(|holder| &holder.device)
+                == to.holder.as_ref().map(|holder| &holder.device)
+    };
+    let mut credential = recorded.credential.clone();
+    for (from, to) in [(incoming, recorded), (recorded, incoming)] {
+        if refamily(from, to) {
+            credential.family_sha256 = from.credential.family_sha256.clone();
+            credential.minted_at = from.credential.minted_at;
+            credential.provider_account_sha256 = from.credential.provider_account_sha256.clone();
+        }
+    }
     CredentialEntry {
         format: recorded.format.clone(),
         account: recorded.account.clone(),
-        // Fixed when recorded: nobody changes them.
-        credential: recorded.credential.clone(),
+        credential,
         holder,
         secret: if state == EntryState::Active {
             derived.secret.clone()
@@ -850,6 +868,35 @@ mod tests {
         let merged = merge_credential_entries(&old, &retired, &stamp("dev-x"));
         assert_eq!(merged.entry.state, EntryState::Retired);
         assert_eq!(merged.credential.label, "proxy-host");
+    }
+
+    /// Q85, "Re-authentication": the holder's re-authentication of its
+    /// credential (a later `minted_at`, a new family, the same holder) is kept
+    /// whichever side of the merge it is on; another device's version never
+    /// replaces the family, and a refresh (no new `minted_at`) changes nothing.
+    #[test]
+    fn the_holders_re_authentication_records_the_new_family() {
+        let _log = TestLog::new("vault_merge_reauth_family");
+        let recorded = credential(3, holder("dev-custodian", 1));
+        let mut reauth = recorded.clone();
+        reauth.credential.family_sha256 = "ee".repeat(32);
+        reauth.credential.minted_at = at(30);
+        reauth.credential.provider_account_sha256 = "11".repeat(32);
+        for (a, b) in [(&recorded, &reauth), (&reauth, &recorded)] {
+            let merged = merge_credential_entries(a, b, &stamp("dev-x"));
+            assert_eq!(merged.credential.family_sha256, "ee".repeat(32));
+            assert_eq!(merged.credential.minted_at, at(30));
+            assert_eq!(merged.credential.provider_account_sha256, "11".repeat(32));
+            assert_eq!(merged.credential.label, "proxy-host");
+        }
+        let mut elsewhere = reauth.clone();
+        elsewhere.holder = Some(holder("dev-other", 40));
+        let merged = merge_credential_entries(&recorded, &elsewhere, &stamp("dev-x"));
+        assert_eq!(merged.credential.family_sha256, "dd".repeat(32));
+        let mut refreshed = recorded.clone();
+        refreshed.credential.family_sha256 = "ff".repeat(32);
+        let merged = merge_credential_entries(&recorded, &refreshed, &stamp("dev-x"));
+        assert_eq!(merged.credential.family_sha256, "dd".repeat(32));
     }
 
     /// Q69: two devices' first claims of one family are ordered by the

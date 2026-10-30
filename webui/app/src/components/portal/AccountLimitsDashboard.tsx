@@ -315,21 +315,37 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
 /**
  * The bankable resets (AL27): the count (`3 banked`, `0 banked`, `1
  * available`, `next: 18:00`), marked when stale or unconfirmed; a greyed dash
- * for a provider or account without the feature.
+ * for a provider without the feature, and a plain dash for an account whose
+ * provider has it but whose count was not observed yet.
  */
 function BankableCell(props: { card: AccountCardModel; testId: string }) {
   return (
     <Show
       when={props.card.bankableResets}
       fallback={
-        <span
-          class="text-muted opacity-60"
-          title="This provider reports no bankable resets"
-          data-testid={props.testId}
-          data-supported="false"
+        <Show
+          when={props.card.bankableSupported}
+          fallback={
+            <span
+              class="text-muted opacity-60"
+              title="This provider reports no bankable resets"
+              data-testid={props.testId}
+              data-supported="false"
+            >
+              —
+            </span>
+          }
         >
-          —
-        </span>
+          <span
+            class="text-muted"
+            title="No reset count observed yet"
+            data-testid={props.testId}
+            data-supported="true"
+            data-observed="false"
+          >
+            —
+          </span>
+        </Show>
       }
     >
       {banked => (

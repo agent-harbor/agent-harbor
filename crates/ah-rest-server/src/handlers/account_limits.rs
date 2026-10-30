@@ -242,6 +242,11 @@ async fn read_accounts_from(
     let collectors = store.collector_states(org_id).await?;
 
     for row in windows {
+        // A `load` report (Q86 of `specs/Vault-Account-Credentials-Operations.md`)
+        // carries live sessions, not a limit: no surface renders it.
+        if ah_account_limits::is_load_window(row.values.window_kind, &row.values.scope) {
+            continue;
+        }
         if let Some(entry) = account_entry(&mut accounts, &row.values.account_id, registry_only) {
             entry.windows.push(row);
         }

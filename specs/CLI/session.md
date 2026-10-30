@@ -192,7 +192,14 @@ Where candidates come from:
 - `ah agent monitor --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate lookup is bounded by a short timeout, so an unreachable server
-  cannot stall a command before its normal path.
+  cannot stall a command before its normal path. When the session listing times
+  out or fails and the prefix then matches nothing, the command says so on
+  stderr before its ordinary not-found error, so a transient outage is not
+  mistaken for an unknown id:
+
+  ```text
+  warning: could not resolve session prefix `a7342e21` within 3s (the session store is busy); pass the full id or retry
+  ```
 
 An argument that is already a full id (a canonical UUID, optionally with a
 `.<suffix>`) is used as given, with no lookup — so the suffix after a full
@@ -430,7 +437,7 @@ DESCRIPTION
   `--detail` adds the agent-written sections, which quote the reviewed material
   and are framed as external input rather than as substrate-authored text.
 
-  The concise output states four things beyond the verdict, and all four are
+  The concise output states five things beyond the verdict, and all five are
   substrate-computed (Agent-Notification-Channel.md § "What a run's terminal
   state is derived from, and what the report states"):
 
@@ -446,7 +453,11 @@ DESCRIPTION
     * the run's RESOURCE DISPOSITION, when it is not "released". A run that kept
       or could not release what it allocated says so here, because that is the
       difference between "done" and "done, and something of yours is still
-      allocated", and the next action names it instead of "nothing".
+      allocated", and the next action names it instead of "nothing";
+    * the SHAPE of what there is to read — a few sizes and counts Agent Harbor
+      measured at settle (§ "The shape line" below) — so a reader chooses
+      between stopping here, `--detail`, the log and the diff before spending
+      tokens on any of them.
 
   A session with NO workers — a direct agent launch such as
   `ah codex --detach`, or a command that does its work itself — has no worker
@@ -464,7 +475,8 @@ DESCRIPTION
   message keeps its last 200 lines and 16 KiB, and every escape sequence and
   control character other than newline and tab is removed from it both when it
   is stored and when it is rendered, so an agent's words cannot drive the
-  reader's terminal.
+  reader's terminal. How long the kept message is, and whether the bound cut
+  it, is stated on the shape line.
 
 ARGS
   ID   The session or run id the notification named
@@ -475,6 +487,89 @@ OPTIONS
   --artifacts   Print the run's artifact paths (debugging; not the advertised
                 interface)
 ```
+
+#### The shape line
+
+The concise output is where a reader decides how deep to pull: stop at the
+verdict, read `--detail`, open the log, or diff the branch. The verdict and
+`next:` lines say _what happened_; they do not say _how much there is to read_,
+so a reader who wants to know whether `--detail` is four lines or 16 KiB has
+to fetch it to find out, and every fetch is paid for in context
+(Agent-Notification-Channel.md § "The final report", "Concise by default,
+fuller on request"). The **shape line** closes that gap: one line of numbers
+Agent Harbor measured itself when the session settled, printed after the
+verdict and before the retry line.
+
+```text
+codex ses_01JD8Z succeeded after 3m6s; the agent reports outcome done
+shape: final message 280 B (4 lines); 2 uncommitted files (2 new); diff n/a; 11 turns, 38 tool calls; 0 retries, 0 restarts; stall warnings n/a; log 12 KiB
+next: ah session report ses_01JD8Z --detail — the agent's own report; its exit status does not say whether the work is done
+```
+
+The rules:
+
+- **Substrate-authored only.** Every field is a count or a byte size that Agent
+  Harbor measured; none is parsed out of, or quoted from, agent text. A length
+  measured on the agent's final message is Agent Harbor's fact _about_ that
+  text, not the text, so the line sits above the external banner beside the
+  annotations, and `session.finished` may carry it (Agent-Notification-Channel.md
+  § "What the notification may say, and what it may not"). The test that pins
+  the `session.finished` summary against agent prose pins this line and its
+  clause too.
+- **`n/a`, never `0`, for what was not observed.** A launch whose events were not
+  recorded has no turn count; printing `0 tool calls` for it would send the
+  reader away from `--detail` on a number that was never measured. Every field
+  distinguishes "none" from "not observable for this launch", in the line as
+  `n/a` and in `--json` as `null`.
+- **Measured at settle, kept with the report.** The numbers are fields of the
+  stored report, computed by the settlement that writes it. They therefore
+  answer after the workspace and the log are gone, and the log size matches the
+  file the final message was read from. A launch that settles twice (the inner
+  and the outer settlement) recomputes them and keeps the later observation, as
+  it does the annotations.
+- **Nothing but retries is summed over children.** A fan-out run's line carries
+  what the run itself has — its retries, its log — and `n/a` for the rest; a
+  child's own report has the child's numbers, and the per-child retry line
+  remains the place that lists attempts, budget and remainder.
+- **Derivable at settle, or the capture is named.** Each field below says where
+  its number comes from. A field whose data the settlement cannot yet read names
+  the capture it needs and is `n/a` until that capture ships. No field may be
+  filled in by reading agent output for a number the agent states.
+
+The fields, in the order the line prints them. The key is the `--json` name.
+
+| Field                                             | Definition                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Source at settle                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `final_message_bytes`, `final_message_lines`      | Length of the stored agent-written section — the report file's kept head or the final message's kept tail, after the bounds and the control-character scrubbing above — in bytes and in lines.                                                                                                                                                                                                                                                                 | The stored text; no new read.                                                                                                                                                                                                                                                                                                                                                |
+| `final_message_truncated`                         | `true` when the capture cut the section at its bound (200 lines / 16 KiB). The length _before_ the cut is not stated: the two capture sites would have to return it, a small capture that is deferred.                                                                                                                                                                                                                                                         | The stored flag.                                                                                                                                                                                                                                                                                                                                                             |
+| `uncommitted_files`, `uncommitted_new_files`      | Paths `git status` lists in the session's working copy at settle (staged, unstaged, untracked), and how many of them were not already uncommitted at launch. The same observation, through the same hardened git, as the uncommitted-changes annotation of [Sub-Session-Reporting.md](../Sub-Session-Reporting.md#how-the-result-reaches-the-parent). `n/a` when the check did not run: no working copy on the row, or a repository reported as _not checked_. | The working-copy check the settlement already makes for the annotation.                                                                                                                                                                                                                                                                                                      |
+| `diff_files`, `diff_insertions`, `diff_deletions` | `git diff --numstat` of the working copy against the commit `HEAD` named at launch, so committed work counts as well as uncommitted. A binary file counts as a file and adds no lines.                                                                                                                                                                                                                                                                         | **Needs capture:** the launch-time `HEAD`, recorded with the launch facts beside the uncommitted baseline, and one numstat through the same hardened git at settle. A session the REST server records already has start and end trees in its git inspection store (`ah session diff`), which is the same number by another route. `n/a` until the launch `HEAD` is recorded. |
+| `turns`, `tool_calls`                             | Agent turns and tool calls in the session's event record (`events.ahr`). A turn is what the analytics crate counts as one, so this report, `ah session cost` and the analytics views agree on the number; a tool call is one `ToolUse` event. `n/a` when the launch has no event record, which is the case when no native session file was discovered.                                                                                                         | One pass over the event record at settle, counting by event kind without decoding payloads.                                                                                                                                                                                                                                                                                  |
+| `retries`                                         | Retries delivered to children, summed — the same number the per-child retry line lists. `0` for a direct launch, which has no children.                                                                                                                                                                                                                                                                                                                        | The report's own attempts.                                                                                                                                                                                                                                                                                                                                                   |
+| `restarts`                                        | Restarts Agent Harbor performed or absorbed on this session's behalf: supervised recovery attempts ([Agent-Session-Supervision.md](../Agent-Session-Supervision.md) § "3. Durable supervision record"), dispatcher restarts, anti-halting resumes, proxy credential rotations and absorbed rate limits. Named separately from retries, which are nudges to a child, and never summed with them. `n/a` without an event record.                                 | The same event-record pass, plus the recovery ledger.                                                                                                                                                                                                                                                                                                                        |
+| `stall_warnings`                                  | How many stall-class conditions — `session.slow`, `stall.concluded`, `process.timeout`, `loop.detected`, `thinking.stall` — were published for this session on its notification recipient's queue, retracted entries included: `session.slow` is retracted by the finish itself, so a live read would always say none. `n/a` when no monitor was watching, or the recipient's queue cannot be read at settle.                                                  | A scan of the recipient's queue by this session's correlation ids, including retracted entries, at settle.                                                                                                                                                                                                                                                                   |
+| `log_bytes`                                       | Size of the detached log at settle, the file the final message was read from. `n/a` for a launch without one, such as an interactive TUI in the foreground.                                                                                                                                                                                                                                                                                                    | One `stat` at settle; stored so the number survives log rotation and GC.                                                                                                                                                                                                                                                                                                     |
+
+**`--json`.** The global `--json` prints the stored report document, and the shape
+is its `shape` object with the keys above. An unobserved field is `null`. A
+report written before the field existed has no `shape` object, and a reader
+treats its absence as "nothing observed", not as an error: the on-disk document
+and `--json` are the same serialization, so what a later reader sees is exactly
+what was stored.
+
+**`session.finished`.** The event's summary ends with a shape clause so a watching
+orchestrator has the shape without a second command. It is a clause inside
+`summary`, not a field of the event, and it is kept to the numbers that change a
+pull decision — files changed (the diff count when recorded, otherwise the
+uncommitted count, labelled as such), insertions and deletions when recorded,
+turns, retries, and whether a stall warning fired. The reasons for both choices
+are recorded in Agent-Notification-Channel.md § "What the notification may say,
+and what it may not".
+
+**Elsewhere, later.** `ah session list` and `ah session show` could show the same
+numbers once the REST session activity type carries them; that is a shared API
+contract change with its own line in `specs/REST-Service/API.md`, and is not part
+of this section.
 
 ### ah session cost
 
@@ -665,6 +760,16 @@ ah session logs <SESSION_ID> [OPTIONS]
 
 DESCRIPTION
   Stream or tail session logs.
+
+  The logs are the session's log entries and, for a session run under a
+  terminal, its terminal output as text, one line per rendered terminal line,
+  in time order (`GET /api/v1/sessions/{id}/logs`, REST-Service/API.md § Logs
+  and Events). An interactive agent writes no log entry of its own — it talks
+  to its user through its terminal — so its logs are what its screen showed.
+  Through a server, a session that runs on another machine (a direct session)
+  has its logs asked of that machine; while it cannot be reached the command
+  fails with `origin_unreachable` instead of printing nothing. Without --json
+  and --follow, a session with no log output at all says so on stderr.
 
 OPTIONS
   -f, --follow   Follow log output
@@ -947,6 +1052,55 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
+### ah session import
+
+```text
+ah session import <SESSION_FILE> [--agent <AGENT>] [--output <AHR>] [--json]
+ah session import --upload [<SESSION_FILE>] [--agent <AGENT>] [--server <NAME|URL>]
+                  [--all | --since <DATE>] [--agents <AGENT,...>] [--dry-run] [--json]
+```
+
+DESCRIPTION
+Without `--upload`, converts one native session file to a local AHR file
+(Fleet-Session-Archive.md §3, "Upload format"), with its Claude Code
+sub-agents beside it.
+
+With `--upload`, imports this host's native sessions into a central server as
+imported sessions (Fleet-Session-Archive.md §3, "Bulk import"): it discovers
+the stores as `ah session-file audit` does, converts each session the server
+lacks, registers it (`POST /api/v1/sessions/import`) and uploads the frames
+past the server's acknowledged sequence. Per-file state under
+`$AH_HOME/session-import/` makes a re-run upload only grown or rewritten
+sessions, and a killed run resumes. Left out: files written within the last
+60 seconds, Agent Harbor's own agent homes, `[import] exclude`, Agent
+Harbor's own test sessions, and sessions the recorder listed as recorded by
+Agent Harbor. A `SESSION_FILE` given with `--upload` is imported alone.
+
+```text
+OPTIONS
+  --upload               Upload to a central server what it lacks
+  --server <NAME|URL>    The server (default: [import] server, else the
+                         default enrollment's server); its API key or ah
+                         login session authenticates, else the enrollment
+                         daemon's session-import token
+  --all                  Every session, not only those changed since the
+                         last completed run
+  --since <DATE>         Only sessions changed at or after DATE (RFC 3339,
+                         or YYYY-MM-DD for midnight UTC)
+  --agents <AGENT,...>   Only these formats (default: all)
+  --dry-run              Report what would be uploaded; contact no server
+                         and write nothing
+  --json                 (global) The report as JSON
+                         (schema ah.session-import-upload.v1)
+```
+
+The report counts sessions per action (`created`, `appended`, `reimported`,
+`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
+`failed`), exclusions per reason and files left out per reason. The exit
+status is non-zero when a session failed to upload; a session the converter
+refuses does not fail the run. Bandwidth, concurrency and IO priority are
+the `[import]` section's (Configuration.md).
+
 ### ah session-file
 
 ```text
@@ -970,8 +1124,11 @@ use.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
-`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
-read-only formats: they are sources of `convert`, never targets. A `zed`
+`windsurf`, `zed` and `muse`. Copilot, Cursor, Copilot Chat, Windsurf, Zed and
+Muse are read-only formats: they are sources of `convert`, never targets. A
+`muse` source is a Muse Code session log,
+`$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<id>/session.jsonl`
+([docs/research/Muse-Session-File-Format.md](../../docs/research/Muse-Session-File-Format.md)). A `zed`
 source is Zed's `threads/threads.db` or its legacy LMDB store
 `threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
 most recently updated thread with messages is read), or a text thread
@@ -1102,6 +1259,7 @@ remote commands.
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
+ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
@@ -1109,7 +1267,17 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
-`show` has alias `get`, and `logs` has alias `tail`. If no prompt input is
+`show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
+prints the turns of the session around the turns that match QUERY, from the
+server's session index (`GET /api/v1/sessions/{id}/excerpt`,
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4), `--context`
+turns (default 2) on each side of each match; `--json` prints the excerpt
+as the server answered it. On this machine's daemon the excerpt is a data
+endpoint of the `session-history` source, so without `--api-key` or
+`--bearer-token` the command presents the same data credential as `ah search
+--sessions` (a session's capability token, else a GUI token minted over the
+control socket for the run); the daemon charges it as one transcript read,
+masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
 
@@ -1213,6 +1381,12 @@ Transport selection:
   follower protocol verbatim. This is the route to a session launched directly
   from a terminal, whose recorder serves no session socket.
 
+- **Through the local daemon (remote sessions).** With no explicit target and
+  no session socket on this machine, a running daemon is asked where the
+  session runs; a session on a connected server is viewed read-only through
+  the daemon's elevated stream of it (its PTY frames; typed keys are dropped).
+  See [Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering).
+
 If no transport reaches the session, `ah session view` exits with an error that
 names each route it tried, before opening the viewer.
 
@@ -1294,6 +1468,14 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
+
+**Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
+configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
+first ask a running local daemon where the session runs; a session on a
+connected server is served over the daemon's pooled connection to it and printed
+exactly as a local one, a session on an offline server fails with that server's
+connection state, and everything else takes the path described here
+([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
@@ -1474,6 +1656,26 @@ session?", which is a question about the ledger, and a reader who needs to know
 what is _running_ must not read the count as that. The two coincide for every
 `ah`-mediated fan-out and can differ for an agent that brought its own.
 
+<a id="observed-sub-agents"></a>
+
+#### Observed sub-agents
+
+☐ Proposed (2026-10-23). The gap described above — a worker an agent starts through
+its own tooling is not in the DAG — is closed for display, not for control.
+`ah session tree --observed` adds, under each session, the sub-agents its
+third-party agent started for itself, as leaves marked `observed`:
+
+- they are recognized from the session's captured LLM traffic (the sub-agent marker
+  the proxy already reads, such as Claude Code's `x-claude-code-agent-id`) and from
+  the agent's native session files (sub-agent transcripts);
+- each shows its agent-given name or description, its state (active while its
+  requests continue, ended when its transcript closes) and its token usage;
+- they are not sessions: they have no id that `ah session` commands accept and cannot
+  be prompted or stopped; `--json` gives them `"kind": "observed"`.
+
+The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
+([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+
 #### Branching / Forking Agent-Native Sessions
 
 When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
@@ -1539,6 +1741,126 @@ command waits for the fork to end. When it expires, the fork is cancelled and
 released, nothing is printed to stdout, and the command exits with an error. The
 fork mechanism per agent is specified in
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
+
+### Planned Changes: Manager Visibility
+
+☐ Proposed (2026-10-21). A manager that learns what sessions are doing by scraping
+their terminals spends its context on noise and still misreads them: a dim
+suggested prompt looks like typed input, a pane outlives the work it showed, and a
+session that finished everything it could while waiting on three decisions looks
+the same as one that failed. These commands give managers
+([Manager-Agent.md → Reading structured status](../Manager-Agent.md#reading-structured-status-not-screens))
+and the operator the same facts as records. Each is concise by default, takes
+`--json`, and works on any session the caller can see, local or on any connected
+server.
+
+<a id="ah-session-status"></a>
+
+#### ah session status
+
+```text
+ah session status <SESSION_ID>... [OPTIONS]
+
+DESCRIPTION
+  Structured status of a session, derived from what the substrate records:
+  nothing in it is written by a model for this command.
+
+OPTIONS
+  --review          Also print the task's review record (spec changes, tests,
+                    implementation details, key source files), as the WebUI
+                    review sidebar shows it
+  --children        Include each sub-session's one-line status
+  --json            Machine-readable output
+```
+
+| Field               | Derived from                                                                                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goal`              | The session's description, else the first line of its task prompt                                                                                                                           |
+| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                     |
+| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                        |
+| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                       |
+| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                    |
+| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                              |
+| `last_landed`       | The newest commit of the session reachable from a tracked branch ([Workspace Feed](../Workspace-Feed.md)), with its subject and time; and the count of the session's commits not yet landed |
+| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                           |
+| `manager`           | The campaign manager that launched or owns it                                                                                                                                               |
+
+A session's **stored summary** is a one-line status for sessions without a plan,
+written with `ah session summary <SESSION_ID> --set <TEXT>` by the session itself
+or by its manager (the Summary refresh situation of
+[Manager-Agent-Invocations.md](../Manager-Agent-Invocations.md#-summary-refresh)).
+It is a durable record with its own timestamp, never generated on read.
+
+#### ah session transcript
+
+```text
+ah session transcript <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  The session's conversation: the prompts it received (with their senders),
+  the agent's messages, the questions it asked and the answers it got. Tool
+  calls are one line each (name, target, exit status), or omitted.
+  `ah session logs` is the raw output stream; this is the readable dialogue.
+
+OPTIONS
+  --turns <N>            Only the last N turns (default: 10)
+  --since <TIME|EVENT>   Only turns after a time or a session event id
+  --no-tools             Omit tool-call lines
+  --questions            Only questions and their answers
+  --json                 One object per turn
+```
+
+The agent's words are framed as external content, under the same banner as the
+agent-written sections of `ah session report`.
+
+#### ah session diff (additions)
+
+```text
+  --base                 Diff from the commit the session started from to its
+                         current state, committed and uncommitted
+  --landed               Only the changes of the session's commits that are
+                         reachable from a tracked branch
+  --commits              List the session's commits instead of a diff, each
+                         marked landed, pushed or local
+```
+
+#### ah session list (additions)
+
+```text
+  --waiting              Only sessions with an open inbox item, oldest first
+  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
+  --executor <ID>        Only sessions placed on that executor
+  --managers             Only manager sessions (fleet and campaign managers)
+```
+
+<a id="ah-session-rewind"></a>
+
+#### ah session rewind (`FM-AREQ31`)
+
+```text
+ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [OPTIONS]
+
+DESCRIPTION
+  Rewind a session's conversation history and working tree snapshot to a clean
+  earlier checkpoint or commit, discarding subsequent turns and uncommitted or
+  superseded branch work, and optionally deliver an updated premise prompt so
+  the session resumes from the clean state.
+
+  Used by the Manager Agent when an upstream spec/AREQ change, operator
+  distillation, or sibling campaign invalidates the premise an in-flight worker
+  was building on, avoiding sunk-cost continuation on an obsolete trajectory.
+
+OPTIONS
+  --to <COMMIT|CHECKPOINT_ID>
+                         Target git commit SHA or Agent Harbor filesystem/turn
+                         checkpoint ID to restore.
+  --prompt <TEXT>        Prompt delivered immediately after rewind (e.g. citing
+                         the updated spec or AREQ and instructing the agent how
+                         to proceed from the restored state).
+  --keep-branch-backup   Preserve the pre-rewind git ref under
+                         refs/ah-rewound/<session-id>/<timestamp> (default: true).
+  --json                 Machine-readable output.
+```
 
 ---
 

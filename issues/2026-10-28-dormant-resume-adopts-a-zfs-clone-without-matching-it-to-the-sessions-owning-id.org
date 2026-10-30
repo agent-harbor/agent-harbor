@@ -1,0 +1,110 @@
+#+TITLE: Dormant-session resume re-mounts and adopts an unmounted ZFS clone by mountpoint prefix and self-consistency alone, without matching the clone's owning branch/lease id to the resuming session's intent row
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-28
+  :observed_in: source read at `agents` b7ef9d41e29 (immediately after the fix for [[file:2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org][the 2026-10-25 dormant-resume-remount issue]] landed); not reproduced live
+  :area: `crates/ah-rest-server/src/resume_machinery.rs` (resume clone re-mount, `remount_unmounted_clone` / `parse_zfs_clone_identity`), `crates/ah-fs-snapshots-daemon/src/operations.rs` (`zfs_resource_matches_stable_identity`)
+  :END:
+
+* Observed
+
+  The dormant-resume remount path added in b7ef9d41e29 adopts a surviving but
+  unmounted ZFS clone when, and only when:
+
+  1. the recorded session workspace path does not resolve to a mounted
+     filesystem, and
+  2. a read-only =zfs list= names an unmounted =…-ah_branch_= clone whose
+     recorded =mountpoint= is a path-component prefix of that workspace path, and
+  3. that clone's own =ah:= properties are *self-consistent* — every =ah:=
+     property is =source=local= (so inherited props are refused), the
+     =ah:branch= agrees with the name-embedded branch uuid, =origin= contains
+     =@=, and =ah:lease-expires= is positive
+     (=parse_zfs_clone_identity=, =resume_machinery.rs:320,336,353=).
+
+  What it never does is check that the clone belongs to *the session being
+  resumed*. The clone's identity is read back off the dataset and then handed
+  to the daemon as the =clone_zfs_owned= request, so the daemon's
+  =zfs_resource_matches_stable_identity= (=operations.rs:1370=) compares the
+  dataset against a request minted from that same dataset — a tautology on this
+  path (the request is read off the dataset at =resume_machinery.rs:109-116=).
+  The resuming session's own recorded owning branch / lease id is never
+  compared to the clone's. Any self-consistent =…-ah_branch_= clone whose
+  recorded mountpoint prefixes the (trusted) workspace path is adopted and
+  mounted, whichever session or branch actually owns it.
+
+  In normal operation this is benign — clone mountpoints are per-branch and
+  path-preservation gives each session a distinct workspace path, so the
+  prefix match is in practice a path match — and minting a decoy
+  self-consistent =-ah_branch_= dataset requires ZFS-admin rights on the host.
+  So this is a missing identity guard (defence in depth and reconstruction
+  correctness after a restored/stale DB), not a live exploit.
+
+* Expected
+
+  [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]
+  § 2, invariant *R3 — Make resources self-describing for discovery* (:182-194):
+  every created resource carries *its owning branch/lease id* precisely "so a
+  discovered resource can be matched back to its intent row even if R2's
+  write-back never happened" (:184-185). The failure-mode catalog makes the
+  obligation concrete: a resource discovered during recovery is *adopted into
+  its intent row* by matching its owning id / =ah-owner= tag (:208), "Adopt by
+  tag (R3), never blind re-create" (:207), and name/id reuse is guarded by
+  comparing creation time to the intent's time (:212).
+
+  So a resume that re-attaches a discovered clone must match that clone's
+  recorded owning branch/lease id (and, per :212, its creation/lease window)
+  against the resuming session's intent row before adopting it — not merely
+  confirm the clone is internally self-consistent and that its mountpoint
+  prefixes a trusted path. Matching back to the intent row is the whole point
+  of R3 recording the owning id on the resource.
+
+* Evidence (code, read at `agents` b7ef9d41e29)
+
+  - =remount_unmounted_clone= (=resume_machinery.rs:168=) early-returns
+    =Ok(workspace)= when the path is present (:169) or no unmounted clone's
+    mountpoint prefixes it (:175); otherwise it adopts the first such clone.
+    The predicate is "mountpoint prefixes the workspace path" + the
+    self-consistency parse — the resuming session's owning id is not an input.
+  - =parse_zfs_clone_identity= (=resume_machinery.rs:320=) enforces only
+    intra-dataset consistency (local-source props :336, name/branch agreement
+    :353); it has nothing to compare the dataset against.
+  - The daemon identity check =zfs_resource_matches_stable_identity=
+    (=operations.rs:1370=) is real for other callers but tautological here,
+    because the request it validates is read off the very dataset it validates
+    (=resume_machinery.rs:109-116=).
+  - Secondary: the remount post-condition =!remounted.is_dir()= guard
+    (=resume_machinery.rs:195-203=) — which names the clone and the
+    =zfs mount <clone>= recovery — has no unit test, though the detection,
+    identity-parse and orchestration paths each do (17/17 lib tests pass with
+    the =zfs= feature at this tip).
+
+* Suggested direction
+
+  1. Thread the resuming session's recorded owning identity (branch id and
+     lease id — the same fields =WorkspaceInfo= / =resource_intents= already
+     carry for the session) into =remount_unmounted_clone=, and require the
+     candidate clone's =ah:branch= / lease id to equal them before adopting.
+     A clone that prefixes the path but carries a different owning id is *not*
+     this session's workspace: refuse it with a message that names both ids,
+     rather than silently adopting it.
+  2. Per R3's name/id-reuse guard (:212), also compare the clone's lease /
+     creation window to the intent's, so a recycled branch id cannot match an
+     older intent.
+  3. Add the missing regression for the =is_dir()= post-condition failure
+     branch (:195-203): a daemon reply whose mountpoint is absent must surface
+     the clone-named recovery error, not proceed.
+
+  All read-only / validation-only; no change to the happy path or to the
+  non-ZFS stub.
+
+* Related
+
+  - [[file:2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org][2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org]]:
+    the parent — this issue is the identity-match hardening of the remount path
+    that issue introduced.
+  - [[file:2026-10-27-session-scoped-executor-identities-are-not-capped-at-their-lease.org][2026-10-27-session-scoped-executor-identities-are-not-capped-at-their-lease.org]]:
+    a sibling lease-identity gap on the executor side.
+  - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]
+    § 2 (R3, :182-194) and § 3 failure-mode catalog (:207-212).

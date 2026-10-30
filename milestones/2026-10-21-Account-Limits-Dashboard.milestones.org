@@ -4925,6 +4925,31 @@
     vitest 69 of 69; tsc clean; clippy =-D warnings --all-targets= on the six
     crates clean.
 
+    Review follow-up (2026-10-28). Two test gaps closed, no production
+    change:
+    - *R1, the surfaces do not wait.* While a stale-triggered refresh is
+      held open, =GET /api/v1/account-limits= answers at once with the
+      account's =refreshing= (trigger =stale=, the collector, the start) and
+      drops it once the refresh ends:
+      =e2e_the_list_answers_at_once_while_a_stale_refresh_is_held_open=
+      (=crates/ah-rest-server/tests/account_limits_api.rs=, a =HeldCollector=
+      gate; the server fixture now keeps the installed scheduler). Plain
+      =ah credentials status= (no =--refresh=) returns while the daemon's
+      own stale refresh is held open by a loopback provider that never
+      answers, its row reading =refreshing…=:
+      =e2e_plain_status_does_not_wait_for_a_refresh_in_flight=
+      (=crates/ah-cli/tests/credentials_status.rs=, =HeldProvider=; the
+      trigger is turned on after the daemon starts so the call's 20 s
+      timeout cannot run out first; the run took 0.1 s).
+    - *R2, Gemini.* =test_stale_gemini_readings_trigger_a_quota_free_refresh_without_refresh_enabled=
+      mirrors the Claude case through Code Assist's =loadCodeAssist= /
+      =retrieveUserQuota= on the fixture provider.
+    Runs (2026-10-28, cargo nextest under =scripts/nix-env.sh=, SQLite; no
+    PostgreSQL leg, as disk was below 60 GB): ah-rest-server
+    =account_limits_auto_refresh= and =account_limits_api= 33 of 33;
+    ah-cli =credentials_status= 18 of 18; clippy =-D warnings= on the three
+    test targets and rustfmt clean. The just-recipe legs remain pending.
+
 *** Deliverables
     - [X] =[credentials.account-limits]= =auto-refresh= (default on) and =auto-refresh-after= (15m), and =[credentials.account-limits.probe]= (=enabled=, =min-interval=, =stale-after=, =max-per-day=, =exclude-accounts=) in =crates/ah-config-types/src/account_limits.rs= (=ProbeConfig=, =ProbeSettings=, =ProbeLayer=, =resolve_probe=); defaults by the floored =fallback-exercise.device-class= (production off/1h/6h/4, development on/15m/1h/48); the five probe keys declared with =security_critical_keys!= (=BoolSafe(false)=, three =TrustedScopesOnly=, =GrowIsTightening=); the daemon resolves them from every layer (=settings_from_config=); documented in specs/Configuration.md and specs/configuration-keys-inventory.md.
     - [X] The scheduler's stale turn (=AccountLimitsScheduler::stale_turn=, =stale_reading=, =active_paths=): every tick, with or without =refresh-enabled=, a stale (or never-read) account whose newest window is at least =auto-refresh-after= old walks its active paths cheapest first, each path at most once per =auto-refresh-after=, under backoff, the stop, pacing and the per-host cap; rule 5 skipped; no exercise.
@@ -5687,6 +5712,39 @@
        per-window meters, the provenance, the Refresh button and the
        credential sit in the row's detail, so the tests that use them first
        open the row.
+
+    Review follow-up (2026-10-28):
+    - *R13, defect.* The Bankable column showed the greyed "This provider
+      reports no bankable resets" dash for a Claude or Codex account whose
+      count was not observed yet. The view model now exports
+      =providerHasBankableResets= and gives each card =bankableSupported=;
+      the cell keeps the greyed dash (=data-supported="false"=) for a
+      provider without the feature and shows a plain dash titled "No reset
+      count observed yet" (=data-supported="true"=, =data-observed="false"=)
+      otherwise. Spec § WebUI dashboard "Dense table" item 5 and the row
+      detail's =bankableResets= sentence state both cases. Issue:
+      =issues/2026-10-28-the-account-limits-table-calls-an-unobserved-claude-or-codex-bankable-count-unsupported.org=.
+      Tests (red before the fix, green after): =account-limits-vm.test.ts=
+      "tells \"not observed yet\" from \"no such feature\" (R13)",
+      =AccountLimitsDashboard.test.tsx= "shows a Claude or Codex account
+      without a reading as not observed yet, not unsupported (R13)".
+    - *R8, test gap.* =account-limits-page.test.tsx= "follows the daemon's
+      own stale refresh: Refreshing…, then the new reading (AL25/AL26)":
+      an unattended =refresh_started= (trigger =stale=) marks the row
+      "Refreshing…", and =window_updated=, =refresh_finished= and
+      =refresh_recorded= give it the new 5-hour reading, fresh, with the
+      last refresh line; no POST is sent.
+    - *Spec drift.* specs/WebUI-PRD.md § Account Limits Page describes the
+      dense table, the 5h underutilization default and the other orders;
+      specs/REST-Service/API.md documents =pacing= and =created_at_ms=.
+    - *R15, not done.* The Playwright harness (=webui/e2e-tests/start-servers.sh=)
+      wraps itself in an ephemeral PostgreSQL whenever the platform
+      submodule is checked out, which this worktree's disk rule forbids, so
+      no narrow-viewport assertion was added unrun; the responsive step
+      stays with the NEEDS-LIVE visual check.
+    Runs (2026-10-28): vitest view model, component and page 118 of 118;
+    =tsc -b --noEmit=, eslint (app and the shared view model) and prettier
+    clean.
 
 *** Deliverables
     - [X] Issue: =issues/2026-10-27-the-account-limits-dashboard-cannot-order-accounts-by-pacing-and-its-cards-are-not-dense.org= (searched first: no record of a pacing order or a dense table; grounded in § WebUI dashboard and AL-AREQ1/4/8; the CRED-SEL / MAS cross-reference).

@@ -3243,6 +3243,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     })
 }
 

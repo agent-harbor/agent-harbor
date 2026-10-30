@@ -367,10 +367,15 @@ mod tests {
     #[test]
     fn test_prompt_program_runs_isolated_and_fails_loudly() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // `wc -l | tr -d ' '`: BSD `wc` pads its count to a fixed width, so on
+        // macOS the unquoted substitution word-split into two `echo` arguments
+        // and printed `cwd-entries: 0` -- which this test then read as a
+        // non-empty working directory. GNU `wc` prints `0` with no padding, so
+        // the same assertion passed on Linux and failed on aarch64-darwin.
         let program = write_program(
             dir.path(),
             "probe.sh",
-            "#!/bin/sh\nenv | sort\necho cwd-entries:$(ls -A | wc -l)\ncat\n",
+            "#!/bin/sh\nenv | sort\necho cwd-entries:$(ls -A | wc -l | tr -d ' ')\ncat\n",
         );
         let runtime = PromptProgramRuntime::new("/usr/bin:/bin:/run/current-system/sw/bin");
         let input = serde_json::json!({"role": "reviewer", "tier": "lite"});
@@ -500,7 +505,15 @@ mod tests {
                 detached_pid.display()
             ),
         );
-        let output = run_prompt_program(&detached, &input, &runtime).expect("the program succeeds");
+        // Not `runtime`: its 1 s deadline is the *subject* of the case above and
+        // merely incidental here, where the program exits at once and the
+        // assertion is about the grandchild being killed anyway. On a shared CI
+        // runner forking a shell, writing the pid file and draining the pipe
+        // overran that second, so the run this case needs to succeed came back
+        // `TimedOut { seconds: 1 }`. The deadline it does not test gets room.
+        let patient = PromptProgramRuntime::new("/usr/bin:/bin:/run/current-system/sw/bin")
+            .with_timeout(Duration::from_secs(30));
+        let output = run_prompt_program(&detached, &input, &patient).expect("the program succeeds");
         assert_eq!(output, "done\n");
         let pid = std::fs::read_to_string(&detached_pid).expect("the program recorded its sleep");
         let pid = pid.trim();

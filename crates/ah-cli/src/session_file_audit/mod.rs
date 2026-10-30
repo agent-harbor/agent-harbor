@@ -13,14 +13,14 @@
 //! of each failure class ([`report`]); records are described by
 //! [`structure`] only. Agent Harbor's own test sessions in the real stores
 //! (`ah_agents::session_pollution`) are counted apart. The other exclusion
-//! of §3, sessions Agent Harbor itself recorded, needs the recorder's
-//! ledger and is built with the upload (FSA6).
+//! of §3, sessions Agent Harbor itself recorded, is applied by the upload
+//! (`crate::session_import_upload`), not by the audit.
 
 mod crash_dumps;
-mod discovery;
+pub(crate) mod discovery;
 mod phases;
 mod report;
-mod session_audit;
+pub(crate) mod session_audit;
 mod structure;
 mod worker;
 
@@ -187,6 +187,7 @@ pub(crate) fn run_audit(options: &AuditOptions) -> Result<report::AuditReport> {
             timeout_secs: options.file_timeout_secs,
             now: SystemTime::now(),
             roots: &roots,
+            excluded_roots: &[],
         },
     );
     let mut sessions: Vec<AuditedSession> = plan.settled.clone();

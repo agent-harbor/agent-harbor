@@ -1,0 +1,25 @@
+{
+  "muse_version": "Muse Code 1.4.8 (1.4.8-R6256.1)",
+  "build_sha": "d1d1e4cfeb",
+  "msp_schema_fingerprint": "sha256:4e3200c3c9dc0cd7919d11022630d43f9bc1c5cdda375381e90b0183b5665069",
+  "msp_schema_version": 1,
+  "generated": "2026-10-27",
+  "notes": "Written by the real muse binary in a synthetic HOME (file credential backend, invented META_API_KEY, no account). Only the synthetic HOME prefix was rewritten to /home/muse-fixture, in plain records; transaction frames are byte-for-byte as written (they held no path). All content is invented. See docs/research/Muse-Session-File-Format.md.",
+  "fixtures": {
+    "echo/session.jsonl": {
+      "provider": "echo (offline, deterministic)",
+      "commands": [
+        "muse exec --provider echo --json --approval-mode never --approval-judge off --trust-workspace --disable-reminders --no-foreign-personal-context 'Say hello to the invented fixture'",
+        "muse exec --provider echo --json --approval-mode never --approval-judge off --trust-workspace --disable-reminders --no-foreign-personal-context --session-id <that session> 'Second invented turn'"
+      ]
+    },
+    "tools/session.jsonl": {
+      "provider": "meta, pointed with --base-url at llm-api-proxy test-server --agent-type muse",
+      "scenario": "tests/scenarios/e2e/muse-session-tools.yaml",
+      "workspace_files": {"notes.txt": "The code word is periwinkle.\n"},
+      "commands": [
+        "muse exec --base-url http://127.0.0.1:<port>/v1 --json --approval-mode never --approval-judge off --trust-workspace --disable-reminders --no-foreign-personal-context 'Read notes.txt and missing.txt, then write the code word to summary.txt'"
+      ]
+    }
+  }
+}

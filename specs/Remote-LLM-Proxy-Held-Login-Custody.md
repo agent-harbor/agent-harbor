@@ -464,6 +464,18 @@ state_changed_at}`, where `state` is `ok`, `refreshing`,
   ids, a public-key fingerprint and states only, never a token or a token
   hash. The proxy pushes it again when a held login is added or removed or
   its state changes. `ah servers proxy status` prints it on any device.
+  ✓ Since phase 3 of
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md#implementation-notes-phase-3)
+  (2026-10-27) the registration also carries `custodian`: the health of the
+  custodian's unattended sync (`custodian_sync` `ok`, `stale`, `failing` or
+  `never`, with the time of its last success) and of the limit view the
+  proxy reads (`limit_view` `fresh`, `stale` or `missing`, its `written_at`,
+  and why the sync wrote none: `no_sync_server`, `sync_server_unreachable`),
+  read from the store's `custodian-sync.json` and
+  `account-limits-view.json` (decisions Q75, Q86). States and times only. A
+  server from before the field refuses it; the proxy then registers without
+  it. `held_accounts` lists only the logins the store's view of the vault
+  lets the proxy serve (Q76).
 
 ## Verification
 

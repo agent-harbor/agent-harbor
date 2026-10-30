@@ -1314,6 +1314,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-platform-api",
+ "ah-plugin-host",
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
@@ -1901,6 +1902,8 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "config-core",
  "data-encoding",
@@ -1928,6 +1931,7 @@ dependencies = [
  "toml 0.8.2",
  "toml_edit 0.20.2",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "which 7.0.3",
@@ -2172,6 +2176,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "quinn",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2355,6 +2360,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "ci-skip-tracker",
  "dirs 5.0.1",
  "dunce",
  "ethereum_ssz",
@@ -2373,6 +2379,7 @@ dependencies = [
  "tracing",
  "which 7.0.3",
  "windows-sys 0.59.0",
+ "winfsp-sys 0.12.1+winfsp-2.1",
 ]
 
 [[package]]
@@ -2637,6 +2644,22 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-key-custody"
+version = "0.6.16"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "libc",
+ "secret-service",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3128,9 +3151,12 @@ dependencies = [
 name = "ah-plugin-host"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-proc-contain",
  "blake3",
+ "config-core",
  "libc",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
  "sysinfo",
@@ -3272,6 +3298,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-rest-api-contract",
  "ah-safety-harness",
+ "ah-vault-crypto",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",
@@ -3563,6 +3590,7 @@ dependencies = [
  "ah-extensions",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
  "ah-ipc",
@@ -3961,6 +3989,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "dirs 5.0.1",
  "fs2",
@@ -3969,6 +3998,7 @@ dependencies = [
  "libc",
  "quinn",
  "rcgen",
+ "reqwest 0.12.28",
  "rustls 0.23.40",
  "serde",
  "serde_json",
@@ -4185,7 +4215,9 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
@@ -7161,6 +7193,7 @@ dependencies = [
  "ah-config-types",
  "anyhow",
  "config 0.14.1",
+ "dunce",
  "fs2",
  "jsonschema 0.17.1",
  "libc",
@@ -12208,6 +12241,7 @@ dependencies = [
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",
+ "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
  "brotli 8.0.3",
@@ -12256,6 +12290,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which 7.0.3",
+ "windows-sys 0.60.2",
  "x509-parser 0.16.0",
  "zeroize",
  "zstd",

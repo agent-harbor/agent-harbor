@@ -192,3 +192,287 @@
    compile with a single build job, antivirus scanning of the target
    directory, or the runner's disk. The step printed nothing, and the second
    log is gone.
+
+* 2026-10-28: the shards now fail earlier, and the obvious fix is wrong
+
+  :PROPERTIES:
+  :recorded: 2026-10-28
+  :observed_in: promotion PR #658, runs 40318704437 and 40337148530 (all three shards)
+  :area: `reprobuild-llm-agent-packages` pins, `repro_interface_artifacts`, ci.yml:1512
+  :END:
+
+  The two hangs above are no longer what ends these shards. All three now fail
+  in *step 6*, =Set up the Reprobuild dev environment=, about 16 minutes in and
+  long before Playwright or =yarn=:
+
+  #+begin_example
+  Error: unhandled exception: provisioning contribution interface mismatch for
+  package "claude-code" from "github:metacraft-labs/reprobuild-llm-agent-packages":
+    expected f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8,
+    active   31fbc6e0b04645142f52d7c1237134929e9a015ec9c50ebed5dbe492d5a91c7e
+  ##[error]setup-dev-env: repro exec failed (exit 1)
+  #+end_example
+
+  Same message on every shard, so this is one defect, not three. It is raised by
+  design, in =repro_interface_artifacts.nim= (the =not contribution.developInterface
+  and targetFingerprint.len == 0= branch): a contribution names its target
+  interface by fingerprint and is REFUSED rather than applied to an interface it
+  was never checked against.
+
+  These legs run only on =pull_request= (=choose-windows-runner= carries
+  =if: github.event_name != 'push'=), so they were skipped on every push to
+  =agents= and have never passed on any PR. This is not a regression from the
+  promotion.
+
+** The obvious fix -- bump the pin to the active value -- is WRONG
+
+   =f002b7ee= is *correct*. Measured, not assumed: built the catalog's own
+   =tools/package_interface_fingerprints.nim= and ran it. It prints =f002b7ee=
+   for =claude-code=, and all ten published pins match their packages. The
+   catalog's own =tests/test_llm_agent_catalog.nim= asserts exactly this
+   equality, so writing =31fbc6e0= there would break the catalog and every
+   non-Windows consumer.
+
+   The pin also verifies in the *consuming* context. A probe importing
+   agent-harbor's real =repro.nim= (43 registered packages) and printing
+   =canonicalPackageInterfaceFingerprint= for =claude-code=:
+
+   | Context                                                      | Fingerprint |
+   |--------------------------------------------------------------+-------------|
+   | catalog's own tool                                           | =f002b7ee=  |
+   | interface + vendor module together                           | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild 0.2.6                 | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild v0.2.3 (what CI pins) | =f002b7ee=  |
+   | the Windows runner                                           | =31fbc6e0=  |
+
+** Hypotheses eliminated with evidence
+
+   - *Envelope-version drift.* =EnvelopeVersion= has been =20= since before the
+     catalog was seeded, under both v0.2.3 and 0.2.6. Not a payload-version change.
+   - *A stale pin.* The =claude-code= interface has not changed since the seed
+     commit that wrote the pin, and the tool still prints that value.
+   - *The reprobuild version.* v0.2.3 (=repro-version= in ci.yml:1514, chosen
+     only as the first release whose Windows archive ships reprobuild's sources)
+     and 0.2.6 both give =f002b7ee=.
+   - *The catalog revision on the runner.* The runner syncs =3987e192= and says
+     "the lock does not pin this repo". Nothing under =packages/= differs between
+     =3987e192= and =dev= head: the interface is byte-identical and the pin is the
+     same value.
+   - *The `toolUses` provisioning fold.* =claude-code= declares no =uses:=, so
+     =toInterfaceToolUse= contributes nothing to its payload.
+   - *`publicResources`.* Folded from a module-global registry, but =resourceType=
+     is declared nowhere in agent-harbor, either catalog, or =repro_dsl_stdlib=.
+   - *`defaultToolProvisioning`.* =NoToolProvisioning = ""=, per-package and
+     compile-time; empty in both contexts.
+   - *Source paths and line numbers.* =interfaceFingerprint= normalises every
+     =SourceLocation= to a sentinel (=forFingerprint = true=).
+
+** Where that leaves it
+
+   Every variable reachable from a developer machine is eliminated, and the
+   divergence is localised to what the Windows runner computes. So this is a
+   reprobuild defect -- a published cross-platform pin that cannot be satisfied
+   there -- and no value written into the catalog fixes it.
+
+   The next step is a diagnostic on the runner rather than another guess:
+   =repro debug artifact .repro/dev-env/default/project-interface.rbsz --format=json=
+   prints the interface the extractor actually built, which separates "the
+   fingerprint is computed differently" from "the comparison is fed the wrong
+   interface". Until that is read, the Windows gate is blocked on reprobuild and
+   not on anything in this repository.
+
+* 2026-10-29: SOLVED, and one of yesterday's eliminations was wrong
+
+  *The MECHANISM below is wrong; the measurements are not.* The envelope
+  table, the fingerprint arithmetic and "the pin was never the defect" all
+  stand. "The pin is INERT" and "no repository change can fix this" do not.
+  See the 2026-10-30 section.
+
+  :PROPERTIES:
+  :recorded: 2026-10-29
+  :observed_in: PR #663, run 40825415863 (windows-x64 1/3, job 123287832457)
+  :END:
+
+  The diagnostic step added for this answered it on its first run. The runner
+  prints:
+
+  #+begin_example
+  revision 3987e1925bd04423652744b4203b58f265c957f6
+  -- the fingerprint it publishes for claude-code --
+  55:  interfaceFingerprint "f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8"
+  repro 0.2.17
+  extractor artifact: absent: the extractor failed before writing it
+  #+end_example
+
+  *=repro 0.2.17=.* This job pins =repro-version: v0.2.3=. The pin is INERT:
+  =setup-reprobuild= documents =repro-version= as "ignored ... when a =repro=
+  is already on PATH", and these Windows runners are persistent, so the CLI
+  baked into the image wins. The step comment's reasoning -- "setup-reprobuild
+  is a no-op when =repro= is already on PATH, so installing the pinned release
+  first makes setup-dev-env reuse it" -- holds only on a clean runner.
+
+** The correction
+
+   Yesterday's note eliminated "envelope-version drift" because
+   =EnvelopeVersion= is =20= under both v0.2.3 and 0.2.6. That measurement was
+   right and the conclusion was wrong: *both versions I compared were ones the
+   runner never ran.*
+
+   | reprobuild                    | EnvelopeVersion | `claude-code` fingerprint |
+   |-------------------------------+-----------------+---------------------------|
+   | v0.2.3 (what this job pins)   |              20 | =f002b7ee= (= the pin)    |
+   | 0.2.6 (what my shell had)     |              20 | =f002b7ee= (= the pin)    |
+   | *0.2.17 (what the runner ran)* |          *29* | *=31fbc6e0=*              |
+
+   =interfaceFingerprint= hashes =encodeInterfacePayload(value, version,
+   forFingerprint = true)= at =EnvelopeVersion=, and that payload is
+   version-gated (v12 added =publicResources=, v13
+   =provisioningContributions=, v14 =runtimeToolUses=, ...). So the SAME
+   unchanged interface hashes differently under 20 and 29. Reproduced by
+   compiling agent-harbor's own =repro.nim= against each tag and printing
+   =canonicalPackageInterfaceFingerprint=: 0.2.17 prints exactly the
+   =31fbc6e0= the runner reports.
+
+   It is not one package. The catalog's own tool under 0.2.17 recomputes *all
+   ten* published fingerprints -- =amp= becomes =b0852ba8=, =codex=
+   =fa936c46=, and so on. Every pin the catalog publishes was computed under
+   envelope 20.
+
+** So the pin was never the defect
+
+   =f002b7ee= is correct *for the reprobuild the catalog was pinned against*.
+   The defect is that a published cross-repo fingerprint silently rebinds on
+   an envelope bump, with no version recorded beside it, and the catalog has
+   no CI to notice. Bumping the literal would only move the breakage to
+   whichever consumer runs a different CLI.
+
+** What would actually fix the gate
+
+   Note first that re-pinning the catalog alone CANNOT fix this runner: it
+   syncs catalog revision =3987e192= (2026-09-23), chosen "(explicit)" by the
+   workspace metadata, and reprobuild says in the same breath that "the lock
+   does not pin this repo". A new catalog commit is not consulted.
+
+   1. *Drop the baked-in =repro= from the Windows runner image* so the
+      existing =repro-version: v0.2.3= pin takes effect. Then envelope 20 is
+      what runs and the committed pins match as they stand. One host change,
+      no repository change, and it is what the pin was written to do -- the
+      action's own words for it are "pin this to make a consumer's CI
+      reproducible across reprobuild releases".
+   2. Or regenerate the catalog's ten pins under the newer CLI *and* move the
+      workspace metadata's explicit revision to that commit, together. Both
+      live outside this repository, and it re-breaks on the next envelope bump
+      unless the fingerprint carries its envelope version.
+
+   (1) is the smaller and the aligned one. Until a host change lands, the new
+   =The pinned repro CLI is the one that will run= step fails this job in
+   seconds with the cause named, instead of 16 minutes later with a hash --
+   `install-source == path` is exactly what the action exposes that output for.
+
+* 2026-10-30: the mechanism was wrong -- the pin is OVERWRITTEN, not ignored
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: run 40853255413, job 123391610927 (windows-x64 1/3)
+  :END:
+
+  Yesterday's section concluded that =repro-version: v0.2.3= is inert because
+  the runner already ships a =repro=, and therefore that only a runner-image
+  change or a catalog re-pin -- both outside this repository -- could fix the
+  gate. The log of the next run says otherwise. *Two* installs, in one job:
+
+  #+begin_example
+  516: setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+       (id=repro-cli.release)
+  580: install-source: release
+  581: repro 0.2.3
+  781: setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+       (id=__metacraft-labs_metacraft-github-actions.repro-cli.release)
+  #+end_example
+
+  Line 516 is ci.yml's own pinned step: =install-source: release=, not =path=.
+  The pin was honoured. Line 581 is the fail-fast step added yesterday,
+  printing =repro 0.2.3= -- the pinned CLI was on PATH and working. Line 781
+  is a *nested* =setup-reprobuild= inside =setup-dev-env=, installing 0.2.17
+  over it.
+
+** Why the two installers disagree: they are the same action at two revisions
+
+   | Call site                           | Revision   | PATH probe | Honours an explicit version |
+   |-------------------------------------+------------+------------+-----------------------------|
+   | ci.yml's =Install the pinned repro CLI= | =32f11f83= | yes        | only when PATH is empty     |
+   | =setup-dev-env@dev='s nested call   | =@dev=     | *none*     | *always*                    |
+
+   The pinned revision =32f11f83= opens with an "Idempotency probe": if
+   =command -v repro= succeeds it writes =already-present=true=, every install
+   step is skipped by =if: already-present != 'true'=, and =install-source= is
+   =path=. Its =repro-version= is documented as "Ignored when =from-source= is
+   true, *or when a =repro= is already on PATH*". That sentence is what
+   yesterday's reasoning and the ci.yml comment were built on, and it is true
+   of that revision.
+
+   =setup-reprobuild@dev= has deleted the probe. There is no =already-present=
+   output, =install-source= can only be =release= or =source=, and the input
+   now reads "An unrelated CLI on PATH *never* overrides this selection". So
+   the nested call installs whatever version it is given -- and
+   =setup-dev-env='s own =repro-version= input, which ci.yml never passed,
+   defaults to:
+
+   #+begin_src yaml
+   repro-version:
+     description: >
+       Reprobuild release tag or latest, forwarded to setup-reprobuild when the
+       reprobuild flavor or repro-lock strategy installs the CLI. An unrelated
+       CLI on PATH does not override it. Ignored when repro-from-source is true.
+     required: false
+     default: "latest"
+   #+end_src
+
+   =latest= was 0.2.17. Envelope 29. =31fbc6e0=. The rest of yesterday's
+   arithmetic then follows exactly as recorded.
+
+** The fix is in this repository, one line per call site
+
+   Forward the pin. Five =setup-dev-env= call sites:
+
+   | File        | Job                         | Forwarded                            |
+   |-------------+-----------------------------+--------------------------------------|
+   | ci.yml      | =build-electron-windows=    | =v0.2.3=                             |
+   | ci.yml      | =test-rust-windows=         | =v0.2.3= (the required gate)         |
+   | ci.yml      | =cache-substitution-windows= | =${{ env.CACHE_CHECK_REPRO_VERSION }}= |
+   | release.yml | =build-windows-x64=         | =v0.2.3=                             |
+   | release.yml | =build-windows-arm64=       | =v0.2.3=                             |
+
+   =cache-substitution-windows= keeps its own value: it downloads
+   =CACHE_CHECK_REPRO_VERSION= (=v0.2.10=) by hand and needs >= v0.2.7 for
+   portable roots, so forwarding =v0.2.3= there would fight its own step.
+
+   Neither remedy from yesterday is needed. Dropping the baked-in =repro= from
+   the runner image would not have helped at all: the nested =@dev= installer
+   does not consult PATH, so =latest= would still have won on a clean runner.
+
+** The assertion was green while the premise was false
+
+   Yesterday's fail-fast step asserted
+   =steps.repro-cli.outputs.install-source != 'path'=. It passed, on the run
+   quoted above, in a job that then ran 0.2.17 -- twice wrong:
+
+   - it asked about the *mechanism* (how this one installer resolved) rather
+     than the *post-condition* (which CLI the suite will invoke);
+   - it ran *before* =setup-dev-env=, and the overwrite happens after it. The
+     value it feared, =path=, does not even exist at =@dev=.
+
+   Replaced by an assertion of the post-condition, placed after
+   =setup-dev-env=: =repro --version= must report the pinned release.
+   Exercised both ways against a stub (0.2.3 passes, 0.2.17 fails). The
+   general lesson is the cheap one: a CI guard that asserts a mechanism can
+   report success while the thing it guards is broken. Assert the state the
+   next step depends on, where it is finally true.
+
+** Still open
+
+   The cross-repo defect yesterday's section names is untouched by this: a
+   published interface fingerprint silently rebinds on an envelope bump with
+   no version recorded beside it, and the catalog has no CI to notice. Pinning
+   the consumer side, which is what this fix does, is the containment, not the
+   cure.

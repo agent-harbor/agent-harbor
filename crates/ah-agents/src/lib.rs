@@ -228,6 +228,10 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// The ledger of native sessions Agent Harbor recorded, which the import skips
+// (specs/Fleet-Session-Archive.md §3 "Exclusions", FSA6)
+pub mod recorded_native_sessions;
+
 // Whether a live process owns a native session, before it is resumed in place
 // (specs/Fleet-Session-Archive.md §5, FSA7b)
 pub mod native_session_owner;
@@ -241,6 +245,7 @@ pub mod claude;
 
 #[cfg(feature = "codex")]
 pub mod codex;
+pub mod codex_hook_trust;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
@@ -312,9 +317,10 @@ pub use extras_install::{
 
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extras_translate::{
-    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, PlannedCredential,
-    PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece, UnsupportedReason,
-    apply_to_launch_config, materialize, teardown, translate,
+    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, McpDelivery,
+    PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
+    UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
+    translate,
 };
 pub use extras_translate::{ExtraPieceKind as ExtensionPieceKind, ExtraSource as ExtensionSource};
 
@@ -700,6 +706,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -1176,4 +1183,4 @@ mod tests {
 }
 
 mod native_model_policy;
-pub use native_model_policy::native_policy_model;
+pub use native_model_policy::{native_policy_model, opencode_model_for_provider};

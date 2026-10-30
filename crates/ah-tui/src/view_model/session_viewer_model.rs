@@ -111,6 +111,12 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
     KeyboardOperation::MoveToPreviousLine, // Up arrow — agent prompt history
     KeyboardOperation::MoveToNextField, // Tab — agent tab completion, Codex prompt queue
     KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
+    // Enter — submits the agent's prompt and confirms its dialogs (folder
+    // trust, permission prompts). The live viewer has no current item to
+    // activate (click-to-open runs in the post-record viewer), and consuming
+    // Enter here left a recorded agent unable to accept any input (FC4 UXFIX,
+    // HL15 of the Host-Home Launch Composition milestones).
+    KeyboardOperation::ActivateCurrentItem,
 ];
 
 /// Best-effort switch the tmux client back to the dashboard window.
@@ -466,6 +472,11 @@ pub struct SessionViewerViewModel {
     /// when `show_switch_affordance` is enabled.
     pub switch_affordance_label: String,
 
+    /// The live recorder's hint for `keys:close-session-to-dashboard` (e.g.
+    /// ` F10 Close session `), shown passively at the right of the status row
+    /// when no switch affordance takes that slot. `None` elsewhere.
+    pub close_session_hint: Option<String>,
+
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
     /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
@@ -641,6 +652,7 @@ impl SessionViewerViewModel {
             session_id: None,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            close_session_hint: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),

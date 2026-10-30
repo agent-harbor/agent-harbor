@@ -6,7 +6,7 @@
 //! A control loop that closes the gap between each resource **intent**'s desired
 //! terminal state (the M1 ledger, `ah-local-db::resource_intents`) and its
 //! **observed** state (M2 provider [`inventory`](ResourceProvider::inventory)).
-//! It runs **on startup** (before the daemon serves new work, so durable state
+//! It runs **on startup** (in the background as the daemon starts, so durable state
 //! is re-established after a crash/upgrade/reboot) and **periodically**, per
 //! registered [`ResourceProvider`].
 //!

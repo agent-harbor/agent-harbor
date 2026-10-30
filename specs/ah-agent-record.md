@@ -36,7 +36,7 @@
 
 ```
 Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
-       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta]
+       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
        ah agent branch-points [--session <session-id|file.ahr>]
        ah show-sandbox-execution "<CMD...>" --id <execution-id> [--session <session-id|file.ahr>] [--follow]
 ```
@@ -80,6 +80,10 @@ Don't emit ANSI color codes when replaying or emitting the final state.
 #### `--print-meta`
 
 - Prints metadata and basic stats; does not render.
+
+#### `--print-llm-traffic`
+
+- Prints the session's captured LLM traffic instead of rendering: every request and response the agent exchanged through the LLM proxy, reassembled from the AHR `LlmTraffic` events, each with its head (transport, method, host, path, status, redacted headers), its body (a streamed response as its event sequence), its link to the `LlmRequest` event, and any `LlmTrafficCapReached` notice. `--json` prints the same as one JSON document (`ah_recorder::llm_traffic::LlmTrafficReport`). Traffic is captured only with `[monitoring] record-llm-traffic-in-ahr = true` ([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)).
 
 ### `branch-points`
 
@@ -554,7 +558,49 @@ All UI states (open/closed, selected pipeline/step, follow mode) are exposed via
 - Incremental search with `/`
 - Support all standard short-cuts from `less` and `more`
 - Navigate nearest instruction: `[`/`]` (prev/next by anchor)
-- Quit: `Esc` (double-press to exit)
+- Quit: `Esc` (double-press to exit) in the post-record viewer; in the live
+  recorder `keys:close-session-to-dashboard` (default `F10`), because there
+  `Esc` is the agent's (below)
+
+**Keys in the live recorder (`LiveRecording`)**
+
+The live viewer is the agent's terminal first: every key it does not keep for
+itself is written to the agent's PTY, encoded as a terminal would
+(`terminal::key_event_to_bytes_with_features`, honouring the agent's
+application-cursor mode), and a paste is written as one piece, wrapped in
+`ESC[200~` … `ESC[201~` when the agent enabled bracketed paste.
+
+- **Forwarded** (among them): printable keys, `Enter` (CR; it confirms the
+  agent's dialogs and submits its prompt), `Ctrl+<letter>` including `Ctrl-C`,
+  `Backspace`, the arrows (`Up`/`Down` reach the agent's prompt history),
+  `Tab` and `Shift+Tab`, `Home`/`End`, function keys the viewer does not bind.
+- **`Esc`** is the agent's while the agent's TUI is in the foreground: every
+  press, the first and any later one, is written to the agent, idle or busy,
+  so the agent's own `Esc` behaviour applies (interrupt a turn, close a dialog
+  or a startup review, Claude Code's and Codex's own double-`Esc` gestures).
+  Agent Harbor never takes `Esc` from a running agent and shows no "press
+  again" prompt. The viewer keeps `Esc` only for its own overlays while one is
+  open: it dismisses the instruction overlay or ends a search. After the
+  agent has exited, `Esc` closes the recorder. (Operator decision,
+  2026-10-30: "Esc goes to the agent, and ah never takes Esc while the
+  agent's TUI is in the foreground; the dashboard needs its own key chord".
+  It replaces the double-`Esc` close of 2026-10-27, which took an agent's own
+  second `Esc`.)
+- **`keys:close-session-to-dashboard`** (default `F10`) closes the recorder:
+  it stops the agent and returns focus to the dashboard, what a double `Esc`
+  did before. The status row names it at its right edge
+  (" F10 Close session "). `F10` is bound by none of the agents Agent Harbor
+  launches (Claude Code, Codex, agy, OpenCode, Grok, Amp) and is the
+  conventional quit key of terminal programs. `keys:focus-dashboard` (`F1`)
+  still switches to the dashboard without stopping the agent.
+- **Kept by the viewer**: `PgUp`/`PgDn` and `Ctrl+Up`/`Ctrl+Down` (scrolling;
+  the mouse wheel is forwarded as `PgUp`/`PgDn` when the viewer has no
+  scrollback of its own), `Ctrl+Home`/`Ctrl+End`, incremental search
+  (`Ctrl+S`, `Ctrl+F`), `Ctrl+Shift+S` (recorded changes), `Ctrl+Shift+Up/Down`
+  (snapshot navigation), the instruction overlay key, `?` (shortcut help), and
+  the view-switcher, follower and Activity-UI toggles. Click-to-open's
+  keyboard activation (`keys:activate-current-item`, `Enter`) applies only in
+  the post-record viewer; in the live recorder `Enter` is the agent's.
 
 ---
 
@@ -586,6 +632,32 @@ TerminalState processes events in chronological order through the unified pipeli
 
 - **Data events**: PTY output bytes fed to the vt100 parser, updating terminal state
 - **Snapshot events**: Recorded when snapshots occur, associating them with the line that was active at that moment
+
+**Alternate screen.** The parser has one screen. The alternate-screen switches
+(private modes `1049`, `1047` and `47`, set with `CSI ? n h` and reset with `CSI ? n l`;
+<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
+are stripped from the data, as tmux does with `alternate-screen off`, so a
+full-screen agent's output stays on that screen and its frames reach the
+viewer's scrollback. A switch is not ignored, though:
+
+- On a switch to the alternate screen, TerminalState saves the main screen
+  (its visible contents and cursor position). A second switch before a
+  leave keeps the first saved screen.
+- On the leave, it captures the screen's last frame into the frame
+  scrollback (so the viewer can still scroll to it), then redraws the saved
+  main screen: what the agent drew on the alternate screen is no longer on
+  the visible screen, as on a terminal. Only the cursor's visibility stays as
+  the agent last set it. A leave without a switch changes nothing.
+
+An agent may draw a transient screen on the alternate screen and its session
+on the main screen after leaving it, clearing only from the cursor down: agy
+(1.3.5, 1.4.9) draws "Welcome to the Antigravity CLI. You are currently not
+signed in." and "Signing in..." (and its sign-in menu when signing in takes a
+while, as through the remote LLM proxy) on the alternate screen until its
+login is loaded. When the leave was ignored, that interstitial stayed above
+agy's signed-in session in the viewer (Host-Home Launch Composition HL19). The headless mirror (`--no-viewer`) strips the switches
+from what it writes to the pane and does not redraw the main screen yet
+(open).
 
 ### 7.3 Key Methods
 

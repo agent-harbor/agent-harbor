@@ -1228,6 +1228,7 @@ async fn seed_event_backed_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
     let events = vec![
         SessionEvent::status(SessionStatus::Running, timestamp - 1_000),
@@ -1237,6 +1238,7 @@ async fn seed_event_backed_session(
         .session_store
         .insert_session(
             InternalSession {
+                extras_request: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::new(),

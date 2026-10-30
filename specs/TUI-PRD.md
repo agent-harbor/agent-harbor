@@ -449,6 +449,13 @@ The settings dialog uses tabs to organize configuration options:
 - **Backup**: Automatic backup of previous configuration before changes
 - **Validation**: Schema validation before writing to disk
 - **Error Handling**: Clear error messages for invalid configurations
+- **Admin-enforced values**: A dialog value that a pin below the selected scope
+  covers is not written, and a cleared one (the MCP config path, every default
+  agent) is not removed; the file keeps whatever it had for that key, and the
+  other values are saved. The dialog then stays open with a notice above the
+  scope footer naming each such value, its scope, the pinning scope and the
+  pinned path (see
+  [Configuration](Configuration.md#admin-enforced-values)).
 - **Reload**: Automatic reload of configuration without restart
 
 ### Configuration

@@ -70,6 +70,7 @@ pub mod exercise;
 pub mod freshness;
 pub mod headers;
 pub mod key_check;
+pub mod load;
 pub mod merge;
 pub mod model;
 pub mod pacing;
@@ -122,6 +123,11 @@ pub use freshness::{
 pub use headers::{
     HeaderDrift, HeaderFamily, HeaderReading, HeaderWindow, ObservedAccount, parse_limit_headers,
     read_limit_headers,
+};
+pub use load::{
+    LOAD_EXPIRES_AFTER_MS, LOAD_REPORT_INTERVAL_MS, LOAD_SCOPE_PREFIX, LOAD_UNIT, LoadReport,
+    LoadReportSchedule, PROXY_LOAD_REPORTER, is_load_window, is_load_window_str, load_observation,
+    load_scope, other_devices_load,
 };
 pub use merge::{
     FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, SKEW_CORRECTION_THRESHOLD_MS, facts_key,

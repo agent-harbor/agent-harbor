@@ -303,6 +303,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials,
             session_store: session_store.clone(),
@@ -339,6 +340,7 @@ impl MockServerDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -867,9 +869,13 @@ impl SessionStore for ScenarioSessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
                     session,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
@@ -2174,6 +2180,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),
@@ -2210,6 +2217,7 @@ impl RealAgentDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),

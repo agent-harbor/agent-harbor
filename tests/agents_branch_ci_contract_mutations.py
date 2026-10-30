@@ -237,8 +237,8 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     ),
     "isolation-skips-land-in-the-crate-dir": (
         JUSTFILE,
-        '    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
-        '    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+        '    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+        '    {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
     ),
     "sandboxed-suites-wipe-the-isolation-skips": (
         JUSTFILE,

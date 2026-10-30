@@ -66,6 +66,10 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run tests referenced by verification criteria
+  --diff-base <REV>     ☐ Also check each milestone's review record (Spec
+                        Changes, test files, Key Source Files, Implementation
+                        Details) against `git diff <REV>..HEAD`; see
+                        Milestones-Files.md "What the gates enforce"
 
 EXIT CODES
   0   All gates pass
@@ -74,6 +78,7 @@ EXIT CODES
 EXAMPLES
   ah milestone check
   ah milestone check specs/MVP.milestones.org --run-tests
+  ah milestone check milestones/MVP.milestones.org --diff-base 4e1a9c2
 ```
 
 ### ah milestone complete
@@ -104,6 +109,11 @@ DESCRIPTION
 OPTIONS
   --run-tests           Also run tests referenced by verification criteria before
                         closing (recommended in CI / autonomous runs)
+  --diff-base <REV>     ☐ Also require the milestone's review record to match
+                        `git diff <REV>..HEAD`, and refuse a `pending` spec
+                        approval when `[milestones] spec-approval = "required"`.
+                        Every loop passes the base recorded with
+                        `milestone_started`
 
 EXIT CODES
   0   All gates passed; milestone status set to `completed`
@@ -116,8 +126,8 @@ EXAMPLES
 
 When the gate flips the status it also announces the milestone boundary on the agent
 notification channel: one `workflow.milestone_landed` into the queue of the session that
-launched the workflow (resolved like every producer's recipient — `AH_SUPERVISOR_SESSION_ID`,
-then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
+launched the workflow (resolved like every producer's recipient — `AH_NOTIFY_SESSION_ID`
+(deprecated alias `AH_SUPERVISOR_SESSION_ID`), then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
 plan file's name and `ah milestone status <plan>` as its `follow_up`. A refused gate, a
 milestone that was already completed, and a run with no session to tell publish nothing.
 `ah review milestone` is the same gate and announces the same way

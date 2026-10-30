@@ -121,6 +121,19 @@ struct HostPolicy {
 /// (issues a device token), every billing, rate-limit-reset and organisation
 /// endpoint, the cloud-session, Remote Control, Files and skills APIs and
 /// the admin API of the bundled SDK.
+///
+/// Claude Code 2.1.312 on a claude.ai subscription login (decision Q104, the
+/// connectors its subscription projection enables, observed in the
+/// real-binary run): the built-in `claude-artifacts` MCP server
+/// (`/api/artifacts/mcp`, Claude Pages and Docs; `POST`, and the `GET` and
+/// `DELETE` of the same MCP Streamable HTTP endpoint,
+/// <https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http>),
+/// the artifacts' frame contract (`GET /api/frame/contract/latest`), the
+/// MCP registry listing (`GET /mcp-registry/v0/servers`, which Claude Code
+/// fetches without a credential: a public read) and the organisation's
+/// referral eligibility (`GET /api/oauth/organizations/*/referral/eligibility`,
+/// a read). Each is exactly one path; nothing else under `/api/artifacts`,
+/// `/api/frame` or `/mcp-registry` is allowed.
 const ANTHROPIC: &[Rule] = &[
     rule(POST, "/v1/messages"),
     rule(POST, "/v1/messages/count_tokens"),
@@ -150,6 +163,10 @@ const ANTHROPIC: &[Rule] = &[
     rule(GET | POST, "/api/eval-authed/*"),
     rule(GET, "/api/hello"),
     rule(GET, "/api/web/domain_info"),
+    rule(GET | POST | DELETE, "/api/artifacts/mcp"),
+    rule(GET, "/api/frame/contract/latest"),
+    rule(GET, "/mcp-registry/v0/servers"),
+    rule(GET, "/api/oauth/organizations/*/referral/eligibility"),
 ];
 
 /// `api.openai.com`: Codex 0.162.1 and OpenCode 1.19.0 with an OpenAI API
@@ -220,12 +237,17 @@ const CHATGPT: &[Rule] = &[
 
 /// `api.x.ai`: grok 1.0.52 with an xAI API key and OpenCode's xAI provider:
 /// inference (Responses, chat completions), models, the key's own read-only
-/// description (`GET /v1/api-key`) and grok's image and video tools. xAI's
-/// key management is on another host (`management-api.x.ai`), which the
-/// proxy does not intercept.
+/// description (`GET /v1/api-key`) and grok's image and video tools. grok
+/// 1.0.52 and 1.0.70 on a `grok login` with their telemetry on also count
+/// the tokens of their context here for the session's context snapshot
+/// (`POST /v1/tokenize-text`, observed in the real-binary runs; decision
+/// Q100): xAI's public tokenizer, which generates nothing and is not
+/// inference. xAI's key management is on another host
+/// (`management-api.x.ai`), which the proxy does not intercept.
 const XAI: &[Rule] = &[
     rule(POST, "/v1/responses"),
     rule(POST, "/v1/chat/completions"),
+    rule(POST, "/v1/tokenize-text"),
     rule(GET, "/v1/models"),
     rule(GET, "/v1/models/*"),
     rule(GET, "/v1/language-models"),
@@ -235,12 +257,18 @@ const XAI: &[Rule] = &[
     rule(GET, "/v1/videos/*"),
 ];
 
-/// `cli-chat-proxy.grok.com`: grok 1.0.52 on a `grok login`. Observed in the
-/// real-binary runs: `POST /v1/responses`, `GET /v1/settings`,
+/// `cli-chat-proxy.grok.com`: grok 1.0.52 and 1.0.70 on a `grok login`.
+/// Observed in the real-binary runs: `POST /v1/responses`, `GET /v1/settings`,
 /// `GET /v1/bundle/archive`, `GET /v1/feedback/config`, `GET /v1/user`,
-/// `GET /`. From the binary: chat completions, models, and its session,
-/// consent, trace and tokenizer calls. Logins and refreshes are on
-/// `auth.x.ai`, which the proxy answers itself.
+/// `GET /`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/traces`
+/// and, with telemetry on (decision Q100), the session service's reports of
+/// each session (`POST /v1/sessions/<id>/signals`) and of each turn
+/// (`POST /v1/sessions/<id>/turn-deltas`): counters only (turns, tool calls,
+/// errors), which change nothing on the account. From the binary: its
+/// session register and search, consent and tokenizer calls. The session
+/// service's other paths (a session's share, deletion, restore) are not
+/// allowed. Logins and refreshes are on `auth.x.ai`, which the proxy answers
+/// itself.
 const GROK_CLI_CHAT_PROXY: &[Rule] = &[
     rule(GET, "/"),
     rule(POST, "/v1/responses"),
@@ -252,6 +280,8 @@ const GROK_CLI_CHAT_PROXY: &[Rule] = &[
     rule(GET, "/v1/user"),
     rule(POST, "/v1/sessions/register"),
     rule(GET, "/v1/sessions/search"),
+    rule(POST, "/v1/sessions/*/signals"),
+    rule(POST, "/v1/sessions/*/turn-deltas"),
     rule(POST, "/v1/consent/accept"),
     rule(POST, "/v1/traces"),
     rule(POST, "/v1/tokenize-text"),
@@ -945,12 +975,21 @@ const REFUSAL_HINTS: &[(&str, &str, &str, &str)] = &[(
 /// The secret-free JSON body of a [`PATH_REFUSED`] refusal of `method` to
 /// `path` on `host`; a request refused on purpose ([`REFUSAL_HINTS`]) also
 /// says why and what to do instead.
+///
+/// Besides `error` and `message`, the body names the refused request
+/// (`host`, `method`, `path`; the path without its query, which can carry
+/// identifiers), so the agent's error and the operator's report say which
+/// request the allowlist lacks (decision Q100). The answer is a definite
+/// `403`: grok 1.0.70 ends a turn whose model request is answered so at
+/// once ("API error (status 403 Forbidden)", not retried) and carries on
+/// past a refused auxiliary request, measured with the real binary.
 pub fn refusal_body(host: &str, method: &str, path: &str) -> String {
     let host = crate::mitm::normalize_host(host);
+    let method = method.to_ascii_uppercase();
     let mut message = format!(
         "the remote LLM proxy presents its credential on {host} only for the requests the \
-         agents it serves make for inference and their sessions; this request is not one of \
-         them and was not forwarded"
+         agents it serves make for inference and their sessions; this request ({method} \
+         {host}{path}) is not one of them and was not forwarded"
     );
     if let Some((_, _, _, hint)) =
         REFUSAL_HINTS.iter().find(|(hint_host, hint_method, hint_path, _)| {
@@ -960,7 +999,14 @@ pub fn refusal_body(host: &str, method: &str, path: &str) -> String {
         message.push_str(": ");
         message.push_str(hint);
     }
-    serde_json::json!({ "error": PATH_REFUSED, "message": message }).to_string()
+    serde_json::json!({
+        "error": PATH_REFUSED,
+        "message": message,
+        "host": host,
+        "method": method,
+        "path": path,
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -1051,6 +1097,18 @@ mod tests {
             ("cli-chat-proxy.grok.com", "GET", "/v1/feedback/config"),
             ("cli-chat-proxy.grok.com", "GET", "/v1/user"),
             ("cli-chat-proxy.grok.com", "GET", "/"),
+            // Q100: grok 1.0.70's session reports and context snapshot.
+            (
+                "cli-chat-proxy.grok.com",
+                "POST",
+                "/v1/sessions/01a184c4-c250-7291-9b42-11061bcafda7/signals",
+            ),
+            (
+                "cli-chat-proxy.grok.com",
+                "POST",
+                "/v1/sessions/01a184c4-c250-7291-9b42-11061bcafda7/turn-deltas",
+            ),
+            ("api.x.ai", "POST", "/v1/tokenize-text"),
             ("api.x.ai", "POST", "/v1/responses"),
             ("opencode.ai", "POST", "/zen/v1/responses"),
             ("api.githubcopilot.com", "POST", "/chat/completions"),
@@ -1124,6 +1182,128 @@ mod tests {
         ));
         // A host without an allowlist allows nothing.
         assert!(!is_allowed("example.com", "POST", "/v1/messages"));
+    }
+
+    /// Decision Q104: the claude.ai connector requests Claude Code 2.1.312
+    /// makes on a subscription login are allowed exactly; their neighbours,
+    /// other methods and paths a `*` could be made to span are not.
+    #[test]
+    fn claude_subscription_connector_rules_are_exact() {
+        let org = "00000000-0000-4000-8000-00000000c1a1";
+        for (method, path) in [
+            ("POST", "/api/artifacts/mcp".to_string()),
+            ("GET", "/api/artifacts/mcp".to_string()),
+            ("DELETE", "/api/artifacts/mcp".to_string()),
+            ("GET", "/api/frame/contract/latest".to_string()),
+            ("HEAD", "/mcp-registry/v0/servers".to_string()),
+            ("GET", "/mcp-registry/v0/servers".to_string()),
+            (
+                "GET",
+                format!("/api/oauth/organizations/{org}/referral/eligibility"),
+            ),
+        ] {
+            assert!(
+                is_allowed("api.anthropic.com", method, &path),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("PUT", "/api/artifacts/mcp".to_string()),
+            ("PATCH", "/api/artifacts/mcp".to_string()),
+            ("POST", "/api/artifacts".to_string()),
+            ("POST", "/api/artifacts/mcp/extra".to_string()),
+            ("POST", "/api/artifacts/other".to_string()),
+            ("GET", "/api/artifacts/mcp/".to_string()),
+            ("POST", "/api/frame/contract/latest".to_string()),
+            ("GET", "/api/frame/contract/v1".to_string()),
+            ("GET", "/api/frame/frames".to_string()),
+            ("POST", "/mcp-registry/v0/servers".to_string()),
+            ("GET", "/mcp-registry/v0/servers/x".to_string()),
+            ("GET", "/mcp-registry/v0".to_string()),
+            ("GET", "/mcp-registry/v1/servers".to_string()),
+            (
+                "POST",
+                format!("/api/oauth/organizations/{org}/referral/eligibility"),
+            ),
+            ("POST", format!("/api/oauth/organizations/{org}/referral")),
+            (
+                "GET",
+                format!("/api/oauth/organizations/{org}/referral/codes"),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations/a/b/referral/eligibility".to_string(),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations//referral/eligibility".to_string(),
+            ),
+            (
+                "GET",
+                "/api/oauth/organizations/%2e%2e/referral/eligibility".to_string(),
+            ),
+            ("GET", "/api/artifacts/%6dcp".to_string()),
+        ] {
+            assert!(
+                !is_allowed("api.anthropic.com", method, &path),
+                "{method} {path}"
+            );
+        }
+        // The rules are Anthropic's only.
+        assert!(!is_allowed("api.openai.com", "POST", "/api/artifacts/mcp"));
+        assert!(!is_allowed(
+            "chatgpt.com",
+            "GET",
+            "/mcp-registry/v0/servers"
+        ));
+    }
+
+    /// Decision Q100: grok's session reports and its tokenizer are allowed
+    /// with their method and shape only; the session service's other
+    /// requests, and anything a `*` segment could be made to span, are not.
+    #[test]
+    fn grok_session_service_and_tokenizer_rules_are_exact() {
+        let session = "01a184c4-c250-7291-9b42-11061bcafda7";
+        let chat = "cli-chat-proxy.grok.com";
+        for (host, method, path) in [
+            (chat, "POST", format!("/v1/sessions/{session}/signals")),
+            (chat, "POST", format!("/v1/sessions/{session}/turn-deltas")),
+            ("api.x.ai", "POST", "/v1/tokenize-text".to_string()),
+        ] {
+            assert!(is_allowed(host, method, &path), "{method} {host}{path}");
+        }
+        for (host, method, path) in [
+            // Another method on an added path.
+            (chat, "GET", format!("/v1/sessions/{session}/signals")),
+            (chat, "PUT", format!("/v1/sessions/{session}/turn-deltas")),
+            ("api.x.ai", "GET", "/v1/tokenize-text".to_string()),
+            // The session service's other requests.
+            (chat, "DELETE", format!("/v1/sessions/{session}")),
+            (chat, "GET", format!("/v1/sessions/{session}")),
+            (chat, "POST", format!("/v1/sessions/{session}/share")),
+            (chat, "POST", format!("/v1/sessions/{session}/restore")),
+            // No session id, two segments where one is matched, a deeper
+            // path, an empty or a dot segment, an encoded slash.
+            (chat, "POST", "/v1/sessions/signals".to_string()),
+            (chat, "POST", "/v1/sessions//signals".to_string()),
+            (chat, "POST", format!("/v1/sessions/a/{session}/signals")),
+            (chat, "POST", format!("/v1/sessions/{session}/signals/x")),
+            (chat, "POST", "/v1/sessions/../signals".to_string()),
+            (chat, "POST", "/v1/sessions/a%2Fb/signals".to_string()),
+            // The tokenizer on the wrong host stays as it was (allowed on
+            // the chat proxy from the binary), and a longer path is not.
+            ("api.x.ai", "POST", "/v1/tokenize-text/batch".to_string()),
+            ("api.x.ai", "POST", "/v1/tokenize".to_string()),
+            // Nothing new on other providers' hosts.
+            ("api.openai.com", "POST", "/v1/tokenize-text".to_string()),
+            (
+                "chatgpt.com",
+                "POST",
+                format!("/v1/sessions/{session}/signals"),
+            ),
+        ] {
+            assert!(!is_allowed(host, method, &path), "{method} {host}{path}");
+        }
     }
 
     #[test]
@@ -1220,6 +1400,17 @@ mod tests {
                 .expect("json");
         assert_eq!(body["error"], PATH_REFUSED);
         assert!(!body["message"].as_str().expect("message").contains("cursor-agent"));
+        // The body names the refused request (decision Q100).
+        assert_eq!(body["host"], "api.anthropic.com");
+        assert_eq!(body["method"], "POST");
+        assert_eq!(body["path"], "/v1/files");
+        assert!(
+            body["message"]
+                .as_str()
+                .expect("message")
+                .contains("(POST api.anthropic.com/v1/files)"),
+            "{body}"
+        );
         // Cursor's API-key exchange, refused for a session not served a Cursor
         // account, tells the operator why (decision Q45).
         let body: serde_json::Value = serde_json::from_str(&refusal_body(

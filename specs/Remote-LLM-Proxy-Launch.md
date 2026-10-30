@@ -218,6 +218,443 @@ the relay's loopback port alone (`(allow network-outbound (remote ip
 "localhost:PORT"))`); that is gap G16 of
 [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps).
 
+## The ACP client (decision Q96)
+
+`ah agent start --agent acp --acp-agent-cmd "<command>"` (and `ah acp
+client`, which is the same launch) runs Agent Harbor's ACP client,
+`ah tui acp-client`, and the client spawns `<command>` as its child: the
+**bridged agent**, which speaks ACP on the client's stdio
+([ACP.md](ACP.md)). The client makes no provider request itself. The bridged
+agent runs with the session home as its `HOME` (`--session-home`) and
+otherwise with the client's environment, which it inherits.
+
+**Served as the bridged agent.** In remote mode the launch is served as the
+agent the command bridges to, resolved from `--acp-agent-cmd` (or
+`AH_ACP_AGENT_CMD`) before anything is prepared:
+
+| Bridged command                                     | Served as  |
+| --------------------------------------------------- | ---------- |
+| `claude-code-acp`, `claude-agent-acp`, `claude-acp` | `claude`   |
+| `codex-acp`                                         | `codex`    |
+| `opencode acp`, `opencode-local acp`                | `opencode` |
+| `grok agent stdio`                                  | `grok`     |
+
+Any of these may also be run by a package runner (`npx`, `bunx`, `pnpx`,
+`pnpm dlx`, `yarn dlx`, `npm exec`, `bun x`), which names it by the command
+or package it runs, its scope and version removed:
+`npx -y @zed-industries/claude-code-acp@0.5` is `claude-code-acp`, and
+`opencode-ai` is OpenCode's package. The program is matched by file stem,
+so a path, a name on `PATH` and a Windows `.exe` resolve alike, and the ACP
+client's own mapping of known bridges (the one that labels the session
+`Codex (ACP)`) is reused. The
+launch is then exactly `ah <served agent>`'s remote-mode launch with the ACP
+client in the agent's place:
+
+- the capture session is opened for the served agent, so the proxy host
+  selects, switches and waits out that agent's accounts and attributes every
+  request of the session to it;
+- the device relay wraps the ACP client, whose bridged agent inherits the
+  relay's `HTTPS_PROXY`, the served agent's trust variables
+  (`TrustEnvFlags::for_agent`), the device token's absence, the removal of
+  every exported provider credential and of the agent's routing variables
+  (Q12, Q44), and its placeholder: the remote-mode key in its credential
+  variables, or for a login the proxy holds, the placeholder login in a
+  session-scoped directory under the session home (`CODEX_HOME`,
+  `GROK_HOME`, Claude Code's secure-storage directory) or OpenCode's
+  `OPENCODE_AUTH_CONTENT`;
+- the default Linux namespace sandbox runs the relay and the client inside
+  it, with the egress allowlist of Q93; the macOS Seatbelt refusal (G16) and
+  the Windows rules of Q97 apply unchanged;
+- the credential shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`)
+  follows the strategy table for the served agent at its version. The
+  version is asked of the agent's own CLI when the bridge runs it directly
+  (`opencode acp`, `grok agent stdio`); an adapter (`codex-acp`,
+  `claude-code-acp`) has a version of its own, and a package runner would
+  fetch the package to answer, so for those the version is unknown and no
+  shim runs: the session's switches are substituted, as for any agent of
+  unknown version.
+
+The ACP client's socket-forwarding path (an explicitly requested direct
+task-manager route with `--no-sandbox`), which runs the bridged agent inside
+`ah` itself and so outside the relay, is not taken in remote mode: the
+launch takes the standard path, whose `ah tui acp-client` carries the same
+direct route under the relay.
+
+**`direct-agents`.** Listing `acp` launches every ACP client directly, its
+bridge resolvable or not. Listing the served agent launches its ACP bridge
+directly too (the line names the agent and the bridged command): the
+bridge's traffic is that agent's, and an operator who keeps the agent off
+the proxy keeps it off whichever way it is launched.
+`unserved-agents = "direct"` falls back on the proxy's
+`remote_proxy_no_account` for the served agent, as for `ah <agent>`.
+
+**Refused.** Each of these fails the launch before anything is prepared,
+naming the command and the bridged commands that are served, and the way to
+run it without the proxy (`acp` in `direct-agents`):
+
+- no bridged command, or one that does not parse;
+- a command that names no agent Agent Harbor knows (a wrapper script, a
+  stand-in agent, `env … <adapter>`, a package runner told to run a shell
+  string with `-c` / `--call`): the proxy host could not choose an
+  account for it, nor the relay give it placeholders;
+- a command that runs `ah`, whose own launch decides remote mode for the
+  agent it starts;
+- a known agent whose remote-mode launch needs arguments or a configuration
+  its own adapter builds, which the ACP client does not run: Goose (its
+  provider and model, Q53), Gemini CLI (`gemini --experimental-acp`; its
+  session-scoped home for a Google login, Q48), Qwen Code (its endpoint,
+  Q54), Copilot CLI (`--disable-builtin-mcps`, Q55), cursor-agent (its
+  session-scoped configuration directory, Q45) and agy (Q58). The diagnostic
+  names `ah <agent>`, which serves each of them;
+- the agents refused for every launch path: the Cursor and Antigravity GUIs
+  and `cloud-*` (never ACP bridges);
+- the ACP client in a devcontainer or VM guest, whose executor daemon builds
+  the launch itself and is not given the bridged agent's placeholders
+  (RLP-AREQ5).
+
+**Known limits.** Behind `claude-code-acp` the Claude Code that runs is the
+one the adapter bundles. A held claude.ai login reaches it only when that
+Claude Code honours `CLAUDE_SECURESTORAGE_CONFIG_DIR` (2.1.146 and later,
+Q40); an older one finds no login and fails, never reaching the provider
+with a real credential. The empty `apiKeyHelper` that a held-login
+`ah claude` passes with `--settings` (Q44) is the adapter's to pass, so a
+helper in the working copy's project or local settings still runs; the key
+it produces reaches the proxy, which replaces it, never the provider.
+
+**Tests.** `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+`e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent` runs the real
+`ah agent start --agent acp` in remote mode against the real server,
+`serve-remote` and relay, with a stand-in `claude-code-acp` that sends one
+provider request through the relay and then speaks ACP (the repository's
+`mock-agent`): the provider receives the proxy host's key, the bridged agent
+holds only the placeholder and the verified CA, and neither the device token
+nor a real key is in its environment, argv or files.
+`e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge` launches it
+with an unknown bridged command and with Goose's, and both fail before the
+agent starts, naming the command.
+`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+`e2e_real_grok_behind_the_acp_client_runs_on_a_held_login` runs the real grok
+in its ACP mode (`grok agent stdio`) behind the ACP client on the proxy
+host's held SuperGrok login: its turn completes on the simulated xAI API
+with the proxy's current access token, it never contacts `auth.x.ai`, and
+no token the provider issued reaches the device
+(`AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing grok into a failure). Unit tests of the resolution:
+`acp_bridge::tests` and
+`the_acp_client_is_served_as_its_bridged_agent`,
+`the_acp_client_without_a_served_bridge_is_refused`,
+`direct_agents_apply_to_the_bridged_agent`,
+`the_acp_client_is_refused_in_a_guest`.
+
+## 🚧 Native Windows devices (decision Q97)
+
+🚧 Implemented, not yet run on Windows (gap G13 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps); the
+verification is listed there, E36). Before Q97 every remote-mode launch on a
+native Windows device was refused, because the device token reached the
+relay only through a Unix FIFO.
+
+**The hand-off.** The relay takes its credential (the capture session id,
+the device token and, when a credential shim runs, the shim key) on a
+**named pipe** that `ah` serves, in place of the FIFO:
+
+- `ah` creates `\\.\pipe\agent-harbor-relay-credential-<32 hex digits, a
+v4 UUID>` with `FILE_FLAG_FIRST_PIPE_INSTANCE` (a process that created the name
+  first fails the launch instead of receiving the token),
+  `PIPE_REJECT_REMOTE_CLIENTS`, one instance (a second client is refused
+  `ERROR_PIPE_BUSY` while the first is connected, and the pipe is closed
+  once served) and the security descriptor
+  `O:<user SID>D:P(A;;GA;;;<user SID>)`: owned by the launching user, with a
+  protected DACL that grants that user alone access. No handle of the pipe
+  is inheritable. `ah` serves it from a thread of its own, writes the
+  payload once to the first client, waits for it to close, and closes the
+  pipe; a pipe no relay connected to in five minutes is closed unread.
+- The relay is passed only the name, in the option that carries the FIFO's
+  path on Unix (`--remote-proxy-credential-fifo`). It refuses any other
+  name (a remote `\\server\pipe\` one included), opens the pipe read-only
+  with identification-level quality of service (the pipe's server cannot
+  impersonate it), checks that the pipe is owned by its own user and that
+  its DACL is protected and allows that user alone, reads one JSON line
+  within 30 seconds, and closes it before the agent starts.
+- The payload is the FIFO's, byte for byte
+  (`{"capture_session_id", "token"[, "credential_shim_key"]}` and a
+  newline; `relay::credential_payload_line`), and the readers share its
+  framing. The shim key would travel the same way, but no shim runs on
+  Windows (below).
+
+As on Unix, the token is never in the relay's or the agent's argv or
+environment, nor in a file: a pipe's contents exist only in the kernel's
+buffer. The name, which is in the relay's argv, is not a secret: a process of
+the same user that reads it and connects before the relay takes the
+credential, and the relay then fails the launch (`another process is
+connected` or `does not exist`) rather than running without it. That is the
+FIFO's exposure on Unix, where a same-user process can open the FIFO by its
+path; neither guards against a hostile process with the user's full
+privileges, which can read the device's token cache or the relay's memory
+(§ Remote-mode launch in [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+
+**Why a named pipe and not an inherited handle.** `std::process::Command`
+starts every child with `bInheritHandles = TRUE` and has no stable way to
+pass `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so an inheritable handle would reach
+every process `ah` starts while it exists, and the relay would have to
+un-inherit it before starting the agent. The relay is also started by more
+than one substrate (`tokio::process` without a sandbox, the job-object
+launcher with the default sandbox), each of which would need its own handle
+list. A name survives every substrate unchanged, which is why Unix chose a
+FIFO path over a descriptor too.
+
+**Trust.** The agent trusts the proxy's CA per process, exactly as on Linux:
+the relay sets the same trust variables (`NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE`,
+`GROK_EXTRA_CA_BUNDLE`, `GOOSE_CA_CERT_PATH`, per `TrustEnvFlags::for_agent`)
+to the verified CA in the launch's directory. The research of Q41 found each
+of those loaders platform-independent (Node and Bun's extra CA, Codex's
+`CODEX_CA_CERTIFICATE`, grok's and Goose's own loaders); none has been run on
+Windows. Nothing makes the proxy CA trusted in the Windows certificate store:
+RLP-AREQ2 and [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md) cover
+macOS only, and that is a gap. An agent that verifies only against the
+system's trust store is therefore refused on Windows (below).
+
+**Agents.** Served: every agent remote mode serves on Linux whose trust is
+per process, among them Claude Code, Codex, grok, OpenCode, Amp, Goose,
+Gemini CLI, Qwen Code, Copilot CLI, cursor-agent and the ACP client bridged
+to Claude Code, Codex, OpenCode or grok. Refused before anything is opened:
+
+- `agy` (and the ACP client is never bridged to it), whose Go frontend
+  verifies only against the Windows certificate store, as on macOS (Q11):
+  `` `agy` verifies TLS only against the Windows certificate store, and
+nothing on Windows makes the LLM proxy's CA trusted there yet (RLP-AREQ2
+covers macOS only); the launch is refused rather than sent to the provider
+directly. List `agy` in llm-proxy.direct-agents to launch it with this
+device's own login``;
+- the launches refused on every platform (the Cursor and Antigravity GUIs,
+  `cloud-*`, an ACP client without a served bridge).
+
+A held login's session-scoped configuration directory (`CODEX_HOME`,
+`GROK_HOME`, Gemini CLI's and cursor-agent's directories) holds the
+placeholder login, but on Windows the agent's other configuration entries are
+not linked into it (the links are symbolic links, which Windows grants only
+with Developer Mode or a privilege): the agent runs with its default settings
+for that session.
+
+**Sandbox.** The default Windows sandbox runs the relay as the first process
+of its job object, with the interpose shim injected; without
+`--allow-network` the shim's policy is `loopback_only`, under which the relay
+could listen for the agent but never reach the proxy, and the policy has no
+egress allowlist that could admit the proxy alone. Such a launch is refused
+before the relay is prepared, naming `--allow-network` and `--no-sandbox`
+(`windows_job_object_refusal`), as the macOS Seatbelt launch is (G16). With
+`--allow-network` the relay runs in the job object and the pipe is opened
+from inside it: the relay keeps the user's token there (the launcher uses no
+AppContainer), so the owner-only DACL admits it. An AppContainer placement
+would need the container's SID in the DACL and is not built.
+
+**Credential shim.** Where the shim runs on Windows is the open Q2 of
+[3rd-Party-Agents/Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md#open-questions),
+with or without the sandbox, so no shim runs on Windows
+(`windows_placement_unsupported` without a sandbox,
+`sandbox_placement_unsupported` in the job object) and the session's account
+switches are substituted, as for an agent of unknown version.
+
+**Tests.** Platform-neutral, run on Linux: `credential_pipe::tests` (the
+pipe name and its refusals, the security descriptor and every way a
+descriptor fails the owner-only check, SIDs compared in canonical form so
+an SDDL alias such as `LA` matches), `relay::tests`
+`credential_payload_line_round_trips`,
+`credential_payload_line_refuses_invalid_credentials` and
+`credential_line_frames_the_first_line` (the payload and framing both
+platforms share), and in `ah-cli`
+`windows_job_object_refuses_only_a_sandboxed_launch_without_network`,
+`windows_refuses_only_the_agents_that_trust_only_the_system_store`,
+`relay_placement_runs_no_shim_on_windows` and
+`a_windows_host_falls_back_to_substitution`. Windows only
+(`credential_pipe::windows_impl::tests`, compiled for
+`x86_64-pc-windows-gnu`, not yet run): a round trip with the shim key, after
+which the pipe is gone; a second server instance of the same name refused; a
+second client refused while the first is connected; neither end inheritable
+and the created pipe passing the owner-only check; `cmd.exe` unable to read
+the pipe once the relay has; and a pipe that grants Everyone access refused
+by the relay.
+
+## The relay's tunnel log (decision Q104)
+
+_Decision Q104 (2026-10-29; Q103 is taken by a change pending elsewhere)._
+
+**Why.** An agent learns that a tunnel was refused, never by which hop or why.
+Claude Code 2.1.312 reports any non-`200` answer to its `CONNECT` as
+`Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused
+the tunnel: check its credentials and that it allows this host`, after retrying
+(measured with `claude -p` and a stand-in proxy answering every `CONNECT`
+`502`: about 50 `CONNECT`s to `api.anthropic.com` over three minutes before
+that message; a `403` is retried the same way). Before Q104 the device relay, which answers most of those
+refusals itself, logged them only on its stderr, which in an interactive
+session is the agent's terminal and is drawn over by the agent's screen, and
+it did not log the most frequent ones at all (a target it could not dial from
+the device, a proxy it could not reach). The fleet report behind Q104 (an
+interactive `ai --ah-lite --no-tmux claude` that never got a reply, with no
+`/v1/messages` in the proxy host's log) could therefore not say which tunnel
+was refused.
+
+**Rule.** Every request the relay answers is recorded once, on the relay, with
+its method, its target (a `CONNECT`'s `host:port`; any other request's scheme
+and authority, without user information, path or query), the host, the route (`remote_proxy`, `device` or `none`),
+the status the agent was answered and, for a refusal, the reason code and a
+detail:
+
+| Refusal                                                            | Status              | Code                                                                                          |
+| ------------------------------------------------------------------ | ------------------- | --------------------------------------------------------------------------------------------- |
+| A non-provider target the device cannot reach (dial, timeout)      | `502`               | `remote_relay_tunnel_failed` (detail: the dial error)                                         |
+| The remote proxy cannot be reached, or closes before answering     | `502`               | `remote_relay_proxy_unreachable`                                                              |
+| The remote proxy's certificate is not the verified CA's            | `502`               | `remote_relay_proxy_tls_failed`                                                               |
+| A refusal of the remote proxy, passed on verbatim                  | proxy's             | the proxy's JSON `error` (`remote_proxy_capture_session_rejected`, …)                         |
+| Not `CONNECT`; a malformed head or target; a guest without its key | `405`, `400`, `407` | `remote_relay_connect_only`, `remote_relay_bad_request`, `remote_relay_guest_access_required` |
+
+Where it is recorded:
+
+- `relay-tunnels.jsonl` in the launch's output directory
+  (`$AH_REQUEST_CAPTURE_OUT_DIR`, else
+  `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`; owner-only, its
+  path is in `launcher.json` as `tunnel_log`): one JSON line per request,
+  `{"time", "method", "target", "host", "route", "outcome": "refused" |
+"tunnelled", "status", "code", "detail"}`. Opened tunnels are recorded too,
+  so the file also says which hosts the agent reached and how. On Unix the
+  file is opened without following a symbolic link, must be a regular file of
+  the user with one link, and is made `0600` in a directory made `0700` (a
+  directory of another user is refused, and the relay runs without the
+  file). The file is bounded: past 4 MiB it records refusals only, and past
+  8 MiB one `{"outcome": "log_full"}` line and nothing more; the `tracing`
+  log and the end-of-session line still count every refusal (the tally keeps
+  at most 256 distinct host and code pairs, the rest counted as one).
+- The relay's `tracing` log (`warn` for a refusal, `device relay: refused a
+request`; `debug` for an opened tunnel).
+- Once the agent has exited, when the terminal is the operator's again, one
+  line on the relay's stderr names what it refused:
+  `[llm-api-proxy] device relay: refused N request(s) the agent made: <host>
+(<code>) xK, …; every tunnel is logged in <path>`.
+
+Nothing recorded is secret: a target is a host and a port, a refusal of the
+proxy is recorded by its status and code (the proxy never echoes the token),
+and neither the device token nor the capture session id, nor any header,
+query or body, is written. Every field is cut to 256 characters with control
+and non-ASCII characters replaced by `?`, since the `tracing` log and the
+end-of-session line reach a terminal. The relay
+sees no path inside a tunnel: the remote proxy logs the paths it refuses
+(`remote_proxy_path_refused`, with host, method and path), and since Q104 it
+also logs, with the target and a code, the `CONNECT` refusals it answered
+without a line before: a target outside its routes
+(`remote_proxy_connect_unrouted`, now a JSON body), a malformed target
+(`remote_proxy_connect_bad_target`), an auth host its CA does not permit
+(`remote_proxy_ca_rotation_required`) and a request naming no capture session
+(`remote_proxy_capture_session_required`).
+
+**What the fleet reports show, read with this rule.** 🚧 The cause is not
+established. Two reports, both Claude Code 2.1.312 under `ai --ah-lite`:
+
+- Linux, interactive (`--no-tmux`): `ERR_PROXY_TUNNEL`, retried; the proxy
+  host logged the capture session issued, the two path refusals above
+  (answered `403` inside an open tunnel, not tunnel refusals) and no
+  `/v1/messages`. One-shot `-p` on Linux answers.
+- macOS, one-shot (`-p hi`, pin 52c70a86, proxy trust reported OK): no
+  output until killed at 300 s; the proxy host logged `issued capture
+session … agent=claude` and nothing after it. Codex on the same device
+  answers through the same relay and proxy, so the device's path to the
+  proxy works for Codex.
+
+Every `CONNECT` refusal the remote proxy can give for `api.anthropic.com` once
+a capture session is issued was already logged on the proxy host, and the
+reports have none, so whatever stopped Claude Code happened on the device: a
+refusal the relay answered itself (which the pin's relay did not log), or no
+tunnel request reaching the relay at all. Open hypotheses, none favoured:
+
+- something in how Claude Code 2.1.312 opens its tunnels or uses the proxy
+  variables, which Codex does not share;
+- how it reads its credentials (on macOS the Keychain before the file), so
+  that it waits or fails before its first model request;
+- the session's projection of its login or settings (the placeholder, the
+  subscription type, the connector configuration);
+- the relay's own refusals: `remote_relay_proxy_unreachable` (the relay
+  opens a connection to the proxy per tunnel, and without the sandbox
+  resolves the proxy's name each time) or `remote_relay_tunnel_failed` for a
+  non-provider host Claude Code waits on.
+
+The same composition with the real Claude Code 2.1.312 and 2.1.300, on a
+held claude.ai login and on a setup token, completes its turn through the
+real relay and proxy on Linux here (§ Tests); it was not run on macOS. The
+next occurrence is identified by `relay-tunnels.jsonl` (every request the
+relay answered, or its absence if Claude Code never reached the relay) and
+the relay's end-of-session line on stderr.
+
+**Tests.** `crates/llm-api-proxy/tests/device_relay.rs`
+`device_relay_logs_every_refused_tunnel_with_its_host_and_reason` runs the
+real relay and `serve-remote` with the probe agent: a target the device cannot
+reach is refused `502` and logged with its host, route, code and dial error, a
+refusal of the proxy (an unknown capture session) is logged with the proxy's
+code (and on the proxy), the provider tunnel is logged as opened, neither the
+token nor the capture session reaches the file, and the relay names each
+refusal on its stderr once the agent exits. Before Q104 the file did not
+exist. `serve_remote.rs` `serve_remote_refuses_unrouted_connect_without_dialing`
+checks the proxy's line for an unrouted target; `relay_log::tests` the file,
+its mode and the summary line.
+
+## Claude Code keeps the version it was launched at (decision Q104)
+
+A remote-mode Claude Code launch sets `DISABLE_AUTOUPDATER=1` in the agent's
+environment, as the last word over anything the operator exported. It is
+Claude Code's documented switch
+([settings, environment variables](https://code.claude.com/docs/en/settings#environment-variables));
+read from the bundle of 2.1.312, it outranks `autoUpdates: false` in
+`~/.claude.json`, which a native install ignores when
+`autoUpdatesProtectedForNative` is set. Nothing is written to the user's
+settings. `DISABLE_UPDATES`, which also disables `claude update`, is not set:
+updating stays possible, by the operator.
+
+_Rationale._ What the proxy does for a Claude Code session rests on the
+versions it was read from and measured on: the placeholder logins (Q40, Q99),
+the path allowlist (Q42), the credential-switching strategy, which is chosen
+per measured version
+([3rd-Party-Agents/Claude-Code.md § Credential switching](3rd-Party-Agents/Claude-Code.md#credential-switching)).
+An update Claude Code installs itself, during a session or for the next one,
+takes the device off the fleet's pinned version to one nobody checked: in the
+fleet report the device's Claude Code updated itself from the pinned 2.1.300
+to 2.1.312, whose new requests the allowlist refused. Which version runs is
+the fleet's decision (its pin, the package manager, `claude update`), not the
+agent's. Devcontainer and VM guests get the same variable (Q65's payload is
+built from the same overrides).
+
+_Which launches._ Only a launch of Claude Code in remote mode: `[llm-proxy]
+url` is set and `claude` is not in `direct-agents` (Q5, Q31). `ai --ah-lite`
+runs `ah claude …`, so on a device in remote mode it is covered; the device
+of the fleet report was (the proxy host issued its capture session). A local
+launch, `ai --ah-lite` on a device without a remote proxy among them, does
+not set the variable, and Claude Code may update itself there as before. 🚧
+Open: whether local launches should set it too is the operator's decision
+(nothing in a local launch rests on a measured Claude Code version the way
+the proxy does, but the fleet pin applies to them as well).
+
+**Tests.** `remote_llm_proxy::tests::claude_remote_launch_disables_the_auto_updater`;
+`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+`e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated`
+checks the stand-in agent's environment (the device's own environment does
+not set it); and the real Claude Code below runs with it although the
+environment given to `ah` does not set it.
+
+**The real Claude Code.** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+`e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal`
+runs the real Claude Code TUI through `ah claude --no-sandbox --working-copy
+in-place --fs-snapshots disable --home-isolation host` (the `ai --ah-lite`
+composition) in a private tmux pane, without the switches that turn its
+non-essential traffic, telemetry and auto-updater off, on the proxy host's
+held claude.ai login and on its setup token: each turn is answered through
+the proxy with the account's credential, none of the claude.ai connector
+requests of Q104 is refused (`POST /api/artifacts/mcp`, `GET
+/mcp-registry/v0/servers` and `GET /api/frame/contract/latest` are
+forwarded), every provider tunnel is in the tunnel log as opened and the only
+refusals there are the hosts the test seam keeps off the network
+(`downloads.claude.ai`, `github.com`, `raw.githubusercontent.com` with
+2.1.312), each with its host and code, and Claude Code ran with
+`DISABLE_AUTOUPDATER=1`. Run with Claude Code 2.1.312 and 2.1.300 in a
+private network namespace; before Q104 it failed on the refused
+`/api/artifacts/mcp`.
+
 ## Failure behaviour
 
 An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
@@ -226,12 +663,19 @@ access. A fallback would send traffic around the user's chosen controls.
 The only direct launches in remote mode are the configured ones of
 § Which agents remote mode applies to (Q31), each announced on stderr.
 
+A call that fails while connecting is first repeated within a bounded
+budget ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a
 channel to the host's loopback, or running an agent a guest is not yet
 served for (RLP-AREQ5,
-[§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
-client, browser-automation agents and the Cursor GUI, whose window belongs to
+[§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), an ACP
+client whose bridged command names no agent it serves (Q96,
+[§ The ACP client](#the-acp-client-decision-q96)), on a native Windows device
+`agy` and a default-sandboxed launch without `--allow-network` (Q97,
+[§ Native Windows devices](#-native-windows-devices-decision-q97)), browser-automation agents
+and the Cursor GUI, whose window belongs to
 the running Cursor application (Q47,
 [Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)),
 and the Antigravity GUI, whose launch attaches to the running Antigravity
@@ -248,6 +692,47 @@ launch fails before the agent starts only when no proxy-host account
 satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
 RLP-AREQ6,
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
+
+### Transient connection failures (decision Q103)
+
+Before its agent starts, a launch in remote mode makes a handful of network
+calls: the server's proxy registration and, when the device holds no usable
+token, a device-token registration (`/api/v1/llm-proxy/...` on the Agent
+Harbor server); the proxy's CA certificate when the cached one is stale, and
+the capture session (`/.well-known/agent-harbor/...` on the proxy); and, for
+the Linux namespace sandbox, the lookup of the proxy's host name (Q93). A
+call that fails **while connecting** is repeated before the launch is
+refused:
+
+- **Repeated:** a connection refused, reset or timed out while connecting,
+  an unreachable host or network, and a failed name resolution (including a
+  resolver that answers `EBUSY` or `EAI_AGAIN` for a `.local` name). These
+  fail before the request is sent, so repeating a `POST` cannot open a second
+  capture session or issue a second token. A name that does not resolve is
+  repeated too: an mDNS responder that is busy can answer "no such name", so
+  the device cannot tell a transient lookup failure from a permanent one.
+- **Never repeated:** a TLS failure (an untrusted or mismatched certificate,
+  a handshake the peer did not complete), every answer from the server or
+  the proxy whatever its status (a refusal, a revoked token, `4xx`, `5xx`),
+  and every failure after the request was sent.
+
+The delays are 250 ms, 500 ms, 1 s and 2 s, **3.75 s in all, for the whole
+launch**: every call of one launch draws from the same budget, so a launch
+whose server or proxy is really down fails within a few seconds of the
+failures themselves, however many calls it makes. Each retry is logged
+(`warn`, naming the endpoint, the attempt and the failure); nothing extra is
+printed on stderr, because a retry that succeeds changes nothing the user
+sees. When the budget is spent, the launch fails with the diagnostic of
+§ Failure behaviour, which adds how often it retried, for example
+`the Agent Harbor server <url> is unreachable: <failure> (retried 4 times
+over 3.75 s as a transient connection failure)`.
+
+_Rationale._ On a fleet, a `.local` lookup or a listener can be unavailable
+for a moment, and a one-shot launch that refuses at once fails a run that
+an immediate retry would have served. A short, bounded retry keeps the
+refusal for a server or proxy that is really down, with the same diagnostic,
+and does not repeat anything a retry could apply twice or that a retry
+cannot fix. No flag, configuration key or environment variable is added.
 
 ## 🚧 Devcontainer and VM guests
 
@@ -398,7 +883,7 @@ into a failure instead of a recorded skip.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q93) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q104) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
   every agent the proxy has no account for failed its launch, so remote mode
@@ -486,3 +971,130 @@ ah-guest:<key>`, required on every request (`407`
   Giving the sandbox this host's name service (its `nscd` socket, mDNS) was
   rejected: it would let every process in the sandbox resolve any name
   around the filtering resolver.
+
+- **How the ACP client is served.** Remote mode refused `--agent acp`: the
+  client bridges to another agent, and the relay could not tell whose
+  provider traffic it carried, so neither the proxy host's account choice nor
+  the placeholders could be the right agent's (gap G10).
+
+  _Resolved (Q96, 2026-10-28):_ the launch is served as the agent its
+  `--acp-agent-cmd` bridges to, resolved by the program's file stem, or for a
+  package runner (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec`,
+  `bun x`) by the command or package it runs. Claude Code, Codex, OpenCode
+  and grok are served (`claude-code-acp`, `claude-agent-acp`, `codex-acp`,
+  `opencode acp`, `grok agent stdio`): the capture session is the bridged
+  agent's, and the relay wraps the ACP client, whose bridged agent inherits
+  that agent's placeholders, trust variables and environment removals; the
+  credential shim follows the bridged agent's strategy at its version, which
+  is asked only of the agent's own CLI. An unknown command, a nested `ah`, the
+  agents whose remote-mode launch needs their own adapter (Goose, Gemini CLI,
+  Qwen Code, Copilot CLI, cursor-agent, agy) and a guest are refused, naming
+  the command and the served set; `direct-agents` listing `acp` or the bridged
+  agent launches the bridge directly
+  ([§ The ACP client](#the-acp-client-decision-q96)). No flag is added.
+  Running the bridged agent's own adapter inside the ACP client was rejected:
+  it would move each agent's launch preparation into the client, for agents
+  `ah <agent>` already serves.
+
+- **How a Windows device hands the token to the relay.** Every remote-mode
+  launch on a native Windows device was refused: the device token reached
+  the relay only on a Unix FIFO (gap G13).
+
+  _Resolved (Q97, 2026-10-28):_ a named pipe `ah` serves once, named
+  `\\.\pipe\agent-harbor-relay-credential-<v4 UUID as 32 hex digits>`, created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, one
+  instance, no inheritable handle and a protected DACL granting the
+  launching user alone access (who also owns it). The relay gets only the
+  name (`--remote-proxy-credential-fifo`), opens it read-only with
+  identification-level quality of service, checks the owner and DACL, and
+  reads the FIFO's payload, the shim key included, before the agent starts.
+  The agents trust the CA per process as on Linux; `agy`, which trusts only
+  the Windows certificate store, is refused, because nothing trusts the CA
+  there yet (RLP-AREQ2 is macOS-only). A default-sandboxed launch without
+  `--allow-network` is refused naming `--allow-network` and `--no-sandbox`
+  (the job object's `loopback_only` policy cannot reach the proxy), and no
+  credential shim runs on Windows (shim Q2), so switches are substituted
+  ([§ Native Windows devices](#-native-windows-devices-decision-q97)). No
+  flag is added. An inherited anonymous pipe with
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` was rejected: `std::process` cannot
+  pass a handle list, so the handle would be inheritable by every process
+  `ah` starts meanwhile, and each launch substrate (no sandbox, the job
+  object) would need a handle list of its own.
+
+- **A refused tunnel nobody could name; connector paths; a self-updating
+  Claude Code.** An interactive `ai --ah-lite --no-tmux claude` on a fleet
+  device never got a reply: Claude Code 2.1.312 (updated by itself from the
+  pinned 2.1.300) retried `ERR_PROXY_TUNNEL` while the proxy host's log held
+  only the refusals of `POST api.anthropic.com/api/artifacts/mcp` and `GET
+/mcp-registry/v0/servers` and no `/v1/messages`.
+
+  _Resolved (Q104, 2026-10-29; Q103 is taken by a change pending elsewhere):_
+  1. every request the device relay answers is logged on the relay, with its
+     method, target, host, route, status and, for a refusal, its code: in
+     `relay-tunnels.jsonl` of the launch's directory, in its `tracing` log,
+     and in one line on its stderr once the agent has exited; the remote proxy
+     logs, with the target and a code, the `CONNECT` refusals it did not log
+     before
+     ([§ The relay's tunnel log](#the-relays-tunnel-log-decision-q104));
+  2. the claude.ai connector requests Claude Code 2.1.312 makes on a
+     subscription are on `api.anthropic.com`'s allowlist, each exactly:
+     `GET|POST|DELETE /api/artifacts/mcp`, `GET /api/frame/contract/latest`,
+     `GET /mcp-registry/v0/servers` and `GET
+/api/oauth/organizations/*/referral/eligibility`
+     ([LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote));
+  3. a remote-mode Claude Code launch sets `DISABLE_AUTOUPDATER=1`, so the
+     session keeps the version it was launched at
+     ([§ Claude Code keeps the version it was launched at](#claude-code-keeps-the-version-it-was-launched-at-decision-q104)).
+
+  Answering the connector requests locally with empty answers was rejected:
+  the precedents forward a subscription's own connector traffic (`GET
+/v1/mcp_servers`, ChatGPT's `POST /backend-api/ps/mcp`), and an empty
+  `claude-artifacts` server would make Claude Code's artifacts fail in a way
+  that names neither the proxy nor the rule. None of the four mints or
+  reveals a credential or changes the account's keys, members or billing. A
+  new `ah` flag was not needed. Every proxy-side refusal for that host was
+  already logged and the reports have none, so what stopped Claude Code
+  happened on the device; which device-side cause it was (a relay refusal,
+  Claude Code's own tunnels or credentials, the session's projection) is not
+  known from the reports
+  ([§ The relay's tunnel log](#the-relays-tunnel-log-decision-q104), 🚧
+  fleet confirmation pending).
+
+  **The cause of the refused tunnel is not established, and this decision
+  does not claim to fix it.** It was not reproduced: the same composition
+  with the real Claude Code 2.1.312 completes its turn here on Linux (the
+  macOS one-shot hang was not run). The allowlist
+  change removes the two refusals the proxy host did log, which were not
+  tunnel refusals (they are answered `403` inside an open tunnel), and the
+  tunnel log exists so that the next occurrence names its hop, host and code.
+
+  The `GET /mcp-registry/v0/servers` request carries no credential from
+  Claude Code; the proxy presents the account's credential on it as on every
+  allowed request (it replaces the agent's credential headers whatever they
+  were). That is harmless: it goes to `api.anthropic.com`, the issuer of the
+  credential, for a public read, and the answer reveals nothing of the
+  account.
+
+  🚧 Open for the operator: `POST /api/artifacts/mcp` lets a device's
+  session create, update and delete claude.ai artifacts (Claude Pages and
+  Docs) in the held account. That is account data, not a credential, the
+  account's keys, its members or its billing, which is what Q42 keeps from a
+  device, and it is what the session's own user does with the account; but
+  it is a write into the held account that the allowlist did not admit
+  before, and whether a device may make it is the operator's decision.
+
+- **A server or proxy unreachable for a moment.** A one-shot launch was
+  refused at once when the server or the proxy could not be reached, or the
+  proxy's `.local` name did not resolve, although an immediate retry
+  succeeded (3 of 35 launches in one fleet run; one resolver answered
+  `EBUSY`).
+
+  _Resolved (Q103, 2026-10-29):_ a call that fails while connecting (refused,
+  reset, timed out, unreachable, or a failed name resolution) is repeated
+  after 250 ms, 500 ms, 1 s and 2 s, a budget the launch's calls share
+  (3.75 s in all); TLS failures, answers and failures after the request was
+  sent are not. Each retry is logged; the refusal, when the budget is spent,
+  says how often it retried
+  ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+  No flag is added. A per-call budget was rejected: a launch makes up to five
+  calls, so its added latency would not be bounded by one budget.

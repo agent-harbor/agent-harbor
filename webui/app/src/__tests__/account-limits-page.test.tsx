@@ -8,7 +8,9 @@
  * the Refresh buttons: the POST with `X-AH-Requested-With: webui`, the
  * outcome from the stream, a `409` backoff and a server with no scheduler; and
  * (AL7) the card a `#<account_id>` fragment names; and (AL28) the default
- * 5h underutilization order and the sort choice kept in `localStorage`.
+ * 5h underutilization order and the sort choice kept in `localStorage`; and
+ * (AL25/AL26) a stale refresh the daemon starts on its own, followed live
+ * from `refresh_started` to the new reading.
  *
  * The real route, view model, component and REST client run in jsdom; only
  * the two browser boundaries are replaced. Mock justification: `fetch` is a
@@ -456,6 +458,97 @@ describe('the account limits page', () => {
     expect(button.getAttribute('aria-disabled')).toBe('true');
     // The card is the same element throughout.
     expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
+  });
+
+  it("follows the daemon's own stale refresh: Refreshing…, then the new reading (AL25/AL26)", async () => {
+    const stale = Date.now() - 2 * 60 * MINUTE;
+    const staleList = (): AccountLimitsList => ({
+      now_ms: Date.now(),
+      accounts: [
+        {
+          ...account(),
+          windows: [window({ observed_at_ms: stale, freshness: 'stale' })],
+        },
+      ],
+    });
+    answer = () => json(200, staleList());
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', staleList());
+    await settle();
+    const liveness = screen.getByTestId('account-limits-liveness-claude-work-a');
+    const percent = () =>
+      screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent ?? '';
+    expect(liveness.getAttribute('data-refreshing')).toBeNull();
+    expect(liveness.getAttribute('data-freshness')).toBe('stale');
+    expect(percent()).toBe('40%');
+
+    // The daemon's staleness trigger starts a refresh no POST of this page
+    // asked for (spec § "In-flight refreshes"): the row says so at once.
+    stream.emit('refresh_started', {
+      refresh_id: 'unattended-7',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+      trigger: 'stale',
+      collector: 'anthropic.oauth_usage',
+    });
+    await settle();
+    expect(liveness.getAttribute('data-refreshing')).toBe('true');
+    expect(liveness.textContent).toBe('Refreshing…');
+    expect(refreshPosts).toHaveLength(0);
+
+    // The reading it took, its end, and its record.
+    const finishedAt = Date.now();
+    stream.emit('window_updated', {
+      account_id: 'claude:work-a',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      window: window({ used_percent: 65, observed_at_ms: finishedAt, source: 'provider_api' }),
+      now_ms: finishedAt,
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'unattended-7',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 1,
+      now_ms: finishedAt,
+      trigger: 'stale',
+    });
+    stream.emit('refresh_recorded', {
+      account_id: 'claude:work-a',
+      last_refresh: {
+        finished_at_ms: finishedAt,
+        trigger: 'stale',
+        served_by: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'ok',
+        windows: 1,
+        fell_back: false,
+        attempts: [
+          {
+            collector: 'anthropic.oauth_usage',
+            source: 'provider_api',
+            outcome: 'ok',
+            called: true,
+          },
+        ],
+      },
+      now_ms: finishedAt,
+    });
+    await settle();
+    // The same row element, no longer refreshing, with the new reading.
+    expect(screen.getByTestId('account-limits-liveness-claude-work-a')).toBe(liveness);
+    expect(liveness.getAttribute('data-refreshing')).toBeNull();
+    expect(liveness.getAttribute('data-freshness')).toBe('fresh');
+    expect(liveness.textContent).not.toContain('Refreshing');
+    expect(percent()).toBe('65%');
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    await settle();
+    const record = screen.getByTestId('account-limits-last-refresh-claude-work-a');
+    expect(record.getAttribute('data-source')).toBe('provider API');
+    expect(screen.queryByTestId('account-limits-refreshing-claude-work-a')).toBeNull();
+    expect(refreshPosts).toHaveLength(0);
   });
 
   it('refreshes all accounts and says which were skipped (AL11b)', async () => {

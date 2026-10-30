@@ -410,6 +410,17 @@ fn relaunch_in_delegated_scope(
     if systemd_run_needs_expand_environment_off(&systemd_run) {
         command.arg("--expand-environment=no");
     }
+    // `systemd-run --scope` execs the relaunched `ah` in place, so this child
+    // *is* the inner launcher. It dies with this supervisor: a `SIGKILL`ed
+    // outer `ah` (which cannot forward anything) must not leave the inner one
+    // running the sandbox in its scope with nobody waiting for it. The inner
+    // launcher's own death then takes the sandbox down (its setup helper and
+    // namespace init carry the same death signal), and its workspace's
+    // owner-liveness worker, which runs outside the scope, tears the
+    // workspace down. `PR_SET_PDEATHSIG` survives the exec of a non-set-ID
+    // binary and fires when the forking *thread* exits; this thread waits in
+    // the loop below for as long as the child runs.
+    arm_death_signal(&mut command);
     let mut child = command
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
@@ -483,6 +494,30 @@ fn relaunch_in_delegated_scope(
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Give the child `command` spawns `PR_SET_PDEATHSIG(SIGKILL)`, closing the
+/// race with this process dying between `fork` and the `prctl`
+/// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>).
+#[cfg(target_os = "linux")]
+pub(crate) fn arm_death_signal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `getpid` is async-signal-safe.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure runs between fork and exec and calls only the
+    // async-signal-safe `prctl`, `getppid` and `raise`.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                // The parent died before the death signal was armed.
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -659,6 +694,55 @@ fn resolve_systemd_run() -> Result<PathBuf> {
     Err(anyhow::anyhow!(
         "cgroup enforcement requires an executable systemd-run and a running user systemd manager"
     ))
+}
+
+/// Whether the unified-hierarchy cgroup path `cgroup` (as `/proc/<pid>/cgroup`
+/// spells it after `0::`) lies inside an `ah sandbox` delegated scope.
+#[cfg(target_os = "linux")]
+pub(crate) fn cgroup_path_is_in_delegated_scope(cgroup: &str) -> bool {
+    cgroup
+        .split('/')
+        .any(|part| part.starts_with("ah-sandbox-") && part.ends_with(".scope"))
+}
+
+/// The command prefix that starts a process **outside** this process's
+/// delegated `ah sandbox` scope, in a transient scope of its own, or `None`
+/// when this process is not in one (or no `systemd-run` is available, in
+/// which case the caller starts it directly).
+///
+/// Why: stopping a delegated scope signals and then `SIGKILL`s every process
+/// in it (`terminate_delegated_scope`, `KillMode=control-group`). A process
+/// whose job is to clean up *after* that — the workspace owner-liveness worker
+/// — must not be among them, or the scope stop kills both the owner and the
+/// thing that tears its workspace down
+/// (`issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org`).
+/// `systemd-run --scope` registers its own pid as a new scope and then execs
+/// the command, so the command keeps this process as its parent (it is still
+/// reaped here) but lives in another cgroup.
+#[cfg(target_os = "linux")]
+pub(crate) fn escape_delegated_scope_prefix(unit_prefix: &str) -> Option<Vec<std::ffi::OsString>> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cgroup = raw.lines().find_map(|line| line.strip_prefix("0::"))?;
+    if !cgroup_path_is_in_delegated_scope(cgroup) {
+        return None;
+    }
+    let systemd_run = resolve_systemd_run().ok()?;
+    let expand_off = systemd_run_needs_expand_environment_off(&systemd_run);
+    let mut prefix: Vec<std::ffi::OsString> = vec![
+        systemd_run.into_os_string(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        format!("--unit={unit_prefix}-{}", uuid::Uuid::new_v4().simple()).into(),
+    ];
+    if expand_off {
+        // Pass the worker's argv through byte-identical (see
+        // `relaunch_in_delegated_scope`).
+        prefix.push("--expand-environment=no".into());
+    }
+    prefix.push("--".into());
+    Some(prefix)
 }
 
 #[cfg(target_os = "linux")]
@@ -1412,6 +1496,16 @@ impl SandboxRunArgs {
             acquire_delegated_cgroup_root()?,
             &effective_config.effective_limits(),
         )?;
+
+        // Before starting another sandbox, end any of this user's sandboxes
+        // whose launcher died without taking them along (a pre-fix `ah` or
+        // `sbx-helper` killed by `SIGKILL`): their workloads can spin a core
+        // for days and their mount namespaces keep ZFS clones busy. A few
+        // milliseconds of `/proc`; never fails the launch.
+        #[cfg(target_os = "linux")]
+        if crate::leak_sweeper::enabled() {
+            crate::leak_sweeper::sweep_orphaned_sandboxes();
+        }
 
         let SandboxRunArgs {
             sandbox_type,
@@ -2263,7 +2357,17 @@ impl SandboxRunArgs {
                     dns_min_ttl_secs: None,
                     resolver_control_fd: None,
                 }
-            });
+            })
+            // This process is the sandbox's stand-in: `SIGHUP`/`SIGINT`/
+            // `SIGTERM` are passed on to the sandbox so this process survives
+            // them and still tears the workspace down below, and the sandbox
+            // dies with this process even when it is `SIGKILL`ed (the setup
+            // helper and the PID-namespace init carry `PR_SET_PDEATHSIG`; the
+            // init's death kills the whole namespace). Without it a killed
+            // `ah sandbox` left its setup helper reparented to init and the
+            // workload running for days
+            // (`issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org`).
+            .with_launcher_lifecycle();
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -4844,6 +4948,13 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     // only the endpoint directories named here stay visible in its directory.
     "AH_RECORDER_IPC_SOCKET",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's notification sink
+    // (`ah_core::expected_events_client::NOTIFICATION_SINK_ENV`): the
+    // recorder listens there, outside the sandbox, and the request capture
+    // inside connects to it, because it cannot bind the notification socket
+    // in a read-only endpoint directory (specs/LLM-Request-Capture.md § "The
+    // notification sink").
+    "AH_NOTIFICATION_SINK_SOCKET",
     // The headless safety-prompt gate (milestone S4 of
     // specs/Agent-Safety-Prompts.md § "The headless surface cannot be a server
     // inside the sandbox"). The party that answers a headless safety prompt

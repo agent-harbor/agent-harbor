@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: H1 done (overload absorption on both proxy paths, both Codex transports; real-Codex tests pass on 0.154.0 and 0.162.1). Next: H2 (LLM traffic in AHR) and H3 (silence detection), which do not depend on each other.
+  :next_steps: H1 and H2 done (H2: `[monitoring] record-llm-traffic-in-ahr` capture on both proxy paths, `ah agent replay --print-llm-traffic`). Next: H3 (silence detection); H4 depends on H2 and H3.
   :last_updated: 2026-10-24
-  :current_milestone: H2
+  :current_milestone: H3
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
   :END:
 
@@ -65,7 +65,7 @@
 
 ** H2: Full LLM traffic in the session's AHR file
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -74,13 +74,25 @@
     HD-AREQ5, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § LLM traffic capture in AHR]].
 
 *** Deliverables
-    - [ ] The `[monitoring]` options, AHR events linked to `LlmRequest`,
+    - [x] The `[monitoring]` options, AHR events linked to `LlmRequest`,
       redaction, the size cap and its notice, and the third-party-grant refusal.
-    - [ ] AHR tooling that prints a session's captured exchanges, used later by
+    - [x] AHR tooling that prints a session's captured exchanges, used later by
       the investigator.
 
 *** Verification
-    - The capture tests in the spec's Testing section.
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr
+      file: crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs
+      description: The capture tests in the spec's Testing section, recording the real Codex CLI with `ah agent record` through the request-rewriting proxy and the MITM, each over HTTP and over the Responses WebSocket: bodies round-trip through the AHR file and back out of `ah agent replay --print-llm-traffic`, the response unredacted (provider ids intact), and every inference exchange linked to its `LlmRequest` on every path; credentials planted in the request (the API key as the Authorization header; an Anthropic key, an AWS key, a GitHub token, a PEM private key, a `password =` assignment and a bearer token in AGENTS.md) reach the mock and are in no decompressed record of the AHR file and in no log or artifact the proxy or recorder wrote; the size cap records one notice and stores nothing past it, on all four paths; a third-party-grant launch is refused with `ahr_raw_body_capture_forbidden` before the agent runs, with a control per variable, on both proxies
+      status: passing 2026-10-24; 9 passed with Codex 0.154.0 (dev shell); the planted-credential test failed on its first run (a `password =` after a JSON-escaped line break, and a PEM block inside a JSON string, survived raw-text redaction) until bodies were redacted per decoded JSON string
+      allowed_mocks: The LLM is the scenario mock (llm-api-proxy test-server); a test cannot spend a live provider's budget, and the mock's request log is the independent record of what was forwarded
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test codex_overload_prevented_halt
+      file: crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs
+      description: H1's end-to-end test, now on the shared `support/codex_proxy_record.rs` runner
+      status: passing 2026-10-24 (in the package run: 90 passed)
+      allowed_mocks: The LLM is the scenario mock, as above
+    - test_name: just test-rust-package-focused ah-credentials traffic_redaction; just test-rust-package-focused ah-config-types monitoring; just test-rust-package-focused llm-api-proxy traffic_capture; just test-rust-package-focused ah-recorder llm_traffic; just test-rust-package-focused ah-tui traffic; just test-rust-package-focused ah-cli llm_traffic_capture; just test-rust-package-focused ah-command-trace-e2e-tests proxy_llm_traffic_notification_decodes_with_core_client_wire_shape
+      description: Lower layers: the redaction detectors, the JSON-escape case, provider object ids kept and body bytes preserved outside redacted literals, the `[monitoring]` decision table (opt-in, grant refusal, cap parsing) and the policy-floor key set, the proxy's exchange publication, cap, incomplete marking, streaming tee (no buffering) and `LlmRequest` linking on the forwarding proxy, reassembly and rendering, the recorder's second redaction, grant backstop and session-wide cap across proxy restarts, the cross-crate wire shape of the traffic notification, and the launcher reading the floored config (repository scope cannot turn it on)
+      status: passing 2026-10-24
 
 ** H3: Silent sessions are detected and classified
    :PROPERTIES:

@@ -74,10 +74,23 @@ jobs:
     # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
     # fresh guest for cgroup delegation, and the branch contract pins it.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
-    # substitutes the devshell and builds the release binaries from scratch
-    # and hit 60 min in "Build release binaries" (2026-09-28).
-    timeout-minutes: 120
+    # The 14-45 min this said was measured before the job grew its Nix-output
+    # and contract steps. Every `lint` that has gone GREEN on bare-metal since
+    # then ran far longer, and the 120 it was given was within minutes of
+    # cancelling a passing run:
+    #
+    #   40337148530  gpu-server-001-agent-harbor-001   76m  success
+    #   40068765958  gpu-server-001-agent-harbor-002  113m  success  (of 120)
+    #   40853255413  gpu-server-002-agent-harbor-002  120m  CANCELLED
+    #
+    # The cancelled one spent 75 of its 120 minutes in "Verify executable Nix
+    # flake outputs" alone, because the platform pin had moved and those
+    # outputs had to be rebuilt -- a cost every platform bump pays once. A
+    # budget with 7 minutes of headroom reports a slow run as a cancelled
+    # required gate, which reads as flake rather than as "nobody got to
+    # speak"; that already cost this campaign a day once (see above). 240 is
+    # twice the longest success, and matches what the Windows shards get.
+    timeout-minutes: 240
     permissions:
       contents: write
       pull-requests: write
@@ -774,7 +787,17 @@ jobs:
     # label set with an empty target dir and rebuild the whole tree, which
     # exceeds this job's timeout-minutes. Ten other jobs pin the same way.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 45
+    # The 45 was sized when this job died at step 9 after about nine minutes,
+    # and was never resized for the steps beyond it. In run 40853255413 it got
+    # past them for the first time -- `test-platform` 6m24s and
+    # `test-migration-policy-pg` 3m27s both green, steps 1-11 in 13m27s -- and
+    # was then CANCELLED at the budget with step 12
+    # (`test-hosted-serving-split-pg`) 31m45s in and unfinished. So the real
+    # cost of the second half of this job has never been observed at all.
+    # 180 is what the other two Linux cargo suites (`test`, `sandbox-isolation`)
+    # get, and they are the right comparison: same bare-metal class, same warm
+    # CARGO_TARGET_DIR, comparable suite sizes.
+    timeout-minutes: 180
 
     steps:
       # The platform submodule is a private cross-repository checkout; the
@@ -873,7 +896,7 @@ jobs:
   # isolation test ran in blocking CI on any OS. This job runs the isolation
   # invariants — process enumeration, signal/kill, same-port TCP+UDP,
   # filesystem default-deny (agent-harbor#589, #595) and no residue — through
-  # sandbox-core directly and through `ah agent sandbox`, and it is folded into
+  # sandbox-core directly and through `ah sandbox`, and it is folded into
   # the required `Rust tests` gate below.
   #
   # Runner: `[self-hosted, linux, x64, ephemeral]`. The suites need
@@ -937,6 +960,48 @@ jobs:
       # later steps, then fails with one line per missing capability.
       - name: Provide and check sandbox prerequisites
         run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      # Every suite below is cargo-heavy and is gated by the same per-suite
+      # resource guard as the `test` job (AH_TEST_MIN_FREE_DISK_GB=20), but this
+      # job never reclaimed anything, so the guard refused run 40825415863 here
+      # with "free=9GiB required=20GiB" -- exit 78, which reads as a sandbox
+      # test failure and is a full disk. The step above cannot catch it: it
+      # checks sandbox capabilities, not free space.
+      #
+      # Same program, same floor and same reasoning as "Keep the Cargo target
+      # root above the suite's disk floor" in the `test` job; that copy carries
+      # the measurements and the argument for `--free-floor-gb` over
+      # `--orphans`. Like it, this must warn rather than fail when the floor is
+      # still unmet: between the suite's floor (20) and this one (40) a suite
+      # can still pass, and silence is the defect it was written to fix.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Plugin Framework X10: `ah-plugin-host`'s namespace tests (foreign
       # /proc, RR4-1's `hidepid` /proc, and RR5-2's escapee hidden from the
@@ -1513,10 +1578,13 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`. v0.2.3 is the first release whose Windows
       # archive ships reprobuild's sources (`repro_interface_artifacts`);
       # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
       - name: Install the pinned repro CLI
@@ -1529,6 +1597,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1709,12 +1778,44 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one.
+      # `setup-dev-env` runs a nested `setup-reprobuild` of its own, and that
+      # input's default is `latest`:
+      #
+      #   repro-version:
+      #     description: Reprobuild release tag or latest, forwarded to
+      #       setup-reprobuild when the reprobuild flavor or repro-lock
+      #       strategy installs the CLI. An unrelated CLI on PATH does not
+      #       override it. Ignored when repro-from-source is true.
+      #     default: "latest"
+      #
+      # The two installers are the same action at different revisions, which is
+      # why they disagree. The standalone step below is pinned at 32f11f83,
+      # whose first step probes PATH and reuses a `repro` already there -- so
+      # its `install-source` can be `path`. The nested one is
+      # setup-reprobuild@dev, which has no such probe: `install-source` there
+      # is only ever `release` or `source`, and the version selected always
+      # wins. The second install is therefore unconditional, and a pin given
+      # only to the standalone step is honoured and then OVERWRITTEN.
+      #
+      # Run 40853255413 installed both, in this order, in one job:
+      #
+      #   setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+      #   setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+      #
+      # The version decides whether this job can run at all. An interface
+      # fingerprint is hashed at the CLI's EnvelopeVersion over a
+      # version-gated payload, so the same unchanged `claude-code` interface
+      # hashes f002b7ee under EnvelopeVersion 20 (<= 0.2.6) and 31fbc6e0
+      # under EnvelopeVersion 29 (0.2.17). Every fingerprint the llm-agent
+      # catalog publishes was computed under 20, so the newer CLI recomputes
+      # all of them and the dev env refuses a contribution whose pin is
+      # CORRECT. That is how all three shards died ~16 minutes in on
+      # "interface mismatch: expected f002b7ee, active 31fbc6e0".
+      #
+      # v0.2.3 is the first release whose Windows archive ships reprobuild's
+      # sources (`repro_interface_artifacts`); v0.2.0-v0.2.2 broke `dev-exec`
+      # on Windows.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
@@ -1725,7 +1826,86 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.3
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Assert the POST-condition, not the mechanism. The step this replaces
+      # ran BEFORE setup-dev-env and asserted that
+      # `steps.repro-cli.outputs.install-source` was not `path`; it passed
+      # green on the run quoted above while the job went on to use 0.2.17,
+      # because the overwrite happens in the step after it. Only one thing
+      # matters -- which `repro` the suite below invokes -- so measure that,
+      # here, where it is finally true. Failing here costs seconds and names
+      # the cause; failing in the suite costs ~16 minutes per shard and names
+      # a hash.
+      - name: The pinned repro CLI is the one that will run
+        shell: bash
+        env:
+          REPRO_PIN: v0.2.3
+        run: |
+          set -euo pipefail
+          active="$(repro --version 2>&1 | head -1)"
+          want="${REPRO_PIN#v}"
+          got="$(printf '%s' "${active}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+          echo "active: ${active}"
+          echo "pinned: ${want}"
+          if [ "${got}" != "${want}" ]; then
+            echo "::error::The active repro CLI is '${active}', not the pinned ${REPRO_PIN}. Every installer in this job must name the same release: setup-dev-env runs a setup-reprobuild of its own whose repro-version defaults to \"latest\", so a pin it is not given is installed and then overwritten. Interface fingerprints are hashed at the CLI's EnvelopeVersion, so a newer CLI recomputes every fingerprint the llm-agent catalog publishes and the dev env then refuses a contribution whose pin is correct -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
+            exit 1
+          fi
+
+      # Diagnostic only. Reads; never fails the job.
+      #
+      # The mismatch this was written for is understood and fixed above: the
+      # nested `setup-reprobuild` inside `setup-dev-env` defaults to `latest`
+      # and overwrote the pin, so the runner recomputed every `claude-code`
+      # fingerprint under EnvelopeVersion 29 and the dev env refused a pin
+      # that was CORRECT -- `f002b7ee` is what the catalog's own fingerprint
+      # tool prints, what its own test suite asserts, and what agent-harbor's
+      # `repro.nim` computes under both reprobuild 0.2.6 and the v0.2.3
+      # pinned above. The step above now catches a recurrence in seconds.
+      #
+      # This stays for the NEXT mismatch, which will not be that one. The
+      # extractor's own artifact says whether a fingerprint is computed
+      # differently here or a different interface is compared, it survives the
+      # failure, and the error message names its path -- so read it rather
+      # than guess. Eight hypotheses, and the evidence that eliminated each,
+      # are in
+      # `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`.
+      - name: Why the dev environment refused the contribution (diagnostic)
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          sib="$(dirname "$GITHUB_WORKSPACE")/reprobuild-llm-agent-packages"
+          echo "::group::sibling catalog ($sib)"
+          if [ -d "$sib/.git" ]; then
+            git -C "$sib" --no-pager log -1 --format='revision %H%n%ci %s' || true
+            echo "-- the fingerprint it publishes for claude-code --"
+            grep -n 'interfaceFingerprint' \
+              "$sib/packages/vendor/claude-code/repro.nim" || true
+          else
+            echo "absent: the sibling was never synced into this workspace"
+          fi
+          echo "::endgroup::"
+          echo "::group::repro"
+          repro --version 2>&1 | head -2 || true
+          echo "::endgroup::"
+          art=".repro/dev-env/default/project-interface.rbsz"
+          echo "::group::extractor artifact ($art)"
+          if [ -f "$art" ]; then
+            repro debug artifact "$art" --format=json >/tmp/iface.json 2>/tmp/iface.err || true
+            echo "bytes read: $(wc -c </tmp/iface.json 2>/dev/null || echo 0)"
+            sed -n '1,5p' /tmp/iface.err 2>/dev/null || true
+            echo "-- every 64-hex fingerprint in it, deduplicated --"
+            grep -oE '[0-9a-f]{64}' /tmp/iface.json 2>/dev/null | sort -u | head -40 || true
+            echo "-- claude-code mentions --"
+            grep -oE 'claude-code[^"]{0,120}' /tmp/iface.json 2>/dev/null | head -20 || true
+          else
+            echo "absent: the extractor failed before writing it"
+          fi
+          echo "::endgroup::"
+          echo "diagnostic complete"
 
       - name: Ensure sibling repos are junctioned to parent directory
         shell: pwsh
@@ -2081,6 +2261,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: ${{ env.CACHE_CHECK_REPRO_VERSION }}
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Activation realizes every `uses:` entry of repro.nim into the empty
