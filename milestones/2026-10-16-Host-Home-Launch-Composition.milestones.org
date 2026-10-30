@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
-  :last_updated: 2026-10-28
+  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
+  :last_updated: 2026-10-30
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). Deferred: HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
   :END:
 
 * Introduction
@@ -1165,7 +1165,7 @@
 
 ** HL9: Composition acceptance across the six agents
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: HL5 HL6 HL7 HL8
    :complexity: medium
    :END:
@@ -1173,10 +1173,11 @@
    Operator priority (2026-10-23): fleet launches switch to
    =ai --ah-lite <agent> -p hi= once that works on every host for the six
    agents, so the non-interactive subset of this milestone was done first.
-   The rest is deferred, not dropped; the milestone stays open.
+   The rest was deferred, not dropped, and was finished on 2026-10-30 (see
+   the completion note under Outstanding Tasks).
 
 *** Deliverables
-    - [-] One parameterised e2e test drives the full flag set for each of the
+    - [X] One parameterised e2e test drives the full flag set for each of the
       six agents with stand-in agent binaries. It asserts that recording is on,
       the viewer status row is present when a terminal exists, capture is
       either on or truthfully degraded, the passthrough arguments arrive, and
@@ -1188,11 +1189,17 @@
         =--dangerously-bypass-approvals-and-sandbox --search exec hi=, grok
         =-p hi=, opencode =run hi=, amp =-x hi=) with stdin not a terminal,
         without =--account= and, for an agent with a carrier, with it.
-      - [ ] DEFERRED: the viewer status row on a terminal (a TTY run of the
-        same matrix). It needs the interactive path, which HL7 also changes.
-    - [ ] DEFERRED: specs/CLI/direct-launchers.md documents =--working-copy=,
-      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer= for
-      direct launchers.
+      - [X] The viewer status row on a terminal: confirmed by the operator's
+        manager on a fleet host (2026-10-30) with an interactive
+        =ai --ah-lite= launch, after HL15 and HL22 settled the interactive
+        path. The real-terminal tests of HL15 and HL22
+        (=recorder_terminal_input_e2e=, the status row's
+        " F10 Close session ") cover the row in CI; no separate TTY run of
+        the matrix was added.
+    - [X] specs/CLI/direct-launchers.md documents =--working-copy=,
+      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer=
+      (and =--no-monitoring=) for direct launchers, and the CLI help agrees
+      (2026-10-30; see the completion note).
     - [X] Fixed the one defect the matrix exposed for a non-interactive
       launch: an interactive OpenCode launch appended the TUI's positional
       project directory after the arguments after =--=, so =ah opencode -- run
@@ -1212,8 +1219,8 @@
       file: crates/ah-agents/src/opencode.rs
       status: passing 2026-10-23; fails with the project directory appended unconditionally
     - test_name: viewer status row on a terminal
-      description: DEFERRED (TTY/viewer checks).
-      status: pending
+      description: Manual check, not an automated test: an interactive `ai --ah-lite <agent>` on a fleet host shows the agent's TUI in the session viewer with the status row. Confirmed by the operator's manager on 2026-10-30. The automated real-terminal coverage of the row is HL22's `real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes`.
+      status: pending (manual; confirmed on a fleet host 2026-10-30)
 
 *** Implementation Details
     Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=
@@ -1256,13 +1263,46 @@
     - crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs - The matrix.
     - crates/ah-command-trace-e2e-tests/tests/support/capture_ahr.rs - Provider fixtures and AHR helpers.
     - crates/ah-agents/src/opencode.rs - Positional project directory.
-    - specs/CLI/direct-launchers.md - Flag documentation (deferred).
+    - specs/CLI/direct-launchers.md - Flag documentation, § "Host-home launches", § "The session viewer".
+    - crates/ah-cli/src/common_agent_flags.rs - The launch flags' help text.
 
 *** Outstanding Tasks
-    - [ ] DEFERRED: the viewer status-row assertion with a terminal (needs the
-      interactive path; see HL7).
-    - [ ] DEFERRED: direct-launcher documentation of =--working-copy=,
-      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer=.
+    - None.
+
+    Completion note (2026-10-30). What remained open was the viewer status
+    row on a terminal (confirmed on a fleet host, above) and the direct
+    launcher flag documentation, now written against the clap definitions
+    and the current behaviour, including HL15 and HL17-HL22:
+    - specs/CLI/direct-launchers.md, the options block: a "Working copy,
+      HOME and recording" group for =--working-copy= (=in-place= default;
+      =auto= and =isolated= are one mode), =--fs-snapshots= (=disable=
+      prepares no workspace with =in-place=), =--home-isolation= (=isolated=
+      default, =host=; a stored account with =host= needs =--no-sandbox=),
+      =--no-record=, =--no-viewer= and =--no-monitoring=; two examples of
+      the =ai --ah-lite= composition.
+    - specs/CLI/direct-launchers.md § "Host-home launches": the composition
+      =ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable
+      --home-isolation host [--account] -- <args>=, flag by flag, the account
+      choice without a prompt, and what stays on.
+    - specs/CLI/direct-launchers.md § "The session viewer": when the viewer
+      is shown, keys go to the agent, Esc always the agent's (HL22), F10
+      closes the session and is named in the status row, F1 switches to the
+      dashboard without stopping the agent, the alternate-screen redraw
+      (HL19).
+    - specs/CLI/direct-launchers.md § "Remote LLM proxy": transient
+      connect and name-lookup failures retried for at most 3.75 s (HL20),
+      Claude Code on a subscription account runs as a subscription session
+      (HL17), Codex keeps the hooks the user trusted (HL18), OpenCode runs a
+      model of the selected account's provider (HL21).
+    - CLI help (clap doc comments): =--working-copy=, =--fs-snapshots=,
+      =--home-isolation= (and its =host= value), =--no-record=,
+      =--no-viewer= (the viewer's Esc, F10 and F1) and =--no-monitoring= in
+      crates/ah-cli/src/common_agent_flags.rs; =ah agent start
+      --home-isolation= in crates/ah-cli/src/agent/start.rs. No flag,
+      subcommand or environment variable was added. No help reference is
+      generated or committed for the direct launchers
+      (=cli_doc_flag_parity= covers other commands), so nothing was
+      regenerated.
 
 ** HL10: Credential materialization for synced vault objects and .enc accounts (placeholder)
    :PROPERTIES:

@@ -2788,7 +2788,8 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
 pub enum HomeIsolationMode {
     /// Use an Agent Harbor managed HOME under AH_HOME.
     Isolated,
-    /// Use the caller's normal HOME and skip isolated-home preparation.
+    /// Use the caller's own HOME and the agent's own login there; a stored
+    /// account is projected without writing that HOME.
     Host,
 }
 
@@ -3028,7 +3029,9 @@ pub struct AgentStartArgs {
     /// `isolated` copies/projects credentials into an AH-owned HOME and may
     /// write agent setup files there. `host` preserves the caller's HOME and
     /// skips isolated-home preparation; requested MCP/skill configuration may
-    /// still be applied to the native agent configuration.
+    /// still be applied to the native agent configuration. A stored account
+    /// with `host` is projected without writing that HOME, in unsandboxed
+    /// launches only.
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
