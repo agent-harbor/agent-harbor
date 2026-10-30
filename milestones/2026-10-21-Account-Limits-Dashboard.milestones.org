@@ -7559,6 +7559,48 @@
     - A hub-outage test: the fallback to local state, the note that says so,
       and no silent staleness.
 
+*** Hand-off to the account-limits campaign (2026-10-30)
+    This milestone is **handed to the account-limits campaign to implement**.
+    The subscription-model campaign built the two client-side seams it
+    switches and stops there, so the hub side is designed and landed once, by
+    the campaign that owns it.
+
+    **The seams, and the whole of what has to change.**
+
+    1. =ah_tui::account_limits::AccountLimitsApi= (=crates/ah-tui/src/account_limits.rs=):
+       one method, =async fn list(&self) -> Result<AccountLimitsList, String>=.
+       The page holds a =std::sync::Arc<dyn AccountLimitsApi>= and nothing
+       else; it names no URL, no daemon and no transport. Implement the trait
+       against the hub and the page is a hub client. =rows_of= is the only
+       reading of the wire shapes and is pure, so a hub list with windows from
+       several devices renders with no change.
+    2. =ah_cli::credentials::status::DaemonConnection=
+       (=crates/ah-cli/src/credentials/status.rs=): the CLI's one reader,
+       used by =ah credentials status= and =ah account-limits= alike, because
+       the verb delegates to =run_status= rather than reading for itself.
+       Switch that type and both verbs follow.
+
+    **What the hub side still owns, and what this campaign did not presume.**
+    - The read surface and its authorization: the merged list and its change
+      stream for a client that is not a device daemon, scoped to the caller's
+      organization. The write half exists (AL15-AL17).
+    - How a client chooses hub or local daemon, and the documented fallback
+      when the hub cannot be reached. Both client seams can express either;
+      neither hard-codes a choice.
+    - Per-window device provenance, if the merged view is to say where usage
+      was spent. =AccountLimitWindow= already carries =device_id=; nothing
+      client-side reads it yet.
+
+    **Deliberately absent.** No =LimitsSource= trait, no second reader, no
+    second renderer, no configuration key. With one implementation an
+    abstraction over the transport would hide where a reading came from and
+    buy nothing; the second implementation and the choice between them belong
+    to the same change, which is this milestone.
+
+    The =AccountLimitsList= contract is unchanged by the client work, so the
+    hub can serve exactly what the daemon serves today and widen it
+    afterwards.
+
 *** Manual steps required
     None known yet; the hub side is the Self-Hosted-Fleet campaign's, so the
     milestone is wired with that campaign rather than owned here.
@@ -7752,6 +7794,116 @@
 *** Manual steps required
     The pages are unconfirmed on the wire: each needs one recorded capture
     from the operator's browser profile before a variant is written.
+
+** AL38: `ah accounts rotate`, a low-level rotation of a config dir's active Claude login
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL9 AL29
+   :external_prereqs: specs/Credentials-Management.md § Multi-Account Selection Policy (the credential-acquisition campaign owns =selection.rs=); Credential-Automation.milestones.org M15 (Claude/Cursor rotation, live)
+   :complexity: medium
+   :END:
+
+*** Goal
+    One command that points a Claude Code configuration directory at the
+    least-spent account the operator already holds, so a session that has
+    burnt its five-hour window continues on another account without a login.
+
+    It is **low-level on purpose**: =--home <dir>= is required and has no
+    default, because the command rewrites the active login of whatever
+    directory it is given. Nothing infers the directory from the environment.
+
+    It **re-models nothing**. The pick is the existing scored policy; the
+    write is the existing credential store's own format; the pickup is Claude
+    Code's own documented cross-instance adoption. The command is the three
+    joined together.
+
+*** Deliverables
+    - [ ] =ah accounts rotate --home <dir> [--json]=, =--home= required.
+    - [ ] **The pick**: =ah_credentials::selection::candidates_with_live_counts=
+      then =score_account= (=crates/ah-credentials/src/selection.rs=), with the
+      live session counts and the account-limits store as the
+      =LimitSnapshotSource= (AL9). The highest-scoring eligible Claude account
+      wins; the hard exclusions (inactive, expired, in back-off, at the
+      concurrency cap) are =score_account='s own. The weekly-pressure and
+      five-hour-risk terms are what make it "least spent", and the
+      underutilization reading of AL28 is the same input. **No selection
+      logic is written here**: the command calls the policy and reports what
+      it returned.
+    - [ ] **The write**, per OS, into the store Claude Code reads for that
+      directory (=specs/Remote-LLM-Proxy-Placeholder-Logins.md= § Store):
+      - macOS: the login Keychain item =Claude Code-credentials=, suffixed
+        =-<8 hex of the SHA-256 of the directory>= when the directory is not
+        the default =~/.claude=, through =ah_macos_keychain= (which =ah-cli=
+        already depends on). Its file is the documented fallback
+        (=keychain-with-plaintext-fallback=), which is also the path over SSH
+        where the login Keychain cannot be unlocked.
+      - Linux and the macOS fallback: =<dir>/.credentials.json=, mode 0600,
+        replaced atomically, with =claudeAiOauth= set and every other member
+        (notably =mcpOAuth=) preserved.
+    - [ ] **The credential** comes from the operator's own store: the
+      selected account's sealed =claudeAiOauth=
+      (=ah_credentials::storage::read_account_credentials=, the shape
+      =provider_headers::claude_credential_info= reads). **No login
+      automation and no browser OAuth**: the command moves a credential the
+      operator already holds and mints nothing.
+    - [ ] **The override warning.** A set =CLAUDE_CODE_OAUTH_TOKEN=,
+      =ANTHROPIC_AUTH_TOKEN= or =ANTHROPIC_API_KEY= outranks the stored login
+      (the precedence of =specs/Remote-LLM-Proxy-Placeholder-Logins.md=
+      § Precedence), so the rotation would be written and ignored. The command
+      detects any of the three and says so; =--json= carries it as a field,
+      not only as prose.
+    - [ ] **Output**: the account chosen and *why* — its score's standing,
+      its five-hour and weekly readings and its availability — and the
+      account that was active before, so the rotation is reviewable. =--json=
+      prints the same as one object.
+
+*** Verification
+    - The pick: against a temp registry and a stubbed =LimitSnapshotSource=,
+      the least-spent of several Claude accounts is chosen, an inactive or
+      expired one is never chosen, and the chosen account is the one
+      =score_account= ranks first — asserted by calling the policy directly in
+      the test, so a divergence between the command and the policy fails.
+    - The write: on a temp directory, =claudeAiOauth= is replaced,
+      =mcpOAuth= and every other member survive, the file is 0600, and the
+      replacement is atomic (no truncated file at any point).
+    - The override: with each of the three variables set, the command still
+      writes but reports the override; with none set, it does not.
+    - Idempotence: rotating to the account that is already active is a no-op
+      that says so.
+    - The macOS Keychain leg is **NEEDS-LIVE**: it needs the operator's login
+      Keychain. The file leg covers both OSes hermetically.
+
+*** Open question, to settle before the Keychain leg
+    =ah_macos_keychain::Keychain::add_generic_password= requires a non-empty
+    trusted-application access list, and the item this command rewrites was
+    created by **Claude Code**, with Claude Code's own list. Creating it anew
+    with =ah= as the trusted application would make Claude Code prompt, or
+    fail, on its next read — the opposite of the point.
+
+    So the Keychain leg must **update the existing item's value** and leave
+    its access list alone, which is what =security add-generic-password -U=
+    does and what the crate's current surface does not express. Either the
+    crate gains an update that preserves the access list, or the leg shells
+    out to =security= as =ah-local-db='s chat-history keys already do. The
+    file fallback has no such question and is implemented first.
+
+*** Coordination
+    The pick calls =crates/ah-credentials/src/selection.rs=, which the
+    **credential-acquisition campaign owns**, and that campaign's own plan
+    already carries Claude/Cursor rotation as a follow-up
+    (=Credential-Automation.milestones.org= =next_steps=, "Claude/Cursor
+    rotation (→M15 live)"). This command is deliberately the *low-level*
+    operator verb underneath that: it adds no selection logic, changes no
+    weight and no policy, and leaves M15's automatic rotation — when to
+    rotate, and on whose trigger — to that campaign. If M15 wants a
+    programmatic entry point, this command's pick-and-write pair is it.
+
+*** Manual steps required
+    NEEDS-LIVE, the operator's: run it against a real Claude Code
+    configuration directory with two signed-in accounts, confirm a running
+    instance adopts the new login (the cross-instance adoption of Claude Code
+    2.1.286+), and confirm the macOS Keychain item is updated rather than
+    replaced (no new prompt from Claude Code afterwards).
 
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
