@@ -55,9 +55,9 @@ use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
 };
-use ah_fs_snapshots::resource_provider::zfs_identity::{
-    ZFS_BRANCH_MARKER, zfs_clone_owning_branch,
-};
+use ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER;
+#[cfg(any(all(feature = "zfs", unix), test))]
+use ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_owning_branch;
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
@@ -1239,11 +1239,14 @@ fn unmounted_clone_backing<'a>(workspace: &Path, rows: &'a [ZfsListRow]) -> Opti
 /// snapshot plus the AH identity the daemon compares before adopting an
 /// existing clone (`ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lifecycle`;
 /// `ah:lease-expires` must be locally set and positive).
+// Read by the ZFS re-adoption path (`zfs` feature, Unix) only.
+#[cfg(all(feature = "zfs", unix))]
 const ZFS_CLONE_IDENTITY_PROPERTIES: &str =
     "origin,ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle";
 
 /// The identity a surviving AH ZFS clone carries in its own properties, read
 /// back so the re-adoption request matches the dataset exactly.
+#[cfg(any(all(feature = "zfs", unix), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ZfsCloneIdentity {
     origin: String,
@@ -1259,6 +1262,7 @@ struct ZfsCloneIdentity {
 /// to a parent dataset, and the daemon rightly refuses to adopt on it. The
 /// `ah:branch` must agree with the branch id in the clone's name, so a
 /// mislabelled dataset is never adopted on the strength of its name alone.
+#[cfg(any(all(feature = "zfs", unix), test))]
 fn parse_zfs_clone_identity(clone: &str, output: &str) -> anyhow::Result<ZfsCloneIdentity> {
     let mut values: std::collections::HashMap<&str, (&str, &str)> =
         std::collections::HashMap::new();
@@ -1317,6 +1321,7 @@ fn parse_zfs_clone_identity(clone: &str, output: &str) -> anyhow::Result<ZfsClon
 
 /// The daemon's reply to a clone adoption: the clone's mountpoint, which must
 /// be a usable absolute path (never `-`, `none` or `legacy`).
+#[cfg(any(all(feature = "zfs", unix), test))]
 fn adopted_clone_mountpoint(clone: &str, mountpoint: Option<&str>) -> anyhow::Result<PathBuf> {
     mountpoint
         .map(str::trim)

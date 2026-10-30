@@ -1435,6 +1435,8 @@ impl DeviceCaHandoff {
     /// writing into `out_dir`: `--device-ca-dir` and, on Unix, the
     /// `--device-ca-key-fifo` that carries its key.
     pub(crate) fn wrapper_args(&self, out_dir: &Path) -> anyhow::Result<Vec<String>> {
+        // Only the Unix key pipe is pushed onto it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut args = vec![
             "--device-ca-dir".to_string(),
             self.dir.to_string_lossy().to_string(),

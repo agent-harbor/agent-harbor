@@ -7807,6 +7807,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
 /// `mount` and temp-root sweep, and on 2026-10-27 at load ~140 one wrapper was
 /// still in it after 10s while its sibling tests took 30-60s each. The bound is
 /// below the test's nextest budget so that a wedge reports here, with the log.
+#[cfg(unix)]
 const SIMULTANEOUS_EXIT_BARRIER_BOUND: Duration = Duration::from_secs(50);
 
 /// Two wrappers that leave together must unregister before their exit scans.
