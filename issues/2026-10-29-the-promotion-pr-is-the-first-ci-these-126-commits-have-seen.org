@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- recorded, not triaged; none of these are promotion-branch regressions
+  :status: the six are FIXED (see 2026-10-30); the structural half is still an operator decision
   :recorded: 2026-10-29
   :observed_in: PR #663, run 40825415863 (Rust tests | aarch64-darwin, job 123294055866)
   :area: branch policy (`agents` has no CI), six crates
@@ -56,7 +56,7 @@
     (=runs_isolated_and_fails_loudly=) failing in the same leg makes a shared
     fixture at least as likely as two independent bugs.
 
-* Why this file exists rather than six fixes
+* Why this file existed rather than six fixes (superseded 2026-10-30)
 
   They belong to six other commits, in five crates, and none was observed by
   the author who could attribute it in one line. Fixing them from here means
@@ -68,3 +68,86 @@
   accepted as the gate and its failures are triaged as a batch each time, or
   =agents= gets back a cheap always-on subset so a push is attributable again.
   The 2026-09-29 policy chose the former; this is what it costs at 126 commits.
+
+* 2026-10-30: all six fixed, and four of them were never about darwin
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: reproduced locally on aarch64-darwin and on x86_64-linux
+  :END:
+
+  The section above declined these on the grounds that fixing them meant
+  guessing intent. Reproducing them first removed the guessing: *four of the
+  six fail on Linux too.* The platform was never the variable, and the reason
+  nobody had seen them is the structural half of this file -- they landed on
+  =agents=, which runs nothing.
+
+  | Test                                   | Also fails on Linux | Real cause                                                                 | Fix        |
+  |----------------------------------------+---------------------+----------------------------------------------------------------------------+------------|
+  | =muse= hooks override                  | yes                 | the test compared a rendered command as TEXT; the override is JSON          | aafa81d50b |
+  | =session_import= frame bound           | yes                 | the assertion was arithmetically impossible from the commit that added it   | 17b8c37201 |
+  | =vm::recipe= layer3 cache key          | yes                 | the test boundary was read from a fixed offset, not from the attribute run  | 0c363deace |
+  | =model_defaults= one source of truth   | yes                 | three CREDENTIAL identifiers were being matched as model ids                | 962b6feba8 |
+  | =prompt_program= runs isolated         | darwin only         | =wc -l= pads its output on BSD; the comparison was against an unpadded count | 1ed0dcef84 |
+  | =prompt_program= deadline kills a grandchild | load-dependent | a 1 s deadline was the whole subject of one case and incidental to the other | 1ed0dcef84 |
+
+** =session_import=: the assertion could not have passed when it was written
+
+   =a_payload_of_many_small_values...= asserts
+   =message.starts_with(&payload[..64])= against a record whose reserve the
+   same commit (=a3f5090557=, on =agents=, never CI'd) sized at 8192 bytes
+   while the payload it builds needs more. There is no host on which this
+   passes. It raises the limit to 16384, which is the number the record
+   reserve actually implies.
+
+** =model_defaults=: the guard was over-matching, not the code drifting
+
+   This file guessed "whoever added =grok-home= to =shim_link.rs= owns the
+   move", and that was the wrong read. =grok-home=, =claude-oauth-token= and
+   =claude-secure-storage= are not model ids at all -- they are credential
+   and storage identifiers that happen to match the guard's pattern. Moving
+   them into the model-defaults source of truth would have put three
+   non-models in it. They are allowlisted instead, which is what "one source
+   of truth for MODEL ids" actually asks for.
+
+** =prompt_program=: one deadline was the subject, the other was scenery
+
+   =runs_isolated_and_fails_loudly= fails on darwin because BSD =wc -l= pads
+   with leading spaces, so the program's own count never matched; fixed with
+   =wc -l | tr -d ' '=. The sibling case, which this file correctly called out
+   as a 1 s budget on a loaded runner, is the one case where the deadline IS
+   the assertion (it must kill a backgrounded grandchild), so it keeps a tight
+   deadline and gets a separate 30 s `patient` runtime for the detached
+   process it has to outlive. The shared-fixture suspicion in the section
+   above was right that the two were related, and wrong about how.
+
+* 2026-10-30: two of the gates were being cancelled by their own budgets
+
+  The phrase above -- "a required check that never got to speak" -- turned out
+  to describe two more of them, for a reason unrelated to the branch policy.
+
+  | Gate                      | Budget | What happened                                                              |
+  |---------------------------+--------+----------------------------------------------------------------------------|
+  | =lint=                    |    120 | CANCELLED at exactly 120, having reached step 17 of 33                     |
+  | =commercial-platform-pg=  |     45 | CANCELLED at exactly 45, step 12 of 13 running 31m45s and unfinished       |
+
+  Neither read as a timeout, because a job killed by =timeout-minutes= reports
+  as =cancelled=, not =failure= -- the same misreading this repository already
+  recorded once for =lint= on ephemeral runners. =lint='s own history shows
+  the budget was the problem rather than the tree: run 40068765958 went GREEN
+  in *113 of its 120 minutes*. Both are resized from measurements in
+  =b23fa9be00=; =commercial-platform-pg= gets 180, matching the other two
+  Linux cargo suites, because the second half of that job had never once run
+  to completion and so has no measurement of its own yet.
+
+* Still an operator decision
+
+  The structural half stands exactly as written above, and this campaign is
+  evidence for it rather than a resolution of it: six fixes, five crates, and
+  the attribution cost was paid by whoever opened the promotion rather than by
+  the authors. Either the promotion PR is the gate and its failures are triaged
+  as a batch each time, or =agents= gets back a cheap always-on subset. The
+  2026-09-29 policy chose the former; nothing here changes that choice, and the
+  =agents=-branch CI contract pins it deliberately
+  (=tests/agents_branch_ci_contract.py=: "Changing this is an operator
+  decision, not a contract edit").
