@@ -3143,7 +3143,7 @@ async fn test_history_pages_never_skip_rows_sharing_a_millisecond_on_both_backen
 
 /// The AL29 migration that widens both tables' `limit_provider` with
 /// `minimax` (specs/Account-Limits-Dashboard.md, milestone AL29).
-const MINIMAX_VERSION: i64 = 20261029000100;
+const MINIMAX_VERSION: i64 = 20261030000100;
 
 /// Insert one window row and one observation row of `provider` for
 /// `account`, returning whether each was accepted.
@@ -3274,7 +3274,7 @@ async fn test_al29_minimax_migration_widens_the_provider_check_on_both_backends(
 /// The AL32 migration that widens both tables' `limit_provider` with
 /// `kimi-code`, the Kimi Code membership (specs/Account-Limits-Dashboard.md,
 /// milestone AL32).
-const KIMI_CODE_VERSION: i64 = 20261029200100;
+const KIMI_CODE_VERSION: i64 = 20261030000200;
 
 async fn exercise_kimi_code_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
     let migrator = match backend {

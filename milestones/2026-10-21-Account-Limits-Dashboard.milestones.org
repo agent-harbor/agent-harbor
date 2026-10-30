@@ -7254,7 +7254,7 @@
     - *Model.* =LimitProvider::Minimax= and =CredentialFamily::Minimax=
       (stored =minimax=); =limit_provider_for= maps an OpenCode API key of
       the family to it, and no other agent's.
-    - *Migration.* =20261029000100_account_limits_minimax_provider= widens
+    - *Migration.* =20261030000100_account_limits_minimax_provider= widens
       the =limit_provider= CHECK of =account_limit_windows= and
       =account_limit_observations=: SQLite rebuilds both tables with the
       same columns, keys and indexes (every row copied); PostgreSQL drops
