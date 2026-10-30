@@ -17,6 +17,7 @@ pub use version::{BuildInfo, build_info, version_string};
 
 pub mod account_limits;
 pub mod accounts;
+pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;

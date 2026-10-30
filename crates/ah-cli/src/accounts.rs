@@ -54,6 +54,10 @@ enum AccountsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Rotate the active Claude login of one configuration directory to the
+    /// least-spent account already in the store (AL38). Low-level: `--home`
+    /// is required and has no default.
+    Rotate(crate::accounts_rotate::RotateArgs),
     /// Remove an account (as `ah credentials remove`).
     Remove {
         /// The account label, alias, or `<agent>:<label>`.
@@ -122,6 +126,7 @@ impl AccountsArgs {
             AccountsCommand::Add(args) => add(config, args).await,
             AccountsCommand::List { json } => list(config, json).await,
             AccountsCommand::Show { label, json } => show(config, &label, json).await,
+            AccountsCommand::Rotate(args) => args.run(config).await,
             AccountsCommand::Remove { label, force, json } => {
                 let credentials = credentials_config_for(config)?;
                 crate::credentials::commands::remove_account_revoking_first(
