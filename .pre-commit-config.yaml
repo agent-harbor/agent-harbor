@@ -265,7 +265,7 @@ repos:
         # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
         entry: python3 -m unittest scripts.test_install_git_hooks
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
