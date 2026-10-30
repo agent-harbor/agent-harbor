@@ -258,3 +258,70 @@
   flakiness. It was not. The green runs were green for an unrelated reason and
   this failure is deterministic on any host whose `$HOME` contains the harness
   temp root.
+
+* 2026-10-30: two jobs that had never once passed, and what the first pass found
+
+  `commitlint` and `Editor support benchmarks` were both cancelled by their own
+  caps on every run on record. Neither is a required check, which is why
+  neither was noticed. Both now run, and one of them immediately found
+  something.
+
+** =commitlint=: the rule had never been enforced, so violations accumulated
+
+   It was killed in `Install JS deps` on every run -- `Setup Nix` alone took
+   12.6 of its 15 minutes on a cold store (`76dddd6572` raises the cap to 40).
+   With the cap raised it reaches `Validate PR commits with commitlint` for the
+   first time and fails there, on a true finding:
+
+   #+begin_example
+   ✖ header must not be longer than 120 characters, current length is 133
+     [header-max-length]
+   #+end_example
+
+   That is `ccd04b94a8` ("fix(sessions): `ah session logs` returns an
+   interactive session's terminal output locally and through the hub
+   (Self-Hosted-Fleet M20)"). It is not alone: five commits in this batch have
+   headers over 120 characters --
+
+   | chars | commit       |
+   |-------+--------------|
+   |   133 | `ccd04b94a8` |
+   |   122 | `f4432bcbc6` |
+   |   121 | `17bcfe065c` |
+   |   130 | `2539440930` |
+   |   186 | `5a40a92b80` |
+
+   -- and the step reports one because `--from base.sha --to head.sha` walks
+   the first-parent path, which skips what `4ee2688b45` merged in.
+
+   This is the same shape as the rest of this file. A gate that never ran did
+   not hold anything to its rule, so the rule drifted out of force and the
+   backlog is the size of the batch. The difference is that the other gates'
+   findings were fixable here and this one is not: the commits are published on
+   `agents`, authored by others, and `ccd04b94a8` is the base of more than a
+   hundred commits.
+
+   So it is an operator decision, and there are only two honest options.
+   Rewrite the batch's headers, which means rewriting published history that
+   other branches descend from; or relax `header-max-length` to what the
+   repository actually writes, which is a decision about the rule rather than
+   about these commits. Weakening the rule quietly to make a red check green
+   would be the wrong one, and raising the cap to let the check run is what
+   surfaced the question rather than what created it.
+
+** =Editor support benchmarks=: it finishes now, and the smoke profile is still too slow
+
+   Cancelled at ~61 minutes on every run, always inside `Run Rust editor
+   benchmarks`, so `Run VS Code cold-start benchmark` and the artifact upload
+   never ran at all -- an hour of an `x86-64-v3 bare-metal` host per run for
+   nothing. `eaa972a459` drops `AH_IDE_BENCH_FULL` and bounds both benchmark
+   steps; on run 41006370744 the job completed for the first time and uploaded
+   its artifacts in 1s.
+
+   The measurement also refuted the assumption behind it. Step 8 ran 1813s
+   against a 30-minute bound, which is the bound firing, not a finish -- the
+   SMOKE profile does not fit in 30 minutes either. `continue-on-error` reports
+   a bounded step as `success`, which is how that nearly went unnoticed.
+   `e6e3c5e57f` raises it to the 40 minutes the hour has spare (4 setup + 40 +
+   10 cold-start + 1 upload = 55) and says what to raise next if 40 is not
+   enough: the job cap, not the step bound.
