@@ -7563,7 +7563,7 @@
     None known yet; the hub side is the Self-Hosted-Fleet campaign's, so the
     milestone is wired with that campaign rather than owned here.
 
-** AL34: `ah limits`, the top-level CLI verb for the merged view
+** AL34: `ah account-limits`, the top-level CLI verb for the merged view
    :PROPERTIES:
    :status: planned
    :depends_on: AL4 AL4b
@@ -7584,7 +7584,7 @@
     operator's call and are recorded here as proposed, not settled.
 
 *** Deliverables
-    - [ ] =ah limits [ACCOUNT] [--json] [--watch]=, rendering
+    - [ ] =ah account-limits [ACCOUNT] [--json] [--watch]=, rendering
       =ah_cli::credentials::status='s existing table, single-account view
       and JSON through one shared renderer, so the two verbs cannot drift.
     - [ ] The reader behind the =LimitsSource= seam, so AL33 switches the
@@ -7597,9 +7597,29 @@
       for the same stored state, which is what holds them to one renderer.
     - The offline fallback and the sync note behave as AL4's do.
 
+*** Status
+    Implemented (2026-10-30): =ah account-limits [ACCOUNT]= with the options
+    of =ah credentials status=, mapping onto the same =StatusOptions= and
+    calling the same =run_status=, so the table, the single-account view and
+    the =--json= shape are one implementation. Verified on a temp credentials
+    root: the two verbs' =--json= is byte-identical but for =now_ms=. Tests
+    pin the argument mapping, so an option added to one verb and forgotten in
+    the other fails rather than being ignored.
+
+    The verb name is the operator's (2026-10-30): =ah account-limits=.
+
+*** Coordination
+    This milestone is implemented by the subscription-model campaign against
+    the **current daemon REST**, deliberately behind the one seam AL33
+    replaces (=credentials::status='s =DaemonConnection=). It adds no second
+    reader, no second renderer and no transport of its own, so AL33 remains
+    the account-limits campaign's to design and land: nothing here forks the
+    hub model. The account-limits campaign owns AL33; this is a consumer of
+    it.
+
 *** Manual steps required
-    Operator decision on the verb's name and on whether
-    =ah credentials status= keeps its limits table.
+    Operator decision on whether =ah credentials status= keeps its limits
+    table now that the verb exists.
 
 ** AL35: the `ah tui` native limits page
    :PROPERTIES:
@@ -7630,9 +7650,33 @@
     - A live-update test that redraws on a change event without re-reading
       the whole list.
 
+*** Status
+    Started (2026-10-30). The view module =ah_tui::account_limits= is in:
+    the =AccountLimitsApi= seam (one =list()=, which AL33 re-implements
+    against the hub), the display-shaped =AccountLimitRow= / =MeterCell= /
+    =AccountLimitsView= projections, =rows_of= as the single pure reading of
+    the REST shapes, the =key_to_action= / =dispatch_action= pair, the pure
+    =render_list= and =render_help=, and an in-memory mock. Eight tests
+    (=tests/account_limits_view_tests.rs=) cover the projection, an unstated
+    used share staying unknown (AL-AREQ9), a =no_limit_source= account saying
+    why instead of showing dashes, the four sync-status source lines, the key
+    map, a refusal from the source, and the render.
+
+    **Not yet reachable.** Two pieces remain: the modal plumbing that opens it
+    (=ModalState=/=ModalType= in =view/modals.rs=, =agents_selector_model.rs=
+    and =dashboard_model.rs=, as =scheduled_tasks= has it) and the production
+    =AccountLimitsApi= over the daemon REST. The house's own scheduled-tasks
+    page has the first and not the second, so the view module is at parity
+    with it today.
+
+*** Coordination
+    As AL34: implemented against the current daemon REST, behind the seam
+    AL33 replaces. The page names no transport, URL or daemon, so the
+    account-limits campaign's hub model lands without touching it.
+
 *** Manual steps required
     A look at the page on the operator's terminal, for column widths and
-    colour under their theme.
+    colour under their theme, once it is reachable.
 
 ** AL36: AL-AREQ9 live check: what MiniMax's usage count means
    :PROPERTIES:

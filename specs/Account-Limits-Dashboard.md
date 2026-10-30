@@ -3432,7 +3432,7 @@ commands, and the naming of `encrypt-status` and `email-forwarding status`.
 A new top-level `ah accounts` would split one domain across two command
 trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md):
 
-**`ah limits` (milestone AL34)** serves the same view under a verb of its
+**`ah account-limits` (milestone AL34)** serves the same view under a verb of its
 own, because "what are my limits" is its own question and this command
 answers it beside a credential's health. It is not a second implementation:
 it maps its arguments onto the same `StatusOptions` and calls the same

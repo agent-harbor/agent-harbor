@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah limits`: every account's usage limits, as a verb of its own
+//! `ah account-limits`: every account's usage limits, as a verb of its own
 //! (milestone AL34 of
 //! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`;
 //! `specs/Account-Limits-Dashboard.md` § CLI).
@@ -39,12 +39,12 @@ use clap::Args;
 use crate::config::ConfigResult;
 use crate::credentials::status::{HistoryRequest, StatusOptions, StatusSort, run_status};
 
-/// `ah limits [ACCOUNT]`.
+/// `ah account-limits [ACCOUNT]`.
 ///
 /// Every option is one of [`StatusOptions`]'s, with the same spelling, default
 /// and help text as `ah credentials status`'s: the two are the same view.
 #[derive(Debug, Clone, Args)]
-pub struct LimitsArgs {
+pub struct AccountLimitsArgs {
     /// One account: `<agent>:<name>`, a registry name or an alias.
     pub account: Option<String>,
     /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
@@ -99,7 +99,7 @@ pub struct LimitsArgs {
     pub limit: i64,
 }
 
-impl LimitsArgs {
+impl AccountLimitsArgs {
     /// The options [`run_status`] is called with. Separate from [`Self::run`]
     /// so a test can read it without a daemon.
     pub fn options(self, now_ms: i64) -> Result<StatusOptions> {
@@ -144,11 +144,11 @@ mod tests {
     #[derive(Debug, Parser)]
     struct Cli {
         #[command(flatten)]
-        limits: LimitsArgs,
+        limits: AccountLimitsArgs,
     }
 
-    fn parse(args: &[&str]) -> LimitsArgs {
-        Cli::parse_from(std::iter::once("ah-limits").chain(args.iter().copied())).limits
+    fn parse(args: &[&str]) -> AccountLimitsArgs {
+        Cli::parse_from(std::iter::once("ah-account-limits").chain(args.iter().copied())).limits
     }
 
     const NOW_MS: i64 = 1_800_000_000_000;
@@ -233,8 +233,9 @@ mod tests {
             vec!["claude:work", "--scope", "opus"],
             vec!["--timeout-seconds", "0"],
         ] {
-            let parsed =
-                Cli::try_parse_from(std::iter::once("ah-limits").chain(args.iter().copied()));
+            let parsed = Cli::try_parse_from(
+                std::iter::once("ah-account-limits").chain(args.iter().copied()),
+            );
             assert!(parsed.is_err(), "{args:?} must be refused");
         }
     }

@@ -604,15 +604,15 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
-### ah limits
+### ah account-limits
 
-`ah limits` is the same view as `ah credentials status` under a verb of its own
+`ah account-limits` is the same view as `ah credentials status` under a verb of its own
 (`specs/Account-Limits-Dashboard.md` § CLI; milestone AL34). "What are my
 limits" is its own question, and `ah credentials status` answers it as a second
 job beside a credential's health.
 
 ```text
-ah limits [ACCOUNT] [OPTIONS]
+ah account-limits [ACCOUNT] [OPTIONS]
 
 DESCRIPTION
   Every account's usage-limit windows, reset times and availability. Takes

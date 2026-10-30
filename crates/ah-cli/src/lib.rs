@@ -15,6 +15,7 @@ mod version;
 mod workspace_artifacts;
 pub use version::{BuildInfo, build_info, version_string};
 
+pub mod account_limits;
 pub mod accounts;
 pub mod acp;
 pub mod agent;
@@ -69,7 +70,6 @@ pub mod history_cmd;
 pub mod implement;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
-pub mod limits;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -452,7 +452,7 @@ pub enum Commands {
     /// Every account's usage limits: windows, resets and availability
     /// (`specs/Account-Limits-Dashboard.md` § CLI). The same view
     /// `ah credentials status` serves, as a verb of its own.
-    Limits(limits::LimitsArgs),
+    AccountLimits(account_limits::AccountLimitsArgs),
     /// Account-centric repository policy: which repositories an account may
     /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
     Policy(policy::PolicyArgs),
@@ -945,7 +945,7 @@ impl Cli {
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
             Some(Commands::Accounts(_)) => {}
-            Some(Commands::Limits(_)) => {}
+            Some(Commands::AccountLimits(_)) => {}
             Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
