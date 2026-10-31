@@ -41,6 +41,21 @@ const EXTRA_ACCOUNT_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v2";
 /// followed by the SHA-256 digest of every bundle byte before the signature.
 const CHAT_HISTORY_BUNDLE_DOMAIN: &[u8] = b"AH/chat-history/bundle/v1";
 
+/// Domain-separation prefix for opaque, caller-canonicalized **context**
+/// signatures. Unlike the tuple domains above, the caller supplies an
+/// already-unambiguous `context` byte string together with a short `label`
+/// naming the sub-use, and both are length-prefixed into the signed message.
+///
+/// This is the primitive the Remote Key Holders milestone (SDS20,
+/// `specs/Sensitive-Data-Sources.md` § "Remote key holders") builds its
+/// device-bound request signatures and its confidential-VM attestation
+/// signatures on, so neither of those re-implements Ed25519 or the
+/// domain-separation framing. Because the prefix differs from every tuple
+/// domain above, such a signature can never be confused with a vault
+/// provenance, Extra or chat-history signature, and the per-call `label`
+/// separates one context use from another under the same device key.
+const CONTEXT_DOMAIN: &[u8] = b"AH/context/v1";
+
 /// An Ed25519 signing keypair. The signing key zeroizes on drop.
 pub struct ProvenanceSigner {
     signing: SigningKey,
@@ -124,6 +139,16 @@ impl ProvenanceSigner {
     /// never be confused with a provenance or Extra signature.
     pub fn sign_chat_history_bundle(&self, digest: &[u8; 32]) -> [u8; 64] {
         self.signing.sign(&chat_history_bundle_message(digest)).to_bytes()
+    }
+
+    /// Sign an opaque, caller-canonicalized `context` under `label` in the
+    /// dedicated [`CONTEXT_DOMAIN`]. The caller must make `context`
+    /// unambiguous (length-prefix its own fields); `label` and `context` are
+    /// each length-prefixed into the signed message so no two distinct
+    /// `(label, context)` pairs collide. Used by SDS20 for device-bound
+    /// holder-request signatures and confidential-VM attestation signatures.
+    pub fn sign_context(&self, label: &[u8], context: &[u8]) -> [u8; 64] {
+        self.signing.sign(&context_message(label, context)).to_bytes()
     }
 }
 
@@ -216,6 +241,20 @@ impl ProvenanceVerifier {
             )
             .map_err(|_| CryptoError::SignatureVerification)
     }
+
+    /// Strictly verify a context signature over `(label, context)` (see
+    /// [`ProvenanceSigner::sign_context`]). Returns
+    /// [`CryptoError::SignatureVerification`] for a wrong key, a changed
+    /// label or context, or a tampered signature; weak-key and malleable
+    /// forgeries are rejected (`verify_strict`).
+    pub fn verify_context(&self, label: &[u8], context: &[u8], signature: &[u8; 64]) -> Result<()> {
+        self.verifying
+            .verify_strict(
+                &context_message(label, context),
+                &Signature::from_bytes(signature),
+            )
+            .map_err(|_| CryptoError::SignatureVerification)
+    }
 }
 
 /// The signed message of a chat history bundle: the domain, then the
@@ -224,6 +263,18 @@ fn chat_history_bundle_message(digest: &[u8; 32]) -> Vec<u8> {
     let mut m = Vec::with_capacity(CHAT_HISTORY_BUNDLE_DOMAIN.len() + digest.len());
     m.extend_from_slice(CHAT_HISTORY_BUNDLE_DOMAIN);
     m.extend_from_slice(digest);
+    m
+}
+
+/// The signed message of a context signature: the domain, then the
+/// length-prefixed `label`, then the length-prefixed `context`.
+fn context_message(label: &[u8], context: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(CONTEXT_DOMAIN.len() + 8 + label.len() + 8 + context.len());
+    m.extend_from_slice(CONTEXT_DOMAIN);
+    m.extend_from_slice(&(label.len() as u64).to_be_bytes());
+    m.extend_from_slice(label);
+    m.extend_from_slice(&(context.len() as u64).to_be_bytes());
+    m.extend_from_slice(context);
     m
 }
 
@@ -396,5 +447,54 @@ mod tests {
         assert!(verifier.verify_chat_history_bundle(&digest, &provenance).is_err());
         let extra = signer.sign_extra("a", "b", "c");
         assert!(verifier.verify_chat_history_bundle(&digest, &extra).is_err());
+    }
+
+    /// A context signature verifies only for its own key, label and context;
+    /// a changed label, a changed context, a wrong key, every flipped
+    /// signature byte, and signatures from the other domains all fail.
+    #[test]
+    fn test_context_sign_verify() {
+        let signer = ProvenanceSigner::generate();
+        let verifier = signer.verifying_key();
+        let label = b"holder-request";
+        let context = b"\x00\x00\x00\x04abcd-canonical-request-bytes";
+
+        let sig = signer.sign_context(label, context);
+        verifier.verify_context(label, context, &sig).unwrap();
+
+        // Round-trip the public key through bytes.
+        let v2 = ProvenanceVerifier::from_bytes(verifier.to_bytes()).unwrap();
+        v2.verify_context(label, context, &sig).unwrap();
+
+        // A changed label or context is rejected.
+        assert!(verifier.verify_context(b"attestation", context, &sig).is_err());
+        assert!(verifier.verify_context(label, b"other-context", &sig).is_err());
+
+        // A signature from a different key is rejected.
+        let attacker = ProvenanceSigner::generate();
+        let forged = attacker.sign_context(label, context);
+        assert!(verifier.verify_context(label, context, &forged).is_err());
+
+        // Every flipped signature byte is rejected.
+        for i in 0..sig.len() {
+            let mut bad = sig;
+            bad[i] ^= 0x01;
+            assert!(
+                verifier.verify_context(label, context, &bad).is_err(),
+                "flipped signature byte {i} must fail"
+            );
+        }
+
+        // Length-prefix framing: moving a byte from the end of the label to
+        // the start of the context is a different message, so the signature
+        // over (label, context) does not verify over (label', context').
+        let sig_split = signer.sign_context(b"holder", b"-requestX");
+        assert!(verifier.verify_context(b"holder-", b"requestX", &sig_split).is_err());
+
+        // Domain separation: a chat-history signature over the same-looking
+        // bytes is not a valid context signature.
+        let digest = [0x11u8; 32];
+        let cross = signer.sign_chat_history_bundle(&digest);
+        assert!(verifier.verify_context(label, &digest, &cross).is_err());
     }
 }

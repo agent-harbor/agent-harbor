@@ -3378,6 +3378,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-remote-holder"
+version = "0.6.16"
+dependencies = [
+ "ah-vault-crypto",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-remote-session"
 version = "0.6.16"
 dependencies = [

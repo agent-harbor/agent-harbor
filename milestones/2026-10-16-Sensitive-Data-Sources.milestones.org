@@ -2020,30 +2020,132 @@ custody:
 
 ** SDS20: Remote key holders
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS13 SDS16
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] Pairing of a client device-bound key with a remote holder (second laptop first; phone later), confirmed by a short code on both screens.
-- [ ] Split read keys (one share local and app-bound, one on the holder).
-- [ ] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session.
-- [ ] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement.
+- [x] Pairing of a client device-bound key with a remote holder, confirmed by a short code on both screens. (Linux-tested, platform-neutral core. A client =DeviceKey= holds a device-bound Ed25519 signing key and an X25519 recipient key; =RemoteHolder::begin_pairing= mints a pairing nonce and the short code is =pairing::short_code=, a deterministic HMAC-SHA256 over the holder identity key, the client device key and the nonce, reduced to six digits — the *same* code on both sides, so a man-in-the-middle that substituted either key makes the two codes diverge. =confirm_pairing= records the client device key. The second-laptop case is the in-process/loopback model here; phone pairing and networked transport hardening are outstanding — see Outstanding Tasks.)
+- [x] Split read keys (one share local and app-bound, one on the holder). (A read key is split 2-of-2 with the landed Shamir GF(256) sharing (=ah_vault_crypto::shamir=) into a local, app-bound share and a holder share; the archive entry is sealed under the reconstructed key with the landed key-committing AEAD. Neither share alone reconstructs the key — information-theoretic secrecy below the threshold — and the AEAD rejects a single-share key. The app-binding of the local share to the OS secure element is per-OS work, outstanding.)
+- [-] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session. (Contract + seam only. =token::Fido2Authenticator= models one FIDO2 assertion (one touch, gated on user presence) returning the =prf= output; =token::SearchSession::begin= performs exactly one assertion per session and caches the PRF-derived unwrap key, so many unwraps within a session need no further touch and a new session re-requires a touch. The archive key wrap/unwrap is the real =ah_vault_crypto= AEAD. Real FIDO2/CTAP2 transport and the real =prf= extension are outstanding — CI has no token; see Outstanding Tasks.)
+- [-] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement. (PoC client half. =attestation::AttestationClient::release_share= mints a freshness nonce, obtains =Evidence= (measurement + echoed nonce + an Ed25519 attestation-key signature over both — the shape of a real SEV-SNP report / TDX quote) through an =AttestationBackend=, and releases the local share only when the nonce is fresh, the signature verifies under the key the =MeasurementAllowlist= trusts, and the measurement is on the allowlist; an unlisted measurement is refused and the share is not released. The real SEV-SNP/TDX holder VM, its measurement-log publication and the networked transport are outstanding — see Outstanding Tasks.)
 
 *** Verification
 
 - test_name: test_holder_refuses_unpaired_client
-  description: The holder serves a request signed by the paired client key and refuses one from an unpaired key and a replayed request.
-  status: pending
+  description: The holder serves a request signed by the paired client key (a real sealed share the paired device opens) and refuses one from an unpaired key (=REFUSED unpaired=) and a replayed request (a one-time holder-issued challenge, spent on first use, so the second use is =REFUSED replay=). The pairing short code is asserted equal on both sides and divergent for a different device under the same offer. Exercised over the protocol's own wire encoding in-process.
+  status: passing on Linux 2026-10-31
+  negative_control: the paired client receives a real sealed share that opens (with the right device) to the exact holder share, and that a different device cannot open — the positive control that makes the unpaired and replay refusals non-vacuous; a forged signature on a paired device is refused (=bad-signature=) and does not consume its challenge, so a correctly signed request for that same challenge is then served.
+  falsifying_mutation: gating the pairing check off (=if false && !self.is_paired(…)=) made the unpaired request return =Served= instead of =Refused(Unpaired)=, failing the test; and not consuming or recording the challenge (=outstanding.contains= instead of =outstanding.remove=, dropping =spent.insert=) made the replayed request return =Served(253 sealed bytes)= instead of =Refused(Replay)=; both reverted after confirming (2026-10-31).
 - test_name: test_split_key_neither_share_alone_decrypts
-  description: Neither the local share nor the holder share alone opens the archive; both together do.
-  status: pending
+  description: An invented archive entry is sealed under a read key split 2-of-2; the sealed bytes are written to and read back from a real file. Both shares together reconstruct the read key and open the entry recovering the secret; the local share alone and the holder share alone each fail to open it, and each single-share reconstruction yields a key that differs from the true read key.
+  status: passing on Linux 2026-10-31
+  negative_control: both shares together recover the exact invented secret from the on-disk ciphertext (positive control), and each single-share reconstruction produces a key provably different from the two-share key — so "a single share cannot decrypt" is a real threshold property, not an unrelated =Err=; the secret also appears nowhere in the ciphertext at rest.
+  falsifying_mutation: lowering the Shamir threshold from =split(key, 2, 2)= to =split(key, 1, 2)= made the local share alone reconstruct the true read key, failing the "the local share alone must not reconstruct the true read key" assertion; reverted after confirming (2026-10-31).
 - test_name: test_client_rejects_unlisted_measurement
   description: Against a mock attestation backend, the client releases its share for a listed measurement and refuses an unlisted one.
-  status: pending
+  status: passing on Linux 2026-10-31
+  negative_control: a listed measurement with a correctly signed, fresh quote releases the exact local share (positive control), and a listed measurement signed by an untrusted attestation key is refused (=BadSignature=) with no share released — so the unlisted-measurement refusal is non-vacuous and is not merely the measurement string mismatching; on every refusal =ShareRelease::released()= is =None=.
+  falsifying_mutation: gating the allowlist check off (=if false && !allowlist.contains(…)=) made the unlisted measurement release the share (=ShareRelease::Released=) instead of =Refused(UnlistedMeasurement)=, failing the test; reverted after confirming (2026-10-31).
   allowed_mocks: The ReproOS mock attestation backend stands in for SEV-SNP/TDX hardware, which CI does not have.
+- test_name: touch_is_required_once_per_search_session
+  description: A mock FIDO2 authenticator (standing in for a CTAP2 token CI lacks; real HMAC-SHA256 PRF, real AEAD unwrap) counts assertions. Beginning a search session takes exactly one touch; multiple archive-key unwraps within the session take no further touch; a new session takes a fresh touch; a token with no user presence cannot begin a session (and performs no assertion); and a session keyed to a different PRF salt cannot unwrap this archive's key.
+  status: passing on Linux 2026-10-31
+  negative_control: the no-presence token both refuses to begin a session and records zero assertions, and a different-salt session's unwrap fails closed — so "one touch per session" is enforced by the touch, not incidental.
+
+*** Implementation Details
+
+SDS20 composes the landed =ah_vault_crypto= toolbox and reinvents no
+cryptography; it is the networked sibling of the SDS13 custodian
+(=ah_key_custody=). The platform-neutral Rust core lives in the new
+=ah-remote-holder= crate.
+
+- *The remote holder* (=holder::RemoteHolder=) holds one share of a split read
+  key and serves it, sealed, only after three checks the custodian's model
+  dictates: the signing device must be one it paired, the device-bound
+  signature over the request must verify, and the request must answer a
+  one-time challenge the holder issued and has not spent. The third check is the
+  anti-replay gate: a challenge is consumed on first use and recorded spent, so
+  a replayed request is =REFUSED replay=. The served share is sealed to the
+  device's X25519 recipient key with the challenge as AAD (=ah_vault_crypto::wrap::seal_to_recipient=),
+  so the share is readable only on the addressed device and the sealed blob
+  cannot be replayed into another request.
+- *The wire protocol* (=protocol=) mirrors the custodian's: a greeting
+  (=AH-REMOTE-HOLDER/1 READY=), a one-time =CHALLENGE=, a signed =GET-SHARE=
+  request line, and a =SERVED=/=REFUSED <code>= response, with stable refusal
+  codes (=unpaired=, =bad-signature=, =replay=, =unknown-challenge=,
+  =malformed=) and a detail that can never forge a second line.
+- *Pairing* (=pairing=) confirms a device by a six-digit short code derived
+  deterministically (HMAC-SHA256) from the holder identity key, the client
+  device key and a holder-minted nonce, so the same code appears on both screens
+  and a substituted key makes them diverge.
+- *Split read keys* (=split_key=) use =ah_vault_crypto::shamir= at a 2-of-2
+  threshold; the entry is sealed under the reconstructed key with the
+  key-committing AEAD, so a single-share reconstruction yields a wrong key the
+  AEAD rejects.
+- *Device-bound and attestation signatures* reuse =ah_vault_crypto::sign=: a new
+  domain-separated =ProvenanceSigner::sign_context= / =verify_context= (domain
+  =AH/context/v1=) signs the opaque, caller-canonicalized request and evidence
+  contexts, so neither the holder request nor the attestation evidence
+  re-implements Ed25519 or the domain-separation framing.
+- *Client attestation* (=attestation=) is the confidential-VM holder PoC's
+  client half: a =MeasurementAllowlist= (the published measurement log plus the
+  trusted attestation key) and an =AttestationBackend= trait with a mock backend
+  in the test; the client releases its share only for a fresh, correctly signed,
+  allowlisted measurement.
+- *The FIDO2 PRF touch contract* (=token=) is the =Fido2Authenticator= seam and
+  a =SearchSession= that takes one touch per session; the archive-key unwrap is
+  the real AEAD.
+
+*** Key Source Files
+
+- =crates/ah-remote-holder/src/holder.rs= — =RemoteHolder= (pairing registry,
+  one-time challenge ledger, =serve=) and the client-side =build_request= (new).
+- =crates/ah-remote-holder/src/protocol.rs= — the holder's greeting, =ShareRequest=,
+  =Response=, =RefusalCode= and the wire encoding (new).
+- =crates/ah-remote-holder/src/pairing.rs= — =short_code=, =PairingOffer=,
+  =ClientPairing= (new).
+- =crates/ah-remote-holder/src/device.rs= — the client's device-bound =DeviceKey=
+  (Ed25519 signing + X25519 recipient) (new).
+- =crates/ah-remote-holder/src/split_key.rs= — the 2-of-2 split, reconstruction
+  and entry seal/open (new).
+- =crates/ah-remote-holder/src/attestation.rs= — =MeasurementAllowlist=,
+  =AttestationBackend=, =Evidence=, =AttestationClient= and =ShareRelease= (new).
+- =crates/ah-remote-holder/src/token.rs= — the =Fido2Authenticator= seam and
+  =SearchSession= touch-per-session contract (new).
+- =crates/ah-vault-crypto/src/sign.rs= — the new domain-separated
+  =sign_context= / =verify_context= reused for the device-bound request and
+  attestation signatures.
+- =crates/ah-remote-holder/tests/holder_pairing.rs=,
+  =tests/split_key.rs=, =tests/attestation.rs=, =tests/fido2_touch.rs= — the
+  acceptance and contract tests (real crypto; only the TEE and the FIDO2 token
+  are mocked, each justified in the test header).
+
+*** Outstanding Tasks
+
+- [ ] *Real FIDO2/CTAP2 + =prf= hardware*: the =Fido2Authenticator= seam is
+  implemented and tested with a mock (CI has no token); the real authenticator
+  transport and the WebAuthn/CTAP2 =prf= extension integration are outstanding.
+- [ ] *The real AgentHarborOS confidential-VM holder*: deliverable 4's holder
+  half — the SEV-SNP/TDX holder VM, the published measurement-log production,
+  and the real attestation-report/quote parsing behind the =AttestationBackend=
+  seam — is outstanding. SDS20 lands the client verifier (the PoC's client
+  half); the mock backend stands in for the hardware root of trust.
+- [ ] *Phone pairing*: the pairing core and short code are platform-neutral, but
+  the phone-as-holder case (QR/short-code exchange, mobile transport) is
+  outstanding; only the second-laptop in-process/loopback model is exercised.
+- [ ] *Networked transport hardening*: the holder protocol is exercised in-process
+  over its own wire encoding; the real networked transport (TLS/mutual auth,
+  framing, timeouts, connection peer-identity) is outstanding.
+- [ ] *Per-OS device-key binding*: the client device key and the local split-key
+  share are in-memory here; binding them to the OS secure element (macOS
+  Keychain / Secure Enclave, Windows TPM/DPAPI, a Linux equivalent) is
+  outstanding.
+- [ ] *macOS and Windows*: the crate is platform-neutral but was built and tested
+  on Linux only; the macOS/Windows build and test runs are outstanding (no
+  cross-toolchain on this host).
 
 ** SDS21: Tier 1 key-custody service on Linux
 :PROPERTIES:
