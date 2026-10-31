@@ -1107,7 +1107,7 @@ DESCRIPTION
 ### ah credentials reauth / refresh
 
 ```text
-ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
+ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--allow-kind-change] [--claude-bin <PATH>] [--json]
 ah credentials refresh <ACCOUNT> [--mode <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--passphrase <P>] [--vault-passphrase <P>] [--remote --executor <ID>] [--executor-url <URL>]
 
 DESCRIPTION
@@ -1117,12 +1117,22 @@ DESCRIPTION
   For a login held by the remote LLM proxy on this host, the holder record is kept, its
   recorded refresh failure is cleared, the status is set back to `active`, and any refresh
   journal of the replaced login is removed under the credential-file lock.
+  The credential kind is preserved: a Claude account holding a setup token
+  (`long-lived-issued-token`) is re-minted as a setup token through the `ah credentials mint
+  --provider claude` code path, keeping its name, id and shared tier. Turning it into a regular
+  login (`rotating-token`) needs `--allow-kind-change` (`--method web` is refused without it,
+  naming the kind and how to re-mint). The registry kind and the stored payload agree after
+  every outcome; a failed, cancelled or token-less mint or login leaves the credential file and
+  the registry entry unchanged. No token is printed.
 
 OPTIONS
   --passphrase <P>              Passphrase for encrypted accounts.
   --method <native|web>         Re-authentication workflow (default: native).
   --browser-profile <PROFILE>   Agent Browser Profile for `--method web` (default: default).
   --timeout-seconds <SECONDS>   Login timeout in seconds (default: 1800).
+  --allow-kind-change           Replace a Claude setup token with a regular Claude login (a
+                                rotating, executor-scoped credential). Warns on stderr first.
+  --claude-bin <PATH>           Claude Code binary for the setup-token mint and the Claude login.
 
 EXAMPLES
   ah credentials reauth codex-work --method web --browser-profile work-chatgpt
