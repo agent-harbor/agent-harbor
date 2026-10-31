@@ -432,6 +432,27 @@ impl RestClient {
         Ok(EventStream::from_response(response))
     }
 
+    /// GET `path` with this client's credential (renewed after a `401`, like
+    /// every other request) and return the response **whatever its status**,
+    /// with its body unread, for a caller that maps the status itself and
+    /// bounds or streams the body (the account limits hub-view reader,
+    /// milestone AL40). `accept` is the `Accept` header.
+    ///
+    /// `path` is resolved against the base URL and must stay on its origin:
+    /// an absolute or scheme-relative URL naming another server is refused,
+    /// so a path built from request input can never send this client's
+    /// credential elsewhere.
+    pub async fn get_response(&self, path: &str, accept: &str) -> RestClientResult<Response> {
+        let url = self.base_url.join(path)?;
+        if url.origin() != self.base_url.origin() {
+            return Err(RestClientError::UnexpectedResponse(
+                "the request path names another server".to_string(),
+            ));
+        }
+        let request = self.http_client.get(url).header(reqwest::header::ACCEPT, accept);
+        self.send_authenticated(request).await
+    }
+
     /// Create a client from a base URL string
     pub fn from_url(base_url: &str, auth: AuthConfig) -> RestClientResult<Self> {
         let base_url = Url::parse(base_url)?;
@@ -3200,6 +3221,26 @@ mod tests {
         let client = RestClient::from_url(base_url, auth).unwrap();
 
         assert_eq!(client.base_url().to_string(), format!("{}/", base_url));
+    }
+
+    /// `get_response` never leaves the base URL's origin (milestone AL40):
+    /// an absolute or scheme-relative path is refused before anything is
+    /// sent, so the client's credential cannot be presented elsewhere.
+    #[tokio::test]
+    async fn get_response_stays_on_the_base_origin() {
+        let client =
+            RestClient::from_url("http://127.0.0.1:9", AuthConfig::with_api_key("k")).unwrap();
+        for path in [
+            "http://other.invalid/api",
+            "//other.invalid/api",
+            "https://127.0.0.1:9/a",
+        ] {
+            let error = client.get_response(path, "application/json").await.expect_err(path);
+            assert!(
+                matches!(error, RestClientError::UnexpectedResponse(_)),
+                "{path}: {error}"
+            );
+        }
     }
 
     /// Verifies that FilterQuery structs are correctly serialized into URL query parameters,
