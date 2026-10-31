@@ -8761,6 +8761,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 ///    so tmux preserves scrollback history and `#{alternate_on}` remains 0.
 ///    This means WheelUpPane always enters copy-mode (critical for dead-pane
 ///    scroll) and text selection in copy-mode has scrollback content to show.
+///    The switches are emulated rather than ignored: the leave redraws the
+///    main screen saved at the switch (see [`HeadlessPaneFilter`]).
 ///
 /// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>
 /// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>
@@ -8796,25 +8798,69 @@ const HEADLESS_STRIPPED_MODES: &[&[u8]] = &[
 /// if only some are stripped, the remaining modes are preserved.
 ///
 /// The filter is stateful to handle sequences split across chunk boundaries.
+///
+/// **Alternate screen.** A stripped switch is emulated on the pane's one
+/// screen, as [`ah_recorder::TerminalState`] does for the session viewer
+/// (`specs/ah-agent-record.md` § 7.2, "Alternate screen"). The filter keeps a
+/// model of the pane — a vt100 parser fed exactly the bytes it writes — and
+/// saves the model's main screen at a switch to the alternate screen. At the
+/// leave it writes the bytes that redraw that screen, in the leave's place in
+/// the stream, so what the agent drew on the alternate screen (agy's "You are
+/// currently not signed in" interstitial) is no longer on the pane, and the
+/// agent's next output lands where it expects. The redraw begins with
+/// `CSI H CSI J`, which tmux (`scroll-on-clear`, on by default) scrolls into
+/// the pane's history, so the alternate screen's last frame stays reachable
+/// in copy-mode, as the session viewer keeps it in its frame scrollback.
 struct HeadlessPaneFilter {
     /// Pending bytes from an incomplete escape sequence at a chunk boundary.
     pending: Vec<u8>,
+    /// The pane as the filter's output has drawn it. It needs no scrollback:
+    /// only its visible screen is ever saved.
+    pane: vt100::Parser,
+    /// The pane's main screen saved at the agent's switch to the alternate
+    /// screen, or `None` while the agent is on the main screen.
+    main_screen_before_alternate: Option<ah_recorder::SavedMainScreen>,
 }
 
+/// An alternate-screen switch found in a stripped DEC private mode sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlternateScreenSwitch {
+    /// `CSI ? 1049 h`, `CSI ? 1047 h` or `CSI ? 47 h`.
+    Enter,
+    /// `CSI ? 1049 l`, `CSI ? 1047 l` or `CSI ? 47 l`.
+    Leave,
+}
+
+/// The DEC private modes that switch between the main and alternate screens.
+const ALTERNATE_SCREEN_MODES: &[&[u8]] = &[b"47", b"1047", b"1049"];
+
 impl HeadlessPaneFilter {
-    fn new() -> Self {
+    /// A filter for a pane of `rows` x `cols` cells that the filter's output
+    /// starts drawing on (the recorder's PTY has the pane's size).
+    fn new(rows: u16, cols: u16) -> Self {
         Self {
             pending: Vec::new(),
+            pane: vt100::Parser::new(rows.max(1), cols.max(1), 0),
+            main_screen_before_alternate: None,
         }
+    }
+
+    /// The pane, and the agent's PTY with it, now has `rows` x `cols` cells.
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.pane.screen_mut().set_size(rows.max(1), cols.max(1));
     }
 
     /// Process a chunk of data, appending filtered output to `out`.
     ///
     /// DEC private mode sequences for modes in [`HEADLESS_STRIPPED_MODES`] are
-    /// removed; all other bytes pass through unchanged. Incomplete sequences
-    /// at the end of a chunk are buffered and resolved when the next chunk
-    /// arrives.
+    /// removed; all other bytes pass through unchanged, and an
+    /// alternate-screen leave adds the redraw of the saved main screen in its
+    /// place. Incomplete sequences at the end of a chunk are buffered and
+    /// resolved when the next chunk arrives.
     fn filter_chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        // `out[fed..]` is output the pane model has not been fed yet; it is
+        // fed before each switch is handled, so the model is at the switch.
+        let mut fed = out.len();
         for &byte in data {
             if !self.pending.is_empty() {
                 self.pending.push(byte);
@@ -8822,14 +8868,20 @@ impl HeadlessPaneFilter {
                     PendingState::Incomplete => {
                         // Keep buffering — we haven't seen enough to decide.
                     }
-                    PendingState::StrippedSequence => {
+                    PendingState::StrippedSequence(switch) => {
                         // Entire sequence consists of stripped modes → discard.
                         self.pending.clear();
+                        if let Some(switch) = switch {
+                            self.switch_screen(switch, out, &mut fed);
+                        }
                     }
-                    PendingState::MixedSequence(reconstructed) => {
+                    PendingState::MixedSequence(reconstructed, switch) => {
                         // Some modes are stripped, some aren't. Keep the rest.
                         out.extend_from_slice(&reconstructed);
                         self.pending.clear();
+                        if let Some(switch) = switch {
+                            self.switch_screen(switch, out, &mut fed);
+                        }
                     }
                     PendingState::NotStrippedSequence => {
                         // Not a DEC private mode we care about → flush as-is.
@@ -8844,6 +8896,29 @@ impl HeadlessPaneFilter {
                 out.push(byte);
             }
         }
+        self.pane.process(&out[fed..]);
+    }
+
+    /// Emulate an alternate-screen switch at the end of `out`, with
+    /// `out[..*fed]` already fed to the pane model. A second switch before a
+    /// leave keeps the first saved screen, and a leave without a switch
+    /// changes nothing, as on a terminal.
+    fn switch_screen(&mut self, switch: AlternateScreenSwitch, out: &mut Vec<u8>, fed: &mut usize) {
+        self.pane.process(&out[*fed..]);
+        *fed = out.len();
+        match switch {
+            AlternateScreenSwitch::Enter => {
+                if self.main_screen_before_alternate.is_none() {
+                    self.main_screen_before_alternate =
+                        Some(ah_recorder::SavedMainScreen::save(self.pane.screen()));
+                }
+            }
+            AlternateScreenSwitch::Leave => {
+                if let Some(saved) = self.main_screen_before_alternate.take() {
+                    out.extend_from_slice(&saved.redraw(self.pane.screen()));
+                }
+            }
+        }
     }
 
     /// Flush any pending bytes to `out`.
@@ -8852,6 +8927,7 @@ impl HeadlessPaneFilter {
     /// buffered bytes from a partial escape sequence are not silently dropped.
     #[cfg(test)]
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
+        self.pane.process(&self.pending);
         out.extend_from_slice(&self.pending);
         self.pending.clear();
     }
@@ -8918,6 +8994,7 @@ impl HeadlessPaneFilter {
         }
         let mut all_stripped = true;
         let mut any_stripped = false;
+        let mut switch = None;
         let mut kept_modes: Vec<&[u8]> = Vec::new();
 
         for mode in params.split(|&b| b == b';') {
@@ -8926,6 +9003,13 @@ impl HeadlessPaneFilter {
             }
             if HEADLESS_STRIPPED_MODES.contains(&mode) {
                 any_stripped = true;
+                if ALTERNATE_SCREEN_MODES.contains(&mode) {
+                    switch = Some(if terminator == b'h' {
+                        AlternateScreenSwitch::Enter
+                    } else {
+                        AlternateScreenSwitch::Leave
+                    });
+                }
             } else {
                 all_stripped = false;
                 kept_modes.push(mode);
@@ -8933,7 +9017,7 @@ impl HeadlessPaneFilter {
         }
 
         if all_stripped && any_stripped {
-            PendingState::StrippedSequence
+            PendingState::StrippedSequence(switch)
         } else if any_stripped {
             // Mixed: reconstruct `\x1b[?<kept-modes>h/l`.
             let mut reconstructed = Vec::with_capacity(4 + kept_modes.len() * 5);
@@ -8945,7 +9029,7 @@ impl HeadlessPaneFilter {
                 reconstructed.extend_from_slice(mode);
             }
             reconstructed.push(terminator);
-            PendingState::MixedSequence(reconstructed)
+            PendingState::MixedSequence(reconstructed, switch)
         } else {
             // No stripped modes at all — not our concern.
             PendingState::NotStrippedSequence
@@ -8957,11 +9041,13 @@ impl HeadlessPaneFilter {
 enum PendingState {
     /// Not enough bytes yet to determine the sequence type.
     Incomplete,
-    /// The complete sequence consists entirely of stripped modes — discard it.
-    StrippedSequence,
+    /// The complete sequence consists entirely of stripped modes — discard it,
+    /// emulating the alternate-screen switch among them, if any.
+    StrippedSequence(Option<AlternateScreenSwitch>),
     /// The sequence contained a mix of stripped and non-stripped modes.
-    /// The `Vec<u8>` is the reconstructed sequence with only non-stripped modes.
-    MixedSequence(Vec<u8>),
+    /// The `Vec<u8>` is the reconstructed sequence with only non-stripped modes;
+    /// the switch is the alternate-screen switch among the stripped ones.
+    MixedSequence(Vec<u8>, Option<AlternateScreenSwitch>),
     /// The buffered bytes contain no stripped modes — flush them.
     NotStrippedSequence,
 }
@@ -10858,7 +10944,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // sequences from the stdout mirror so tmux handles mouse events via its
     // own bindings (drag-to-select, wheel scroll) and keeps the pane in
     // primary screen (preserving scrollback for dead-pane scroll).
-    let mut headless_filter = HeadlessPaneFilter::new();
+    let mut headless_filter = HeadlessPaneFilter::new(pty_rows, pty_cols);
     let mut filtered_buf = Vec::with_capacity(4096);
 
     // Overlay state for headless mode. When `record_mode` is `Overlay`, the session
@@ -12326,6 +12412,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // follow — otherwise a question below the old row count
                         // would scroll off the emulated screen.
                         if let PtyEvent::Resize { cols, rows } = &pty_event {
+                            // The headless mirror's model of the pane follows
+                            // it too: the redraw at an alternate-screen leave
+                            // is of the pane's size.
+                            headless_filter.resize(*rows, *cols);
                             if let Some(pipe) = question_pipe.as_mut() {
                                 pipe.resize(*cols, *rows);
                             }
@@ -15770,7 +15860,7 @@ mod headless_pane_filter_tests {
 
     /// Helper: filter a single chunk and return the output bytes.
     fn filter_one(data: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new();
+        let mut f = HeadlessPaneFilter::new(24, 80);
         let mut out = Vec::new();
         f.filter_chunk(data, &mut out);
         f.flush_pending(&mut out);
@@ -15779,7 +15869,7 @@ mod headless_pane_filter_tests {
 
     /// Helper: filter across two chunks and return the combined output.
     fn filter_two(chunk1: &[u8], chunk2: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new();
+        let mut f = HeadlessPaneFilter::new(24, 80);
         let mut out = Vec::new();
         f.filter_chunk(chunk1, &mut out);
         f.filter_chunk(chunk2, &mut out);
@@ -16120,6 +16210,158 @@ mod headless_pane_filter_tests {
         assert_eq!(
             result, expected,
             "realistic startup should strip alt screen and mouse sequences"
+        );
+    }
+
+    /// agy's sign-in interstitial (HL19, `specs/ah-agent-record.md` § 7.2):
+    /// a line on the main screen, a switch to the alternate screen, which is
+    /// cleared and gets the banner, the leave, and the session drawn from the
+    /// cursor the leave restores, clearing only from there down.
+    const MAIN_LINE: &[u8] = b"main screen line\r\n";
+    const BANNER: &str = "You are currently not signed in.";
+    fn agy_like_stream() -> Vec<u8> {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(MAIN_LINE);
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        stream.extend_from_slice(b"Welcome to the Antigravity CLI. ");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\r\nSigning in...\r\n\r\nSelect login method:\r\n");
+        stream.extend_from_slice(b"\x1b[?1049l");
+        stream.extend_from_slice(b"session prompt >\x1b[J");
+        stream
+    }
+
+    /// The pane's visible text after `output` is written to a 24x80 terminal.
+    fn pane_after(output: &[u8]) -> String {
+        let mut pane = vt100::Parser::new(24, 80, 0);
+        pane.process(output);
+        pane.screen().contents()
+    }
+
+    /// The leave redraws the main screen saved at the switch, in its place in
+    /// the stream: the banner is gone from the pane, the main screen's line
+    /// is back, and the session lands under it, where the agent drew it. The
+    /// switches themselves never reach the pane. Fails with the leave
+    /// ignored, as before HL19 (the banner stays above the session).
+    #[test]
+    fn headless_filter_leave_redraws_the_main_screen() {
+        let mut log = TestLog::new("headless_filter_leave_redraws_the_main_screen");
+        let output = filter_one(&agy_like_stream());
+        let pane = pane_after(&output);
+        let _ = writeln!(
+            log.file,
+            "output={:?}\npane:\n{pane}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+        assert!(
+            !pane.contains("Select login method"),
+            "nor the menu:\n{pane}"
+        );
+        assert_eq!(
+            pane.lines().take(2).collect::<Vec<_>>(),
+            ["main screen line", "session prompt >"],
+            "the main screen is back, the session under it:\n{pane}"
+        );
+        assert!(
+            !output.windows(5).any(|w| w == b"\x1b[?10" || w == b"\x1b[?47"),
+            "no alternate-screen switch reaches the pane: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    /// The same stream, split at every byte: the switches are recognised
+    /// across chunk boundaries and the pane model is fed in order.
+    #[test]
+    fn headless_filter_leave_redraws_across_chunk_boundaries() {
+        let mut log = TestLog::new("headless_filter_leave_redraws_across_chunks");
+        let stream = agy_like_stream();
+        let mut f = HeadlessPaneFilter::new(24, 80);
+        let mut output = Vec::new();
+        for byte in &stream {
+            f.filter_chunk(std::slice::from_ref(byte), &mut output);
+        }
+        f.flush_pending(&mut output);
+        let pane = pane_after(&output);
+        let _ = writeln!(log.file, "pane:\n{pane}");
+        assert_eq!(
+            pane,
+            pane_after(&filter_one(&stream)),
+            "chunking changes nothing"
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+    }
+
+    /// A switch combined with mouse modes (`CSI ? 1049 ; 1006 h`) and with a
+    /// mode that is kept (`CSI ? 1049 ; 2004 l`) is emulated too; a second
+    /// switch before the leave keeps the first saved screen, and a leave
+    /// without a switch writes nothing.
+    #[test]
+    fn headless_filter_emulates_combined_and_repeated_switches() {
+        let mut log = TestLog::new("headless_filter_emulates_combined_switches");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(MAIN_LINE);
+        stream.extend_from_slice(b"\x1b[?1049;1006h\x1b[H\x1b[2J");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\x1b[?47h");
+        stream.extend_from_slice(b"\x1b[?1049;2004l");
+        let output = filter_one(&stream);
+        let pane = pane_after(&output);
+        let _ = writeln!(
+            log.file,
+            "output={:?}\npane:\n{pane}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+        assert!(
+            pane.starts_with("main screen line"),
+            "the first saved screen:\n{pane}"
+        );
+        assert!(
+            output.windows(8).any(|w| w == b"\x1b[?2004l"),
+            "the kept mode still reaches the pane: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            filter_one(b"\x1b[?1049l").is_empty(),
+            "a leave without a switch"
+        );
+    }
+
+    /// The pane model follows a resize: a main screen of the new size is
+    /// redrawn whole (a line below the old last row survives the leave).
+    #[test]
+    fn headless_filter_redraw_follows_a_resize() {
+        let mut log = TestLog::new("headless_filter_redraw_follows_a_resize");
+        let mut f = HeadlessPaneFilter::new(5, 40);
+        f.resize(10, 40);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b[9;1Hrow nine");
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\x1b[?1049l");
+        let mut output = Vec::new();
+        f.filter_chunk(&stream, &mut output);
+        let mut pane = vt100::Parser::new(10, 40, 0);
+        pane.process(&output);
+        let text = pane.screen().contents();
+        let _ = writeln!(log.file, "pane:\n{text}");
+        assert!(
+            text.contains("row nine"),
+            "the resized main screen is redrawn:\n{text}"
+        );
+        assert!(
+            !text.contains(BANNER),
+            "the banner is not on the pane:\n{text}"
         );
     }
 }

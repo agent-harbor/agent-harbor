@@ -655,9 +655,37 @@ on the main screen after leaving it, clearing only from the cursor down: agy
 signed in." and "Signing in..." (and its sign-in menu when signing in takes a
 while, as through the remote LLM proxy) on the alternate screen until its
 login is loaded. When the leave was ignored, that interstitial stayed above
-agy's signed-in session in the viewer (Host-Home Launch Composition HL19). The headless mirror (`--no-viewer`) strips the switches
-from what it writes to the pane and does not redraw the main screen yet
-(open).
+agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Alternate screen in the headless mirror.** With `--no-viewer` the
+recorder mirrors the agent's output to its own terminal (normally a tmux
+pane) and strips the switches from it too, together with the mouse-tracking
+modes (`9`, `1000`–`1016`). The reason is the pane's, and it holds there: a
+pane that tmux keeps on its main screen keeps its history, so copy-mode has
+the agent's earlier frames to show, and `#{alternate_on}` stays 0, so a
+wheel scroll enters copy-mode (even in a dead pane) rather than being sent to
+the application as cursor keys. Passing the switches through would give up
+both for every full-screen agent, so the mirror emulates them instead, as
+TerminalState does:
+
+- It keeps its own model of the pane: a parser fed exactly the bytes it
+  writes, resized with the agent's PTY. On a switch to the alternate screen
+  it saves the model's main screen; a second switch before a leave keeps the
+  first.
+- On the leave it writes, in the leave's place in the stream, the bytes that
+  redraw the saved screen (its contents, cursor position and attributes;
+  the cursor's visibility stays as the agent last set it), so what the agent
+  drew on the alternate screen is no longer on the pane and its next output
+  lands where it expects. The redraw starts by homing the cursor and erasing
+  the screen (`CSI H CSI J`), which tmux, with its default `scroll-on-clear`,
+  first scrolls into the pane's history: the alternate screen's last frame
+  stays reachable in copy-mode, as the viewer keeps it in its frame
+  scrollback. A leave without a switch writes nothing.
+
+The model starts as a blank screen when the recorder starts, as the pane the
+launch opens does. In a terminal that already showed something, the redraw
+replaces that with the agent's own main screen (under tmux the earlier
+content is in the pane's history).
 
 ### 7.3 Key Methods
 

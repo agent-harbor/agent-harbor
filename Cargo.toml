@@ -257,6 +257,10 @@ members = [
   "crates/ah-recorder",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
+  # SDS20 Remote key holders: client/holder pairing, split read keys, the
+  # confidential-VM attestation client and the FIDO2 PRF touch contract
+  # (specs/Sensitive-Data-Sources.md § "Remote key holders").
+  "crates/ah-remote-holder",
   # SSH Remote Sessions — client-side session orchestrator (SSH-Remote-Sessions.md, M1)
   "crates/ah-remote-session",
   # SSH Remote Sessions — remote-session daemon (SSH-Remote-Sessions.md, M0)
@@ -582,6 +586,7 @@ ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
+ah-remote-holder = { path = "./crates/ah-remote-holder" }
 ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }

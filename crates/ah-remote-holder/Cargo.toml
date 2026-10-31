@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-remote-holder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SDS20 Remote key holders: client/holder pairing, split read keys, the confidential-VM attestation client and the FIDO2 PRF touch contract (specs/Sensitive-Data-Sources.md § Remote key holders)"
+
+[dependencies]
+# The landed vault crypto toolbox: Shamir 2-of-2 split read keys (shamir),
+# X25519 sealed-box share delivery (wrap), key-committing AEAD for archive
+# entries (aead), the symmetric key type (key), and the Ed25519 device/holder/
+# attestation signatures (sign, via the new domain-separated sign_context).
+ah-vault-crypto = { workspace = true }
+# Fresh random challenges, pairing nonces and attestation nonces. getrandom
+# 0.3, as in ah-key-custody.
+getrandom = "0.3"
+hex = { workspace = true }
+# HMAC-SHA256 for the pairing short code and the mock FIDO2 PRF; SHA-256 for
+# the attestation evidence digest. Same primitives ah-key-custody uses.
+hmac = "0.12"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+# The FIDO2 touch test's mock authenticator derives its PRF output with a real
+# HMAC-SHA256 (only the hardware/touch boundary is mocked, not the primitive).
+hmac = "0.12"
+sha2 = { workspace = true }
+# The split-key test seals a real archive entry to a real file and reads it
+# back (the milestone asks for the real filesystem where applicable).
+tempfile = { workspace = true }

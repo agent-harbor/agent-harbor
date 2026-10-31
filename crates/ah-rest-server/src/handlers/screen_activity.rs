@@ -138,6 +138,11 @@ fn serve_entry(
         text,
         text_source: text_source_str(entry.text_source),
         session: entry.session,
+        // The preceding-action link (SDS18) is an action id from the recorded
+        // action stream, not captured screen content, so it passes through
+        // unmasked — a reviewer needs it to line the entry up with the agent's
+        // action.
+        preceding_action: entry.preceding_action,
         image_included,
         image_png_base64,
     }

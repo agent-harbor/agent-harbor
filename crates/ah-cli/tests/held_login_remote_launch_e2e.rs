@@ -7254,10 +7254,11 @@ fn seed_device_agy_state(device: &Device) {
 
 /// A shell command running `ah agy` interactively on `device` as `ai
 /// --ah-lite agy` does (`--no-sandbox --working-copy in-place --fs-snapshots
-/// disable --home-isolation host`, recorded, so in the session viewer), on
-/// the proxy's Google login, with only the device's environment; it then
-/// prints `AH-EXITED <status>` and keeps the pane open.
-fn interactive_agy_script(device: &Device, agy: &Path) -> String {
+/// disable --home-isolation host`, recorded, so in the session viewer, or
+/// with `no_viewer` in the headless mirror that writes agy's output to the
+/// pane), on the proxy's Google login, with only the device's environment;
+/// it then prints `AH-EXITED <status>` and keeps the pane open.
+fn interactive_agy_script(device: &Device, agy: &Path, no_viewer: bool) -> String {
     let quote = private_tmux::shell_quote;
     let mut vars: Vec<(&str, String)> = vec![
         ("PATH", std::env::var("PATH").unwrap_or_default()),
@@ -7302,8 +7303,9 @@ fn interactive_agy_script(device: &Device, agy: &Path) -> String {
         vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
     format!(
         "cd {work} && env -i {env} {ah} agy --no-sandbox --working-copy in-place \
-         --fs-snapshots disable --home-isolation host --account {account} \
+         --fs-snapshots disable --home-isolation host{viewer} --account {account} \
          --model agent-harbor-test 2>{stderr}; echo AH-EXITED $?; sleep 600",
+        viewer = if no_viewer { " --no-viewer" } else { "" },
         work = quote(&device.work.display().to_string()),
         env = env.join(" "),
         ah = quote(env!("CARGO_BIN_EXE_ah")),
@@ -7384,6 +7386,24 @@ fn drive_interactive_agy(script: &str, tmux_dir: &Path) -> Result<AgyTuiRun, Str
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    real_agy_tui_on_a_proxy_google_login_leaves_no_banner(false).await;
+}
+
+/// As [`e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner`],
+/// with `--no-viewer`: the recorder's headless mirror writes agy's output to
+/// the pane and emulates its leave from the alternate screen there
+/// (`specs/ah-agent-record.md` § 7.2), so the pane never keeps the
+/// interstitial above agy's session either (HL19).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_tui_with_no_viewer_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    real_agy_tui_on_a_proxy_google_login_leaves_no_banner(true).await;
+}
+
+/// The body of the two real-agy banner tests: the session viewer, or with
+/// `no_viewer` the headless mirror.
+#[cfg(target_os = "linux")]
+async fn real_agy_tui_on_a_proxy_google_login_leaves_no_banner(no_viewer: bool) {
     if !private_tmux::tmux_available() {
         missing_agent("tmux is not installed");
         return;
@@ -7395,8 +7415,15 @@ async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
             return;
         }
     };
-    let mut log = TestLog::new("e2e_real_agy_tui_on_a_proxy_google_login");
-    log.line(format!("agy: {} ({version})", agy.display()));
+    let mut log = TestLog::new(if no_viewer {
+        "e2e_real_agy_tui_with_no_viewer_on_a_proxy_google_login"
+    } else {
+        "e2e_real_agy_tui_on_a_proxy_google_login"
+    });
+    log.line(format!(
+        "agy: {} ({version}), no_viewer: {no_viewer}",
+        agy.display()
+    ));
     let work = tempfile::tempdir().expect("work");
     let server = Server::start().await;
     // The stored access token stays valid: the proxy presents it as it is.
@@ -7415,7 +7442,7 @@ async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
     // A short directory for the tmux socket.
     let tmux_dir = tempfile::Builder::new().prefix("ahux7").tempdir_in("/tmp").expect("tmux dir");
 
-    let script = interactive_agy_script(&device, &agy);
+    let script = interactive_agy_script(&device, &agy, no_viewer);
     let tmux_path = tmux_dir.path().join("agy");
     let driven = tokio::task::spawn_blocking(move || drive_interactive_agy(&script, &tmux_path))
         .await
