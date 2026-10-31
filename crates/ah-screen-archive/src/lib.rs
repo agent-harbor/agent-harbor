@@ -36,6 +36,7 @@ pub mod entry;
 pub mod error;
 pub mod index;
 pub mod ingest;
+pub mod session;
 pub mod trust_mode;
 
 pub use archive::{Archive, UnlockedArchive};
@@ -44,4 +45,8 @@ pub use entry::{EntryTextSource, ScreenEntry};
 pub use error::{ArchiveError, ChainBreak, Result};
 pub use index::{RetentionPolicy, ScreenActivityIndex, ScreenActivityQuery};
 pub use ingest::{IngestReport, SweepReport, ingest_pending, sweep};
+pub use session::{
+    ActionTimeline, AgentActionLog, AgentSessionArchiveOptions, AgentSessionArchiver,
+    RecordOutcome, SkipReason,
+};
 pub use trust_mode::{SCREEN_ACTIVITY_KIND, TrustMode};

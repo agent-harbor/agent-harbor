@@ -50,6 +50,13 @@ pub struct ScreenActivityEntry {
     /// The agent session this entry belongs to, for an `agent-session` archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The agent action that preceded this change, linking the entry to the
+    /// automation log so a reviewer can see cause and effect (SDS18). Present
+    /// only for an `agent-session` archive entry that was linked to one. It is
+    /// an action identifier from the recorded action stream, not captured
+    /// screen content, so it is served as-is (never masked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preceding_action: Option<String>,
     /// Whether a keyframe image is included (true only when the grant allows
     /// images and the entry has one).
     pub image_included: bool,

@@ -66,6 +66,12 @@ pub struct ScreenActivityConfig {
     /// that are always on (secure text fields, private browser windows,
     /// capture-protected surfaces).
     pub exclusions: Option<ScreenActivityExclusionsConfig>,
+    /// Opt in to archiving an agent desktop session into the `agent-session`
+    /// screen-activity archive (SDS18), **off by default**. Set per launch or
+    /// per profile. Enabling is the launching user's (or organization's)
+    /// choice: a repository or workspace layer, and any untrusted layer, may
+    /// turn it **off** but not on — see [`AgentSessionArchivePolicy`].
+    pub archive_agent_sessions: Option<bool>,
 }
 
 /// `[screen-activity.exclusions]`.
@@ -209,6 +215,75 @@ fn list_of(value: Option<SecurityValue>) -> Vec<String> {
     }
 }
 
+/// The resolved agent-session archiving opt-in (SDS18:
+/// `[screen-activity] archive-agent-sessions`).
+///
+/// Archiving an agent desktop session is **off by default**. Unlike the
+/// capture exclusions — which a lower-trust layer may only *tighten* — this is
+/// an enablement, so the narrow-only direction is the reverse: a layer that may
+/// not widen ([`data_source_layer_may_widen`] is false: the repository and
+/// workspace layers, and every untrusted layer) may turn archiving **off** but
+/// not on. The launching user's and the organization's layers set it either
+/// way. A rejected enable is reported in [`Self::ignored_relaxations`], exactly
+/// as the exclusion folding reports a rejected relaxation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSessionArchivePolicy {
+    /// Whether the agent desktop session should be archived.
+    enabled: bool,
+    ignored: Vec<String>,
+}
+
+impl AgentSessionArchivePolicy {
+    /// Fold the `[screen-activity] archive-agent-sessions` key of every layer,
+    /// lowest precedence first.
+    ///
+    /// # Errors
+    ///
+    /// A `[screen-activity]` section that does not parse (the same failure the
+    /// exclusion folding raises), so a caller never archives on a section it
+    /// could not read.
+    pub fn from_layers<'a>(
+        layers: impl IntoIterator<Item = (&'a str, ConfigScopeTier, &'a Value)>,
+    ) -> Result<Self, String> {
+        let mut enabled = false;
+        let mut ignored = Vec::new();
+        for (tag, tier, document) in layers {
+            let Some(section) = document.get("screen-activity").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let config: ScreenActivityConfig = serde_json::from_value(section.clone())
+                .map_err(|e| format!("{tag}: invalid [screen-activity] section: {e}"))?;
+            let Some(requested) = config.archive_agent_sessions else {
+                continue;
+            };
+            let may_widen = data_source_layer_may_widen(&ScopeRef::new(tag, tier));
+            if requested && !may_widen {
+                // Enabling is a widen; a narrow-only layer cannot do it. The
+                // current value (off, until a trusted layer enables it) stands.
+                ignored.push(format!(
+                    "{tag}: screen-activity.archive-agent-sessions = true would enable \
+                     agent-session archiving and was ignored (this layer may only disable it)"
+                ));
+            } else {
+                // A trusted layer sets it either way; any layer may disable.
+                enabled = requested;
+            }
+        }
+        Ok(Self { enabled, ignored })
+    }
+
+    /// Whether the agent desktop session should be archived.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The enables a narrow-only layer attempted and that were ignored, for the
+    /// caller to report (an audit warning, like the exclusion folding's).
+    pub fn ignored_relaxations(&self) -> &[String] {
+        &self.ignored
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +393,93 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn archive_policy(layers: &[(&str, ConfigScopeTier, Value)]) -> AgentSessionArchivePolicy {
+        AgentSessionArchivePolicy::from_layers(layers.iter().map(|(t, tier, v)| (*t, *tier, v)))
+            .expect("resolves")
+    }
+
+    #[test]
+    fn agent_session_archiving_is_off_by_default() {
+        let policy = archive_policy(&[("user", ConfigScopeTier::InvokingUser, json!({}))]);
+        assert!(!policy.enabled());
+        assert!(policy.ignored_relaxations().is_empty());
+    }
+
+    #[test]
+    fn the_user_layer_opts_in_and_out() {
+        let on = archive_policy(&[(
+            "user",
+            ConfigScopeTier::InvokingUser,
+            json!({"screen-activity": {"archive-agent-sessions": true}}),
+        )]);
+        assert!(on.enabled(), "the user's layer may enable archiving");
+
+        // A later user layer turning it off wins (disabling is allowed anywhere).
+        let off = archive_policy(&[
+            (
+                "user",
+                ConfigScopeTier::InvokingUser,
+                json!({"screen-activity": {"archive-agent-sessions": true}}),
+            ),
+            (
+                "user-override",
+                ConfigScopeTier::InvokingUser,
+                json!({"screen-activity": {"archive-agent-sessions": false}}),
+            ),
+        ]);
+        assert!(!off.enabled());
+    }
+
+    #[test]
+    fn a_repository_layer_cannot_enable_archiving() {
+        for tag in [
+            "repo",
+            "repo-user",
+            "db-repo",
+            "db-workspace",
+            "workspace-file",
+        ] {
+            for tier in ConfigScopeTier::ALL {
+                let policy = archive_policy(&[(
+                    tag,
+                    *tier,
+                    json!({"screen-activity": {"archive-agent-sessions": true}}),
+                )]);
+                assert!(
+                    !policy.enabled(),
+                    "{tag}/{tier:?} enabled archiving from a narrow-only layer"
+                );
+                assert!(
+                    policy
+                        .ignored_relaxations()
+                        .iter()
+                        .any(|line| line.contains("archive-agent-sessions")),
+                    "{tag}/{tier:?}: the rejected enable is reported"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_layer_may_disable_a_user_opt_in() {
+        let policy = archive_policy(&[
+            (
+                "user",
+                ConfigScopeTier::InvokingUser,
+                json!({"screen-activity": {"archive-agent-sessions": true}}),
+            ),
+            (
+                "repo",
+                ConfigScopeTier::Untrusted,
+                json!({"screen-activity": {"archive-agent-sessions": false}}),
+            ),
+        ]);
+        assert!(
+            !policy.enabled(),
+            "a repository may turn archiving off even though it cannot turn it on"
+        );
+        assert!(policy.ignored_relaxations().is_empty());
     }
 }

@@ -1794,7 +1794,7 @@ surfaces and the SDS6 masking/budget/audit path:
 
 ** SDS18: Agent desktop session archives
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS17
 :complexity: medium
 :requires: desktop.automation
@@ -1802,14 +1802,118 @@ surfaces and the SDS6 masking/budget/audit path:
 
 *** Deliverables
 
-- [ ] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action.
-- [ ] The task view shows the archive as a reviewable timeline.
+- [x] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action. (Linux; a new =AgentSessionArchiver= composes the SDS15 capture building block and the SDS16 sealed-chunk writer of the =agent-session= archive, sets each entry's session and preceding-action from the recorded agent action stream, and is opt-in. The capture is exercised through the scripted =SnapshotSource= harness; the *live* daemon capture→archive→unlock loop and the launch-path wiring of the opt-in are SDS16's still-outstanding live loop — see Outstanding Tasks.)
+- [-] The task view shows the archive as a reviewable timeline. (Backend only: agent-session entries are reachable through the SDS17 governed delivery path at =GET /api/v1/history/screen-activity/search?mode=agent-session=, now carrying each entry's session and its =precedingAction= link so a reviewer can line up cause and effect. The WebUI timeline view itself is not built — see Outstanding Tasks.)
 
 *** Verification
 
 - test_name: test_agent_session_archive_links_actions_to_changes
-  description: A scripted agent session produces entries whose preceding-action field matches the automation log.
-  status: pending
+  description: A scripted agent session (three desktop changes, each just after a corresponding recorded agent action) produces archive entries whose preceding-action field matches the automation log — the real =ah_core::observed_events::ObservedEventTimeline=, adapted into an =ActionTimeline= from each =ObservedEvent='s own id and start time. The three sealed entries link, in order, to =act-open-editor=, =act-run-build=, =act-open-browser=, and each entry's stored link equals the automation log's own answer for the entry's capture instant.
+  status: passing on Linux 2026-10-31
+  negative_control: the same captures correlated against a timeline whose actions all start 1000 s *after* every capture link to nothing (=preceding_action == None=), so the field reflects a real time-ordered correlation and not a constant — a deliberately mismatched action does not match.
+  falsifying_mutation: making =ActionTimeline::preceding_action= ignore the capture instant and always return the first action's id made the 25 s capture link to =act-open-editor= instead of =act-run-build=, failing the test; reverted after confirming (2026-10-31).
+- test_name: test_agent_session_archive_is_encrypted_to_the_launching_user
+  description: An =AgentSessionArchiver= refuses a non-agent-session archive; a session's capture is sealed into the =agent-session= archive (its own X25519 key); an invented secret in the entry text appears nowhere in the chunk bytes (ciphertext at rest); and a different user's key, an unrelated keypair, and the same host's personal-mode key all fail to open the chunk, while the launching user recovers the secret after unlock.
+  status: passing on Linux 2026-10-31
+  negative_control: after unlock with the launching user's passphrase, the sealed entry's text contains the invented secret and the entry belongs to the session — so the mutual-unreadability assertions are not vacuous.
+- test_name: test_agent_session_archiving_is_opt_in
+  description: With archiving OFF (the default), =AgentSessionArchiver::for_launch= builds no archiver and the session seals no chunks and produces no agent-session entries; with it ON, the same change is sealed into an entry carrying the session and its preceding-action link.
+  status: passing on Linux 2026-10-31
+- test_name: agent_session_archive_is_reachable_under_grant_masking_and_audit
+  description: A real daemon serves a seeded =agent-session= archive through =GET /api/v1/history/screen-activity/search?mode=agent-session=; a session with no grant is refused (=403 data-source-not-granted=, no leak of the sentinel or the secret), and a session granted =screen-activity= gets the entry tagged with its session and =precedingAction= link, the secret masked in place ([=[masked: github-token …]=], never quoted), the read charged to the budget and written to the hash-chained audit (principal =agent-session=, neither the query, the secret, nor the action id in the audit).
+  status: passing on Linux 2026-10-31
+  negative_control: the granted positive control returns the fixture entry =e-sentinel= over the governed path, so the no-grant refusal assertion is non-vacuous.
+- test_name: preceding_action_is_the_latest_at_or_before_the_instant
+  description: Unit test of the linkage rule — the preceding action is the latest one started at or before the capture instant (inclusive), nothing before the first action, and the last action after all of them.
+  status: passing on Linux 2026-10-31
+- test_name: agent_session_archiving_opt_in_resolver
+  description: The =[screen-activity] archive-agent-sessions= opt-in resolver (=AgentSessionArchivePolicy=): off by default; the user's layer may turn it on and a later user layer off; a repository or workspace layer (and any untrusted layer) cannot enable it (the attempt is ignored and reported) but may disable a user opt-in. Four tests (=agent_session_archiving_is_off_by_default=, =the_user_layer_opts_in_and_out=, =a_repository_layer_cannot_enable_archiving=, =a_repository_layer_may_disable_a_user_opt_in=).
+  status: passing on Linux 2026-10-31
+
+*** Implementation Details
+
+SDS18 composes landed work; it reinvents no sealing, chaining, capture, index
+or delivery:
+
+- *The agent-session archiver* (=ah_screen_archive::session=, new) turns an
+  already-redacted SDS15 [[=Snapshot=]] into a [[=ScreenEntry=]] with the
+  session id and the preceding-action link set, and seals it into the SDS16
+  =agent-session= archive through the landed =ChunkWriter= (which holds only
+  the archive public key — SAA-AREQ4). It buffers entries and seals a chunk on
+  a size bound or an explicit =flush()=. It refuses any archive that is not
+  [[=TrustMode::AgentSession=]], so a session's capture is always encrypted to
+  the launching user's agent-session key, never the personal or organization
+  one.
+- *The preceding-action link* is looked up from the recorded agent action
+  stream through a minimal =AgentActionLog= view (=preceding_action(at)= → the
+  id of the latest action started at or before =at=). The archive crate stays
+  free of the agent runtime; the caller adapts the real
+  =ObservedEventTimeline= into an =ActionTimeline= from each =ObservedEvent='s
+  own =id= and =started_at=, so the stored link is the real action record's id,
+  not an invented one. =ScreenEntry::preceding_action= already existed (SDS16);
+  SDS18 is what fills it.
+- *The opt-in* is =[screen-activity] archive-agent-sessions= (off by default),
+  resolved by =AgentSessionArchivePolicy::from_layers=. Because enabling is an
+  *widening*, the narrow-only direction is the reverse of the capture
+  exclusions: a repository or workspace layer (and any untrusted layer) may turn
+  archiving *off* but not on, and a rejected enable is reported like any other
+  rejected relaxation. =AgentSessionArchiver::for_launch(enabled, …)= returns no
+  archiver when the launch or profile did not opt in, so a non-opted-in session
+  writes nothing.
+- *Governed delivery* needs no new path: the SDS17 handler already opens a trust
+  mode's index by =?mode=, so an =agent-session= archive is served through the
+  same =DataAccess::begin_read= → masking → budget → audit pipeline as the
+  personal one. SDS18 adds the one missing piece for the reviewable timeline:
+  the served =ScreenActivityEntry= now carries the entry's =precedingAction=
+  (an action id from the recorded stream, not captured content, so served
+  unmasked), so the cause-and-effect link reaches a reader over the governed
+  path.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/session.rs= — the =AgentSessionArchiver=,
+  the =AgentActionLog= trait and the =ActionTimeline= adapter, =RecordOutcome=
+  and the opt-in =for_launch= gate (new).
+- =crates/ah-screen-archive/src/lib.rs= — the re-exports.
+- =crates/ah-config-types/src/screen_activity.rs= — the
+  =archive-agent-sessions= opt-in key and the =AgentSessionArchivePolicy=
+  resolver (narrow-only in the disable direction).
+- =crates/ah-domain-types/src/screen_activity.rs= — the served
+  =ScreenActivityEntry= gains =preceding_action=.
+- =crates/ah-rest-server/src/handlers/screen_activity.rs= — =serve_entry=
+  carries the preceding-action link through the governed path.
+- =crates/ah-screen-archive/tests/agent_session_archive.rs= — the linkage,
+  encryption and opt-in integration tests (real capture building block, real
+  sealing, real =ObservedEventTimeline=).
+- =crates/ah-cli/tests/agent_session_archive_delivery.rs= — the governed
+  =?mode=agent-session= delivery test (real daemon, grant/masking/budget/audit).
+
+*** Outstanding Tasks
+
+- [ ] *The task-view / WebUI timeline* that renders the agent-session archive as
+  a reviewable cause-and-effect timeline is not built. The backend data is
+  reachable (the governed =?mode=agent-session= search returns each entry's
+  session and =precedingAction=); the view that consumes it is outstanding.
+- [ ] *The live daemon capture→archive→unlock loop* is SDS16's still-outstanding
+  work: the daemon does not yet drive =capture_focused=/=capture_display= on a
+  cadence, seal through the archiver, and unlock for ingest on its own. SDS18's
+  archiver is the library that loop will call; it is exercised here through the
+  scripted =SnapshotSource= harness (as the SDS15/SDS16 tests are), not a live
+  desktop.
+- [ ] *Launch-path wiring of the opt-in*: the resolved
+  =AgentSessionArchivePolicy= and the per-launch grant are not yet threaded into
+  the live launch path that would construct the archiver for a real agent
+  desktop session. The opt-in resolver and the =for_launch= gate are landed and
+  tested; wiring them into the daemon/CLI launch is outstanding, alongside the
+  live loop above.
+- [ ] *Continuous keyframe capture*: the archiver can store a snapshot's
+  redacted keyframe (=capture_images=), but the live sampling/keyframe-vs-diff
+  cadence is part of the outstanding live loop; the tests exercise the
+  text-first path.
+- [ ] *macOS and Windows*: the archiver, the opt-in resolver and the delivery
+  change are platform-neutral, but they were built and tested on Linux only; the
+  macOS/Windows build and test runs are outstanding (no cross-toolchain on this
+  host).
 
 ** SDS19: Organization-monitored mode
 :PROPERTIES:
