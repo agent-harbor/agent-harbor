@@ -691,12 +691,16 @@ async fn e2e_daemon_shows_local_and_last_pulled_state_offline() {
         status.last_sync_at_ms.is_some_and(|at| at < outage + 1_000),
         "{status:?}"
     );
-    // The CLI says so.
-    let (table, note) = a.status(&[]).await;
+    // The CLI says so. From milestone AL42 it reads the hub itself, so the
+    // outage is its own: it prints this device's local copy, which holds the
+    // pulled row, with the fallback line, and exits 3.
+    let ran = a.run(&["credentials", "status"]).await;
+    let (table, note) = (ran.stdout, ran.stderr);
+    assert_eq!(ran.code, Some(3), "{table}\n{note}");
     assert!(table.contains("claude:work-b"), "{table}");
     assert!(
-        note.contains("Server hub unreachable since")
-            && note.contains("showing this device's data"),
+        note.contains("Hub hub unreachable since")
+            && note.contains("showing this device's local copy as of"),
         "{note}"
     );
 }

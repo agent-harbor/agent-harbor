@@ -208,10 +208,26 @@ impl Node {
 
     /// `ah credentials status <args>` in this namespace.
     pub async fn status(&self, args: &[&str]) -> (String, String) {
+        let mut all = vec!["credentials", "status"];
+        all.extend_from_slice(args);
+        let ran = self.run(&all).await;
+        assert!(
+            ran.code == Some(0),
+            "ah credentials status {args:?} failed ({:?})\n{}\n{}\n{}",
+            ran.code,
+            ran.stdout,
+            ran.stderr,
+            self.logs()
+        );
+        (ran.stdout, ran.stderr)
+    }
+
+    /// `ah <args>` in this namespace, to completion: its exit status and
+    /// output, whatever the status.
+    pub async fn run(&self, args: &[&str]) -> Ran {
         let mut command = self.base_command();
         command
             .env_remove("RUST_LOG")
-            .args(["credentials", "status"])
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -220,23 +236,31 @@ impl Node {
         command.kill_on_drop(true);
         let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
             .await
-            .expect("`ah credentials status` finished")
-            .expect("run ah credentials status");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(
-            output.status.success(),
-            "ah credentials status {args:?} failed\n{stdout}\n{stderr}\n{}",
-            self.logs()
-        );
-        (stdout, stderr)
+            .unwrap_or_else(|_| panic!("`ah {args:?}` finished"))
+            .expect("run ah");
+        Ran {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
     }
 
-    /// The daemon's list, as `ah credentials status --json` prints it.
+    /// The daemon's own list (its local copy: its store, with its sync
+    /// status), as `ah credentials status --local --json` prints it. From
+    /// milestone AL42 a plain `ah credentials status` reads the hub.
     pub async fn list(&self) -> AccountLimitsList {
-        let (stdout, _) = self.status(&["--json"]).await;
+        let (stdout, _) = self.status(&["--local", "--json"]).await;
         serde_json::from_str(&stdout).expect("the JSON list")
     }
+}
+
+/// A finished `ah` command.
+#[derive(Debug, Clone)]
+pub struct Ran {
+    /// The exit status; `None` when a signal ended it.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 impl Drop for Node {
