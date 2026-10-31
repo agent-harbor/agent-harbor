@@ -471,6 +471,27 @@ async fn redeem_execute_agent_credentials(
     command_id: &str,
     redeemer: Option<&dyn CredentialRedeemer>,
 ) -> Result<PullRpcRequest, PullRpcError> {
+    // A registered workflow command's execution references the SDK token
+    // bound to its operation (Graph-Workflows GW4), redeemed the same way.
+    if let PullRpcRequest::ExecuteOperation(execution) = &mut request {
+        if let Some(reference) = execution.credential_reference.take() {
+            let redeemer = redeemer.ok_or_else(|| {
+                PullRpcError::credentials_refused(format!(
+                    "command {command_id} references its credentials, and this executor has no \
+                     connection to redeem them over"
+                ))
+            })?;
+            let bundle = redeemer.redeem(command_id, &reference).await?;
+            debug!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                credential_env = bundle.credential_env.len(),
+                "redeemed the execution's credential reference"
+            );
+            execution.credential_env.extend(bundle.credential_env);
+        }
+        return Ok(request);
+    }
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,

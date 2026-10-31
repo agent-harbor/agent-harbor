@@ -58,6 +58,7 @@ use ah_rest_api_contract::workflow::{
     OperationEventKind, OperationKind, OperationReceipt, OperationReceiptKind, OperationRecord,
     OperationStatus, WaitUntil, content_digest,
 };
+use ah_rest_api_contract::workflow_run::RunLineageEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -139,6 +140,24 @@ pub struct StoredOperation {
     /// before the effect, and never shown on the wire record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_nonce: Option<String>,
+    /// The nested-workflow path this operation's execution acts within,
+    /// outermost first (Graph-Workflows GW4, `specs/Graph-Workflows.md`
+    /// §"Workflow runs"): a run that execution starts — with the SDK token
+    /// bound to this operation — is nested under it, one level below its
+    /// last entry. Recorded by the server when the operation is created and
+    /// never changed:
+    ///
+    /// - for a run's node, the run's own path plus that node (the run
+    ///   creates it; no SDK caller can create an operation scoped to a
+    ///   workflow run);
+    /// - for an operation an execution's token creates, that execution's own
+    ///   path — what an execution starts stays inside its path, however many
+    ///   operations it goes through;
+    /// - empty for one a caller holding no execution's token creates.
+    ///
+    /// Server state, never on the wire record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nesting: Vec<RunLineageEntry>,
 }
 
 /// The current store document version.
@@ -1310,6 +1329,7 @@ mod tests {
             stored_revision: None,
             execution_report: None,
             effect_nonce: None,
+            nesting: Vec::new(),
         }
     }
 

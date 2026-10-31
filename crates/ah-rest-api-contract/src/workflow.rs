@@ -110,6 +110,9 @@ pub struct SdkContracts {
     pub operations: OperationsContract,
     pub workflow_graph: WorkflowGraphContract,
     pub workflow_registry: WorkflowRegistryContract,
+    /// Durable workflow-graph runs (GW4,
+    /// [`crate::workflow_run`]).
+    pub workflow_runs: crate::workflow_run::WorkflowRunsContract,
 }
 
 /// The operations contract as one server speaks it.
@@ -1271,6 +1274,18 @@ pub enum ContractErrorCode {
     /// The workflow command or integration action is not registered in this
     /// server's configuration; `field` names which.
     NotRegistered,
+    /// The task has no workflow run with this id.
+    RunNotFound,
+    /// A condition, repeat predicate, for-each collection or completion
+    /// predicate evaluated to UNKNOWN (a missing value, an unknown
+    /// observation, an incomparable pair). An unknown never selects the false
+    /// branch: the run waits or blocks.
+    ConditionUnknown,
+    /// The run's body completed but its completion gate refused it (the
+    /// review gate counted too few clean reviewers, or reviewers reported
+    /// findings; a command gate answered `passed: false`; the output
+    /// predicate is false).
+    CompletionGateUnmet,
 }
 
 impl ContractErrorCode {
@@ -1302,11 +1317,14 @@ impl ContractErrorCode {
             Self::WaitTimedOut => "wait_timed_out",
             Self::EventBufferFull => "event_buffer_full",
             Self::NotRegistered => "not_registered",
+            Self::RunNotFound => "run_not_found",
+            Self::ConditionUnknown => "condition_unknown",
+            Self::CompletionGateUnmet => "completion_gate_unmet",
         }
     }
 
     /// Every code, in declaration order.
-    pub const ALL: [ContractErrorCode; 25] = [
+    pub const ALL: [ContractErrorCode; 28] = [
         Self::UnsupportedContractVersion,
         Self::UnsupportedOperationKind,
         Self::InvalidOperation,
@@ -1332,6 +1350,9 @@ impl ContractErrorCode {
         Self::WaitTimedOut,
         Self::EventBufferFull,
         Self::NotRegistered,
+        Self::RunNotFound,
+        Self::ConditionUnknown,
+        Self::CompletionGateUnmet,
     ];
 
     /// The HTTP status a request refused with this code answers with.
@@ -1348,7 +1369,7 @@ impl ContractErrorCode {
             | Self::PolicyViolation
             | Self::NotRegistered => 400,
             Self::RoleForbidden => 403,
-            Self::OperationNotFound => 404,
+            Self::OperationNotFound | Self::RunNotFound => 404,
             Self::WaitTimedOut => 408,
             Self::OperationKeyConflict
             | Self::InvalidLifecycleTransition
@@ -1356,7 +1377,9 @@ impl ContractErrorCode {
             | Self::PlacementUnsatisfied
             | Self::OperationLimitExceeded
             | Self::EffectAmbiguous
-            | Self::Cancelled => 409,
+            | Self::Cancelled
+            | Self::ConditionUnknown
+            | Self::CompletionGateUnmet => 409,
             Self::PreconditionFailed => 412,
             Self::InputSchemaViolation | Self::OutputSchemaViolation | Self::OutputMissing => 422,
             Self::AssetUnavailable => 424,
@@ -1739,7 +1762,7 @@ pub fn graph_content_digest(value: &Value) -> String {
     format!("sha256:{}", hex_lower(&digest))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -2293,6 +2316,7 @@ pub fn sdk_contracts(executable_kinds: &[OperationKind]) -> SdkContracts {
         workflow_registry: WorkflowRegistryContract {
             versions: SUPPORTED_WORKFLOW_REGISTRY_CONTRACT_VERSIONS.to_vec(),
         },
+        workflow_runs: crate::workflow_run::workflow_runs_contract(),
     }
 }
 

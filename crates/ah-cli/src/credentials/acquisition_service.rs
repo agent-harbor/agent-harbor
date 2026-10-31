@@ -42,6 +42,55 @@ impl AcquisitionService {
         .await
     }
 
+    /// Run the agent-specific acquisition flow for an account that already
+    /// exists and persist the new login as its credential file, without
+    /// touching the registry (`ah credentials reauth`).
+    ///
+    /// The returned account is `existing` with a refreshed status and the
+    /// kind [`recorded_login_kind`] derives from the new login (`None` when it
+    /// is not executor-scoped); the caller decides what the registry records,
+    /// because only it knows whether a kind change was confirmed. Nothing is
+    /// written unless the acquisition produced a login, so a failed or
+    /// cancelled login leaves the credential file as it was.
+    pub async fn reacquire_and_store<A: CredentialAcquirer>(
+        &self,
+        acquirer: &A,
+        existing: &Account,
+        passphrase: Option<&str>,
+        options: Option<AcquisitionOptions>,
+    ) -> Result<StoredAcquisition> {
+        let temp_root = self.config.temp_dir()?;
+        let opts = options.unwrap_or_else(|| AcquisitionOptions::with_temp_root(temp_root));
+        let acquisition = run_acquisition(acquirer, opts).await?;
+
+        let mut account = existing.clone();
+        account.status = if acquisition.is_expired() {
+            AccountStatus::Expired
+        } else {
+            AccountStatus::Active
+        };
+        account.last_used = Utc::now();
+        account.credential_kind = recorded_login_kind(&account.agent, &acquisition.credentials);
+        let kdf = if account.encrypted {
+            Some(self.config.kdf_params()?)
+        } else {
+            None
+        };
+        let credential_file = write_account_credentials(
+            &self.config,
+            &account,
+            &acquisition.credentials,
+            passphrase,
+            kdf,
+        )
+        .await?;
+        Ok(StoredAcquisition {
+            account,
+            credential_file,
+            acquisition,
+        })
+    }
+
     /// Persist `credentials`, a login of `agent` obtained without running
     /// the agent (an API key the operator supplied, `ah credentials add
     /// amp`), exactly as an acquired login is persisted.

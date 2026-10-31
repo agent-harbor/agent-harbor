@@ -338,6 +338,33 @@ temporary acquisition HOME and stores the result in the credential registry. The
 profile remains AH-owned persistent state so future re-auth attempts can reuse cookies and only
 surface interactive login when the provider actually requires it.
 
+**The kind is preserved.** `reauth` chooses its acquirer by the credential kind the account holds
+([Credential-Automation.md](Credential-Automation.md), "Credential Kinds and Multi-Executor Sync
+Strategy"), not only by its agent, and the registry entry and the stored payload record the same
+kind after every outcome:
+
+- A Claude account holding a **setup token** (`LongLivedIssuedToken`, the narrow `user:inference`,
+  one-year `CLAUDE_CODE_OAUTH_TOKEN`) is **re-minted as a setup token** through the code path of
+  `ah credentials mint --provider claude` (`claude setup-token`, the same store step). The account
+  keeps its name, id, aliases, shared path and kind; the old token is replaced only after the new one
+  parsed. `--claude-bin` names the binary.
+- Replacing a setup token with a **regular Claude login** (a rotating, executor-scoped credential
+  that every other holder invalidates) is a kind change and is never silent. `--method web` on a
+  setup-token account, and any other route to the regular login, is refused before anything is
+  driven unless `--allow-kind-change` is given; the refusal names the kind and says how to re-mint
+  a setup token. With the flag, a warning naming both kinds is written to stderr first, and the
+  registry then records the kind of the login that was stored.
+- Every other account re-runs its agent's login; the registry records the kind of the login that
+  was stored (an executor-scoped login is `rotating-token`), never a stale label.
+- A mint or login that fails, is cancelled (Ctrl-C), or yields no token stores nothing: the
+  credential file and the registry entry are unchanged. Each of the missing binary, the failed
+  exit, the cancellation, a missing token and a refused kind change has its own error message.
+- No token appears in any output: the teed `claude setup-token` output shows the consent URL and
+  instructions with the minted token replaced.
+
+See [Account-Onboarding.md](Account-Onboarding.md) for `ah accounts add claude --method
+setup-token`, which mints the first token.
+
 ### `ah credentials import <agent> [name]`
 
 Import credentials from the user's system (home directory, keychain, environment variables) without re-authenticating:

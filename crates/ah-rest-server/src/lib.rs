@@ -183,6 +183,7 @@ pub mod whatsapp_inbound;
 /// definitions: the contract crate's validator with this server's JSON Schema
 /// compiler, contract and limits.
 pub mod workflow_graph;
+pub mod workflow_run;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

@@ -1005,6 +1005,15 @@ pub struct ServerConfig {
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
 
+    /// Test-support seam into a workflow run's step
+    /// ([`crate::workflow_run::WorkflowRunProbe`]): between a step's decision
+    /// and its commit, between the commit and its effects, and after an
+    /// effect before the next step folds it. `None` outside the tests of the
+    /// races a run's steps must survive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub workflow_run_probe: Option<std::sync::Arc<dyn crate::workflow_run::WorkflowRunProbe>>,
+
     /// Test-support seam into a feedback answer's window between the
     /// handler's checks and the store's write
     /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
@@ -1270,6 +1279,8 @@ impl Default for ServerConfig {
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
+            #[cfg(feature = "test-support")]
+            workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
         }
