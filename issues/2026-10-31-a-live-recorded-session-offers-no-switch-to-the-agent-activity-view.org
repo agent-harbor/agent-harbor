@@ -1,0 +1,45 @@
+#+TITLE: A live recorded session offers no switch to the Agent Activity view, and F4 does nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: fleet build 0.6.16 (agent-harbor 4ee2688b); reproduced on origin/agents d64b90934f (debug build, private tmux server)
+  :area: crates/ah-tui/src/record.rs (live viewer loop), crates/ah-tui/src/switchable.rs, crates/ah-tui/src/viewer.rs
+  :END:
+
+* Observed
+
+  An interactive `ai --ah-lite claude` session runs
+  `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host -- ...` in a tmux window. Its live footer reads
+
+  #+begin_example
+  ⛨ 0 halts prevented • ◳ N changes recorded · 0 MB ...  F10 Close session
+  #+end_example
+
+  with no `F4 Switch to AH TUI` affordance, and pressing F4 changes nothing.
+  The same holds for a bare recording in a private tmux server:
+
+  #+begin_src sh
+  tmux -L <private> -f /dev/null new-session -d -x 140 -y 40 \
+    "ah agent record -- sh -c 'echo HELLO-LIVE; sleep 120'"
+  # capture-pane: "HELLO-LIVE" and the footer above, no "Switch to AH TUI"
+  tmux -L <private> send-keys F4
+  # capture-pane: unchanged
+  #+end_src
+
+* Expected
+
+  `specs/ah-agent-record.md` §6.0.2: the record path has a native view, so
+  the footer shows "`<key> Switch to AH TUI`" (the key resolved from
+  `keys:toggle-agent-activity-ui`) as a click target, and
+  `keys:toggle-agent-activity-ui` flips to the Agent Activity view and back
+  without losing state; both view models stay hydrated while hidden.
+
+* Cause
+
+  Only the post-recording playback (`run_session_viewer` →
+  `SwitchableSession`) co-owns both views. The live viewer in
+  `record.rs` drives a bare `SessionViewerViewModel`: it never sets
+  `show_switch_affordance` and never handles `ToggleAgentActivityUi`.

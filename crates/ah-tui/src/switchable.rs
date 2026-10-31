@@ -592,6 +592,48 @@ impl SwitchableSession {
         session
     }
 
+    /// Build the switchable session the **live** `ah agent record` viewer drives
+    /// (`specs/ah-agent-record.md` §6.0.2, "The live recorder offers the switch
+    /// too"). It starts on the native view — the agent's terminal — and always
+    /// has one to switch back to. Both views use `live_config`: the live
+    /// recorder stays on the primary screen and leaves the mouse to the terminal
+    /// or multiplexer whichever view is shown, so a switch reconfigures nothing
+    /// and flipping back restores the live native configuration trivially.
+    /// `agent_display_name` names the recorded agent in the Activity footer
+    /// (`None` falls back to "Native").
+    pub fn for_live_recording(
+        native: SessionViewerViewModel,
+        activity: AgentSessionViewModel,
+        live_config: TerminalConfig,
+        settings: Settings,
+        theme: Theme,
+        agent_display_name: Option<String>,
+    ) -> Self {
+        let mut session = Self::new(
+            ActiveUi::Native,
+            native,
+            activity,
+            live_config.clone(),
+            live_config,
+            settings,
+            theme,
+            true,
+        );
+        session.set_agent_display_name(agent_display_name);
+        session
+    }
+
+    /// Feed a structured event in the REST/daemon contract shape — the form the
+    /// live recorder emits and forwards to the daemon — into the Agent Activity
+    /// model, converting it the same way the remote task manager does.
+    pub fn feed_contract_session_event(
+        &mut self,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> bool {
+        let event = ah_core::rest_task_manager::session_event_from_contract(event);
+        self.feed_session_event(&event)
+    }
+
     /// Propagate the Agent Activity model's live context-window usage percentage
     /// onto the native SessionViewer footer, so both views render the identical
     /// `Context: N%` spine regardless of which is active. The Activity model is

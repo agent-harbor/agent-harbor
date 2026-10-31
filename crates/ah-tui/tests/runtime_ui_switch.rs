@@ -17,6 +17,14 @@
 //!   (`test_runtime_switch_preserves_both_models_hydrated`,
 //!   `test_toggle_keyboard_and_footer_click_switch_active_ui`,
 //!   `e2e_runtime_switch_mid_session_keeps_views_correct`).
+//! - **Live recorder** — the session the live `ah agent record` viewer builds
+//!   (`SwitchableSession::for_live_recording`) offers the switch with the
+//!   resolved key (honouring an override), names the recorded agent, stays
+//!   hydrated while hidden and never changes the live terminal modes
+//!   (`live_record_session_offers_switch_and_keeps_live_terminal_modes`,
+//!   `live_record_session_honours_toggle_key_override`). The real binary in a
+//!   real terminal is covered by `ah-cli`'s
+//!   `recorder_live_view_switches_to_agent_activity_and_back`.
 //!
 //! The `e2e_*` test drives the **real** `SwitchableSession` render/input/toggle
 //! machinery — the exact code the production `run_session_viewer` loop runs —
@@ -848,4 +856,170 @@ fn test_with_native_view_shows_switch_affordance_and_toggles() {
 
     // The switcher still offers both primary views.
     assert_eq!(session.switcher().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Live `ah agent record` viewer — the same runtime switch while recording.
+// ---------------------------------------------------------------------------
+
+/// The terminal configuration of the live recorder's viewer: it stays on the
+/// primary screen and leaves the mouse to the terminal / multiplexer
+/// (`record.rs`), in both views.
+fn live_record_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: false,
+        mouse_capture: false,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+fn live_record_session(settings: Settings) -> SwitchableSession {
+    let mut native = make_native(100, 30);
+    // The live recorder names its close key on the status row (HL22).
+    native.close_session_hint = Some(" F10 Close session ".to_string());
+    let activity = AgentSessionViewModel::new(
+        "live-record",
+        Vec::new(),
+        20,
+        settings.clone(),
+        None,
+        Theme::default(),
+    );
+    SwitchableSession::for_live_recording(
+        native,
+        activity,
+        live_record_config(),
+        settings,
+        Theme::default(),
+        Some("Claude".to_string()),
+    )
+}
+
+/// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
+/// `ah agent record` / `ah claude` session showed no switch affordance and F4
+/// did nothing). The session the live viewer builds offers
+/// " F4 Switch to AH TUI " on the native view, F4 flips to the Agent Activity
+/// view whose footer names the recorded agent, both models stay hydrated while
+/// hidden (PTY bytes and `SessionEvent`s fed meanwhile are shown after the
+/// flip), and the flips never touch the live terminal modes: the recorder
+/// stays on the primary screen without mouse capture in both views.
+#[test]
+fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut session = live_record_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    assert!(
+        session.active().is_native(),
+        "the live recorder starts on the agent's terminal"
+    );
+    assert!(session.has_native_view());
+    session.feed_pty_bytes(b"LIVE-MARKER before the switch\r\n");
+    session.render(&mut terminal).unwrap();
+    let native = buffer_string(&terminal);
+    assert!(
+        native.contains("F4 Switch to AH TUI"),
+        "the live native footer offers the switch with the resolved key:\n{native}"
+    );
+    assert!(
+        native.contains("F10 Close session"),
+        "the live native footer still names the close key beside the switch:\n{native}"
+    );
+    assert!(
+        native.contains("LIVE-MARKER"),
+        "native view shows the PTY:\n{native}"
+    );
+
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_activity());
+    // The structured stream arrives as the recorder's contract events.
+    session.feed_contract_session_event(ah_rest_api_contract::SessionEvent::thought(
+        "catching up from the recording".to_string(),
+        None,
+        0,
+    ));
+    session.feed_pty_bytes(b"HIDDEN-OUTPUT while the Activity view is shown\r\n");
+    session.render(&mut terminal).unwrap();
+    let activity = buffer_string(&terminal);
+    assert!(
+        activity.contains("F4 Switch to Claude TUI"),
+        "the Activity footer names the recorded agent:\n{activity}"
+    );
+    assert!(
+        rows_contain(session.activity_rows(), "catching up from the recording"),
+        "the Activity model ingests the recorder's session events"
+    );
+
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_native());
+    session.render(&mut terminal).unwrap();
+    let back = buffer_string(&terminal);
+    assert!(
+        back.contains("LIVE-MARKER"),
+        "native content survives the round trip:\n{back}"
+    );
+    assert!(
+        back.contains("HIDDEN-OUTPUT"),
+        "PTY output produced while hidden is shown after flipping back:\n{back}"
+    );
+    assert!(back.contains("F4 Switch to AH TUI"));
+
+    // Neither flip reconfigured the terminal: the live recorder never enters the
+    // alternate screen or captures the mouse.
+    assert!(
+        sw.ops.is_empty(),
+        "no terminal mode changes, got {:?}",
+        sw.ops
+    );
+    assert_eq!(
+        session.modes(),
+        TerminalModes::from_config(&live_record_config())
+    );
+    assert!(!session.modes().alternate_screen && !session.modes().mouse_capture);
+}
+
+/// The live affordance and toggle honour a user override of
+/// `keys:toggle-agent-activity-ui`.
+#[test]
+fn live_record_session_honours_toggle_key_override() {
+    use ah_tui::settings::{KeyBinding, KeymapConfig};
+    let keymap = KeymapConfig {
+        toggle_agent_activity_ui: Some(vec![
+            KeyBinding::from_string("F7").unwrap().to_matcher().unwrap(),
+        ]),
+        ..KeymapConfig::default()
+    };
+    let settings = Settings {
+        keymap: Some(keymap),
+        ..Settings::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut session = live_record_session(settings);
+    let mut sw = RecordingSwitch::default();
+
+    session.render(&mut terminal).unwrap();
+    let native = buffer_string(&terminal);
+    assert!(
+        native.contains("F7 Switch to AH TUI"),
+        "the affordance names the overridden key:\n{native}"
+    );
+    assert!(
+        !session.key_resolves_toggle(f4()),
+        "F4 is no longer the toggle"
+    );
+    let f7 = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    assert!(session.key_resolves_toggle(f7));
+    assert!(matches!(
+        session.handle_key(f7, &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    session.render(&mut terminal).unwrap();
+    assert!(buffer_string(&terminal).contains("F7 Switch to Claude TUI"));
 }

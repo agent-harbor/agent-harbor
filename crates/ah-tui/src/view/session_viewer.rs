@@ -940,6 +940,17 @@ fn render_status_bar(
         ("", false)
     };
 
+    // The live recorder offers the switch AND names its close key
+    // (`specs/ah-agent-record.md` § "Keys in the live recorder": the status row
+    // names it at its right edge). The passive close hint then takes the
+    // far-right edge and the switch affordance docks just left of it.
+    let mut area = area;
+    if view_model.show_switch_affordance {
+        if let Some(hint) = view_model.close_session_hint.as_deref() {
+            area = render_passive_right_hint(frame, area, hint, theme);
+        }
+    }
+
     let slot_rect = crate::view::status_bar::render_unified_status_bar(
         frame,
         area,
@@ -952,6 +963,37 @@ fn render_status_bar(
 
     if let Some(rect) = slot_rect {
         hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    }
+}
+
+/// Draw a passive (non-clickable, muted) `hint` at the far-right edge of the
+/// footer row `area`, keeping the footer's right margin, and return the rest of
+/// the row for the unified status bar. Returns `area` unchanged when the row is
+/// too narrow to keep room for the rest of the footer.
+fn render_passive_right_hint(frame: &mut Frame<'_>, area: Rect, hint: &str, theme: &Theme) -> Rect {
+    let margin = crate::view::status_bar::FOOTER_MARGIN_X;
+    let carved = hint.chars().count() as u16 + margin;
+    // Leave at least half the row to the health spine and the switch.
+    if hint.is_empty() || carved.saturating_mul(2) > area.width {
+        return area;
+    }
+    let carved_rect = Rect {
+        x: area.x + area.width - carved,
+        y: area.y,
+        width: carved,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(hint.to_string(), Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(margin as usize)),
+        ]))
+        .style(Style::default().bg(theme.bg)),
+        carved_rect,
+    );
+    Rect {
+        width: area.width - carved,
+        ..area
     }
 }
 
