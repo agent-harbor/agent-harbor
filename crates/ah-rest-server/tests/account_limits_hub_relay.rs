@@ -442,6 +442,36 @@ async fn e2e_al40_the_relay_forwards_no_caller_credential_and_no_target() {
     assert_eq!(view.reason.as_deref(), Some(view_reason::UNAVAILABLE));
     assert_eq!(view.hub.as_deref(), Some("hub-big"));
     assert!(oversized.accounts.iter().any(|a| a.account_id == "claude:al40-daemon-account"));
+    // The same bound holds on the stream: the big hub's snapshot event is
+    // refused by the transport's SSE decoder, never read whole.
+    let transport = RestHubTransport::new(
+        RestClient::from_url(&big.rest_url, AuthConfig::with_api_key(DAEMON_KEY)).expect("client"),
+    )
+    .expect("transport");
+    let mut upstream = ah_account_limits_hub::HubTransport::stream(
+        &transport,
+        "api/v1/account-limits/events",
+        ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES,
+    )
+    .await
+    .expect("the big hub's stream opens");
+    let refused = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match upstream.next().await {
+                Some(Ok(ah_rest_client::event_stream::SseItem::Comment(_))) => {}
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the stream's first event");
+    assert!(
+        matches!(
+            refused,
+            Some(Err(ah_account_limits_hub::TransportError::TooLarge))
+        ),
+        "{refused:?}"
+    );
 
     daemon.shutdown();
     big.shutdown();
