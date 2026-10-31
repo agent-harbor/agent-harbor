@@ -160,6 +160,7 @@ impl HubRelay {
             changed_since: None,
             ..query.clone()
         };
+        HubViewReader::check_events_query(&query).map_err(read_error)?;
         let key = serde_json::to_string(&query).unwrap_or_default();
         let shared = {
             let mut streams = self.streams.lock().unwrap_or_else(|poison| poison.into_inner());

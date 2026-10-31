@@ -428,6 +428,10 @@ trait Route: Send + Sync {
     type Answer: CarriesView + DeserializeOwned;
     /// The path and query, relative to the hub's base URL.
     fn path(&self) -> String;
+    /// The account the route names, if it names one.
+    fn account_id(&self) -> Option<&str> {
+        None
+    }
     /// Whether the hub's `404` with [`ACCOUNT_LIMITS_NO_SUCH_ACCOUNT`] is the
     /// answer (one account), rather than a hub that lacks the routes.
     const ACCOUNT_SCOPED: bool;
@@ -438,6 +442,23 @@ trait Route: Send + Sync {
         local: &dyn LocalCopy,
         scope: CopyScope,
     ) -> Result<Self::Answer, LocalError>;
+}
+
+/// The longest path and query the reader sends the hub. A server refuses a
+/// much longer request line with a status the reader would read as the hub
+/// failing; the routes' own values are far shorter.
+pub const MAX_HUB_PATH_BYTES: usize = 4096;
+
+/// The fixed message of a read refused for its length.
+const REQUEST_TOO_LONG: &str = "the request is too long";
+
+/// Whether `account_id` can name an account on the hub's one-account
+/// routes. The empty id and the ids `.` and `..` cannot: their encoded
+/// segments (`%2E`, `%2E%2E`) are dot segments, which a URL resolves to
+/// another route (<https://url.spec.whatwg.org/#double-dot-path-segment>).
+/// An account id is `<agent>:<name>`, so no account is refused by this.
+fn routable_account_id(account_id: &str) -> bool {
+    !matches!(account_id, "" | "." | "..")
 }
 
 /// The percent-encoded path segment of an account id (`claude%3Awork-a`).
@@ -490,6 +511,9 @@ impl Route for AccountRoute<'_> {
     fn path(&self) -> String {
         format!("{LIST_PATH}/{}", account_segment(self.0))
     }
+    fn account_id(&self) -> Option<&str> {
+        Some(self.0)
+    }
     async fn local(
         &self,
         local: &dyn LocalCopy,
@@ -511,6 +535,9 @@ impl Route for HistoryRoute<'_> {
             &format!("{LIST_PATH}/{}/history", account_segment(self.0)),
             self.1,
         )
+    }
+    fn account_id(&self) -> Option<&str> {
+        Some(self.0)
     }
     async fn local(
         &self,
@@ -710,6 +737,9 @@ impl HubViewReader {
     /// local copy (then a fresh `snapshot` after each burst of local writes),
     /// and when the hub answers again a `view` and a `snapshot` from the hub.
     /// The stream never ends by itself.
+    ///
+    /// A caller that takes `query` from a request checks it with
+    /// [`Self::check_events_query`] first.
     pub fn events(
         &self,
         query: AccountLimitsQuery,
@@ -718,11 +748,31 @@ impl HubViewReader {
         stream::events(self.clone(), query, mode)
     }
 
+    /// Whether [`Self::events`] can ask the hub for `query`: a query whose
+    /// path would be refused by the hub is refused here, as a read refuses it
+    /// ([`ReadError::BadRequest`]), so it never counts as the hub failing.
+    pub fn check_events_query(query: &AccountLimitsQuery) -> Result<(), ReadError> {
+        if with_query(EVENTS_PATH, query).len() > MAX_HUB_PATH_BYTES {
+            return Err(ReadError::BadRequest(REQUEST_TOO_LONG.to_string()));
+        }
+        Ok(())
+    }
+
     async fn read<R: Route>(
         &self,
         route: &R,
         mode: ReadMode,
     ) -> Result<Viewed<R::Answer>, ReadError> {
+        // A request no hub could answer as asked is refused here, before the
+        // hub is asked: its answer (or the transport's refusal of the path)
+        // would otherwise count as the hub failing, and one caller's
+        // malformed request would turn every read into the fallback.
+        if route.account_id().is_some_and(|id| !routable_account_id(id)) {
+            return Err(ReadError::NotFound);
+        }
+        if route.path().len() > MAX_HUB_PATH_BYTES {
+            return Err(ReadError::BadRequest(REQUEST_TOO_LONG.to_string()));
+        }
         let resolution = self.resolve();
         let target = match (mode, &resolution.choice) {
             (ReadMode::Hub, HubChoice::Hub(target)) => target.clone(),

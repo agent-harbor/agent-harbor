@@ -299,6 +299,33 @@ async fn e2e_al40_every_failure_has_its_reason() {
         reader.outage().is_none(),
         "a 404 for one account is no outage"
     );
+    // An account id whose encoded segment is a dot segment would resolve to
+    // another route of the hub (`%2E%2E` is `..`), and a path too long for a
+    // server would be refused by it: both are refused before the hub is
+    // asked, as the caller's error, and start no outage.
+    for id in ["..", ".", ""] {
+        let missing = reader.account(id, ReadMode::Hub).await;
+        log.note(format!("account {id:?}: {missing:?}"));
+        assert_eq!(missing.map(|_| ()), Err(ReadError::NotFound), "{id:?}");
+        let history = reader.history(id, &AccountLimitHistoryQuery::default(), ReadMode::Hub).await;
+        assert_eq!(history.map(|_| ()), Err(ReadError::NotFound), "{id:?}");
+        assert!(
+            reader.outage().is_none(),
+            "{id:?}: a malformed account id is no outage {}",
+            log.at()
+        );
+    }
+    let long = AccountLimitsQuery {
+        provider: Some("p".repeat(ah_account_limits_hub::MAX_HUB_PATH_BYTES)),
+        ..AccountLimitsQuery::default()
+    };
+    assert!(matches!(
+        reader.list(&long, ReadMode::Hub).await,
+        Err(ReadError::BadRequest(_))
+    ));
+    assert!(HubViewReader::check_events_query(&long).is_err());
+    assert!(HubViewReader::check_events_query(&query).is_ok());
+    assert!(reader.outage().is_none(), "an overlong query is no outage");
     let account = reader.account(HUB_ACCOUNT, ReadMode::Hub).await.expect("one account");
     assert_eq!(account.view().origin, view_origin::HUB);
     let history = reader
