@@ -2304,6 +2304,12 @@ impl Server {
                 get(handlers::history::list_conversations),
             )
             .route("/history/search", get(handlers::history::search))
+            // SDS17: the screen-activity archive search (entries, not
+            // conversations; `ah history search --source screen-activity`).
+            .route(
+                "/history/screen-activity/search",
+                get(handlers::screen_activity::search),
+            )
             .route(
                 "/history/conversations/:id",
                 get(handlers::history::get_conversation),

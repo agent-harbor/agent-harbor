@@ -74,6 +74,34 @@ pub struct RetentionPolicy {
     pub max_total_bytes: Option<u64>,
 }
 
+/// A screen-activity search over the index (SDS17): an optional FTS5 text
+/// match narrowed by application, window, URL, session and time.
+///
+/// Every filter is independent and `None` means "do not narrow on this
+/// dimension". The application, window and URL filters are case-insensitive
+/// substring matches; the session is an exact match; the time range is
+/// half-open inclusive on both ends.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenActivityQuery {
+    /// The FTS5 match expression (words, `"phrases"`, `prefix*`); `None` lists
+    /// recent entries without a text match.
+    pub text: Option<String>,
+    /// Only entries whose application name or id contains this text.
+    pub app: Option<String>,
+    /// Only entries whose window title contains this text.
+    pub window: Option<String>,
+    /// Only entries whose URL contains this text.
+    pub url: Option<String>,
+    /// Only entries of this agent session (exact match).
+    pub session: Option<String>,
+    /// Only entries captured at or after this instant.
+    pub after: Option<DateTime<Utc>>,
+    /// Only entries captured at or before this instant.
+    pub before: Option<DateTime<Utc>>,
+    /// At most this many entries (clamped to at least one).
+    pub limit: usize,
+}
+
 /// The page-encrypted index of one archive.
 #[derive(Clone)]
 pub struct ScreenActivityIndex {
@@ -218,6 +246,89 @@ impl ScreenActivityIndex {
         Ok(out)
     }
 
+    /// Search the index with `query`, the way the SDS17 delivery surfaces do:
+    /// an optional FTS5 text match, narrowed by application, window title, URL,
+    /// session and capture-time range, newest first and capped by the query's
+    /// limit.
+    ///
+    /// The text match is the same FTS5 grammar as [`Self::search`]; the other
+    /// filters are applied in SQL (a substring match on the stored columns, an
+    /// exact match on the session, a half-open range on the capture time) so
+    /// the daemon never materialises entries it then discards. Masking and
+    /// image gating are the daemon's job on the way out (SDS17); this returns
+    /// whole entries.
+    pub async fn query(&self, query: &ScreenActivityQuery) -> Result<Vec<ScreenEntry>> {
+        // The entry rows, joined to the FTS shadow table only when there is a
+        // text match, so an empty query lists recent entries without one.
+        let mut sql = String::from("SELECT e.payload AS payload FROM entries e");
+        if query.text.is_some() {
+            sql.push_str(" JOIN entries_fts f ON e.seq = f.rowid");
+        }
+        sql.push_str(" WHERE 1 = 1");
+        if query.text.is_some() {
+            sql.push_str(" AND entries_fts MATCH ?");
+        }
+        // A case-insensitive substring match, with LIKE wildcards escaped so a
+        // caller's `%` or `_` is a literal character.
+        if query.app.is_some() {
+            sql.push_str(
+                " AND (LOWER(COALESCE(e.app_name, '')) LIKE ? ESCAPE '\\' \
+                 OR LOWER(COALESCE(e.app_id, '')) LIKE ? ESCAPE '\\')",
+            );
+        }
+        if query.window.is_some() {
+            sql.push_str(" AND LOWER(COALESCE(e.window_title, '')) LIKE ? ESCAPE '\\'");
+        }
+        if query.url.is_some() {
+            sql.push_str(" AND LOWER(COALESCE(e.url, '')) LIKE ? ESCAPE '\\'");
+        }
+        if query.session.is_some() {
+            sql.push_str(" AND e.session = ?");
+        }
+        if query.after.is_some() {
+            sql.push_str(" AND e.captured_at >= ?");
+        }
+        if query.before.is_some() {
+            sql.push_str(" AND e.captured_at <= ?");
+        }
+        sql.push_str(" ORDER BY e.captured_at DESC, e.seq DESC LIMIT ?");
+
+        let mut statement = sqlx::query(&sql);
+        if let Some(text) = &query.text {
+            statement = statement.bind(text.clone());
+        }
+        if let Some(app) = &query.app {
+            let like = like_contains(app);
+            statement = statement.bind(like.clone()).bind(like);
+        }
+        if let Some(window) = &query.window {
+            statement = statement.bind(like_contains(window));
+        }
+        if let Some(url) = &query.url {
+            statement = statement.bind(like_contains(url));
+        }
+        if let Some(session) = &query.session {
+            statement = statement.bind(session.clone());
+        }
+        if let Some(after) = query.after {
+            statement = statement.bind(after.to_rfc3339());
+        }
+        if let Some(before) = query.before {
+            statement = statement.bind(before.to_rfc3339());
+        }
+        statement = statement.bind(query.limit.max(1) as i64);
+
+        let rows = statement
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ArchiveError::Index(format!("index refused the query: {e}")))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(decode_payload(&row.try_get::<Vec<u8>, _>("payload")?)?);
+        }
+        Ok(out)
+    }
+
     /// Delete every indexed entry that came from one of `chunk_seqs`, and its
     /// FTS rows. Returns the number of entries removed.
     pub async fn delete_by_chunk_seqs(&self, chunk_seqs: &[u64]) -> Result<usize> {
@@ -292,6 +403,22 @@ impl ScreenActivityIndex {
         }
         Ok(out)
     }
+}
+
+/// A LIKE pattern matching any row whose column contains `needle`, lower-cased
+/// and with the LIKE metacharacters (`%`, `_`, `\`) escaped so they match
+/// literally under `ESCAPE '\'`.
+fn like_contains(needle: &str) -> String {
+    let mut escaped = String::with_capacity(needle.len() + 2);
+    escaped.push('%');
+    for ch in needle.to_lowercase().chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
 }
 
 /// `AHZ1`-framed zstd, matching the history store's payload framing.
