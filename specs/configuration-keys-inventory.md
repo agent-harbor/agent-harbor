@@ -373,8 +373,21 @@ Configuration keys (re-read on every scheduler tick):
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
     Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
-  this device syncs observations with (milestone AL16)
-  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+  this device syncs observations with (milestone AL16): **the hub**, whose fleet view every
+  display surface reads from milestone AL40 (the daemon's account limits routes relay it). User
+  configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Multi-device synchronization", §"Hub as the source of truth"
+- `credentials.account-limits.hub-timeout` (duration, default `"3s"`; 1 s to 60 s; any scope) -
+  How long a display read waits for the hub before it serves the local copy, marked (milestone
+  AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
+- `credentials.account-limits.fallback-max-age` (duration, default `"24h"`; at least 1 s; any
+  scope) - The oldest merged fleet copy the local fallback shows; older (or never merged), the
+  fallback holds this device's own rows only (`scope: own_device`; milestone AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
 - `credentials.account-limits.fallback-exercise.device-class` (`"production"` |
   `"development"`, default `"production"`; **security-critical**, ladder `development` <
   `production`) - This device's class; never inferred. A repository scope may only set

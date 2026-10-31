@@ -2002,7 +2002,9 @@ max-interval = "4h"
 collectors = ["provider_api", "agent_screen", "browser_page"]   # collector classes this device may run
 browser-enabled = false        # the browser collector also needs this
 agent-screen-enabled = false   # the agent-screen collector also needs this
-sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+sync-server = ""               # the hub: a [servers.<name>] to sync with and read the fleet view from (empty = none)
+hub-timeout = "3s"             # how long a display read waits for the hub before the local copy (AL40)
+fallback-max-age = "24h"       # the oldest fleet copy the fallback shows; older, this device's rows only (AL40)
 auto-refresh = true            # a stale reading triggers a quota-free refresh (AL25)
 auto-refresh-after = "15m"     # the trigger's age, and the least time between tries
 
@@ -2043,6 +2045,19 @@ exclude-accounts = []          # never probed, not even on an explicit refresh
   and the 6-hour drift backoff are not configurable.
 - **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
   is still subject to backoff, the signed-out stop and the per-host cap.
+- **The hub** (milestones AL16 and AL40; Account-Limits-Dashboard.md § "Hub as
+  the source of truth"). `sync-server` names the `[servers.<name>]` entry the
+  daemon synchronizes with, and since AL40 the hub every display surface reads:
+  the daemon's `GET /api/v1/account-limits*` routes relay the hub's fleet view,
+  and serve its local copy, marked, when the hub cannot be read. It is read from
+  the **user** configuration only and is a catalog name, never a URL (only a
+  catalog entry carries the hub's credential). `hub-timeout` (1 s to 60 s,
+  default 3 s) bounds each display read of the hub; `fallback-max-age` (at
+  least 1 s, default 24 h) is the oldest merged fleet copy the fallback shows,
+  beyond which it shows this device's own rows only. Both choose no
+  destination, so any configuration scope may set them. An invalid value makes
+  the table invalid as a malformed interval does (the scheduler logs the key
+  and makes no call that tick), and the display reads use the defaults.
 - **The agent-screen collector** (milestone AL19) reads an account's limits
   from the agent's own usage screen (Claude Code `/usage`, Codex's rate-limit
   read, Gemini CLI's quota rows) by starting the agent headless, behind the

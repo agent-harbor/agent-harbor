@@ -5688,15 +5688,28 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
-Milestones AL39 (✓) and AL40 (☐), operator decision of 2026-10-30
+Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
-the **hub**, and every display surface reads the fleet view from it. ☐ AL40:
-the reads below gain an optional `view` object (`origin` `hub`,
-`local_fallback`, `local` or `local_only`, the hub's catalog name, the
-copy's time and a reason), and the stream a `view` event; a device daemon
-with a hub answers the four reads from the hub as a read-through relay and
-accepts `view=local` for its local copy. ✓ AL39: the batch route takes the
+the **hub**, and every display surface reads the fleet view from it. ✓ AL40:
+the list, the one-account answer, the history answer and the SSE `snapshot`
+carry an optional `view` object (`AccountLimitsView`: `origin` `hub`,
+`local_fallback`, `local` or `local_only`; `hub`, the hub's catalog name;
+`as_of_ms`, the hub's time or the local copy's last merge, `null` when it
+never merged; `hub_unreachable_since_ms`; `reason` from a fixed vocabulary;
+`scope` `fleet` or `own_device`), and the stream sends `view` (the object;
+a fresh `snapshot` follows) whenever it changes. A server that relays to no
+hub marks its own answers `{origin: hub, as_of_ms}`. A device daemon answers
+the four reads through its relay to the hub, with its own catalog credential
+(never the caller's), the route's query validated and re-encoded, the hub's
+answer decoded and refused above 8 MiB; when the hub cannot be read, its
+local copy marked `local_fallback`; without a hub, its store marked
+`local_only`. `?view=local` asks a daemon for its local copy (marked
+`local`, never forwarded); any other `view` is `400`. An account id that is empty, `.` or `..` is `404`, and a request whose path would exceed 4 KiB is `400`, without asking the hub, so no caller can make it fail. The daemon keeps at most 32 distinct upstream streams (one per distinct query); a stream with yet another query is `429`. After a manual refresh,
+a daemon with a hub sends `refresh_pushed` (`AccountLimitsRefreshPushed`:
+`{refresh_id, account_id, acked, now_ms}`) once the hub acknowledged the
+refresh's rows (`acked: true`) or the push failed (`false`). Details:
+[Account-Limits-Dashboard.md § As implemented (AL40)](../Account-Limits-Dashboard.md#as-implemented-al40). ✓ AL39: the batch route takes the
 optional `facts`, `roster` and `device_status` members (below), the hub's list
 then names every device's credential facts, collector state and refreshes
 (with `device_id`) and lists the union of the devices' rosters, and its stream
@@ -5744,7 +5757,9 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   query fields are ignored. An unreadable registry is `503`.
 - `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;
   `account_id` is percent-encoded (`claude%3Awork-a`). `404` when neither the
-  registry nor the store knows it.
+  registry nor the store knows it (on a relaying daemon, the hub's `404`, with
+  the `detail` `no such account`, is passed on rather than replaced by the
+  local copy).
 - `GET /api/v1/account-limits/events[?provider=…][&agent=…][&sort=…]` → SSE. The
   first event is `snapshot` (the list), then `window_updated`
   (`{account_id, availability, window, now_ms}`) for each window that changed or

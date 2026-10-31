@@ -8138,7 +8138,7 @@
 
 ** AL40: The hub-view reader, the daemon's relay and the local fallback
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL39
    :prior_milestones: AL3 AL16 AL18
    :complexity: large
@@ -8158,10 +8158,62 @@
     fallback answer lacks its mark.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every Rust verification test passes under =cargo nextest= (the regression
+    run's PostgreSQL legs through =scripts/with-ephemeral-postgres.sh=); the
+    falsifying mutation below, and the extra mutations listed with each test,
+    were applied, turned their tests red, and were reverted. Outstanding: the
+    just-recipe leg (snapshot daemon restart pending operator sudo) and the
+    NEEDS-LIVE steps.
+
+    Spec changes made with it: § "Hub as the source of truth" (status), a new
+    § "As implemented (AL40)" (where the text left a choice open: unmarked
+    answers impossible by construction (=Viewed=); a server without a relay
+    is the hub and marks its own answers =hub=; the view of each origin, with
+    =local= always =scope: fleet= and a =sync-server= that names no catalog
+    entry =local_fallback= / =refused=; =as_of_ms= is the sync worker's last
+    successful exchange, after a restart the sync cursor's last contact; the
+    status mapping, with a one-account =404= passed on only when its
+    =detail= is =no such account=; what the relay drops; one upstream stream
+    per distinct query rather than per daemon, since the query shapes the
+    hub's snapshot; a stream turns to the fallback when any read of the same
+    reader starts an outage, because a hub that went away can leave its
+    connection open and silent; the fallback stream re-sends a snapshot
+    after each burst of local writes; =refresh_pushed= only while the sync
+    worker runs with a hub, bounded by 60 s; the settings' bounds; =?view=
+    other than =local= is =400=), § REST API (the AL40 paragraph), the
+    Implementation Status row, =specs/REST-Service/API.md= § Account Limits,
+    =specs/Configuration.md= (the two keys, the =sync-server= comment naming
+    the hub, a "The hub" bullet) and =specs/configuration-keys-inventory.md=.
+
+    Review (2026-10-31). The interim behaviour the implementation left
+    between AL40 and AL42 was a regression and is fixed here, with the other
+    defects the review found, each with a test that failed before its fix:
+    =ah credentials status --refresh= read the relayed hub view right after
+    =refresh_finished= and printed the pre-refresh reading (3 of 3 runs), and
+    it asked the daemon to refresh every account of the hub's view, so another
+    device's account was reported "failed: 404"; it now refreshes the
+    daemon's own accounts (=?view=local=) and, while the daemon relays the
+    hub, waits for each refresh's =refresh_pushed= (at most 15 s) before it
+    reads. The refresh hand-over subscribed only after the sync worker was set
+    up and skipped a refresh made before its first exchange, so a command that
+    starts the daemon could miss =refresh_pushed=; it now subscribes first and
+    asks the push itself whether a hub is configured. An account id =..= (or
+    =.=, or empty) was encoded =%2E%2E=, which the URL resolves as =..=, so
+    the relay's read went to another route of the hub with the daemon's key and
+    the hub's =404= started an outage; such ids are now the caller's =404=, a
+    path above 4 KiB its =400=, and =RestClient::get_response= refuses dot
+    segments and paths leaving the base URL. The relay now keeps at most 32
+    distinct upstream streams (=429= beyond), and the fallback stream sends a
+    snapshot only when what it lists changed (the sync worker's cursor write
+    after every round no longer re-sends it). A relayed subscriber whose first snapshot
+    (a list read) differed from the shared upstream's got no =view= event for
+    the change, which made the stopped-hub test fail 2 of 5 runs; each
+    subscriber now keeps the view it was last told. Spec § "As implemented (AL40)"
+    and =specs/REST-Service/API.md= say so.
 
 *** Deliverables
-    - [ ] *Reader crate.* =crates/ah-account-limits-hub=: =HubViewReader=
+    - [X] *Reader crate.* =crates/ah-account-limits-hub=: =HubViewReader=
       (=list=, =account=, =history=, =events=) over the hub's routes with a
       catalog credential (=server_access::resolve_server_access=), a
       =LocalCopy= trait for the fallback, the =view= object on every
@@ -8170,12 +8222,29 @@
       s), =hub-timeout= per request, 45 s of stream silence as a timeout,
       an 8 MiB answer limit, the =scope: own_device= filter when the copy
       is older than =fallback-max-age=.
-    - [ ] *Contract.* =AccountLimitsView= (=origin=, =hub=, =as_of_ms=,
+      As built: answers are =Viewed<T>= values whose only constructor sets
+      the view (also in the answer's own =view= field); the transport is the
+      =HubTransport= trait with =RestHubTransport= over =ah_rest_client=
+      (=RestClient::get_response=, added, refuses a path naming another
+      origin; =SseDecoder::with_max_bytes=, added, for the 8 MiB event bound);
+      the caller resolves the credential (the daemon with the sync worker's
+      resolver, =ah-cli='s =daemon::account_limits_sync::hub_relay_setup=).
+    - [X] *Contract.* =AccountLimitsView= (=origin=, =hub=, =as_of_ms=,
       =hub_unreachable_since_ms=, =reason=, =scope=) on the list, the
       one-account and history answers and the =snapshot=; the =view= SSE
       event; the daemon's =refresh_pushed= event. A hub serves
       ={origin: hub, as_of_ms}=.
-    - [ ] *Relay.* With a =sync-server=, the daemon answers =GET
+      As built: =ah_rest_api_contract::{AccountLimitsView, view_origin,
+      view_reason, view_scope, AccountLimitsViewQuery,
+      AccountLimitsRefreshPushed, ACCOUNT_LIMITS_VIEW_EVENT,
+      ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_NO_SUCH_ACCOUNT,
+      ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES}=; every addition optional on the
+      wire; =public-repo/api/openapi.json= regenerated (=dump_openapi=) and
+      the TypeScript mirror (=js-libs/rest-client=: =AccountLimitsView=,
+      =AccountLimitsRefreshPushed=, =view?= on the three answers, the =view=
+      and =refresh_pushed= members of =AccountLimitsEvent=); the WebUI's
+      stream handler ignores the two new events until AL41.
+    - [X] *Relay.* With a =sync-server=, the daemon answers =GET
       /account-limits=, =/{account_id}=, =/{account_id}/history= and
       =/events= through its reader: its own catalog credential, never the
       caller's; only the configured hub; the route's query parameters
@@ -8183,54 +8252,125 @@
       per daemon fanned out to its subscribers, with the daemon's own
       refresh events merged in; a fresh =snapshot= after every =view=
       change. Without one, the local store marked =local_only=.
-    - [ ] *Refresh hand-over.* After a manual refresh the daemon wakes the
+      As built: =ah_rest_server::account_limits::relay= (=HubRelaySetup= in
+      =ServerConfig::account_limits_hub=, installed by the daemon runtime in
+      every device daemon; =DaemonLocalCopy=, the daemon's store rendered by
+      its own readers, =own_device= filtering windows, facts and pushed
+      device entries); one upstream per distinct query (spec § As
+      implemented (AL40)); the daemon's own =sync_status= on every relayed
+      snapshot and list.
+    - [X] *Refresh hand-over.* After a manual refresh the daemon wakes the
       sync worker and sends =refresh_pushed= when the hub acknowledged the
       refresh's rows (or the push failed).
-    - [ ] *Settings.* =credentials.account-limits.hub-timeout= (default
+      As built: =SyncStatusHandle::push_now= (a push request the worker
+      serves at once, during a backoff too) and
+      =SyncWorkerHandle::with_refresh_hand_over=; =RefreshEvent::Pushed=.
+    - [X] *Settings.* =credentials.account-limits.hub-timeout= (default
       3s) and =fallback-max-age= (default 24h), any scope, in
       =Configuration.md= and =configuration-keys-inventory.md=; the
       =sync-server= comment there names the hub.
+      As built: =ah_config_types::account_limits= (=hub-timeout= 1 s to
+      60 s, =fallback-max-age= at least 1 s, refused naming the key).
 
 *** Verification
     - test_name: e2e_al40_the_daemon_list_is_the_hubs_view
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A real hub and two real daemons. Daemon B's =GET /api/v1/account-limits= (with its GUI token) equals the hub's list for the same =now_ms= rules, with =view.origin= =hub= and =view.hub= the catalog name; a reading recorded on daemon A appears in B's answer, and in B's SSE stream as =window_updated=, within 3 s, before B's own sync pull could have brought it (B's pull round raised to 60 s for the test).
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; B's GUI token from =ah webui --gui-token=; the lists compared by accounts, every window's device, time, reset and share, every account's fact devices and creation time; after the 3 s, B's own database is checked not to hold A's reading)
       allowed_mocks: none (real processes and databases; readings recorded through the store)
-      falsifying_mutation: the relay answering from the local store: A's reading is absent from B's answer until B's pull, and the test times out
+      falsifying_mutation: the relay answering from the local store (verified 2026-10-31: the list served from B's store, marked =hub=; the test is red at the comparison with the hub's list, whose facts B's copy lacks (the AL16 pull carries windows only), before the 3 s clause). The 3 s clause falsified on its own (review, verified 2026-10-31): the relayed list answered from a 20 s cache of the hub's answer: red at "B's answer holds A's new reading" within 3 s; the upstream fan-out dropping =window_updated=: the list passes and the test is red at "no window_updated for A's reading on B's stream within 3 s"
     - test_name: e2e_al40_a_stopped_hub_turns_every_read_into_the_marked_fallback
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: The hub is killed. Within =hub-timeout= each read route of daemon B answers 200 with =view.origin= =local_fallback=, =reason= =unreachable=, =hub_unreachable_since_ms= and =as_of_ms= = B's last sync, holding B's local copy; the open stream sends =view= then a =snapshot= of the local copy; a second read answers at once (no second timeout). The hub is restarted on the same port and database; within 30 s the stream sends =view= =hub= and a hub =snapshot=, and the list is the hub's again.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the first read after the kill within hub-timeout + 2 s, the second, the one-account and the history reads under 1 s; =as_of_ms= equals the answer's =sync_status.last_sync_at_ms=. Two of three earlier runs failed with no =view= event: a killed hub can leave the stream's connection open and silent, so the stream now also follows an outage any read of the reader starts, spec § As implemented (AL40)). Review: still red in 2 of 5 and 3 of 6 runs with no =view= event (events seen: the subscriber's list snapshot, marked =hub=, then the upstream's first snapshot, already =local_fallback=: the upstream's first open raced the kill and nothing announced the change to this subscriber); fixed by =SubscriberViews= (=each_subscriber_is_told_every_view_change=), then 10 of 10 runs of the six AL40 tests green
       allowed_mocks: none
       vacuity_guard: the local copy holds at least one row of A's (pulled before the outage) and one of B's, and both are asserted present
+      falsifying_mutation: added: no background re-probe (=spawn_probe= returns at once): no =view= =hub= within 30 s, red (verified 2026-10-31)
     - test_name: e2e_al40_a_copy_older_than_the_bound_shows_only_this_devices_rows
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: With =fallback-max-age= 1s and the hub stopped, the fallback has =scope= =own_device= and holds only rows whose =device_id= is B's; with the default bound it has =fleet= and A's rows too.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the bound set in B's user configuration while the daemon runs; every listed window and credential fact asserted B's)
+      falsifying_mutation: added: the scope never narrowed: the wait for =own_device= times out (verified 2026-10-31); =own_device= reported without filtering the rows: red at A's window (verified 2026-10-31)
     - test_name: e2e_al40_every_failure_has_its_reason
       file: crates/ah-account-limits-hub/tests/reader_failures.rs
       description: Against a real =ah-rest-server= hub (=RestHarness=) and a loopback listener that stalls: unreachable port → =unreachable=; a stalled answer → =timeout= after =hub-timeout=; a revoked key → =refused=; a server without the routes → =unsupported=; a 404 for one account is passed on as 404, not a fallback; =--local= equivalent → =local= with =forced_local=; no hub → =local_only=. No reason carries response text.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the local copy is the daemon's own =DaemonLocalCopy= over a real SQLite database; the revoked key is the hub restarted over its database without the reader's named key; the server without the routes is the real hub under a path it does not serve; the stalled read takes hub-timeout (1.5 s) to under 3.5 s and the second read under 0.5 s; the refused hub's stream also serves the marked snapshot; every view's reason is from the vocabulary and its encoding holds none of the hub's words)
       allowed_mocks: the stalling listener stands in for a hub that accepts and never answers, which a real server cannot be made to do deterministically (external determinism)
+      falsifying_mutation: added: =401=/=403= read as =unavailable=: red (verified 2026-10-31). Review: the account ids =..=, =.= and the empty id are =NotFound= for the one-account and history reads and start no outage, a list query whose path exceeds 4 KiB is =BadRequest= and starts none (=check_events_query= refuses it for the stream); before the fix the reader encoded =..= as =%2E%2E=, which the URL resolved onto =/api/v1/=, the hub's =404= started an outage, and the test was red at "a malformed account id is no outage" (verified 2026-10-31)
     - test_name: test_al40_no_answer_leaves_the_reader_without_a_view
       file: crates/ah-account-limits-hub/src/lib.rs
       description: Property test over the reader's outcomes (hub answer, every failure, forced local, no hub): every list, account, history answer and stream frame sequence the reader yields carries a =view=, and every one whose data came from the local copy has an origin other than =hub=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, 64 cases of =proptest=: a hub answer, statuses 400 to 503, unreachable, stalled, oversized, not the contract, a refused renewal, each in hub and forced-local mode, no hub, an unusable hub; every read twice; the stream up to its first snapshot. The scripted transport and memory copy are justified in the module header. With it in =src/lib.rs=: =each_failure_has_its_reason=, =the_fallback_scope_follows_the_copys_age=, =paths_are_built_from_typed_values=, 3/3)
+      falsifying_mutation: added: the fallback marked =hub=: red, minimal case an unusable hub (verified 2026-10-31)
     - test_name: e2e_al40_the_relay_forwards_no_caller_credential_and_no_target
       file: crates/ah-rest-server/tests/account_limits_hub_relay.rs
       description: A recording hub (a real =ah-rest-server= with request capture) sees the daemon's own key on every relayed read, never the caller's GUI token or cookie; a request naming another target (=?hub=, =?url=, a =Host= header) is ignored or refused; an answer above 8 MiB is refused and served as =unavailable= fallback.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; two =RestHarness= servers, the request capture a byte-recording TCP relay in front of the hub (justified in the file header); every captured request head carries =ApiKey= with the daemon's key, none the GUI token, the cookie or the other host, and the route's own =provider= is forwarded; =?view=local= reaches no hub and =?view=hub-b= is =400=; a bad history query is refused by the daemon; vacuity guard: the big hub's own answer is above 8 MiB (12000 registry accounts))
       allowed_mocks: none
+      falsifying_mutation: added: no answer bound (=usize::MAX=): the oversized answer is served as =hub=, red (verified 2026-10-31). Review: the bound on the stream, the production transport's =stream= against the big hub, whose first event (its snapshot) the SSE decoder refuses as =TooLarge=; the decoder's bound ignored: red (verified 2026-10-31)
     - test_name: e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A manual refresh on daemon B against the fixture provider (=ah-cred-test-server=) yields =refresh_finished= then =refresh_pushed= =acked: true=, after which the hub's list holds the reading; with the hub stopped, =refresh_pushed= =acked: false=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the refresh waits for B's sync worker's first exchange, since the hand-over runs with the worker; an earlier version that refreshed before it missed the event once)
       allowed_mocks: the fixture provider of =ah-cred-test-server= (spec § Tests and fixtures: no real accounts, external determinism, blast radius)
+      falsifying_mutation: added: a failed push reported =acked: true=: red at the stopped-hub refresh (verified 2026-10-31)
     - test_name: e2e_al40_relayed_and_fallback_answers_carry_no_secret
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Seeded secret byte strings, the hub's API key among them, appear in no relayed answer, fallback answer, SSE frame or daemon log line.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the markers: B's invented OAuth tokens, both hub keys, the caller's GUI token; scanned: the list, the one-account and history answers of both origins, every SSE frame of both origins, B's daemon log; vacuity: both origins asserted among the answers, the key asserted in B's catalog)
+    - test_name: the_hub_view_durations_default_and_are_bounded
+      file: crates/ah-config-types/src/account_limits.rs
+      description: Added. The defaults, a set value, and each bound refused naming the key and not the value.
+      status: passing (2026-10-31, 1/1)
+    - test_name: get_response_stays_on_the_base_origin
+      file: crates/ah-rest-client/src/client.rs
+      description: Added. The relay's raw GET refuses an absolute or scheme-relative path before anything is sent.
+      status: passing (2026-10-31, 1/1)
+    - test_name: get_response_stays_under_the_base_path
+      file: crates/ah-rest-client/src/client.rs
+      description: Added in review. The raw GET refuses a dot segment, literal or percent-encoded (=%2E%2E=, =.%2e=, =%2e=, a backslash form), and an absolute path above a base with a path prefix; a path under the base resolves there, its query untouched.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs)
+      falsifying_mutation: the dot-segment refusal removed: red at =%2E%2E= (verified 2026-10-31)
+    - test_name: the_fallback_stream_sends_a_snapshot_only_for_a_change
+      file: crates/ah-account-limits-hub/src/lib.rs
+      description: Added in review. A stream serving the local copy sends no snapshot after writes that changed nothing it lists, and one after a write that did.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the copy and its write notifications driven by the test, justified in the module header)
+      falsifying_mutation: the comparison with the last snapshot removed: red at "a write that changed nothing sends no snapshot" (verified 2026-10-31)
+    - test_name: each_subscriber_is_told_every_view_change
+      file: crates/ah-rest-server/src/account_limits/relay.rs
+      description: Added in review. A relayed subscriber is told every change of the view it holds: a snapshot of another view than the last it was told is preceded by a =view=, and a =view= it already holds is not repeated.
+      status: passing (2026-10-31, 1/1, and the stopped-hub test 10 of 10 runs after the fix)
+      falsifying_mutation: frames passed through unchanged (as before): red at "a snapshot of another view is announced" (verified 2026-10-31)
+    - test_name: distinct_upstream_streams_are_capped_and_freed
+      file: crates/ah-rest-server/src/account_limits/relay.rs
+      description: Added in review. The relay keeps at most 32 distinct upstream streams; a new query beyond them is =429=, a query already open is shared whatever the count, and a stream whose last subscriber left frees its place.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the reader has no hub and the copy is empty, justified in the module header)
+      falsifying_mutation: no cap: red (verified 2026-10-31)
+    - test_name: a_refresh_ended_before_the_first_exchange_is_handed_over
+      file: crates/ah-rest-server/src/account_limits/sync.rs
+      description: Added in review. A manual refresh that ends before the sync worker exists gets =refresh_pushed= (=acked: true=) once the worker's first push is acknowledged; an unattended one gets none.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the AL39 counting transport, justified in the module's test header)
+      falsifying_mutation: the hand-over subscribing when it is attached to the worker (as before): no =refresh_pushed= within 10 s, red (verified 2026-10-31)
+    - test_name: refresh_waits_for_the_push_while_the_daemon_relays_the_hub
+      file: crates/ah-cli/src/credentials/status.rs
+      description: Added in review. =--refresh= against a daemon whose stream serves the hub's view returns only after the refresh's =refresh_pushed=; against one serving a local copy it does not wait.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; an axum listener stands in for the daemon to order the two events and the read deterministically, justified in the test's comment)
+      falsifying_mutation: no wait for =refresh_pushed=: red (verified 2026-10-31)
+    - test_name: e2e_al40_credentials_status_refresh_prints_the_hubs_refreshed_view
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: Added in review: no regression of =ah credentials status --refresh= while the daemon relays the hub. A real hub, A with an account only A has, B with an invented OAuth login and the fixture provider; =ah credentials status --refresh --json= on B prints the hub's view holding B's refreshed reading, reports B's account refreshed and never asks for A's.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs)
+      allowed_mocks: the fixture provider of =ah-cred-test-server= (spec § Tests and fixtures)
+      falsifying_mutation: the accounts to refresh read from the hub's view (as before): red, "refresh claude:al40-only-a: failed: the daemon answered 404"; no wait for =refresh_pushed= (as before): red in 3 of 3 runs, the printed view without the refreshed reading (verified 2026-10-31)
+    - test_name: just test-rust-package ah-cli e2e_al40
+      description: The recipe leg of the hub-view tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: just test-rust-package ah-account-limits-hub
+      description: The recipe leg of the reader crate.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: regression runs of the packages AL40 touches
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. With the ephemeral PostgreSQL: every test of ah-rest-api-contract (the OpenAPI golden included), ah-config-types, ah-rest-client, ah-account-limits-hub, and ah-rest-server's lib and every =account_limit*= binary: 2285/2285 (8 pre-existing ignored tests skipped). ah-cli's =account_limits_hub_view= (AL39 and AL40), =account_limits_sync= (AL16) and =credentials_status=, and ah-rest-server's =account_limits_hub_relay=: 34/34 (after the stream fix). ah-tui's account-limit tests and ah-cli's lib account-limit, =server_access= and =credentials::status= tests: 53/53. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on the touched crates. TypeScript: =tsc --noEmit= clean for js-libs/rest-client, webui/shared and webui/app; vitest 197/197 (rest-client), 153/153 (webui/shared), 6864/6864 (webui/app). Review reruns (2026-10-31, after the fixes): with the ephemeral PostgreSQL, every test of ah-rest-api-contract, ah-config-types, ah-rest-client, ah-account-limits-hub and ah-local-db, and ah-rest-server's lib and every =account_limit*= binary: 3018/3019, the one failure =ah-local-db::sds3_history_fts5= aborting with "double free" after its test passed (a crate AL40 does not touch; 3 of 3 reruns of that binary green, 5/5 each). ah-cli's =account_limits_hub_view=, =account_limits_sync= and =credentials_status=, its lib account-limit, =server_access= and =credentials::status= tests, and ah-tui's account-limit tests: 80/80. The AL40 tests 5 times (21 each; the stopped-hub test red twice before the =SubscriberViews= fix) and the six AL40 e2e tests 10 times after it, all green. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on ah-account-limits-hub, ah-rest-client, ah-rest-server, ah-cli, ah-config-types, ah-rest-api-contract and ah-tui; =just check-workspace-dep-alignment check-cargo-lock= green (the reader crate's dev-dependency on ah-rest-server, a dev-only cycle, builds, tests and lints).
+      status: passing (2026-10-31)
 
 *** Manual steps required
     NEEDS-LIVE (the operator, hub and workstation on the new build):
@@ -8244,6 +8384,12 @@
     3. Note the time the list takes to open with the hub on the operator's
        network (expected: tens of milliseconds over a tailnet) for the
        latency expectation in the spec.
+
+    Until AL41 the WebUI shows no view line or banner (step 1's header and
+    step 2's banner are AL41's); with AL40 alone, step 1 can be checked as
+    =curl= of the daemon's =GET /api/v1/account-limits= with the GUI token
+    showing =view.origin= =hub=, and step 2 as the same read showing
+    =local_fallback= while the hub is stopped.
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/server_access.rs= (=resolve_server_access=)
@@ -8356,7 +8502,9 @@
     - [ ] =ah credentials status= on the reader: the hub first, the
       existing daemon-or-database path as the marked fallback (exit 3), the
       new flags, =--refresh= waiting for =refresh_pushed= before it reads
-      the hub, =--history= from the hub.
+      the hub, =--history= from the hub. (Since the AL40 review the daemon
+      path already does the wait, and refreshes the daemon's own accounts,
+      =?view=local=; keep both when the read moves to the reader.)
     - [ ] Clap help text matching =specs/CLI/account-limits.md=; shell
       completion.
 
