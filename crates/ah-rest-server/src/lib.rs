@@ -121,6 +121,7 @@ pub mod sandbox_defaults;
 pub mod sandbox_jobs;
 pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
+pub mod screen_archive;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;

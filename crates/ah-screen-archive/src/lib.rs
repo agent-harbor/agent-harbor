@@ -42,6 +42,6 @@ pub use archive::{Archive, UnlockedArchive};
 pub use chunk::{CHUNK_FORMAT_VERSION, ChunkHeader, ChunkRef, ChunkWriter};
 pub use entry::{EntryTextSource, ScreenEntry};
 pub use error::{ArchiveError, ChainBreak, Result};
-pub use index::{RetentionPolicy, ScreenActivityIndex};
+pub use index::{RetentionPolicy, ScreenActivityIndex, ScreenActivityQuery};
 pub use ingest::{IngestReport, SweepReport, ingest_pending, sweep};
 pub use trust_mode::{SCREEN_ACTIVITY_KIND, TrustMode};

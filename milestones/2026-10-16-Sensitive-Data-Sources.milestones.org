@@ -1657,22 +1657,140 @@ work rather than reinventing it:
 
 ** SDS17: Search and agent delivery for screen activity
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS8 SDS16
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit.
-- [ ] Images are returned only when the grant allows them.
-- [ ] Optional semantic search through the semantic index, stored inside the encrypted index.
+- [x] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit. (Linux; the CLI, MCP and REST surfaces all route through the daemon's governed read path.)
+- [x] Images are returned only when the grant allows them. (Linux; an agent gets keyframes only when its grant lists the image marker, a human only under a step-up grant.)
+- [ ] Optional semantic search through the semantic index, stored inside the encrypted index. (Deferred — not implemented; see Outstanding Tasks. No embedding provider is landed and [[file:../specs/Semantic-Index.md]] is a separate planned spec, so a real semantic index is not cleanly feasible on landed code and is not faked.)
 
 *** Verification
 
 - test_name: test_screen_activity_requires_grant
-  description: A session without a screen-activity grant gets no result on any path; a granted session finds a fixture entry by a word from its text.
-  status: pending
+  description: A session without a screen-activity grant gets no result on any path (CLI, MCP, REST); a granted session finds a fixture entry by a word from its text.
+  status: passing on Linux 2026-10-31
+  negative_control: the granted positive control returns the fixture entry =e-sentinel= on all three surfaces (the REST endpoint, the real =ah history search --source screen-activity= binary, and the =screen_activity_search= tool of the =ah mcp history= subprocess), so the three refusal assertions are non-vacuous.
+  falsifying_mutation: forcing the session-token grant gate to always-allow (=let refused = false= in =authorize_session_token=) and disabling the handler's defense-in-depth grant check made the no-grant REST read return =e-sentinel= with HTTP 200, failing the test; reverted after confirming (2026-10-31).
+- test_name: screen_activity_read_is_masked_budgeted_and_audited
+  description: A granted read of an entry containing an invented =ghp_= secret returns it masked ([=[masked: github-token …]=], never quoted), is charged to the read budget (snippets and bytes), and writes a =history/screen-activity/search= audit record that holds neither the query nor the content.
+  status: passing on Linux 2026-10-31
+- test_name: screen_activity_read_budget_is_enforced
+  description: A screen-activity source budget of two snippets serves two searches and refuses the third with =429 read-budget-exhausted= (an agent never steps up).
+  status: passing on Linux 2026-10-31
+- test_name: images_are_returned_only_when_the_grant_allows_them
+  description: An entry with a keyframe comes back with =imageIncluded=false= and no image under a text-only grant, and with the base64 keyframe under a grant that lists the image marker.
+  status: passing on Linux 2026-10-31
+- test_name: filters_narrow_the_results
+  description: The application, window, URL, session and capture-time filters each narrow a baseline that matches every fixture entry to exactly the expected entry (one non-vacuous case each).
+  status: passing on Linux 2026-10-31
+- test_name: screen_activity_masked_secret_is_neither_matched_nor_quoted
+  description: A granted agent's search for a masked secret's literal text returns no entry — the mask hides the entry from matching, not only from display — so the search is not an existence oracle, and no returned entry quotes the secret. Upholds for screen activity the SDS3 chat-history contract =masked_content_is_neither_matched_nor_quoted=.
+  status: passing on Linux 2026-10-31
+  negative_control: the same agent searching a non-secret word of the same entry gets =e-sentinel= back, and the secret matches the archive's raw index over unmasked text (a direct =ScreenActivityIndex::query=), so the empty result is the mask at work, not an empty or broken index.
+  falsifying_mutation: disabling the post-mask FTS re-match (serving =ScreenActivityIndex::query= directly) made the masked-secret search return =e-sentinel=, failing the test; reverted after confirming (2026-10-31). Reproduced in the same run as the grant-gate falsification (=let refused = false= plus the disabled handler check), which made the no-grant read return =e-sentinel= with HTTP 200 and failed =test_screen_activity_requires_grant=; both reverted.
+
+*** Implementation Details
+
+The archive and its page-encrypted FTS5 index are SDS16's landed work; SDS17 is
+the read side — a new source backend plus the wiring into the SDS8 delivery
+surfaces and the SDS6 masking/budget/audit path:
+
+- *A screen-activity search over the landed index.* =ScreenActivityIndex::query=
+  (new, in =ah-screen-archive=) runs an optional FTS5 text match narrowed in SQL
+  by application, window, URL, session and a capture-time range, newest first;
+  nothing is materialised and then discarded. It reuses the landed
+  page-encrypted index unchanged.
+- *A new REST route under the history tree.* =GET
+  /api/v1/history/screen-activity/search= returns *entries* (not conversations:
+  time, application, window, matching text and, when the grant allows,
+  a keyframe), each read opened through a =ScreenActivityArchives= provider on
+  the daemon's =DataAccess=. It goes through =DataAccess::begin_read=/=commit=
+  exactly like a history read: the session token must list =screen-activity=
+  (the data-auth layer refuses one that does not, before the handler runs),
+  governance is checked and recorded in the session's governing set, the read is
+  charged to the budget, the text is masked for every agent reader, and the
+  hash-chained audit records it.
+- *Images are grant-gated.* An agent gets keyframes only when its grant lists
+  the =screen-activity:images= marker in addition to the source; a human only
+  under a live step-up grant (which also lifts text masking); a bare REST
+  credential never. The decision is one function, =images_allowed=, applied
+  where the entry is served.
+- *Masking hides content from matching, not only from display.* The archive's
+  FTS index is built at ingest, before a reader is known, so it matches on
+  unmasked text and only narrows candidates. Before results are returned, a
+  masked free-text read re-matches the query over the *masked* columns in a
+  private in-memory FTS5 (=retain_matching_after_mask=) and drops any entry
+  whose match survived only in now-masked text, so a search for a masked secret
+  is neither matched nor quoted — the same contract SDS3's history store upholds
+  by re-ranking its decrypted candidates through the reader's masked content
+  (=ah_local_db::history::rank_with_fts5=; =specs/Sensitive-Data-Sources.md= →
+  "content is filtered before it is indexed"). The application, window, URL,
+  session and capture-time filters still narrow on the unmasked plaintext
+  columns before masking — the same separately-tracked behaviour as SDS8's
+  participant/partition filters (see Outstanding Tasks).
+- *CLI and MCP.* =ah history search --source screen-activity= dispatches to the
+  new endpoint and renders entries; the =screen_activity_search= MCP tool (a
+  fifth tool on =ah mcp history=) calls the same endpoint with the session's
+  token. Both share the =HistoryOps::screen_activity_search= client method.
+- *Semantic search is not implemented* (see Outstanding Tasks).
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/index.rs= — =ScreenActivityQuery= and
+  =ScreenActivityIndex::query= (the filtered FTS5 search over the landed index).
+- =crates/ah-domain-types/src/screen_activity.rs= — the client-facing
+  =ScreenActivityEntry= / =ScreenActivitySearchResults= DTOs.
+- =crates/ah-rest-server/src/screen_archive.rs= — the =ScreenActivityArchives=
+  provider trait, =NoScreenArchives= (default) and =PassphraseScreenArchives=,
+  and the =SCREEN_ACTIVITY_IMAGES_GRANT= marker.
+- =crates/ah-rest-server/src/handlers/screen_activity.rs= — the governed,
+  masked, budgeted, audited, image-gated search handler.
+- =crates/ah-rest-server/src/data_access/mod.rs= — the provider on =DataAccess=.
+- =crates/ah-rest-server/src/data_auth.rs= — the =screen-activity= route in
+  =data_endpoint_sources= (required source =screen-activity=, at-least-one).
+- =crates/ah-rest-server/src/server.rs= — the route registration.
+- =crates/ah-cli/src/history_cmd.rs=, =history_cmd/mcp.rs=, =history_cmd/render.rs=
+  — the CLI dispatch, the MCP tool and the entry renderer.
+- =crates/ah-cli/tests/screen_activity_delivery.rs= — the end-to-end tests.
+
+*** Outstanding Tasks
+
+- [ ] *Semantic search* ([[file:../specs/Semantic-Index.md]]): embeddings
+  computed where the key is and stored inside the encrypted index. No embedding
+  provider is landed, so this is deferred rather than faked; the FTS5 index has
+  no embedding table yet.
+- [ ] *The live capture→archive→unlock loop* is SDS16's outstanding work: the
+  daemon does not yet capture, seal, ingest and unlock archives on its own, so
+  the production custody that hands =PassphraseScreenArchives= (or its
+  successor) the archive root and key is not wired into =DefaultServerDependencies=
+  yet; the delivery seam and its default =NoScreenArchives= are in place.
+- [ ] *Launch-time grant plumbing for the image marker*: the delivery layer
+  reads =screen-activity:images= from the session token directly; wiring it
+  through the launch =data-sources= grant and =token_sources= so it survives to
+  a production token (and a config-file spelling for it) is outstanding.
+- [ ] *The human =ah chat-history= onto-the-daemon move* remains SDS8's
+  outstanding item and is unchanged here.
+- [ ] *WebUI* surfacing of screen-activity search is not built.
+- [ ] *macOS and Windows*: the delivery code is platform-neutral, but it was
+  built and tested on Linux only; the macOS/Windows build and test runs are
+  outstanding (no cross-toolchain on this host).
+- [ ] *Masked metadata filters*
+  ([[file:../issues/2026-10-31-screen-activity-metadata-filters-match-before-masking.org]]):
+  the free-text masking oracle is now closed — a masked secret is neither
+  matched nor quoted on the =q= search, re-matched over masked columns per
+  reader (verified by =screen_activity_masked_secret_is_neither_matched_nor_quoted=).
+  The =app=, =window= and =url= substring filters still narrow on the unmasked
+  columns before masking, so a guessed substring of a maskable window title or
+  URL could still be confirmed through a filter. This is the same class as
+  SDS8's filed participant/partition filter gap
+  ([[file:../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org]]);
+  the fix (re-check the surviving candidates' masked columns, or refuse a filter
+  value the mask would hide) is tracked in the issue, to land with whatever the
+  chat-history issue resolves to so the two surfaces stay consistent.
 
 ** SDS18: Agent desktop session archives
 :PROPERTIES:

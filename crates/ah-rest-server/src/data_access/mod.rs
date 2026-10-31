@@ -280,6 +280,9 @@ pub struct DataAccess {
     endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge,
     /// SDS9: the runner of the history adapters.
     history_sync: Arc<crate::history_sync::HistorySync>,
+    /// SDS17: how the daemon opens the per-trust-mode screen-activity archive
+    /// indexes the history delivery surface searches.
+    screen_activity: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
 }
 
 impl Default for DataAccess {
@@ -313,7 +316,33 @@ impl DataAccess {
             alerts,
             endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge::new(),
             history_sync: Arc::default(),
+            screen_activity: crate::screen_archive::default_archives(),
         }
+    }
+
+    /// The same state serving screen-activity reads from `archives` (SDS17).
+    pub fn with_screen_activity_archives(
+        mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) -> Self {
+        self.screen_activity = archives;
+        self
+    }
+
+    /// Install the screen-activity archive provider in place (SDS17), for the
+    /// daemon's wiring and for tests that mutate the state before serving.
+    pub fn set_screen_activity_archives(
+        &mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) {
+        self.screen_activity = archives;
+    }
+
+    /// How the daemon opens the screen-activity archive indexes (SDS17).
+    pub fn screen_activity_archives(
+        &self,
+    ) -> &Arc<dyn crate::screen_archive::ScreenActivityArchives> {
+        &self.screen_activity
     }
 
     /// The same state answering endpoint approvals through `bridge` (the one

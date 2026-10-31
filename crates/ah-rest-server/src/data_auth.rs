@@ -60,6 +60,9 @@ pub const SESSION_HISTORY_SOURCE: &str = "session-history";
 /// windows and credential expiry (`specs/Account-Limits-Dashboard.md` § REST
 /// API). Account names, aliases and plan tiers are the operator's private data.
 pub const ACCOUNT_LIMITS_SOURCE: &str = "account-limits";
+/// The screen-activity archive data source (SDS16/SDS17), served on its own
+/// route under the history tree.
+pub const SCREEN_ACTIVITY_SOURCE: &str = "screen-activity";
 
 /// `Authorization` scheme of a session capability token.
 pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
@@ -96,6 +99,12 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
 const SESSION_HISTORY_SOURCES: &[&str] = &[SESSION_HISTORY_SOURCE];
+/// The screen-activity search route serves only the `screen-activity` source
+/// (SDS17); a session token must list it (at least one of the required set).
+const SCREEN_ACTIVITY_SOURCES: &[&str] = &[SCREEN_ACTIVITY_SOURCE];
+/// The screen-activity read tree, under the history path so a session token
+/// needs only to list one of its sources ([`requires_every_source`]).
+pub const SCREEN_ACTIVITY_PATH: &str = "/api/v1/history/screen-activity";
 
 /// The session search (Fleet-Session-Archive FSA5,
 /// `specs/Fleet-Session-Archive.md` §4): ranked hits with matched snippets
@@ -300,6 +309,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
     let read = matches!(*method, Method::GET | Method::HEAD);
     if read && is_session_search_route(path) {
         return Some(SESSION_HISTORY_SOURCES);
+    }
+    // The screen-activity read tree lives under the history path but serves its
+    // own source, so it is matched before the generic history tree (which would
+    // otherwise require one of the conversation-model sources). SDS17.
+    if under(SCREEN_ACTIVITY_PATH) {
+        return Some(SCREEN_ACTIVITY_SOURCES);
     }
     TREES
         .iter()

@@ -751,6 +751,8 @@ ah-proc-inspect = { workspace = true }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
+# SDS17: the screen-activity delivery e2e seeds a real archive index to search.
+ah-screen-archive = { workspace = true }
 # WA2: locates the fault-injecting project materializer fixture built by
 # `ah-git-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
