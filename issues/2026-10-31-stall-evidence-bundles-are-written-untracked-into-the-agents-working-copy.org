@@ -1,0 +1,48 @@
+#+TITLE: Stall evidence bundles are written, untracked and unignored, into the agent's working copy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: the fleet's pinned ah 0.6.16 (agent-harbor 4ee2688b), in an in-place session's checkout; reproduced on agent-harbor d64b90934f (debug =ah= built from origin/agents)
+  :area: crates/ah-command-trace-server/src/anti_halting/config.rs (DEFAULT_EVIDENCE_DIR), crates/ah-command-trace-server/src/anti_halting/monitor.rs (persist_bundle), crates/ah-hang-diag/src/evidence/artifacts.rs (ArtifactStore::store_bundle)
+  :END:
+
+* Observed
+
+  An in-place session's checkout showed =.ah/diagnostics/<date>/<id>.json= as
+  an untracked file in =git status=, where a =git add -A= or =git commit -a=
+  of the user's work would commit it.
+
+* Expected
+
+  Not decided by the operator's direction alone. The direction given:
+  session diagnostics belong in Agent Harbor's state directory, not in the
+  user's repository; where a spec puts them in the repository on purpose,
+  they must at least be ignored and never committed.
+
+  specs/Agent-Anti-Halting.md does put them there on purpose: "A relative
+  evidence directory (=.ah/diagnostics=) is placed in the session's working
+  tree (=--repo=)", and the bundle path is what a =stall.concluded=
+  notification's =follow_up= (=ah agent evidence show <bundle>=) hands the
+  agent, which reads it from inside its sandbox. The spec does not say they
+  may appear in =git status=.
+
+* Evidence
+
+  - The live monitor of an in-place =ah claude= session logs
+    =monitoring the session's live commands ... evidence_dir=<working copy>/.ah/diagnostics=.
+  - =persist_bundle= joins a relative =evidence_dir= to the process's current
+    directory; =ArtifactStore::store_bundle= writes
+    =<evidence_dir>/<YYYY-MM-DD>/<diagnosis id>.json=.
+  - In a fresh =git init= working copy, a file at that path is reported as
+    =?? .ah/= and =git check-ignore= matches nothing: no code writes an
+    exclude for it.
+
+* Open question
+
+  Moving bundles into Agent Harbor's state directory needs a decision about
+  how a sandboxed agent reads the path its notification names: the working
+  tree is readable inside the sandbox, the state directory is not known to
+  be. Until that is decided the bundles stay where the spec puts them, and
+  they are kept out of Git.
