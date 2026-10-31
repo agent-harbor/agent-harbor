@@ -6997,7 +6997,7 @@ fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
     );
 
     let run = |label: &str, script: &str| {
-        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+        let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
             .args(["bash", "-c", script])
             .current_dir(&fake_repo)
             .env("TMUX_TMPDIR", &tmux_tmpdir)
