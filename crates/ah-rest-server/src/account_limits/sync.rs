@@ -1238,6 +1238,418 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
 mod tests {
     use super::*;
 
+    // -----------------------------------------------------------------------
+    // Milestone AL39: the members and the push on write.
+    //
+    // Mocks: `CountingTransport` stands in for the hub. These tests are about
+    // what the worker decides to send and how often it wakes, and a real hub
+    // cannot say how many requests reached it, which is the property under
+    // test (no request on a pass with nothing to send, no busy loop). The
+    // database, the store, its change notification and the worker are real.
+    // The hub side is covered against real processes in
+    // `ah-cli/tests/account_limits_hub_view.rs`.
+    // -----------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    const DEVICE: &str = "a39d0000000000000000000000000004";
+
+    /// A hub that counts and keeps every batch, and names the members as
+    /// stored unless `older` (a hub that predates AL39).
+    #[derive(Default)]
+    struct CountingTransport {
+        posts: AtomicUsize,
+        pulls: AtomicUsize,
+        older: AtomicBool,
+        batches: std::sync::Mutex<Vec<AccountLimitObservationsBatch>>,
+    }
+
+    #[async_trait]
+    impl SyncTransport for CountingTransport {
+        async fn post_batch(
+            &self,
+            _device_id: &str,
+            batch: &AccountLimitObservationsBatch,
+        ) -> Result<AccountLimitObservationsAck, SyncError> {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            self.batches.lock().expect("batches").push(batch.clone());
+            Ok(AccountLimitObservationsAck {
+                acked_through_seq: batch.observations.last().map_or(0, |upload| upload.local_seq),
+                clock_skew_ms: 0,
+                accepted: if self.older.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    batch.carried_members().into_iter().map(str::to_string).collect()
+                },
+            })
+        }
+
+        async fn pull(
+            &self,
+            _changed_since: Option<i64>,
+        ) -> Result<AccountLimitsSyncWindows, SyncError> {
+            self.pulls.fetch_add(1, Ordering::SeqCst);
+            Ok(AccountLimitsSyncWindows {
+                now_ms: 1_000,
+                windows: Vec::new(),
+            })
+        }
+    }
+
+    /// A daemon's registry and scheduler, as values the test sets.
+    struct FixedMembers {
+        roster: std::sync::Mutex<AccountLimitsRoster>,
+    }
+
+    #[async_trait]
+    impl DeviceMembersSource for FixedMembers {
+        async fn roster(&self) -> Option<AccountLimitsRoster> {
+            Some(self.roster.lock().expect("roster").clone())
+        }
+
+        fn refreshes(
+            &self,
+        ) -> (
+            Vec<AccountLimitsDeviceRefreshing>,
+            Vec<AccountLimitsDeviceRefreshRecord>,
+        ) {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    fn roster_of(names: &[&str]) -> AccountLimitsRoster {
+        AccountLimitsRoster {
+            accounts: names
+                .iter()
+                .map(|name| AccountLimitsRosterAccount {
+                    account_id: format!("claude:{name}"),
+                    agent: "claude".to_string(),
+                    name: (*name).to_string(),
+                    created_at_ms: Some(1_000),
+                })
+                .collect(),
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        database: Arc<ah_local_db::Database>,
+        transport: Arc<CountingTransport>,
+        members: Arc<FixedMembers>,
+        clock: Arc<AtomicI64>,
+        target_calls: Arc<AtomicUsize>,
+        status: SyncStatusHandle,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let database = Arc::new(
+                ah_local_db::Database::open_sqlite_path(
+                    &dir.path().join("daemon.sqlite"),
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .expect("open the database"),
+            );
+            Self {
+                _dir: dir,
+                database,
+                transport: Arc::new(CountingTransport::default()),
+                members: Arc::new(FixedMembers {
+                    roster: std::sync::Mutex::new(roster_of(&["work-a"])),
+                }),
+                clock: Arc::new(AtomicI64::new(1_800_000_000_000)),
+                target_calls: Arc::new(AtomicUsize::new(0)),
+                status: SyncStatusHandle::default(),
+            }
+        }
+
+        fn worker(&self) -> SyncWorker {
+            let transport: Arc<dyn SyncTransport> = self.transport.clone();
+            let target_calls = self.target_calls.clone();
+            let clock = self.clock.clone();
+            let members: Arc<dyn DeviceMembersSource> = self.members.clone();
+            SyncWorker::new(SyncWorkerDeps {
+                database: self.database.clone(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                device_id: DEVICE.to_string(),
+                targets: Arc::new(move || {
+                    target_calls.fetch_add(1, Ordering::SeqCst);
+                    TargetResolution::Target(SyncTarget {
+                        server_id: "hub".to_string(),
+                        transport: transport.clone(),
+                    })
+                }),
+                clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+                status: self.status.clone(),
+                members: Some(members),
+            })
+        }
+
+        /// Store facts of `account_id` on this device.
+        async fn record_facts(&self, account_id: &str, observed_at_ms: i64) {
+            let facts = ah_account_limits::CredentialFacts {
+                account_id: account_id.to_string(),
+                device_id: DEVICE.to_string(),
+                signed_in: ah_account_limits::SignedInState::SignedIn,
+                credential_kind: None,
+                access_expires_at_ms: Some(observed_at_ms + 3_600_000),
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("max".to_string()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms,
+                source: LimitSource::CredentialMetadata,
+                observation_id: ObservationId::generate(observed_at_ms),
+            };
+            AccountLimitStore::for_database(&self.database)
+                .merge_credential_facts(
+                    ah_local_db::DEFAULT_TENANT_ID,
+                    account_id,
+                    DEVICE,
+                    observed_at_ms,
+                    |_| Some(facts.clone()),
+                )
+                .await
+                .expect("store the facts");
+        }
+
+        fn posts(&self) -> usize {
+            self.transport.posts.load(Ordering::SeqCst)
+        }
+
+        fn last_batch(&self) -> AccountLimitObservationsBatch {
+            self.transport
+                .batches
+                .lock()
+                .expect("batches")
+                .last()
+                .cloned()
+                .expect("a batch")
+        }
+
+        fn reason(&self) -> Option<String> {
+            self.status.status().and_then(|status| status.reason)
+        }
+    }
+
+    /// AL39 (spec § "Push: every collection point to the hub", "As
+    /// implemented", "The sender"): the first push carries the facts, the
+    /// roster and the status; a pass with nothing new makes no request at all
+    /// (so the worker's own writes, which wake it, cost no network); a
+    /// changed roster is sent alone, and an unchanged one every ten minutes.
+    #[tokio::test]
+    async fn a_push_with_nothing_new_sends_no_request() {
+        let fixture = Fixture::new().await;
+        let now = fixture.clock.load(Ordering::SeqCst);
+        fixture.record_facts("claude:work-a", now).await;
+        let worker = fixture.worker();
+
+        worker.push_now().await.expect("the first push");
+        assert_eq!(fixture.posts(), 1, "one batch carries every member");
+        let batch = fixture.last_batch();
+        assert_eq!(batch.facts.len(), 1);
+        assert_eq!(batch.roster, Some(roster_of(&["work-a"])));
+        assert!(batch.device_status.is_some());
+        let status = fixture.status.status().expect("a published state");
+        assert_eq!(status.state, state::CONNECTED);
+        assert_eq!(status.reason, None);
+
+        for _ in 0..3 {
+            worker.push_now().await.expect("a quiet push");
+        }
+        assert_eq!(fixture.posts(), 1, "nothing new, no request");
+        worker.run_once().await.expect("a round");
+        assert_eq!(fixture.posts(), 1, "a round with nothing new posts nothing");
+        assert_eq!(
+            fixture.transport.pulls.load(Ordering::SeqCst),
+            1,
+            "a round pulls"
+        );
+
+        *fixture.members.roster.lock().expect("roster") = roster_of(&["work-a", "fresh-b"]);
+        worker.push_now().await.expect("a push of the new roster");
+        assert_eq!(fixture.posts(), 2);
+        let batch = fixture.last_batch();
+        assert!(batch.facts.is_empty(), "acknowledged facts are not resent");
+        assert!(
+            batch.device_status.is_none(),
+            "an unchanged status is not resent"
+        );
+        assert_eq!(batch.roster, Some(roster_of(&["work-a", "fresh-b"])));
+
+        fixture.clock.fetch_add(ROSTER_RESEND_PERIOD_MS, Ordering::SeqCst);
+        worker.push_now().await.expect("the periodic roster");
+        assert_eq!(
+            fixture.posts(),
+            3,
+            "the roster is restated after ten minutes"
+        );
+        assert!(fixture.last_batch().roster.is_some());
+    }
+
+    /// AL39 (spec § "As implemented", "The sender"): the daemon's roster is
+    /// its registry's names and agents; a registry that cannot be read sends
+    /// no roster (an empty one would drop this device's accounts from the
+    /// hub), and a device with no registry file yet sends an empty one.
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_sends_no_roster() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(dir.path().join("credentials")),
+            ..Default::default()
+        };
+        let members = |config: &ah_credentials::CredentialsConfig| DaemonMembers {
+            registry: Some(config.clone()),
+            refresh: super::super::manual::ManualRefresh::default(),
+        };
+        let none_yet = members(&config).roster().await.expect("no registry file is no account");
+        assert!(none_yet.accounts.is_empty());
+
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        let account = ah_credentials::Account::new(
+            "work-a".to_string(),
+            ah_credentials::AgentSoftware::Claude,
+        );
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&config, &registry)
+            .await
+            .expect("write the registry");
+        let roster = members(&config).roster().await.expect("a readable registry");
+        assert_eq!(
+            roster.accounts,
+            [AccountLimitsRosterAccount {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                name: "work-a".to_string(),
+                created_at_ms: Some(account.created.timestamp_millis()),
+            }]
+        );
+
+        std::fs::write(
+            config.accounts_file().expect("the registry path"),
+            "[[accounts]\nname = ",
+        )
+        .expect("damage the registry");
+        assert_eq!(
+            members(&config).roster().await,
+            None,
+            "an unreadable registry sends no roster"
+        );
+        assert_eq!(
+            DaemonMembers {
+                registry: None,
+                refresh: super::super::manual::ManualRefresh::default(),
+            }
+            .roster()
+            .await,
+            None,
+            "no registry configured sends no roster"
+        );
+    }
+    /// AL39, `hub_partial`: a hub that stores the windows but names none of
+    /// the members is told apart, offered nothing more for ten minutes (no
+    /// request per pass), and offered the members again after that.
+    #[tokio::test]
+    async fn an_older_hub_is_offered_the_members_again_only_after_ten_minutes() {
+        let fixture = Fixture::new().await;
+        let now = fixture.clock.load(Ordering::SeqCst);
+        fixture.record_facts("claude:work-a", now).await;
+        fixture.transport.older.store(true, Ordering::SeqCst);
+        let worker = fixture.worker();
+
+        worker.push_now().await.expect("the first push");
+        assert_eq!(fixture.posts(), 1);
+        let status = fixture.status.status().expect("a published state");
+        assert_eq!(status.state, state::CONNECTED);
+        assert_eq!(status.reason.as_deref(), Some(HUB_PARTIAL_REASON));
+
+        worker.push_now().await.expect("a quiet push");
+        worker.run_once().await.expect("a round");
+        assert_eq!(fixture.posts(), 1, "not offered again within ten minutes");
+        assert_eq!(
+            fixture.reason().as_deref(),
+            Some(HUB_PARTIAL_REASON),
+            "a round keeps saying so"
+        );
+
+        fixture.clock.fetch_add(ROSTER_RESEND_PERIOD_MS, Ordering::SeqCst);
+        fixture.transport.older.store(false, Ordering::SeqCst);
+        worker.push_now().await.expect("the members offered again");
+        assert_eq!(fixture.posts(), 2);
+        let batch = fixture.last_batch();
+        assert_eq!(batch.facts.len(), 1);
+        assert!(batch.roster.is_some() && batch.device_status.is_some());
+        assert_eq!(fixture.reason(), None, "an upgraded hub clears hub_partial");
+    }
+
+    /// AL39, push on write: the running worker's own writes (its cursor after
+    /// every round) wake it, and that wake-up finds nothing to send, so it
+    /// neither posts nor loops; a reading recorded on the device is pushed
+    /// well before the next 5 s round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_workers_own_writes_wake_it_without_a_request_or_a_loop() {
+        let fixture = Fixture::new().await;
+        let handle = spawn_sync_worker(fixture.worker());
+        // The first round posts the members and pulls, then writes its
+        // cursor, which the database's watcher sees within a second.
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(fixture.posts(), 1, "only the first round's members");
+        assert_eq!(fixture.transport.pulls.load(Ordering::SeqCst), 1);
+        let passes = fixture.target_calls.load(Ordering::SeqCst);
+        assert!(
+            passes >= 2,
+            "the round's cursor write woke the worker ({passes} passes)"
+        );
+        assert!(passes <= 4, "the wake-ups settle ({passes} passes)");
+
+        let now = fixture.clock.load(Ordering::SeqCst);
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(42.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(now + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: now,
+                source: LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: DEVICE.to_string(),
+                observation_id: ObservationId::generate(now),
+            },
+            observed_at_raw_ms: now,
+            reset_basis: ResetBasis::Absolute,
+        };
+        AccountLimitStore::for_database(&fixture.database)
+            .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now)
+            .await
+            .expect("record a reading");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+        while fixture.posts() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(fixture.posts(), 2, "the reading is pushed on its write");
+        assert_eq!(fixture.last_batch().observations.len(), 1);
+        // The push's own cursor write wakes the worker once more, to no
+        // request.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(fixture.posts(), 2, "no request follows the push");
+        handle.shutdown().await;
+    }
+
     /// Spec § Secrets: what a device sends its server is window observations
     /// only. Every field of a batch, an observation and a refreshed row is
     /// on this list, so a field added to the wire types (a token, a cookie,
