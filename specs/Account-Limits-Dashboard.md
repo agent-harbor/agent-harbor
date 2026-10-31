@@ -112,7 +112,7 @@ wait-out, which today read the merged snapshot.
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Hub view completeness (facts, roster, device status)    | ⚠     | AL39 implemented (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status` and the acknowledgement's `accepted` (`hub_partial` against an older hub), executor facts, push on every local write (debounced 250 ms), the hub's tables (migration `20261031000100_account_limit_hub_view`), its roster-union listing and `device_id` on device-local fields, `device_status_updated`. The `just` recipe leg and the live steps have not run yet. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Hub-view reader, daemon relay and the local fallback    | ⚠     | AL40 implemented: `crates/ah-account-limits-hub` (`HubViewReader` with `list`, `account`, `history` and `events`, the `LocalCopy` trait, answers that are `Viewed` values and so always carry their `view`, the per-hub outage state with a background re-probe 1 s doubling to 30 s, `hub-timeout` per request, 45 s of stream silence as a timeout, the 8 MiB answer bound, `own_device` past `fallback-max-age`); the device daemon's relay of the four read routes (`ah_rest_server::account_limits::relay`: its own catalog credential, the typed query re-encoded, `?view=local` kept local, one upstream stream per distinct query fanned out, its own refresh and sync events merged in); the `view` object on the list, the one-account and history answers and the `snapshot`, and the `view` and `refresh_pushed` events; a hub marks its own answers `{origin: hub, as_of_ms}`; `credentials.account-limits.hub-timeout` and `fallback-max-age`. The just-recipe leg and the NEEDS-LIVE steps are pending. See [As implemented (AL40)](#as-implemented-al40)                                             |
-| WebUI and Electron on the hub view                      | ☐      | AL41: the view line and fallback banner (`toViewLine`), `device_status_updated`, notifications from the fleet stream with an origin switch as a baseline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ☐      | AL42: [CLI/account-limits.md](CLI/account-limits.md) (the verb itself exists since AL34, reading the local daemon); `ah credentials status` reads through the same reader and gains `--hub`, `--local`, `--no-fallback`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream; AL35 started its view module                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
@@ -3330,8 +3330,8 @@ records passively.
 > relayed by the subscription campaign's manager); milestones AL39-AL43. AL39
 > (the push: facts, roster, device status, push on write, the hub's listing)
 > and AL40 (the hub-view reader, the daemon's relay, the marked local
-> fallback) are implemented; the surfaces' own use of the view (AL41-AL43) is
-> not.
+> fallback) are implemented, and so is the WebUI's and the Electron app's use of
+> the view (AL41); the CLI's and the TUI's (AL42, AL43) are not.
 
 Serves: AL-AREQ4, AL-AREQ5, AL-AREQ6.
 
@@ -3695,8 +3695,9 @@ with the rows the AL16 pull last brought from the hub.
   fallback shows **only this device's own rows** (`scope: own_device`),
   which are current, and the line says so: "Hub hub-a unreachable since
   Tuesday 13:02; showing this device's own readings only (the fleet copy
-  is older than 24 h)". Other devices' readings that old would mislead more
-  than they inform (AL-AREQ3).
+  is older than 24 h)"; the WebUI, which does not read the bound, names the
+  copy's time instead ([As implemented (AL41)](#as-implemented-al41)). Other
+  devices' readings that old would mislead more than they inform (AL-AREQ3).
 - **What it lacks.** The copy holds other devices' windows only (the AL16
   pull carries windows), so in the fallback other devices' credential
   facts, collector state and refreshes are absent; this device's are
@@ -4621,7 +4622,7 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
   The view model's `toSyncLine` words it, from the list's `sync_status` and
   the SSE `sync_status` event. `ah credentials status` prints the same line
   on stderr above the table (and in a `--watch` redraw), never into `--json`.
-- ☐ **The view line (AL41, [Hub as the source of truth](#hub-as-the-source-of-truth)).**
+- ⚠ **The view line (AL41, [Hub as the source of truth](#hub-as-the-source-of-truth)).**
   The page's data is the hub's view, read through the daemon's relay; the
   page's requests do not change. The header line is then worded from `view`
   (the view model's `toViewLine`, which replaces `toSyncLine` as the
@@ -4645,6 +4646,68 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
 - **Sign-in notice.** A WebUI that has not signed in (`401
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
+
+#### As implemented (AL41)
+
+The view model (`account-limits-vm.ts`) words the view (`toViewLine`), follows the stream's `view`
+(`applyView`), another device's refreshes (`applyDeviceStatus`) and the hub's acknowledgement of a
+manual refresh (`applyRefreshPushed`); the page renders the line in one `role="status"` region
+above the table, which a `view` event updates in place. Where the text above left a choice open,
+it was made so:
+
+- **The lines.** `hub`: "Fleet view from hub hub-a · live" (or "· updating every 60 s" while the
+  page polls; "Fleet view from this hub" for a WebUI the hub serves, whose answers name no catalog
+  entry), a quiet line. `local_only`: "This device's data only (no hub configured)", a quiet line.
+  `local_fallback`: a warning banner (border, background, a warning glyph and the words)
+  naming what failed, from the reason's vocabulary only ("unreachable", "not answering",
+  "refused this device's credential", "unavailable (server error)", "does not serve account
+  limits", and "could not be read" for a reason this page does not know), the outage's start and
+  the copy's time in the friendly time format; a refused credential adds "Check its
+  [servers.hub-a] entry, or run ah login --server hub-a". `local`: "Showing this device's local
+  copy as of 12:58, as asked; not hub hub-a's fleet view", also a banner. An origin this page does
+  not know is a banner that says only that it is not the hub's view.
+- **The own-device line names the copy's time, not the bound.** The `view` object carries no
+  `fallback-max-age`, so the WebUI cannot say "older than 24 h": it says "showing this device's
+  own readings only (the fleet copy, as of Tue 12:58, is too old to show)", or "(this device
+  has no fleet copy)" when the copy never merged the hub's rows. The CLI, which reads the setting,
+  keeps the bound in its line.
+- **An answer without `view`** (a daemon older than AL40) reads as `local` and is a banner,
+  "Showing this device's local copy; this daemon does not report a hub view"; the AL16 sync line
+  stays under it as before. Under a `view`, the AL16 line is shown only while `sync_status` is
+  `unreachable` ("This device's readings have not reached hub hub-a since 13:02", with "(it
+  refused this device's credential)" for a refused device identity) or `connected` with
+  `hub_partial` ("Hub hub-a does not store credential expiry or refresh state; update it").
+- **`device_status_updated`** names accounts only, so the page re-reads each named account
+  (`GET /account-limits/{account_id}`) and takes its collectors, "Refreshing…" mark, last refresh
+  and last fallback; windows and facts keep following their own events. An event naming more than
+  8 accounts, one the page does not list, or a failed re-read re-reads the list instead. One
+  re-read is in flight at a time: the events that arrive meanwhile (a hub sends one per accepted
+  push of every device) are re-read together once it ends, so a burst costs two rounds and an
+  older answer never lands after a newer one. A refresh
+  this page saw start on this daemon keeps its mark until its own `refresh_finished`, even when the
+  re-read (the hub's view, which hears of it on the next push) lacks it.
+- **The device.** The contract carries device ids, not device names, so the refresh lines and the
+  "Refreshing…" mark name the device by its `device_id` ("Last refresh 2m ago on <device_id> via
+  provider API"), whenever the server sends one (from AL39).
+- **The Refresh outcome under the hub's view.** A refresh that read the account says "Refreshed
+  from the provider API (2 windows) on this device; sending it to the hub…" until `refresh_pushed`,
+  then "…; the hub has it" (`acked: true`) or "… on this device; the hub has not acknowledged it
+  yet" (`acked: false`), and gives up after 120 s as a refresh does ("the hub has not confirmed it
+  yet"). A refresh that read nothing, any refresh while the page shows a local copy, and any
+  refresh on a WebUI the hub serves itself (its `view` names no hub, and it pushes nowhere) does
+  not wait.
+- **Electron.** The notifier records the origin of the data (`view.origin`, `local` without one).
+  A `view` event that changes it, or a `snapshot` whose own `view` names another origin than the
+  data so far (a relayed subscriber's first snapshot comes from a list read, which may precede the
+  `view` event), makes that snapshot a baseline. The first snapshot of every new connection is a
+  baseline too (the feed's `onOpen`), as § Electron app says of a reconnect; before AL41 a
+  reconnected stream's snapshot was compared with the readings before the drop and could notify.
+- **The WebUI e2e's hub.** `webui/e2e-tests/start-servers.sh` starts the page's mock daemon with
+  the daemon's relay, configured from a hub file (`--account-limits-hub-config`,
+  `mock_account_limits::file_hub_relay_setup`) that the spec writes once it has started a hub: a
+  second `mock_server` process with named API keys (`--named-api-keys-file`), which relays nothing
+  and is therefore a hub. The harness runs no sync worker, so the e2e's fallback is the own-device
+  copy.
 
 #### Plans and subscriptions
 
@@ -4748,7 +4811,7 @@ AL21 adds the entry points and the notifications:
   The notifications are an Electron feature, so they fire only while the
   app runs. Tier 1, which is always resident, does not read the stream.
 
-☐ **On the hub view (AL41).** The window shows the WebUI, so it shows the
+⚠ **On the hub view (AL41).** The window shows the WebUI, so it shows the
 hub's view and the view line with no Electron code. The notifications read
 the daemon's stream, which relays the hub's from AL40, so a pinned account
 that reaches its limit on an executor or another workstation notifies on

@@ -8412,7 +8412,7 @@
 
 ** AL41: WebUI and Electron on the hub view
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL21
    :complexity: medium
    :END:
@@ -8427,48 +8427,202 @@
     hub's view, and an origin switch never notifies.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31; reviewed 2026-10-31, see Review
+    below). Every deliverable is implemented and
+    every verification test passes, the Playwright and Electron ones too; the
+    falsifying mutations listed with each test were applied, turned their
+    tests red, and were reverted. Outstanding: the =start-servers.sh= leg
+    (not run: disk below 60 GB) and the NEEDS-LIVE steps.
+
+    The WebUI Playwright test ran outside =start-servers.sh=: that harness
+    re-executes itself under =scripts/with-ephemeral-postgres.sh= for the
+    breakage stack whenever the platform submodule is present, and the disk
+    was below 60 GB (45-47 GB), so the run used the same pieces directly (the
+    =mock_server= daemon with =--account-limits-hub-config=, the SSR dev
+    server proxying to it, the spec's own hub process); the runner script is
+    described with the test. The =start-servers.sh= leg is pending.
+
+    Spec changes made with it: the Implementation Status row, § "Hub as the
+    source of truth" (status), § "The local fallback copy" (the WebUI names
+    the copy's time rather than the bound), the two AL41 bullets (⚠), and a
+    new § "As implemented (AL41)" under § WebUI dashboard. Gaps it closes:
+    the =view= object carries no =fallback-max-age=, so the WebUI cannot say
+    "older than 24 h" and names the copy's time; the contract carries device
+    ids, not names, so the refresh lines name the =device_id=; the AL21 text
+    said reconnecting the stream never notifies, but a reconnected stream's
+    snapshot was compared with the readings before the drop, so the first
+    snapshot of every connection is now a baseline too; a snapshot whose own
+    =view= names another origin is a baseline without a =view= event (a
+    relayed subscriber's first snapshot comes from a list read).
+
+    Recorded during it:
+    =issues/2026-10-31-a-daemon-whose-sync-server-names-itself-relays-its-account-limits-reads-to-itself-until-the-hub-timeout.org=
+    (found in the AL40 review; not fixed here).
+
+    *Review (2026-10-31).* The claims were checked against the code and
+    the spec. The fallback is never worded like the hub's view (one
+    =role="status"= region, a warning banner with border, background, an
+    =aria-hidden= ⚠ and the words, the hub's name and the copy's time in
+    AL44's =formatClockTime=, no ISO time; a list without =view= is a
+    =local= banner). The Electron change to AL21 (the first snapshot of every
+    connection is a baseline) is what § Electron app says of a reconnect,
+    and a change arriving after the baseline still notifies (the unit tests
+    "the snapshot after a view change is a baseline, both ways" and "a
+    reconnected stream's first snapshot is a baseline"). The
+    =Notification.prototype.show= recorder exists only in the spec's
+    =app.evaluate=. =--named-api-keys-file= and =--account-limits-hub-config=
+    exist only in the =mock_server= binary, the keys reach the real
+    =NamedApiKeys= unchanged, and =start-servers.sh= only adds a flag and two
+    exports (=just webui-test= rebuilds =mock_server= before it runs, and the
+    hub file is absent, =local_only=, for every other spec). The
+    =automation-rpc.test.ts= failures are pre-existing (the same 2 fail on
+    d0d20848ee). Defects found and fixed, each with a page test that failed
+    before the fix:
+    1. /A burst of =device_status_updated= was a request storm./ Every event
+       started its own re-reads (up to 8 each) at once, so a fleet's burst
+       (a hub sends one per accepted push of every device, each device
+       pushing on every write, debounced 250 ms) made one relayed request per
+       account per event, in flight together, and an older answer could land
+       after a newer one. The page now keeps one re-read in flight and
+       re-reads the accounts of the events that arrived meanwhile together
+       after it ("coalesces a burst of device_status_updated into one
+       re-read at a time": 11 events made 11 reads, now 2).
+    2. /A page the hub serves itself waited for a push that never comes./
+       The Refresh outcome waited for =refresh_pushed= whenever the origin
+       was =hub=, but a hub marks its own answers without a catalog name and
+       pushes nowhere, so its WebUI said "sending it to the hub…" for 120 s
+       and then that the hub had not confirmed the reading. It now waits only
+       under a named hub's view ("does not wait for refresh_pushed on a page
+       the hub serves itself").
+    Mutations re-run in the review, each red and reverted: the fallback line
+    a quiet =info= line (the view model's 4 tests, the component's and the
+    page's, and the Playwright test at =data-banner=); no wait for the push;
+    =role="status"= removed; the =view= event ignored; =device_status_updated=
+    re-reading the list; no coalescing; an unnamed hub waiting; a changed
+    origin not a baseline (2 unit tests, and the Electron spec with an extra
+    "Account available"); the feed not calling =onOpen=; =rebaseline= a
+    no-op. Repeated runs: the changed vitest files 5 times (165/165 each),
+    the Electron notification unit tests 5 times (180/180), the Electron
+    spec 5 times (10/10), the Playwright hub-view test 5 times (5/5) and its
+    spec file once (7/7) with the direct runner, the =mock_account_limits=
+    tests 5 times (5/5).
+
 
 *** Deliverables
-    - [ ] *View model.* =toViewLine= in =account-limits-vm.ts= words each
+    - [X] *View model.* =toViewLine= in =account-limits-vm.ts= words each
       origin, reason and scope (spec § "The local fallback copy"), with a
       tone (=info= for =hub= and =local_only=, =warning= for
       =local_fallback= and =local=); =applyView= and =applyDeviceStatus=;
       the refresh line names the device that refreshed.
-    - [ ] *Component.* The header line, the warning banner
+      As built: =ViewLineModel= (=origin=, =tone=, =banner=, =text=), the
+      hub's line with the page's live mode ("· live"); =toPushLine=, the AL16
+      line under a =view=; =applyDeviceStatus(state, event, reread,
+      receivedAt)= takes the re-read accounts' collectors, refresh mark and
+      records; =applyRefreshPushed= and =applyRefreshFinished(…, {awaitPush})=;
+      =RefreshRecordModel.deviceId= and "on <device_id>" in the record and
+      the "Refreshing…" mark; =DashboardModel.viewLine=.
+    - [X] *Component.* The header line, the warning banner
       (=role="status"=) replaced in place on a =view= event; the AL16 sync
       line only when this device's push fails; the Refresh outcome waits
       for =refresh_pushed=.
-    - [ ] *Electron.* =account-limits-notifications.ts= treats the
+      As built: one =account-limits-view= status region (=data-origin=,
+      =data-tone=, =data-banner=), the banner's border, background and ⚠
+      glyph beside the words; the route applies =view=, re-reads the
+      accounts =device_status_updated= names (the list for more than 8, an
+      unknown account or a failed re-read), and waits for =refresh_pushed=
+      while the page shows a named hub's view (review: one re-read in
+      flight at a time, the events meanwhile coalesced).
+    - [X] *Electron.* =account-limits-notifications.ts= treats the
       =snapshot= after a =view= change as a baseline; notifications for
       readings of other devices (the relayed fleet stream).
-    - [ ] *TypeScript client.* =AccountLimitsView=, the =view=,
+      As built: the notifier records =view.origin= from =view= events and
+      snapshots; a changed origin, and the first snapshot of every stream
+      the feed opens (=AccountLimitsEventFeed= =onOpen=,
+      =AccountLimitsNotifier.rebaseline=), is a baseline; =view= is passed on
+      by the feed.
+    - [X] *TypeScript client.* =AccountLimitsView=, the =view=,
       =device_status_updated= and =refresh_pushed= events in
       =js-libs/rest-client=.
+      As built: the types were added by AL39/AL40; AL41 makes
+      =subscribeAccountLimits= listen to the three events.
+    - [X] Added: *the WebUI e2e's hub.* =mock_server=
+      =--account-limits-hub-config <PATH>= (the daemon's real relay over
+      =mock_account_limits::file_hub_relay_setup=, a hub file re-read on every
+      read; no file, no hub) and =--named-api-keys-file <PATH>= (a mock that
+      stands in for the hub requires the daemon's key); =start-servers.sh=
+      passes the first and exports =AH_E2E_MOCK_SERVER_BIN= and
+      =AH_E2E_ACCOUNT_LIMITS_HUB_CONFIG=; =test-helpers/account-limits-hub.ts=
+      starts, kills and restarts the hub; =resetAccountLimits= /
+      =seedAccountLimits= take a base URL. The Node mock server of the
+      Electron tests gains =POST /__mock__/account-limits/events= (scripted
+      events to every open stream).
 
 *** Verification
     - test_name: account-limits view model words every view origin (AL41)
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
       description: =toViewLine= for =hub=, =local_fallback= (=fleet= and =own_device=, each reason), =local= and =local_only=; no wording of a fallback reads like the hub's; a list without =view= reads as =local=.
-      status: pending (not implemented)
+      status: passing (2026-10-31; the describe's 9 tests, and in the file's new describe "account-limits view model follows other devices and the hub acknowledgement (AL41)" 4 more: =applyDeviceStatus=, the device named or not, the Refresh outcome and =refresh_pushed=; the file 121/121. The "no wording" test sweeps 6 reasons × 2 scopes × copy time or none × named hub or not, =local= and an unknown origin, under each live mode)
+      falsifying_mutation: the =local_fallback= line made =info=, not a banner, worded "Fleet view from hub …": 4 of the describe red, and the component and page tests below (verified 2026-10-31); =applyRefreshFinished= never waiting for the push: the =refresh_pushed= test red, and the page's (verified 2026-10-31)
     - test_name: AccountLimitsDashboard view banner (AL41)
       file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The banner appears on a =view= event to =local_fallback= with the hub's name and the copy's time, is a status region, and goes on =view= =hub=; =device_status_updated= marks another device's refresh.
-      status: pending (not implemented)
+      status: passing (2026-10-31, the describe's 3 tests: the region is the same element across hub → fallback → hub, =role="status"=, the friendly times "since 11:00" and "as of 10:00", the ⚠ glyph =aria-hidden=; another device's mark and record "on device-b"; the AL16 line under the hub's view while this device's push fails. The file's earlier tests unchanged and green)
+      falsifying_mutation: =role="status"= removed from the region: red (verified 2026-10-31)
     - test_name: account limits page follows the hub and its fallback
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: Playwright against a real daemon and a real hub (the =start-servers.sh= harness extended with a hub process): the page shows the hub's view, the banner when the hub is stopped, and the hub's view again when it is restarted.
-      status: pending (not implemented)
-      allowed_mocks: none (real daemon, real hub, real browser)
+      status: passing (2026-10-31, 1/1 and 3 of 3 repeated runs; the whole spec file 7/7, the AL5–AL44 tests unchanged, against the daemon with the relay installed. The daemon is the harness's =mock_server= with the daemon's real relay; the hub a second =mock_server= with a named key, started, killed (SIGKILL) and restarted on the same port by the test. Run without =start-servers.sh= (disk below 60 GB, see Status): the =mock_server= daemon, =yarn workspace ah-webui-ssr-sidecar run dev= proxying to it, and =playwright test … -g "hub view"= with the harness's environment. The fallback is =own_device= (the harness runs no sync worker), so the assertions are the banner's origin, "Hub al41-hub unreachable", "showing this device's own readings only", the account only the other device used gone and the daemon's registry account listed, a reload still marked, and the hub's line and that account back within 60 s of the restart. An earlier version that also gave the daemon a device id (=--account-limits-device-id=) broke the AL4b assertion of the first test (the daemon then derives its own credential facts), so the harness names none)
+      allowed_mocks: none (real daemon code, real hub code, real browser; the two servers are =mock_server= processes, whose account-limits routes and relay are the production handlers)
+      falsifying_mutation: the =local_fallback= line not a banner: red at the banner's =data-banner= (verified 2026-10-31)
     - test_name: account limits notifications ignore an origin switch
       file: electron-app/tests/account-limits.spec.ts
       description: A pinned account limited before a hub outage and available in the fallback's =snapshot= does not notify; a reading from another device that crosses 90 % does, once.
-      status: pending (not implemented)
+      status: passing (2026-10-31, under =scripts/xvfb-run-test.sh= after =just electron-build-mock-server=, =just electron-build-webui= and =build:dev=; the file 2/2. The app's own feed, notifier, settings store (=config.json= in the user-data directory) and =showNotification= run; =Notification.prototype.show= is replaced by a recorder in the main process (justified in the file header). The scripted stream: the hub's snapshot (limited), =view= =local_fallback= and the copy's snapshot (available), =view= =hub= and the hub's snapshot, another device's =window_updated= at 95 % then 97 %, then a limited → available pair as the end marker; exactly two notifications, "near its limit" and "available", carrying no device id, hub name or percentage)
+      falsifying_mutation: a changed origin not making the next snapshot a baseline: red, an extra "Account available" from the switch (verified 2026-10-31)
+    - test_name: account limits notifications: the hub view (AL41)
+      file: electron-app/src/main/__tests__/account-limits-notifications.test.ts
+      description: Added. The snapshot after a view change is a baseline both ways; a snapshot of another origin is one without a =view= event, and one of the same origin is not; another device's reading notifies once; a reconnected stream's first snapshot is a baseline; the feed passes =view= on and calls =onOpen= only for an opened stream.
+      status: passing (2026-10-31, 5/5; the file 36/36)
+      falsifying_mutation: as above: 2 of the 5 red (verified 2026-10-31)
+    - test_name: the account limits page on the hub view (AL41)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added. The real route over the file's faked =fetch= and =EventSource=: the view line from the snapshot, the banner on a =view= event before the snapshot, the hub's line again; =device_status_updated= re-reads the named account (no list read) and marks its refresh, and an unknown account re-reads the list; a refresh's outcome waits for =refresh_pushed=.
+      status: passing (2026-10-31, 3/3; the file 15/15. The review added 2: a burst of =device_status_updated= is re-read one round at a time, and a page the hub serves itself does not wait for =refresh_pushed=; 5/5 and the file 17/17)
+      falsifying_mutation: the =view= event ignored: red, no banner before the snapshot; =device_status_updated= re-reading the list as before: red, no one-account read (verified 2026-10-31)
+    - test_name: the_mock_hub_follows_its_file
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The mock daemon's hub file: none is no hub, a file is the named hub with its timeout (out of range: the default) and an unchanged file keeps its client, an unparseable one is an unusable hub, a removed one no hub again.
+      status: passing (2026-10-31, 1/1; =cargo nextest=, =AH_TEST_RESOURCE_GUARD=1=)
+    - test_name: regression runs of the packages AL41 touches
+      description: Added. =tsc --noEmit= clean for js-libs/rest-client, webui/shared, webui/app (=tsc -b=) and webui/mock-server; the Electron package's has only the 2 pre-existing errors of =chat-history-gemini.test.ts= (also on origin/agents d0d20848ee, before any AL41 change). =eslint= (Electron with =--max-warnings 0=) and =prettier --check= clean on every touched file. vitest 197/197 (js-libs/rest-client, whose AL5 test "subscribes to the account limits events and parses their data" AL41 extends: =subscribeAccountLimits= listens to =device_status_updated=, =view= and =refresh_pushed= too and passes their data on), 153/153 (webui/shared), 6883/6883 (webui/app; 6885/6885 after the review). Electron unit project 1079/1081: the 2 failures are =automation-rpc.test.ts= ("startSession keeps the Chromium root and primes cookies …", "startSession skips oversized Chromium cookie databases …"), browser-automation tests of a file AL41 does not touch (they fail the same way on d0d20848ee, the merge base before any AL41 change, checked in the review in a scratch worktree). Rust: =cargo fmt --check= and =cargo clippy --all-targets -D warnings= clean on ah-rest-server; ah-rest-server's lib =mock_account_limits= tests 5/5 and its =account_limits_hub_relay= and =account_limits_api= binaries 30/30 under =cargo nextest= (no PostgreSQL leg needed).
+      status: passing (2026-10-31)
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: The harness leg of the Playwright test (=start-servers.sh=, which needs the ephemeral PostgreSQL of the breakage stack).
+      status: pending (not run: disk below 60 GB)
 
 *** Manual steps required
-    NEEDS-LIVE: on the operator's desktop app, pin an account, use it to its
-    limit on an executor, and check the notification; stop the hub and check
-    the banner on the dashboard page.
+    NEEDS-LIVE (the operator, hub and workstation on the new build; reported
+    by origin and wording only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= with the hub up: above the table a
+       quiet line "Fleet view from hub <name> · live", no banner, and an
+       account used only on an executor shows its reading; a row's detail
+       names the device of its last refresh ("Last refresh 2m ago on
+       <device id> via …").
+    2. Press Refresh on one of this workstation's accounts: the line says
+       "… on this device; sending it to the hub…", then "…; the hub has it".
+    3. Stop the hub (=systemctl stop ah-fleet-hub= or its equivalent): within
+       a few seconds the line becomes a warning banner (⚠, amber) naming the
+       hub, "unreachable since <time>" and "showing this device's local copy
+       as of <time>" (or "own readings only" when the copy is older than
+       =fallback-max-age=); a screen reader announces the change. Start the
+       hub again: within about 30 s the banner turns back into the quiet hub
+       line without a reload.
+    4. In the desktop app, with =gui.accountLimitsNotifications= on and an
+       account pinned: use the pinned account to its limit on an executor
+       and check the "near its limit" notification; then stop the hub and
+       start it again, and check that no notification appears for the
+       switch; the dashboard window shows the banner while the hub is down.
 
 *** Modules to Study & Entry Points
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=toSyncLine=, =stateFromList=)
