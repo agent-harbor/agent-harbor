@@ -8,9 +8,13 @@
 
 use crate::agent_session_loop::run_session_viewer;
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
+use crate::switchable::{
+    ActiveUi, CrosstermModeSwitch, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession,
+};
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
 use crate::view::TuiDependencies;
+use crate::view_model::agent_session_model::AgentSessionMsg;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
     GutterConfig, GutterPosition, SessionViewerMsg, SessionViewerViewModel,
@@ -1519,7 +1523,7 @@ async fn feed_direct_session_file_event(
     session: &mut RecordingSession,
     tool_names: &mut HashMap<String, String>,
     projector: &mut ah_agents::NativeSessionApiProjector,
-    client: &mut Option<DaemonEventForwarder>,
+    client: &mut impl SessionEventSink,
     event: &ah_agents::SessionFileEvent,
 ) {
     feed_session_file_event_into_fusion(session, tool_names, event);
@@ -5210,6 +5214,132 @@ fn close_session_hint() -> Option<String> {
         .map(|key| format!(" {key} Close session "))
 }
 
+/// Build the switchable session the live viewer drives: it co-owns the native
+/// view and the Agent Activity view through the same switchable session the
+/// post-record viewer uses, so the footer offers the runtime switch and
+/// `keys:toggle-agent-activity-ui` flips views. The Activity model is fed the
+/// recorder's structured `SessionEvent` stream (`live_view_events_rx`); it has
+/// no composer, since input to the agent is typed in its own TUI.
+///
+/// Boxed, and built outside [`execute`]: both view models are large, and
+/// keeping them inline in `execute`'s future (and its debug-build poll frame)
+/// overflows the entrypoint stack of the `ah <agent>` launch path.
+#[inline(never)]
+fn build_live_switchable_session(
+    native: crate::view_model::session_viewer_model::SessionViewerViewModel,
+    viewer_config: &ViewerConfig,
+    settings: &crate::Settings,
+    autocomplete: Arc<AutocompleteDependencies>,
+    theme: &Theme,
+    live_config: TerminalConfig,
+    agent_display_name: Option<String>,
+) -> Box<SwitchableSession> {
+    let mut activity = crate::agent_session_loop::build_agent_activity_view_model(
+        viewer_config,
+        settings.clone(),
+        Some(autocomplete),
+        theme.clone(),
+    );
+    activity.set_show_task_entry(false);
+    Box::new(SwitchableSession::for_live_recording(
+        native,
+        activity,
+        live_config,
+        settings.clone(),
+        theme.clone(),
+        agent_display_name,
+    ))
+}
+
+/// Render the live viewer's active view: the agent's terminal (its row metadata
+/// refreshed with auto-follow first, so it is current whenever it is shown) or
+/// the Agent Activity view.
+fn render_live_viewer(
+    switchable: &mut SwitchableSession,
+    viewer_config: &ViewerConfig,
+    terminal: &mut RatatuiTerminal,
+) -> std::io::Result<()> {
+    update_row_metadata_with_autofollow(switchable.native_mut(), viewer_config);
+    switchable.render(terminal)
+}
+
+/// Whether the live viewer hands `key` to the switchable session rather than
+/// to its own native-view key handling: every key while the Agent Activity
+/// view is shown, and the `keys:toggle-agent-activity-ui` press on the native
+/// view (unless the instruction overlay, which takes every key, is open).
+fn live_viewer_routes_key_to_switch(
+    switchable: &mut SwitchableSession,
+    key: crossterm::event::KeyEvent,
+) -> bool {
+    if !matches!(
+        key.kind,
+        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+    ) {
+        // A release never reaches the agent either; the Activity view ignores it.
+        return switchable.active().is_activity();
+    }
+    switchable.active().is_activity()
+        || (!switchable.native().task_entry_visible && switchable.key_resolves_toggle(key))
+}
+
+/// Dispatch a key the live viewer routed to the switchable session
+/// ([`live_viewer_routes_key_to_switch`]). The toggle flips views; other keys
+/// drive the Agent Activity view. The Activity view's dismiss / dashboard
+/// request returns to the agent's terminal: in the live recorder, leaving the
+/// AH view must never close the session (that is
+/// `keys:close-session-to-dashboard`).
+fn handle_live_switch_key(switchable: &mut SwitchableSession, key: crossterm::event::KeyEvent) {
+    if !matches!(
+        key.kind,
+        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+    ) {
+        return;
+    }
+    let mut switch = CrosstermModeSwitch;
+    match switchable.handle_key(key, &mut switch) {
+        Ok(SwitchKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
+                warn!(%error, "Failed to return the live viewer to the agent's terminal");
+            }
+        }
+        Ok(outcome) => trace!(?outcome, "live viewer: switchable key handled"),
+        Err(error) => warn!(%error, "live viewer: runtime UI switch failed"),
+    }
+}
+
+/// Offer a left click to the switchable session first: a click on the footer
+/// switch affordance flips views, and while the Agent Activity view is shown
+/// every click is that view's. Returns whether the click was consumed, i.e.
+/// must not reach the native view's selection / gutter handling.
+fn handle_live_switch_click(switchable: &mut SwitchableSession, column: u16, row: u16) -> bool {
+    let was_activity = switchable.active().is_activity();
+    let mut switch = CrosstermModeSwitch;
+    match switchable.handle_mouse_click(column, row, &mut switch) {
+        Ok(SwitchMouseOutcome::Toggled) => true,
+        Ok(SwitchMouseOutcome::Activity(Some(AgentSessionMsg::QuitRequested))) => {
+            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
+                warn!(%error, "Failed to return the live viewer to the agent's terminal");
+            }
+            true
+        }
+        Ok(_) => was_activity,
+        Err(error) => {
+            warn!(%error, "live viewer: runtime UI switch failed");
+            true
+        }
+    }
+}
+
+/// The recorded agent's concise display name (e.g. "Claude", "Codex") from
+/// `--agent-software`, naming the destination TUI in the Agent Activity view's
+/// footer switch affordance; `None` (⇒ "Switch to Native TUI") when unknown.
+fn recorded_agent_short_name(args: &RecordArgs) -> Option<String> {
+    args.agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .map(|software| software.short_display_name().to_string())
+}
+
 /// Whether this recording is non-interactive, logged once with the reason.
 ///
 /// The decision belongs here rather than inside the recorder: this is the
@@ -6230,13 +6360,45 @@ impl DaemonEventForwarder {
     }
 }
 
-async fn send_sse_event(
-    daemon_client: &mut Option<DaemonEventForwarder>,
-    event: SessionEvent,
-) -> Result<()> {
-    if let Some(client) = daemon_client {
-        client.send(event);
+/// A destination for the structured `SessionEvent`s the recorder emits besides
+/// the AHR (which `write_session_event_record` writes).
+trait SessionEventSink {
+    fn deliver(&mut self, event: SessionEvent);
+}
+
+impl SessionEventSink for Option<DaemonEventForwarder> {
+    fn deliver(&mut self, event: SessionEvent) {
+        if let Some(client) = self {
+            client.send(event);
+        }
     }
+}
+
+/// The recorder's structured-event fan-out: the daemon projection, when one is
+/// connected, and the live viewer's Agent Activity view, when the viewer runs
+/// (`specs/ah-agent-record.md` §6.0.2: the hidden Activity model keeps
+/// ingesting the structured stream). The live-view channel is unbounded and
+/// created before the first event, so events emitted before the viewer exists
+/// are buffered and the Activity view catches up from them.
+struct RecorderEventSinks {
+    daemon: Option<DaemonEventForwarder>,
+    live_view: Option<mpsc::UnboundedSender<SessionEvent>>,
+}
+
+impl SessionEventSink for RecorderEventSinks {
+    fn deliver(&mut self, event: SessionEvent) {
+        if let Some(tx) = &self.live_view {
+            // A closed receiver means the viewer is gone; nothing to tell it.
+            if tx.send(event.clone()).is_err() {
+                self.live_view = None;
+            }
+        }
+        self.daemon.deliver(event);
+    }
+}
+
+async fn send_sse_event(sink: &mut impl SessionEventSink, event: SessionEvent) -> Result<()> {
+    sink.deliver(event);
     Ok(())
 }
 
@@ -7963,7 +8125,7 @@ async fn start_passthrough_anti_halting(
 /// REST server's event replay and analytics read it, and to the daemon.
 async fn record_anti_halting_event(
     session: &RecordingSession,
-    daemon_client: &mut Option<DaemonEventForwarder>,
+    daemon_client: &mut impl SessionEventSink,
     agent_event_idx: &mut u32,
     event: SessionEvent,
 ) {
@@ -9686,7 +9848,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // PtyData/PtyResize/ExitStatus framing fanned out by the REST
     // server's TaskSocketHub for terminal followers, plus inbound
     // InjectInput / Signal messages from the task manager.
-    let mut daemon_client: Option<DaemonEventForwarder> = if args.task_manager_socket.is_some() {
+    let daemon = if args.task_manager_socket.is_some() {
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
         Some(DaemonEventForwarder::new(open_daemon_session_client(
             &session_id,
@@ -9694,6 +9856,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         )))
     } else {
         None
+    };
+    // The live viewer's Agent Activity view is fed the same structured stream
+    // (§6.0.2). Created now, before the first event, so it can catch up.
+    let (live_view_event_tx, mut live_view_events_rx) = if args.headless {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::unbounded_channel::<SessionEvent>();
+        (Some(tx), Some(rx))
+    };
+    let mut daemon_client = RecorderEventSinks {
+        daemon,
+        live_view: live_view_event_tx,
     };
 
     if let Some(event) = session_metadata_event(&args) {
@@ -10562,7 +10736,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     });
 
     // Send initial status event if SSE streaming is enabled
-    if daemon_client.is_some() {
+    if daemon_client.daemon.is_some() {
         let status_event = recorder_status_event(ah_domain_types::TaskState::Running);
         debug!(
             "Sending initial status event via DaemonSessionClient: {:?}",
@@ -10817,6 +10991,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // to the terminal, but we set the flag here too for clarity and in
         // case the viewer setup path ever runs independently.
         config.bracketed_paste = true;
+        let live_config = config.clone();
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
@@ -10832,7 +11007,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // agent's (HL22).
         view_model.close_session_hint = close_session_hint();
 
-        Some((view_model, viewer_config, terminal))
+        // The live viewer co-owns the native view and the Agent Activity view
+        // (`specs/ah-agent-record.md` §6.0.2 / §6.0.4).
+        let switchable = build_live_switchable_session(
+            view_model,
+            &viewer_config,
+            &deps.settings,
+            autocomplete_dependencies.clone(),
+            &theme,
+            live_config,
+            recorded_agent_short_name(&args),
+        );
+
+        Some((switchable, viewer_config, terminal))
     } else {
         // Headless mode: no viewer, no terminal setup
         None
@@ -10962,12 +11149,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut overlay_viewer: Option<ViewerBundle> = None;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
-    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-        update_row_metadata_with_autofollow(view_model, viewer_config);
-        let recorded_dims = view_model.recording_dims();
-        if let Err(e) = terminal.draw(|f| {
-            render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
-        }) {
+    if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
+        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
             error!("Failed to render initial viewer frame: {}", e);
         }
     }
@@ -11089,7 +11272,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             } => {
                 if let Some(event) = input_event {
                     // Only process input events if we have a viewer.
-                    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                         needs_redraw = true;
                         match event {
                             Event::Key(key) => {
@@ -11098,7 +11281,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     key_code = ?key.code,
                                     modifiers = ?key.modifiers,
                                     key_kind = ?key.kind,
-                                    focus_element = ?view_model.focus_element,
+                                    focus_element = ?switchable.native().focus_element,
+                                    active_ui = ?switchable.active(),
                                     "Key event received in recorder"
                                 );
 
@@ -11111,7 +11295,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // recorder's own key for closing a running session, so
                                 // that ESC stays the agent's (HL22 of the Host-Home
                                 // Launch Composition milestones).
-                                if !view_model.task_entry_visible && closes_session_to_dashboard(&key) {
+                                if !switchable.native().task_entry_visible && closes_session_to_dashboard(&key) {
                                     info!(
                                         "close-session-to-dashboard pressed, switching focus to dashboard and exiting recorder"
                                     );
@@ -11126,7 +11310,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     break;
                                 }
 
-                                if key.code == crossterm::event::KeyCode::Esc {
+                                // The runtime UI switch (`specs/ah-agent-record.md`
+                                // §6.0.2): the toggle key flips between the agent's
+                                // terminal and the Agent Activity view, and while the
+                                // Activity view is shown every key is that view's —
+                                // none reaches the agent or the native view.
+                                if live_viewer_routes_key_to_switch(switchable, key) {
+                                    handle_live_switch_key(switchable, key);
+                                    forward_to_pty = false;
+                                    call_view_model_update = false;
+                                }
+                                let view_model = switchable.native_mut();
+
+                                if call_view_model_update && key.code == crossterm::event::KeyCode::Esc {
                                     // ESC (`specs/ah-agent-record.md` § "Keys in the live
                                     // recorder"; HL22): it dismisses the recorder's own
                                     // overlay or search when one is open, closes the
@@ -11242,7 +11438,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Mouse(mouse_event) => {
+                                // A click on the footer switch affordance flips
+                                // views; the Agent Activity view owns every mouse
+                                // event while it is shown.
+                                let consumed = (matches!(
+                                    mouse_event.kind,
+                                    MouseEventKind::Down(MouseButton::Left)
+                                ) && handle_live_switch_click(
+                                    switchable,
+                                    mouse_event.column,
+                                    mouse_event.row,
+                                )) || switchable.active().is_activity();
+                                let view_model = switchable.native_mut();
                                 match mouse_event.kind {
+                                    _ if consumed => {}
                                     MouseEventKind::Down(MouseButton::Left) => {
                                         // Gutter click handling for snapshot navigation
                                         handle_mouse_click_for_view(
@@ -11334,7 +11543,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Paste(text) => {
-                                if view_model.task_entry_visible {
+                                let activity_shown = switchable.active().is_activity();
+                                let view_model = switchable.native_mut();
+                                if activity_shown {
+                                    // The Agent Activity view has no composer and
+                                    // keys there never reach the agent.
+                                    debug!("Paste ignored while the Agent Activity view is shown");
+                                } else if view_model.task_entry_visible {
                                     // Route paste to the task entry text field when the
                                     // instruction overlay is focused. Normalize line endings
                                     // because tmux converts \n → \r in raw-mode terminals.
@@ -11617,7 +11832,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 if let Some((paste, pending)) =
                     tui_injection.handle_event(event, std::time::Instant::now(), screen)
                 {
-                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                        let view_model = switchable.native_mut();
                         view_model.refocus_on_agent_input();
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
@@ -11643,7 +11859,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         "Received injected input from task manager ({} bytes)",
                         bytes.len()
                     );
-                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                        let view_model = switchable.native_mut();
                         view_model.refocus_on_agent_input();
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
@@ -11773,6 +11990,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     // The monitor is gone: stop polling its channel.
                     None => anti_halting_events_rx = None,
+                }
+            }
+            // The structured `SessionEvent` stream, for the live viewer's Agent
+            // Activity view (§6.0.2): ingested whichever view is shown, so the
+            // Activity view is caught up whenever it is opened.
+            live_view_event = async {
+                if let Some(rx) = live_view_events_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    future::pending().await
+                }
+            } => {
+                match live_view_event {
+                    Some(event) => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            // Also redraws the native footer's `Context: N%`.
+                            if switchable.feed_contract_session_event(event) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    None => live_view_events_rx = None,
                 }
             }
             // HD-AREQ2: a session-silence incident — a session fact, written
@@ -11995,7 +12234,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
 
                         // Send exit status event if SSE streaming is enabled
-                        if daemon_client.is_some() {
+                        if daemon_client.daemon.is_some() {
                             use ah_domain_types::TaskState;
                             let status_event = recorder_status_event(if code == Some(0) {
                                 TaskState::Completed
@@ -12662,12 +12901,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
 
         if needs_redraw {
-            if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-                update_row_metadata_with_autofollow(view_model, viewer_config);
-                let recorded_dims = view_model.recording_dims();
-                if let Err(e) = terminal.draw(|f| {
-                    render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
-                }) {
+            if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
+                if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
                     error!("Failed to render viewer: {}", e);
                 }
             } else if record_mode == RecordMode::Overlay {
@@ -12913,6 +13148,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // in ManuallyDrop so its Drop (which can panic when stdout is closed) never
     // runs. We rely on cleanup_terminal() for all terminal state restoration.
     drop(viewer_setup);
+    // The live view is gone: later session events go to the daemon only.
+    drop(live_view_events_rx);
 
     // Drop the overlay viewer (headless+overlay mode) before terminal cleanup.
     // If overlay was active when recording ended, leave alternate screen first.
@@ -13071,11 +13308,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // affordance from the recorder's agent software (e.g. "Codex",
             // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise
             // form so the label plus the trailing footer status both fit.
-            agent_display_name: args
-                .agent_software
-                .as_deref()
-                .and_then(|value| value.parse::<AgentSoftware>().ok())
-                .map(|software| software.short_display_name().to_string()),
+            agent_display_name: recorded_agent_short_name(&args),
             // Post-record playback is not attached to a live in-process follower.
             live_pty_rx: None,
             keystroke_tx: None,
@@ -13098,7 +13331,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     info!(ahr_file = ?out_file, "Recording complete");
 
     // Drain any pending SessionEvents to the daemon before returning.
-    if let Some(client) = daemon_client.take() {
+    if let Some(client) = daemon_client.daemon.take() {
         let _ = client.close().await;
     }
 

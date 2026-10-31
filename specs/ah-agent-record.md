@@ -360,6 +360,28 @@ events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
 [`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
 catch-up path the WebUI uses.
 
+**The live recorder offers the switch too.** The viewer `ah agent record`
+shows while it records (and so every `ah <agent>` launch that records the same
+way, e.g. `ah claude`) co-owns both views exactly like the post-record viewer,
+through the same switchable session and compositor (§6.0.4): it starts on the
+native view, whose footer shows "`<key> Switch to AH TUI`", and its Agent
+Activity view names the recorded agent from `--agent-software` (concise form,
+e.g. `F4 Switch to Claude TUI`). The Agent Activity model is built when the
+recording starts and is fed every structured `SessionEvent` the recorder emits
+(the stream it forwards to the daemon), buffered from the first event, so it is
+caught up whenever it is opened and follows live afterwards; the native
+`TerminalState` keeps ingesting PTY output while the Activity view is shown.
+While the native view is active, keys keep their live meaning (see "Keys in the
+live recorder" below); only the toggle key is taken from the agent. While the
+Activity view is active, keys drive that view and are not written to the agent;
+its dismiss (`Esc`) and `keys:focus-dashboard` return to the native view rather
+than leaving the recorder, and `keys:close-session-to-dashboard` still closes
+the session from either view. The live Activity view has no task-entry
+composer: input to the agent is typed in its own TUI. The live recorder keeps the primary screen and
+leaves the mouse to the terminal in **both** views, so a switch changes no
+terminal mode. The headless overlay (`--no-viewer` with the overlay key) is a
+separate, read-only native view and does not offer the switch.
+
 **Presence of the switch depends on there being a native view.** The switch
 affordance and toggle exist **only when the session has a native third-party
 TUI** to flip to — i.e. the record/replay path (`ah agent record`, `.ahr`

@@ -26,7 +26,10 @@
 
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use std::path::Path;
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+use std::path::PathBuf;
 
 /// The kind of OS gate on screen capture that applies on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,7 +80,11 @@ impl ScreenCaptureGate {
 /// environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionKind {
+    // Detected only by the Linux branch; the other platforms' builds name them
+    // in the shared gate table and its tests.
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     Wayland,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     X11,
     Unknown,
 }
@@ -125,11 +132,13 @@ pub(crate) fn gate_for(
 /// directory is evidence that a portal (which carries the ScreenCast
 /// interface) is installed. Matched without contacting the session bus, which
 /// `ah health` must not do.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 const PORTAL_SERVICE_FILE: &str = "org.freedesktop.portal.Desktop.service";
 
 /// Whether a desktop portal service file is present under any of `data_dirs`
 /// (each `<dir>/dbus-1/services/<service>`). Pure over its input so a test can
 /// point it at an invented directory tree rather than the host's.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub(crate) fn portal_present_in(data_dirs: &[PathBuf]) -> bool {
     data_dirs.iter().any(|dir| {
         let path = dir.join("dbus-1").join("services").join(PORTAL_SERVICE_FILE);
@@ -141,6 +150,7 @@ pub(crate) fn portal_present_in(data_dirs: &[PathBuf]) -> bool {
 /// environment, with the spec's defaults filled in
 /// (<https://specifications.freedesktop.org/basedir-spec/latest/>). Reads only
 /// environment variables, never the display or the session bus.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn xdg_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -161,6 +171,7 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
 
 /// The desktop session kind, from `XDG_SESSION_TYPE` with `WAYLAND_DISPLAY` as
 /// a fallback hint. Reads only environment variables.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn detect_session() -> SessionKind {
     match std::env::var("XDG_SESSION_TYPE").ok().as_deref().map(str::trim) {
         Some("wayland") => SessionKind::Wayland,

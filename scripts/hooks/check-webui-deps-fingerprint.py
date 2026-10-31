@@ -17,8 +17,9 @@ after the push. bd442f4bee added a devDependency to `electron-app/package.json`
 on `agents` with neither a lockfile update nor a repin, and nothing on the
 way to the push said so. This recomputes the same fingerprint in Python --
 no Nix evaluation, a dozen file reads -- and compares it with the pin, so the
-mismatch shows at `git commit` / `git push`, where the repin procedure (the
-comments above `outputHash` in `nix/webui-csr.nix`) is the next step.
+mismatch shows at `git commit`, where `just repin-webui-deps` is the next
+step. The push is gated by `check-webui-deps-pin.py`, which has Nix evaluate
+the pushed commit rather than recompute the working tree's.
 
 The JSON encoding mirrors Nix's `builtins.toJSON` for a list of strings:
 compact separators, `"` and `\\` escaped, control characters escaped
@@ -99,12 +100,10 @@ def main() -> int:
         f"  expected fingerprint {expected}\n"
         f"  computed fingerprint {actual}\n"
         "Every Nix build of the WebUI (and of `ah`) fails at evaluation until it is.\n"
-        "Repin the way nix/webui-csr.nix documents: bring yarn.lock up to date\n"
-        "(`yarn install`), set expectedDependencyManifestFingerprint to the computed\n"
-        "value, set the cache's outputHash to lib.fakeHash, build\n"
-        "`.#webui-csr-deps` and pin the hash it reports, and move\n"
-        "EXPECTED_FINGERPRINT / EXPECTED_CACHE_HASH in\n"
-        "tests/webui_csr_deps_contract.py in the same commit.",
+        "Repin the fingerprint and the fixed-output cache together:\n"
+        "    just repin-webui-deps\n"
+        "(it updates yarn.lock, both pins in nix/webui-csr.nix and their copies in\n"
+        "tests/webui_csr_deps_contract.py), then commit those files together.",
         file=sys.stderr,
     )
     return 1

@@ -7361,6 +7361,12 @@ build-docker-admin-api:
 build-webui-csr-embed:
     ./scripts/build-webui-csr-embed.sh
 
+# Repin the WebUI dependency fingerprint and fixed-output Yarn cache together
+# (nix/webui-csr.nix) after a manifest, yarn.lock or platform-pin change. The
+# `webui-deps-pin` pre-push hook refuses a push that needs this.
+repin-webui-deps:
+    ./scripts/repin-webui-deps.sh
+
 # Verify the embedded WebUI bundle exists and is usable. Use as a release/deploy
 # preflight before building or pinning an `agent-harbor` revision that a hosted
 # deployment will serve. Fails loudly instead of shipping a WebUI-less binary.

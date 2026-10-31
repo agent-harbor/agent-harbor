@@ -2555,6 +2555,8 @@ async fn missing_interpreter_scenario() -> anyhow::Result<()> {
     let bin = temp.path().join("bin");
     fs::create_dir_all(&bin)?;
     for shell in ["sh", "bash"] {
+        // Linked into the execution PATH on Unix only.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let found = which_on_path(shell).ok_or_else(|| anyhow::anyhow!("no {shell} on PATH"))?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&found, bin.join(shell))?;

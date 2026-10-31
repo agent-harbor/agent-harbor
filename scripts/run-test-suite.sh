@@ -330,6 +330,9 @@ cleanup_test_suite() {
   if ! "$(dirname "$0")/check-test-tmux-servers.sh" exit && [[ "$status" -eq 0 ]]; then
     status=1
   fi
+  if [[ -n "${_owned_off_drive_tmpdir:-}" ]]; then
+    rm -rf "$(cygpath -u "$_owned_off_drive_tmpdir")" 2>/dev/null || true
+  fi
   if [[ -n "${_real_agent_homes_state+set}" ]]; then
     if ! printf '%s\n' "$_real_agent_homes_state" |
       "$(dirname "$0")/check-real-agent-homes.sh" verify &&
@@ -602,6 +605,63 @@ if [[ -n "${_wt_root:-}" ]]; then
   export XDG_CACHE_HOME="${AH_TEST_XDG_CACHE_HOME:-$AH_TEST_TMPDIR/xdg-cache}"
   export XDG_DATA_HOME="${AH_TEST_XDG_DATA_HOME:-$AH_TEST_TMPDIR/xdg-data}"
   export XDG_STATE_HOME="${AH_TEST_XDG_STATE_HOME:-$AH_TEST_TMPDIR/xdg-state}"
+  # Windows keeps per-user state under `%LOCALAPPDATA%` and `%APPDATA%`, which
+  # `AH_HOME` and the XDG variables do not move: the shared AgentHarborFS mount
+  # (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`, served by a host that outlives
+  # the test that started it), browser profiles, agent package caches
+  # (`copilot`, `amp`), `ah\git-worktrees`. A suite run on the developer's
+  # environment mounted their worktree there and left the host running. Both
+  # are pointed into the run's temp dir, unless the caller names them for the
+  # suite with `AH_TEST_LOCALAPPDATA` / `AH_TEST_APPDATA`.
+  #
+  # The toolchain's own caches stay where they are, pinned through each tool's
+  # documented override when the caller has not set one: npm, Yarn, pip, uv and
+  # Go keep their package caches, repro its tool store, Playwright its
+  # browsers, gh its login, Python its user site. Without the pins a run
+  # re-downloads them (and cannot, offline). `CARGO_HOME` and `RUSTUP_HOME`
+  # default under `%USERPROFILE%`, which is not moved.
+  if ((_is_windows)); then
+    _real_localappdata="${LOCALAPPDATA:-}"
+    _real_appdata="${APPDATA:-}"
+    _pin_tool_dir() { # <variable> <directory>: export the variable when unset and the directory exists
+      if [[ -z "${!1:-}" && -n "$2" && -d "$(cygpath -u "$2")" ]]; then
+        export "$1=$2"
+      fi
+    }
+    if [[ -n "$_real_localappdata" ]]; then
+      _pin_tool_dir npm_config_cache "$_real_localappdata\\npm-cache"
+      _pin_tool_dir YARN_CACHE_FOLDER "$_real_localappdata\\Yarn\\Cache"
+      _pin_tool_dir PIP_CACHE_DIR "$_real_localappdata\\pip\\cache"
+      _pin_tool_dir UV_CACHE_DIR "$_real_localappdata\\uv\\cache"
+      _pin_tool_dir GOCACHE "$_real_localappdata\\go-build"
+      _pin_tool_dir PLAYWRIGHT_BROWSERS_PATH "$_real_localappdata\\ms-playwright"
+      _pin_tool_dir REPRO_STORE_ROOT "$_real_localappdata\\repro\\store"
+    fi
+    if [[ -n "$_real_appdata" ]]; then
+      _pin_tool_dir GH_CONFIG_DIR "$_real_appdata\\GitHub CLI"
+      _pin_tool_dir PYTHONUSERBASE "$_real_appdata\\Python"
+    fi
+    # Tests that need a second drive (the Windows sandbox's shim logs must not
+    # sit on the drive it redirects) used to find one as `%LOCALAPPDATA%\Temp`,
+    # i.e. in the developer's profile, and left their logs and fixtures there.
+    # Give them a scratch directory of this run on the profile's drive instead,
+    # outside the profile, when that drive differs from the run's; it is
+    # removed when the run ends. A caller can name another one with
+    # `AH_TEST_OFF_DRIVE_TMPDIR`.
+    _run_drive="$(cygpath -w "$AH_TEST_TMPDIR" | cut -c1 | tr '[:lower:]' '[:upper:]')"
+    _profile_drive="$(printf '%s' "$_real_localappdata" | cut -c1 | tr '[:lower:]' '[:upper:]')"
+    if [[ -z "${AH_TEST_OFF_DRIVE_TMPDIR:-}" && -n "$_profile_drive" && "$_profile_drive" != "$_run_drive" ]]; then
+      _owned_off_drive_tmpdir="$_profile_drive:\\ah-temp-offdrive\\$(basename "$AH_TEST_TMPDIR")"
+      if mkdir -p "$(cygpath -u "$_owned_off_drive_tmpdir")" 2>/dev/null; then
+        export AH_TEST_OFF_DRIVE_TMPDIR="$_owned_off_drive_tmpdir"
+      else
+        unset _owned_off_drive_tmpdir
+      fi
+    fi
+    export LOCALAPPDATA="${AH_TEST_LOCALAPPDATA:-$(cygpath -w "$AH_TEST_TMPDIR/localappdata")}"
+    export APPDATA="${AH_TEST_APPDATA:-$(cygpath -w "$AH_TEST_TMPDIR/appdata")}"
+    mkdir -p "$(cygpath -u "$LOCALAPPDATA")" "$(cygpath -u "$APPDATA")"
+  fi
   mkdir -p \
     "$AH_HOME" \
     "$(dirname "$AH_DAEMON_CONTROL_SOCK")" \
@@ -621,6 +681,10 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
   echo "XDG_DATA_HOME=$XDG_DATA_HOME"
   echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+  if ((_is_windows)); then
+    echo "LOCALAPPDATA=$LOCALAPPDATA"
+    echo "APPDATA=$APPDATA"
+  fi
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────
