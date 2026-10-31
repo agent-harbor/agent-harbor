@@ -2526,6 +2526,22 @@
       socket is =ahtt-<pid>-…= and whose owner PID no longer exists, after a
       5 s grace for the watchdogs; the default socket and every other socket
       never match.
+    - [X] Follow-up (2026-10-31, DAEMONLEAK): a killed or careless test
+      leaves no daemon. Three =ah daemon serve= processes from 2026-10-29/30
+      runs were found serving deleted scratch homes: =ah= auto-spawns its
+      daemon detached under the test's HOME, outside the test's process
+      group. A path-based sweep was drafted on 2026-10-31 and not landed:
+      2026-11-05 (=f306b9eba3=) closed the same gap more strongly. A daemon
+      started under the suite binds itself to the wrapper's identity and to
+      its own home and PID-file directory, and shuts down when either goes,
+      even after a SIGKILL of the whole run
+      (=crates/ah-cli/src/daemon/test_run_binding.rs=,
+      =specs/Auto-Daemonization.md= § "Test-run binding").
+      =scripts/check-test-daemons.sh=, run by =scripts/run-test-suite.sh= at
+      exit before its silent process cleanup, fails the run naming each
+      daemon of this run (by =AH_TEST_SUITE_RUN_ID=, never by path) that
+      outlived the grace, and stops it. Its tests are
+      =crates/cargo-test-catalog/tests/check_test_daemons.rs=.
 
 *** Verification
     - Guard design. As for HL14, the writer is an =ah= child of a test, so
