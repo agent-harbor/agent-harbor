@@ -221,6 +221,18 @@ It joins three things that exist and re-models none:
 It mints nothing: the credential written is the selected account's own sealed `claudeAiOauth`. No
 login automation, no browser OAuth.
 
+**The credential form decides the mechanism.** A claude.ai login (`claudeAiOauth`) is what the
+directory's store holds, so that is what a rotation writes. A `claude setup-token`
+(`CLAUDE_CODE_OAUTH_TOKEN`) is **not** of that shape — `ah agent start` refuses to write the bare
+token into `.credentials.json` for exactly that reason — and it outranks the stored login anyway
+([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) § Precedence). So
+a setup-token account is selected and reported with the variable to set, and the directory's login
+is left untouched; `--json` says `credentialForm: "setup-token"`, `deliveredBy:
+"CLAUDE_CODE_OAUTH_TOKEN"`, `wroteTo: "environment"` and `changed: false`. An already-running
+instance does not adopt an environment change, so such an account needs the instance started with
+it set. An API key is neither form and is refused: it is presented by the proxy, not by a
+configuration directory's login.
+
 `--account <LABEL>` overrides the pick and rotates to exactly that account — a registry name, an
 alias, or `claude:<name>`. **The explicit choice wins**: an account the policy would have passed
 over, or one the store says is out of quota right now, is still written, each with a warning saying

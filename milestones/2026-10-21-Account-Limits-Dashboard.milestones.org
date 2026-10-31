@@ -7849,6 +7849,15 @@
       - Linux and the macOS fallback: =<dir>/.credentials.json=, mode 0600,
         replaced atomically, with =claudeAiOauth= set and every other member
         (notably =mcpOAuth=) preserved.
+    - [ ] **The credential form decides the mechanism.** A claude.ai login
+      (=claudeAiOauth=) is what the directory's store holds, so that is what
+      a rotation writes. A =claude setup-token= (=CLAUDE_CODE_OAUTH_TOKEN=)
+      is **not** of that shape — =ah agent start= already refuses to write
+      the bare token there — and it outranks the stored login anyway
+      (§ Precedence), so such an account is selected and reported with the
+      variable to set, and the directory's login is left untouched. An API
+      key is neither and is refused: it is presented by the proxy, not by a
+      configuration directory's login.
     - [ ] **The credential** comes from the operator's own store: the
       selected account's sealed =claudeAiOauth=
       (=ah_credentials::storage::read_account_credentials=, the shape
@@ -7879,6 +7888,10 @@
       writes but reports the override; with none set, it does not.
     - Idempotence: rotating to the account that is already active is a no-op
       that says so.
+    - The credential forms: a login, a setup token and an API key are told
+      apart (including a payload holding both, which rotates by its login);
+      a setup-token account is selectable rather than refused, reports the
+      environment outcome, and writes nothing.
     - The override: a name, an alias and =claude:<name>= all resolve; an
       account that is not in the registry is refused and the error names what
       is; an inactive account and an out-of-quota account are each rotated to
