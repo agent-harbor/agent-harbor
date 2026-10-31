@@ -177,6 +177,7 @@ impl ManualRefresh {
                     started_at_ms: run.started_at_ms,
                     collector: Some(run.collector.to_string()),
                     trigger: run.trigger.as_str().to_string(),
+                    device_id: None,
                 });
             }
         }
@@ -186,6 +187,7 @@ impl ManualRefresh {
                 started_at_ms: *accepted_at_ms,
                 collector: None,
                 trigger: refresh_trigger::MANUAL.to_string(),
+                device_id: None,
             });
             // The operator's refresh started when its POST was accepted.
             if *accepted_at_ms < entry.started_at_ms {
@@ -573,6 +575,8 @@ pub fn last_refresh_view(record: &LastRefresh) -> AccountLastRefresh {
                 called: attempt.called,
             })
             .collect(),
+        // The routes fill the daemon's own device (milestone AL39).
+        device_id: None,
     }
 }
 

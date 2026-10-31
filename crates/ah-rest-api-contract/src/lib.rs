@@ -665,7 +665,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountResetCredits,
             account_limits::AccountPacing,
             account_limits::AccountLimitEtas,
-            account_limits::AccountLimitEta
+            account_limits::AccountLimitEta,
+            account_limits::AccountCredentialFactsUpload,
+            account_limits::AccountLimitsRoster,
+            account_limits::AccountLimitsRosterAccount,
+            account_limits::AccountLimitsDeviceStatus,
+            account_limits::AccountLimitsDeviceCollector,
+            account_limits::AccountLimitsDeviceRefreshing,
+            account_limits::AccountLimitsDeviceRefreshRecord,
+            account_limits::AccountLimitsDeviceStatusUpdated
         ))
     )]
     struct ApiDoc;

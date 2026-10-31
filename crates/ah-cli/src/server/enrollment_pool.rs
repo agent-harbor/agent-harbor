@@ -2602,6 +2602,7 @@ impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTra
                 Ok(ah_rest_api_contract::AccountLimitObservationsAck {
                     acked_through_seq: reported.acked_through_seq,
                     clock_skew_ms: reported.clock_skew_ms,
+                    accepted: reported.accepted,
                 })
             }
             ControlMessage::AccountLimitObservationsRefused(refused) => {
@@ -2706,6 +2707,7 @@ mod report_answer_tests {
             ControlMessage::AccountLimitObservationsReported(AccountLimitObservationsReported {
                 acked_through_seq: 4,
                 clock_skew_ms: 0,
+                accepted: Vec::new(),
             });
         assert_eq!(
             decode_report_answer(&encoded(reported.clone())).expect("reported"),

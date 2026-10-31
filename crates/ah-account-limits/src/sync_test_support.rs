@@ -14,12 +14,23 @@
 //!   it sends (`sent_at_ms`) and records against, which is what a device with
 //!   a wrong clock does.
 //!
-//! Both are read only in a build with the `test-support` feature, which only
+//! * **The round period** (milestone AL39). A test that shows a reading
+//!   reaches the hub on its write, not on the next round, raises the sync
+//!   worker's round period through [`ROUND_PERIOD_OVERRIDE_ENV`], so a push
+//!   that waited for the round would miss the test's deadline.
+//! * **An older hub** (milestone AL39). A hub that predates AL39 ignores the
+//!   batch's `facts`, `roster` and `device_status` and names none of them in
+//!   its acknowledgement; a `test-support` hub given
+//!   [`HUB_IGNORES_BATCH_MEMBERS_ENV`] does the same, so the device's
+//!   `hub_partial` state is tested against a real process.
+//!
+//! All are read only in a build with the `test-support` feature, which only
 //! test builds enable (`ah-cli`'s dev-dependency, `ah-cli`'s
 //! `account-limits-test-support` feature for the test recipes' `ah`). A
-//! shipped daemon reads neither: a device id chosen by the environment would
-//! let a process post under another device's identity, and a clock offset
-//! would make it misreport its observations.
+//! shipped daemon reads none: a device id chosen by the environment would
+//! let a process post under another device's identity, a clock offset would
+//! make it misreport its observations, and a hub that drops what devices push
+//! would lose their facts.
 
 /// Environment variable naming the device id a `test-support` daemon uses
 /// for its account limits (1-128 lowercase hexadecimal characters).
@@ -28,6 +39,15 @@ pub const DEVICE_ID_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_DEVICE_ID";
 /// Environment variable holding the milliseconds a `test-support` daemon's
 /// sync worker adds to its clock (may be negative).
 pub const CLOCK_OFFSET_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_CLOCK_OFFSET_MS";
+
+/// Environment variable holding the milliseconds between two sync rounds of a
+/// `test-support` daemon's worker, in place of the 5 s floor (milestone AL39).
+pub const ROUND_PERIOD_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_SYNC_ROUND_MS";
+
+/// Environment variable that makes a `test-support` hub ignore a batch's
+/// AL39 members (`facts`, `roster`, `device_status`) and acknowledge none, as
+/// a hub older than AL39 does. Any non-empty value but `0` turns it on.
+pub const HUB_IGNORES_BATCH_MEMBERS_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_HUB_IGNORES_MEMBERS";
 
 /// Whether `value` has the shape of a device id: 1-128 lowercase hexadecimal
 /// characters (Executor-Enrollment.md §2.4.3 renders 32).
@@ -66,6 +86,36 @@ pub fn clock_offset_ms() -> i64 {
     }
 }
 
+/// The round period [`ROUND_PERIOD_OVERRIDE_ENV`] names, in a `test-support`
+/// build only, and only for a positive integer; `None` otherwise.
+pub fn round_period_override_ms() -> Option<u64> {
+    #[cfg(feature = "test-support")]
+    {
+        std::env::var(ROUND_PERIOD_OVERRIDE_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        None
+    }
+}
+
+/// Whether [`HUB_IGNORES_BATCH_MEMBERS_ENV`] is set, in a `test-support`
+/// build only; `false` in every shipped build.
+pub fn hub_ignores_batch_members() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        std::env::var(HUB_IGNORES_BATCH_MEMBERS_ENV)
+            .is_ok_and(|value| !value.trim().is_empty() && value.trim() != "0")
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,9 +129,13 @@ mod tests {
     #[test]
     fn a_shipped_build_reads_no_sync_override() {
         std::env::set_var(DEVICE_ID_OVERRIDE_ENV, "0123456789abcdef0123456789abcdef");
+        std::env::set_var(ROUND_PERIOD_OVERRIDE_ENV, "60000");
+        std::env::set_var(HUB_IGNORES_BATCH_MEMBERS_ENV, "1");
         std::env::set_var(CLOCK_OFFSET_ENV, "600000");
         assert_eq!(device_id_override(), None);
         assert_eq!(clock_offset_ms(), 0);
+        assert_eq!(round_period_override_ms(), None);
+        assert!(!hub_ignores_batch_members());
     }
 
     /// The `test-support` counterpart: a well-formed id and an integer offset

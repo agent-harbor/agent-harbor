@@ -2277,6 +2277,9 @@ fn batch(
         sent_at_ms,
         observations,
         refreshed: Vec::new(),
+        facts: Vec::new(),
+        roster: None,
+        device_status: None,
     }
 }
 
@@ -4222,4 +4225,278 @@ async fn e2e_the_list_answers_at_once_while_a_stale_refresh_is_held_open() {
         find(&after, &account_id).get("refreshing").is_none(),
         "the mark ends with the refresh: {after}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone AL39: who may push facts, a roster and a device status
+// ---------------------------------------------------------------------------
+
+/// A batch carrying the members of milestone AL39 (with one window, unless
+/// `with_window` is false), for `account_id`, observed at `at`.
+fn members_batch(
+    account_id: &str,
+    at: i64,
+    local_seq: i64,
+    facts: bool,
+    roster: bool,
+    status: bool,
+    with_window: bool,
+) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+    use ah_rest_api_contract::{
+        AccountCredentialFactsUpload, AccountLimitCollector, AccountLimitsDeviceCollector,
+        AccountLimitsDeviceStatus, AccountLimitsRoster, AccountLimitsRosterAccount,
+    };
+    let mut body = batch(
+        at,
+        if with_window {
+            vec![upload(account_id, local_seq, at, 41.0)]
+        } else {
+            Vec::new()
+        },
+    );
+    if facts {
+        body.facts = vec![AccountCredentialFactsUpload {
+            account_id: account_id.to_string(),
+            observation_id: ObservationId::generate(at).as_str().to_string(),
+            signed_in: "signed_in".to_string(),
+            credential_kind: Some("long-lived-issued-token".to_string()),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: Some(at + 300 * DAY_MS),
+            session_expires_at_ms: None,
+            plan_tier: Some("max".to_string()),
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: at,
+            source: "credential_metadata".to_string(),
+        }];
+    }
+    if roster {
+        body.roster = Some(AccountLimitsRoster {
+            accounts: vec![
+                AccountLimitsRosterAccount {
+                    account_id: account_id.to_string(),
+                    agent: "claude".to_string(),
+                    name: account_id
+                        .split_once(':')
+                        .map(|(_, name)| name)
+                        .unwrap_or_default()
+                        .to_string(),
+                    created_at_ms: Some(at - DAY_MS),
+                },
+                AccountLimitsRosterAccount {
+                    account_id: "claude:al39-roster-only".to_string(),
+                    agent: "claude".to_string(),
+                    name: "al39-roster-only".to_string(),
+                    created_at_ms: Some(at - 2 * DAY_MS),
+                },
+            ],
+        });
+    }
+    if status {
+        body.device_status = Some(AccountLimitsDeviceStatus {
+            collectors: vec![AccountLimitsDeviceCollector {
+                account_id: account_id.to_string(),
+                collector: AccountLimitCollector {
+                    collector: "anthropic.oauth_usage".to_string(),
+                    last_outcome: Some("ok".to_string()),
+                    last_success_at_ms: Some(at),
+                    next_due_at_ms: None,
+                    backoff_until_ms: None,
+                    refused_requests: Vec::new(),
+                    last_variant: Some("v1".to_string()),
+                    last_exercise_outcome: None,
+                    last_exercise_at_ms: None,
+                    disagrees_with: None,
+                    // A device id in the payload is ignored: the hub takes
+                    // the device from the credential.
+                    device_id: Some("a39f0000000000000000000000000099".to_string()),
+                },
+            }],
+            refreshing: Vec::new(),
+            last_refresh: Vec::new(),
+        });
+    }
+    body
+}
+
+/// What the store holds of `device`'s AL39 members and of the window
+/// observed at `at`: (facts rows, roster, status, window rows).
+async fn stored_members(
+    db: &Database,
+    device: &str,
+    at: i64,
+) -> (
+    usize,
+    Option<Vec<ah_local_db::DeviceRosterAccount>>,
+    usize,
+    usize,
+) {
+    let store = AccountLimitStore::new(db.pool());
+    let facts = store
+        .credential_facts(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("facts")
+        .iter()
+        .filter(|facts| facts.device_id == device)
+        .count();
+    let roster = store.device_roster(DEFAULT_TENANT_ID, device).await.expect("roster");
+    let statuses = store
+        .device_statuses(DEFAULT_TENANT_ID, now_ms())
+        .await
+        .expect("statuses")
+        .iter()
+        .filter(|status| status.device_id == device)
+        .count();
+    let windows = store
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("windows")
+        .iter()
+        .filter(|row| row.values.observed_at_ms == at)
+        .count();
+    (facts, roster, statuses, windows)
+}
+
+/// AL39 (spec § "Authorization and scope", "Who may push what"): a proxy
+/// service token's batch carrying credential facts, a roster or a device
+/// status is `403` and stores nothing, its window neither; a named key's is
+/// stored under the device its header binds, and the acknowledgement names
+/// the members; a GUI token and the WebUI cookie are refused as for windows.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_al39_only_a_device_credential_pushes_roster_facts_and_status() {
+    const KEY: &str = "al39-invented-named-key-c4d1";
+    const DEVICE: &str = "a39d0000000000000000000000000004";
+    let keys = ah_rest_server::auth::NamedApiKeys::new([(
+        "workstation-al39".to_string(),
+        KEY.to_string(),
+    )])
+    .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), None).await;
+    let http = client();
+    let now = now_ms();
+
+    // A proxy service token with `account-limits:write`: windows yes,
+    // members no; each member alone is refused, and so is all of them.
+    let (token, token_id) = service_token(&server.proxy_db, "account-limits:write").await;
+    let proxy_device = format!("proxy:{token_id}");
+    let proxy = format!("Bearer {token}");
+    for (label, facts, roster, status) in [
+        ("facts", true, false, false),
+        ("roster", false, true, false),
+        ("device_status", false, false, true),
+        ("every member", true, true, true),
+    ] {
+        let at = now - 10_000;
+        let body = members_batch("claude:work-a", at, 1, facts, roster, status, true);
+        let (code, response, _) = post_batch(&server, &proxy, &body).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{label}: {response}");
+        assert_eq!(
+            stored_members(&server.proxy_db, &proxy_device, at).await,
+            (0, None, 0, 0),
+            "{label}: nothing of the batch is stored, its window neither"
+        );
+    }
+    assert_eq!(history_rows_of(&server.proxy_db, &proxy_device).await, 0);
+    // The same token's windows-only batch is stored: the refusal is about
+    // the members, not the credential.
+    let windows_only = members_batch("claude:work-a", now - 9_000, 1, false, false, false, true);
+    let (code, response, _) = post_batch(&server, &proxy, &windows_only).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert!(ack(&response).accepted.is_empty(), "{response}");
+    assert_eq!(history_rows_of(&server.proxy_db, &proxy_device).await, 1);
+
+    // A GUI token and the WebUI cookie: refused as a windows-only batch is.
+    let members = members_batch("claude:work-a", now - 8_000, 2, true, true, true, true);
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let (windows_code, _, _) = post_batch(&server, &gui, &windows_only).await;
+    let (members_code, response, _) = post_batch(&server, &gui, &members).await;
+    assert_eq!(windows_code, StatusCode::FORBIDDEN);
+    assert_eq!(members_code, windows_code, "GUI token: {response}");
+    let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let cookie = format!(
+        "ah_ui_session={}",
+        server.ui_auth.exchange_login_code(&code).expect("exchange").expect("a session")
+    );
+    let post_with_cookie = |body: ah_rest_api_contract::AccountLimitObservationsBatch| {
+        let request = http
+            .post(server.url("/observations:batch"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .json(&body);
+        async move { read(request.send().await.expect("post")).await }
+    };
+    let (windows_code, _, _) = post_with_cookie(windows_only.clone()).await;
+    let (members_code, response, _) = post_with_cookie(members.clone()).await;
+    assert!(
+        matches!(
+            windows_code,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{windows_code}"
+    );
+    assert_eq!(members_code, windows_code, "cookie: {response}");
+    assert_eq!(
+        stored_members(&server.proxy_db, DEVICE, now - 8_000).await,
+        (0, None, 0, 0)
+    );
+
+    // A named key with its device header: stored under that device.
+    let at = now - 7_000;
+    let body = members_batch("claude:work-a", at, 1, true, true, true, true);
+    let (code, response, _) = read(
+        http.post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, format!("ApiKey {KEY}"))
+            .header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                DEVICE,
+            )
+            .json(&body)
+            .send()
+            .await
+            .expect("post"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(
+        ack(&response).accepted,
+        ["facts", "roster", "device_status"],
+        "the acknowledgement names every member it stored"
+    );
+    let (facts, roster, statuses, _) = stored_members(&server.proxy_db, DEVICE, at).await;
+    assert_eq!((facts, statuses), (1, 1));
+    assert_eq!(
+        roster
+            .expect("the device's roster")
+            .iter()
+            .map(|account| account.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["claude:work-a", "claude:al39-roster-only"]
+    );
+    // The hub's list serves them, each with the device its header bound
+    // (never the one the payload named).
+    let list = get_json(&http, &server.url(""), &format!("ApiKey {API_KEY}")).await;
+    let work_a = find(&list, "claude:work-a");
+    assert!(
+        work_a["credentials"]
+            .as_array()
+            .expect("credentials")
+            .iter()
+            .any(|facts| facts["device_id"] == DEVICE
+                && facts["credential_kind"] == "long-lived-issued-token"),
+        "{work_a}"
+    );
+    let collector = work_a["collectors"]
+        .as_array()
+        .expect("collectors")
+        .iter()
+        .find(|collector| collector["collector"] == "anthropic.oauth_usage")
+        .expect("the pushed collector");
+    assert_eq!(collector["device_id"], DEVICE, "{collector}");
+    let roster_only = find(&list, "claude:al39-roster-only");
+    assert_eq!(roster_only["windows"].as_array().map(Vec::len), Some(0));
+    assert_eq!(roster_only["created_at_ms"], at - 2 * DAY_MS);
 }

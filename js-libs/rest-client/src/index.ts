@@ -720,6 +720,16 @@ export type {
   AccountLimitsRefreshResult,
   AccountLimitsRefreshStarted,
   AccountLimitsRefreshFinished,
+  AccountLimitObservationsBatch,
+  AccountLimitObservationsAck,
+  AccountCredentialFactsUpload,
+  AccountLimitsRoster,
+  AccountLimitsRosterAccount,
+  AccountLimitsDeviceStatus,
+  AccountLimitsDeviceCollector,
+  AccountLimitsDeviceRefreshing,
+  AccountLimitsDeviceRefreshRecord,
+  AccountLimitsDeviceStatusUpdated,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

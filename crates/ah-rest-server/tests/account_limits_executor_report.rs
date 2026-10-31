@@ -690,6 +690,9 @@ fn report(
             sent_at_ms: now_ms(),
             observations,
             refreshed: Vec::new(),
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
         })
         .expect("encode the batch"),
     }

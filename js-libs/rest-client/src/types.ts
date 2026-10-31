@@ -8241,6 +8241,11 @@ export interface AccountLimitCollector {
    * more exercises in a row; absent otherwise (milestone AL23).
    */
   disagrees_with?: string | null;
+  /**
+   * The device whose collector this row is (AL39): a daemon fills its own,
+   * a hub serves every device's rows. Absent from an older server.
+   */
+  device_id?: string;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */
@@ -8431,6 +8436,8 @@ export interface AccountRefreshing {
   collector?: string;
   /** `scheduled`, `stale` or `manual`. */
   trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The device that runs it (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
@@ -8464,6 +8471,8 @@ export interface AccountLastRefresh {
   fell_back: boolean;
   /** The paths passed over, then the paths called, in order. */
   attempts: AccountRefreshAttempt[];
+  /** The device whose refresh this was (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /**
@@ -8696,7 +8705,8 @@ export type AccountLimitsEvent =
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
   | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
   | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
-  | { type: 'sync_status'; data: AccountLimitsSyncStatus };
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus }
+  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8734,12 +8744,93 @@ export interface AccountLimitObservationsBatch {
    * refreshed without a history row, on the server's clock (AL16 review).
    */
   refreshed?: AccountLimitObservationUpload[];
+  /** The sender's own credential facts the hub has not acknowledged (AL39). */
+  facts?: AccountCredentialFactsUpload[];
+  /** A device daemon's registry accounts (AL39). */
+  roster?: AccountLimitsRoster;
+  /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+  device_status?: AccountLimitsDeviceStatus;
+}
+
+/**
+ * One credential-facts row of a batch (AL39): the facts without `device_id`,
+ * which the hub takes from the credential. Never a token, cookie or seed.
+ */
+export interface AccountCredentialFactsUpload {
+  account_id: string;
+  observation_id: string;
+  signed_in: string;
+  credential_kind?: string;
+  access_expires_at_ms?: number;
+  refresh_expires_at_ms?: number;
+  issued_token_expires_at_ms?: number;
+  session_expires_at_ms?: number;
+  plan_tier?: string;
+  last_verified_at_ms?: number;
+  last_verify_result?: string;
+  refresh_urgency?: string;
+  factors?: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** A device daemon's registry accounts (AL39): names and agents only. */
+export interface AccountLimitsRoster {
+  accounts: AccountLimitsRosterAccount[];
+}
+
+/** One account of a roster (AL39). */
+export interface AccountLimitsRosterAccount {
+  account_id: string;
+  agent: string;
+  name: string;
+  created_at_ms?: number;
+}
+
+/** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+export interface AccountLimitsDeviceStatus {
+  collectors: AccountLimitsDeviceCollector[];
+  refreshing: AccountLimitsDeviceRefreshing[];
+  last_refresh: AccountLimitsDeviceRefreshRecord[];
+}
+
+/** One collector row of a device status (AL39). */
+export interface AccountLimitsDeviceCollector extends AccountLimitCollector {
+  account_id: string;
+}
+
+/** One in-flight refresh of a device status (AL39). */
+export interface AccountLimitsDeviceRefreshing extends AccountRefreshing {
+  account_id: string;
+}
+
+/** One account's refresh records in a device status (AL39). */
+export interface AccountLimitsDeviceRefreshRecord {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+}
+
+/**
+ * SSE `device_status_updated` (AL39): a device's collector state, in-flight
+ * refreshes or refresh records changed on the hub; re-read those accounts.
+ */
+export interface AccountLimitsDeviceStatusUpdated {
+  device_id: string;
+  accounts: string[];
+  now_ms: number;
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+  /**
+   * The optional members the hub stored (`facts`, `roster`,
+   * `device_status`; AL39). Absent for a batch that carried none, and from a
+   * hub older than AL39.
+   */
+  accepted?: string[];
 }
 
 /**
