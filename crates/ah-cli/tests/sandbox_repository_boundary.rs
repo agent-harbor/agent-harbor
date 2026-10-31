@@ -5,7 +5,16 @@
 //! A copied workspace is the immutable fixture view; no provider is mocked.
 //! The separate sandbox_external_git_dir test covers actual ZFS allocation.
 //! Requires a writable delegated cgroup below the test process's current group.
+//!
+//! The tests that allocate ZFS (`SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS` in the
+//! Justfile) put their fixtures on the delegated ZFS test dataset, and every
+//! sandbox and `ah` here is pinned to this checkout's own snapshot daemon,
+//! never the machine-wide one (`common/host_zfs_isolation.rs`); each ZFS test
+//! ends by checking that no branch snapshot appeared outside the test dataset.
 #![cfg(target_os = "linux")]
+
+#[path = "common/host_zfs_isolation.rs"]
+mod host_zfs_isolation;
 
 use std::{
     fs,
@@ -259,9 +268,12 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     // others are dropped: no test may create them in the real home. A test
     // that sets these variables itself (`ConfigFixture`) overrides them.
     let ah_dirs = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    // Whatever provider a run ends up on, it may reach only this checkout's
+    // snapshot daemon: the machine-wide one would snapshot the host's datasets.
     command
         .env("XDG_CONFIG_HOME", ah_dirs.path().join("config"))
         .env("XDG_DATA_HOME", ah_dirs.path().join("data"))
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
         .env_remove("AH_HOME")
         .env_remove("AH_DAEMON_DB_PATH")
         .env_remove("AH_USER_CONFIG_LOCATION");
@@ -868,9 +880,19 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         WorkspaceMode::InheritedBinds | WorkspaceMode::InheritedCli
     );
     let copied_view = matches!(mode, WorkspaceMode::SnapshotView);
+    // The modes that allocate a real ZFS workspace snapshot the dataset that
+    // holds the fixture, so it must be the test dataset.
+    let allocates_zfs = zfs || matches!(mode, WorkspaceMode::InheritedCli);
+    // Only those need (and on a ZFS-less runner, can have) the host guard.
+    let host_snapshots = allocates_zfs.then(host_zfs_isolation::HostBranchSnapshots::capture);
+    let fixture_root = if allocates_zfs {
+        host_zfs_isolation::zfs_fixture_root()
+    } else {
+        fixture_dir().to_path_buf()
+    };
     let fixture = tempfile::Builder::new()
         .prefix("w6f-workspace-")
-        .tempdir_in(fixture_dir())
+        .tempdir_in(&fixture_root)
         .unwrap();
     let (mut log, log_path) = test_log("w6f-workspace");
     let home = fixture.path();
@@ -947,7 +969,7 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             ("AH_TEST_SCRIPT", &script),
             ("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket.as_str()),
         ];
-        if zfs || matches!(mode, WorkspaceMode::InheritedCli) {
+        if allocates_zfs {
             env.push(("AH_TEST_ZFS", "1"));
         }
         if copied_view {
@@ -968,6 +990,9 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         }
         let output = run_sandboxed(&cwd, &env);
         writeln!(log, "sandbox: {output:?}").unwrap();
+        if let Some(host_snapshots) = &host_snapshots {
+            host_snapshots.assert_none_new(&log_path.display().to_string());
+        }
         assert!(
             output.status.success(),
             "ZFS sandbox failed: {}",
@@ -1032,7 +1057,11 @@ fn w6g_member_create_exec_static_workspace_commits() {
 }
 
 fn member_created_branch_static_workspace_commits(create_exec: bool) {
-    let fixture = tempfile::Builder::new().prefix("w6g-").tempdir_in(fixture_dir()).unwrap();
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    let fixture = tempfile::Builder::new()
+        .prefix("w6g-")
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
+        .unwrap();
     let (mut log, log_path) = test_log("w6g-member-created");
     let ws = fixture.path().join("ws");
     init_repository(&ws, &mut log);
@@ -1097,6 +1126,7 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     writeln!(log, "exec: {output:?}").unwrap();
     let deleted = command().args(["branch", "delete", &name]).output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
+    host_snapshots.assert_none_new(&log_path.display().to_string());
     assert!(
         output.status.success(),
         "static probe: {}",
@@ -1134,8 +1164,8 @@ fn branch_command(home: &Path) -> Command {
 #[test]
 fn w6h_branch_command_has_daemon_socket() {
     let command = branch_command(Path::new("unused-test-home"));
-    let expected = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .unwrap_or_else(|| "/run/agentharborfsd/ah-fs-snapshots-daemon".into());
+    // This checkout's own daemon, whether or not the environment names it.
+    let expected = std::ffi::OsString::from(host_zfs_isolation::isolated_snapshots_socket());
     let (mut log, path) = test_log("w6h-socket");
     writeln!(log, "{command:?}").unwrap();
     assert_eq!(
@@ -1153,10 +1183,11 @@ fn w6h_branch_command_has_daemon_socket() {
 /// source changes. No provider, catalog, or namespace is mocked.
 #[test]
 fn w6h_saved_branch_survives_source_changes() {
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
     let (mut log, path) = test_log("w6h-saved-branch");
     let fixture = tempfile::Builder::new()
         .prefix("w6h-")
-        .tempdir_in(path.parent().unwrap())
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
         .unwrap();
     let ws = fixture.path().join("ws");
     init_repository(&ws, &mut log);
@@ -1206,6 +1237,7 @@ fn w6h_saved_branch_survives_source_changes() {
     }
     let deleted = branch_command(&home).args(["branch", "delete", &name]).output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
+    host_snapshots.assert_none_new(&path.display().to_string());
     for output in results {
         assert!(output.status.success(), "{}", path.display());
         assert_eq!(
@@ -1218,9 +1250,9 @@ fn w6h_saved_branch_survives_source_changes() {
     assert!(deleted.status.success(), "{}", path.display());
 }
 
+/// This checkout's snapshot daemon socket; the machine-wide one is refused.
 fn daemon_socket() -> String {
-    std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
+    host_zfs_isolation::isolated_snapshots_socket()
 }
 
 /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the

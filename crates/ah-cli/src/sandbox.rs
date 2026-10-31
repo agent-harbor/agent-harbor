@@ -108,18 +108,38 @@ impl SandboxPreparedWorkspace {
         self.workspace
     }
 
+    /// Release a workspace the sandbox never ran in (a refused or failed
+    /// launch). A busy ZFS target is reported at once: nothing of this launch
+    /// holds it, so waiting cannot cure it.
     async fn cleanup(&mut self, workspace_path: &Path) -> Result<()> {
+        self.cleanup_with(workspace_path, false).await
+    }
+
+    /// Release the workspace right after the sandboxed command ended. The
+    /// sandbox's mount namespace releases the clone's mounts asynchronously
+    /// once its last process exits, so a ZFS destroy or unmount that finds the
+    /// dataset busy is retried for a few seconds
+    /// (`specs/Task-Resource-Management.md` § "Processes a session leaves
+    /// behind"; [`crate::agent::workspace::WorkspaceCleanupArgs::run_after_session`]).
+    async fn cleanup_after_session(&mut self, workspace_path: &Path) -> Result<()> {
+        self.cleanup_with(workspace_path, true).await
+    }
+
+    async fn cleanup_with(&mut self, workspace_path: &Path, after_session: bool) -> Result<()> {
         if self.workspace.provider == SnapshotProviderKind::Disable {
             return Ok(());
         }
 
         if self.workspace.provider == SnapshotProviderKind::Zfs {
-            (crate::agent::workspace::WorkspaceCleanupArgs {
+            let cleanup = crate::agent::workspace::WorkspaceCleanupArgs {
                 cleanup_token: self.workspace.cleanup_token.clone(),
                 exec_path: self.workspace.exec_path.clone(),
-            })
-            .run(None)
-            .await
+            };
+            if after_session {
+                cleanup.run_after_session().await
+            } else {
+                cleanup.run(None).await
+            }
             .context("failed to clean up durable sandbox ZFS workspace")?;
             return Ok(());
         }
@@ -2428,7 +2448,7 @@ impl SandboxRunArgs {
                 tracing::info!("Sandbox command completed successfully");
             });
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -3032,7 +3052,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -3876,7 +3896,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
