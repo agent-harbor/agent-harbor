@@ -908,6 +908,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-cli) & binary(codex_hook_trust_e2e)"],
     },
     CoveredPtySource {
+        // HL18: the real Codex TUI on a host-home launch with a stored
+        // account, in a private tmux server.
+        path: "crates/ah-cli/tests/codex_host_home_account_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(codex_host_home_account_e2e)"],
+    },
+    CoveredPtySource {
         // Three real-TUI tests (Codex on a held login, agy and Claude on
         // proxy logins) run in private tmux servers; the rest of the binary
         // drives no terminal.

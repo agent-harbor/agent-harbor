@@ -426,6 +426,7 @@ in the file named.
 | Q106 | A remote OpenCode on a placeholder login runs a model of its provider unless an explicit or same-provider one is set                      | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q107 | macOS trust changes run `security` as the user (admin domain, login keychain), so macOS shows its own dialog; no root, no `osascript`     | [Trust](Remote-LLM-Proxy-Trust.md#trusting-a-ca-without-root)                                    |
 | Q108 | The device CA key is read by `ah` alone and piped to the proxy; an unreadable one refuses `agy`, warns others; one approval per upgrade   | [Trust](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)                              |
+| Q109 | A host-home `--account` Codex links the caller's `~/.codex` but `auth.json`; the user's hook trust is carried (Q101)                      | [Credentials](Credentials-Management.md#stored-accounts-with-the-host-home)                      |
 
 ## Open Questions
 

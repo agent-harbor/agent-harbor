@@ -15897,15 +15897,36 @@ async fn host_home_account_projection_never_writes_real_home() {
                 "{context}: {name} is the projection home's agent directory"
             );
             if case.agent == AgentSoftware::Codex {
-                let entries: Vec<_> = std::fs::read_dir(&dir)
-                    .expect("read CODEX_HOME")
-                    .flatten()
-                    .map(|entry| entry.file_name())
-                    .collect();
+                // Decision Q109: the account's `auth.json` is the projection's
+                // own file, and every other entry links the caller's entry of
+                // the same name (`config.toml` here, and whatever else an
+                // earlier launch left in the caller's `~/.codex`). Off Unix
+                // nothing is linked (`link_host_codex_config`).
+                assert!(
+                    !std::fs::symlink_metadata(dir.join("auth.json"))
+                        .expect("projected auth.json")
+                        .is_symlink(),
+                    "{context}: the projected login is never a link"
+                );
+                let caller_codex = fixture.home.path().join(".codex");
+                let mut linked = Vec::new();
+                for entry in std::fs::read_dir(&dir).expect("read CODEX_HOME").flatten() {
+                    let name = entry.file_name();
+                    if name == "auth.json" {
+                        continue;
+                    }
+                    assert_eq!(
+                        std::fs::read_link(entry.path()).ok(),
+                        Some(caller_codex.join(&name)),
+                        "{context}: {} links the caller's",
+                        entry.path().display()
+                    );
+                    linked.push(name);
+                }
                 assert_eq!(
-                    entries,
-                    vec![std::ffi::OsString::from("auth.json")],
-                    "{context}: the projected CODEX_HOME holds only auth.json"
+                    linked.contains(&std::ffi::OsString::from("config.toml")),
+                    cfg!(unix),
+                    "{context}: the caller's config.toml is linked: {linked:?}"
                 );
             }
         }

@@ -1395,6 +1395,7 @@ slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 # tmux servers too, so they share the pool and the budget.
 filter = '''
 package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(codex_host_home_account_e2e)
 | package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)
 '''
 test-group = 'host-interactive-e2e'
