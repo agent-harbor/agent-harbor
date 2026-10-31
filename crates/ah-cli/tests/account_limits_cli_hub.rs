@@ -906,12 +906,132 @@ async fn e2e_al42_cli_output_carries_no_secret() {
         for marker in markers {
             assert!(!status.stdout.contains(marker) && !status.stderr.contains(marker));
         }
+        // The error paths: a usage error (exit 2: a catalog name the
+        // configuration does not have, a URL) and, with the hub stopped,
+        // nothing printed (exit 4: --no-fallback), for both verbs.
+        let mut errors: Vec<(&[&str], i32)> = vec![
+            (&["account-limits", "--hub", "al42-no-such-hub"], 2),
+            (&["account-limits", "--hub", "https://example.com"], 2),
+            (&["credentials", "status", "--hub", "al42-no-such-hub"], 2),
+        ];
+        if round == "fallback" {
+            errors.push((&["account-limits", "--no-fallback"], 4));
+            errors.push((&["account-limits", "--no-fallback", "--json"], 4));
+            errors.push((&["credentials", "status", "--no-fallback"], 4));
+        }
+        for (form, expected) in errors {
+            let ran = b.run(form).await;
+            codes.push(ran.code);
+            assert_eq!(
+                ran.code,
+                Some(expected),
+                "{form:?}\n{}\n{}",
+                ran.stdout,
+                ran.stderr
+            );
+            assert!(!ran.stderr.is_empty(), "{form:?} says why on stderr");
+            for marker in markers {
+                assert!(
+                    !ran.stdout.contains(marker) && !ran.stderr.contains(marker),
+                    "{form:?} in the {round} round prints secret material"
+                );
+            }
+        }
+        // A watch, as NDJSON and as the redrawn table, until its first
+        // snapshot (and, for the table, a redraw), then Ctrl-C.
+        for form in [
+            &["account-limits", "--watch", "--json"][..],
+            &["account-limits", "--watch"][..],
+        ] {
+            let (stdout, stderr, code) = watch_until_shown(&b, form, "work-b").await;
+            assert_eq!(code, Some(0), "{form:?}\n{stdout}\n{stderr}");
+            assert!(stdout.contains("work-b"), "{form:?}: {stdout}");
+            for marker in markers {
+                assert!(
+                    !stdout.contains(marker) && !stderr.contains(marker),
+                    "{form:?} in the {round} round prints secret material"
+                );
+            }
+        }
     }
     assert!(
-        codes.contains(&Some(0)) && codes.contains(&Some(3)),
-        "both origins: {codes:?}"
+        codes.contains(&Some(0))
+            && codes.contains(&Some(2))
+            && codes.contains(&Some(3))
+            && codes.contains(&Some(4)),
+        "every exit status the forms reach: {codes:?}"
     );
     hub.spawn().await;
+}
+
+/// Run the watch `args` on `node` until a stdout line contains `shown`, plus
+/// a second line (a redraw or an event), then send SIGINT and collect the
+/// whole output and the exit status.
+async fn watch_until_shown(
+    node: &Node,
+    args: &[&str],
+    shown: &str,
+) -> (String, String, Option<i32>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut command = tokio::process::Command::from({
+        let mut command = node.base_command();
+        command
+            .env_remove("RUST_LOG")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    });
+    command.kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn the watch");
+    let mut stderr_pipe = child.stderr.take().expect("stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr_pipe.read_to_string(&mut text).await;
+        text
+    });
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let mut stdout = String::new();
+    let mut seen = false;
+    // The table is redrawn every second, each redraw ending in "updated
+    // HH:MM:SS"; two of them show the periodic redraw ran too. NDJSON has
+    // no periodic frame: its snapshot is enough.
+    let redraws_wanted = if args.contains(&"--json") { 0 } else { 2 };
+    let mut redraws = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !(seen && redraws >= redraws_wanted) {
+        let line = tokio::time::timeout_at(deadline, lines.next_line()).await;
+        let Ok(Ok(Some(line))) = line else { break };
+        seen |= line.contains(shown);
+        if line.starts_with("updated ") {
+            redraws += 1;
+        }
+        stdout.push_str(&line);
+        stdout.push('\n');
+    }
+    assert!(
+        seen && redraws >= redraws_wanted,
+        "{args:?} showed no {shown:?} ({redraws} redraws) within 30 s: {stdout}"
+    );
+    let pid = child.id().expect("the watch runs");
+    let interrupted = std::process::Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(interrupted.success());
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await
+    {
+        stdout.push_str(&line);
+        stdout.push('\n');
+    }
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("the watch ends on Ctrl-C")
+        .expect("its status");
+    let stderr = stderr_task.await.expect("the stderr reader");
+    (stdout, stderr, status.code())
 }
 
 /// The devices of the hub's own 5-hour history of `account_path` (the
