@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-01, 6075d0b5a2)
   :recorded: 2026-10-31
   :observed_in: fleet build 0.6.16 (agent-harbor 4ee2688b); reproduced on origin/agents d64b90934f (debug build, private tmux server)
   :area: crates/ah-tui/src/record.rs (live viewer loop), crates/ah-tui/src/switchable.rs, crates/ah-tui/src/viewer.rs
@@ -43,3 +43,26 @@
   `SwitchableSession`) co-owns both views. The live viewer in
   `record.rs` drives a bare `SessionViewerViewModel`: it never sets
   `show_switch_affordance` and never handles `ToggleAgentActivityUi`.
+
+* Resolution
+
+  Fixed by 6075d0b5a2 ("fix(ah-tui): offer the Agent Activity switch in the
+  live recorder"): the live recorder viewer co-owns both views through
+  `SwitchableSession`, its footer shows "`<key> Switch to AH TUI`" next to
+  `F10 Close session`, and the toggle flips to the Agent Activity view (fed
+  the recorder's structured session events from the session's start) and
+  back, keeping both views hydrated and never forwarding the toggle key to
+  the agent. Regression test: `recorder_live_view_switches_to_agent_activity_and_back`
+  in `crates/ah-cli/tests/recorder_terminal_input_e2e.rs`, plus
+  `live_record_*` in `crates/ah-tui/tests/runtime_ui_switch.rs`.
+
+  Left open, each recorded here rather than decided:
+  - The footer affordance is registered as a hit zone, but the live recorder
+    keeps mouse capture off so the terminal owns selection and scrollback, so
+    a click never reaches it. The operator moved Agent Harbor commands behind
+    a leader key (2026-11-01); that change owns the key binding and mouse
+    forwarding.
+  - The live Activity view shows no `F10 Close session` hint (F10 works), its
+    header keeps the placeholder title shared with every Activity viewer (see
+    `2026-10-12-session-view-never-paints-follower-output.org`), and it drops
+    rather than performs fork / approval actions.
