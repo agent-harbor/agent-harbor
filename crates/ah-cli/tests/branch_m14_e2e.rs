@@ -51,6 +51,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
 use failure_log::FailureLog;
 
 // ===========================================================================
@@ -458,6 +460,9 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         // (the managed workstation profile does), which would invalidate the
         // assertion that the RPC-driven process stays rooted in the branch.
         .args(["bash", "--noprofile", "--norc"])
+        // The server daemonizes, so a test killed before the `kill-server`
+        // below would leave it running; its own job kills it then.
+        .args(private_tmux::owner_watchdog_args())
         .output()
         .expect("tmux new-session");
     assert!(
@@ -596,7 +601,10 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
 
     // --- (1) REAL tmux side effect inside branch A, driven over its control
     //         socket (pane cwd == branch view). ---
-    let sock = std::env::temp_dir().join(format!("m14-tmux-{}.sock", branch_a.internal_id));
+    let sock = std::env::temp_dir().join(format!(
+        "{}.sock",
+        private_tmux::test_socket_name(&format!("m14-{}", branch_a.internal_id))
+    ));
     tmux_write_in_branch(
         &branch_a.exec_path,
         &sock,

@@ -83,6 +83,7 @@ pub mod team_membership;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -334,6 +335,14 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+/// Durable workflow-graph runs and their node instances (Graph-Workflows
+/// GW4): one row per (task, key), controller steps committed by
+/// compare-and-swap together with the instances they wrote.
+pub use workflow_runs::{
+    HOSTED_BACKGROUND_RUN_COLUMNS, HOSTED_RUN_PROGRESS_POLICY,
+    HOSTED_RUN_PROGRESS_POLICY_PREDICATE, NodeInstanceRow, RunInsertOutcome, UnsettledRun,
+    WorkflowRunRow, WorkflowRunStore, WorkflowRunSweepReader,
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,

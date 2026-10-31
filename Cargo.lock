@@ -3936,6 +3936,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-screen-archive"
+version = "0.6.16"
+dependencies = [
+ "ah-desktop-guiassert",
+ "ah-local-db",
+ "ah-screen-activity",
+ "ah-vault-crypto",
+ "blake3",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "ah-screen-capture-bench"
 version = "0.6.16"
 dependencies = [

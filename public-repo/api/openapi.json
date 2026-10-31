@@ -5424,7 +5424,7 @@
         "properties": {
           "fields": {
             "type": "object",
-            "description": "The method's fields by name (`api_key`, `group_id`).",
+            "description": "The method's fields by name (`api_key`, `group_id`, `token`).",
             "additionalProperties": {
               "type": "string"
             },
@@ -5444,7 +5444,7 @@
               "string",
               "null"
             ],
-            "description": "The method (`api_key`); the provider's preferred one when absent."
+            "description": "The method (`api_key`, or `setup_token` for Claude); the provider's\npreferred one when absent. `setup_token` stores a token pasted into the\n`token` field and never starts the provider CLI: a request without a\ntoken answers 400 and names `ah accounts add`."
           },
           "probe": {
             "type": "boolean",
@@ -5475,7 +5475,7 @@
         "properties": {
           "accountId": {
             "type": "string",
-            "description": "The registry id (`opencode:<label>`)."
+            "description": "The registry id (`opencode:<label>` for a key, `claude:<label>` for a\nsetup token)."
           },
           "changed": {
             "type": "boolean",
@@ -5483,7 +5483,7 @@
           },
           "credentialKind": {
             "type": "string",
-            "description": "The credential kind stored (`static-key`)."
+            "description": "The credential kind stored (`static-key`, or `long-lived-issued-token`\nfor a setup token)."
           },
           "label": {
             "type": "string",
@@ -5491,7 +5491,7 @@
           },
           "method": {
             "type": "string",
-            "description": "The method used (`api_key`)."
+            "description": "The method used (`api_key` or `setup_token`)."
           },
           "probe": {
             "$ref": "#/components/schemas/AccountProbeView",
@@ -18658,7 +18658,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "A short description of that exchange (`METHOD path -> status`),\ncomposed by the proxy from its own routing fields. UTF-8."
+            "description": "A short description of that exchange\n(`METHOD <endpoint family> -> status`), every part of it drawn from a\nclosed vocabulary rather than copied from the request: the agent\nchooses its own request path, and this field is read by an\ninvestigating agent. UTF-8."
           },
           "exchangeId": {
             "type": "array",

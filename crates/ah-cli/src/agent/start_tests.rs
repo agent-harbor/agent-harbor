@@ -5,6 +5,83 @@ use super::*;
 use clap::Parser;
 use std::collections::HashMap;
 
+/// An isolated working-copy request must never silently run in place in the
+/// operator's source tree: when no isolated (or handed-over) workspace was
+/// prepared and the launch is not one of the legitimate run-here cases, the
+/// launch is refused (`isolated_launch_lacks_its_workspace` returns true).
+#[test]
+fn isolated_launch_without_a_prepared_workspace_is_refused() {
+    // Isolated request (worktree / cow-overlay / auto=Isolated), nothing
+    // prepared, not remote, cwd neither isolated nor an entered branch view:
+    // running here would fall back to in-place in the source tree -> refuse.
+    for mode in [
+        WorkingCopyMode::Worktree,
+        WorkingCopyMode::CowOverlay,
+        WorkingCopyMode::Isolated,
+    ] {
+        assert!(
+            isolated_launch_lacks_its_workspace(false, false, mode, false, false, false),
+            "an isolated {mode:?} launch with no prepared workspace must be refused"
+        );
+    }
+
+    // Every legitimate run-here case must NOT be refused:
+    // explicit in-place is the operator's choice,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::InPlace,
+        false,
+        false,
+        false
+    ));
+    // an isolated workspace was prepared,
+    assert!(!isolated_launch_lacks_its_workspace(
+        true,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        false
+    ));
+    // a handed-over workspace drives a re-run inside a view,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        true,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        false
+    ));
+    // a remote sandbox prepares its own workspace,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        true,
+        false,
+        false
+    ));
+    // the cwd is itself an isolated workspace (nested launch),
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        true,
+        false
+    ));
+    // or the cwd is inside an entered branch view.
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        true
+    ));
+}
+
 /// The agent-home credential-ownership check must not log the credential
 /// registry's *source* when the registry fails to load.
 ///

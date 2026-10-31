@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`).
-  :last_updated: 2026-10-30
+  :last_updated: 2026-10-31
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees. HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees; a test killed on a timeout no longer leaves its private tmux server (and the agent in it) running, and the suite fails a run that leaves one (2026-10-31). HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
   :END:
 
 * Introduction
@@ -2478,6 +2478,22 @@
       the 2026-10-14 issue is marked fixed; the 2026-10-24 sandbox issue
       points real sandboxes outliving a =SIGKILL=ed =ah= to the db-isolation
       campaign.
+    - [X] Follow-up (2026-10-31, TMUXLEAK): a killed test leaves no private
+      tmux server. Every test tmux server gets an owner watchdog (a
+      =run-shell -b= job of the server, sent with =new-session=, that runs
+      =kill-server= on the server's own socket within about a second of the
+      test process's death) and a socket name carrying the owner's PID
+      (=ahtt-<pid>-<n>-<label>=), both from
+      =crates/ah-cli/tests/common/private_tmux.rs=. Every test that starts
+      one uses them: the shared =PrivateTmux= (now also used whole by
+      =recorder_terminal_input_e2e= and =held_login_remote_launch_e2e=,
+      whose copies are gone), =session_attach_placement_m6=, =branch_m14_e2e=
+      and the Emacs =multiplexer_dispatch= e2e. =scripts/check-test-tmux-servers.sh=,
+      run by =scripts/run-test-suite.sh= at startup (reclaims) and at exit
+      (reclaims and fails the run), stops any tmux process of the user whose
+      socket is =ahtt-<pid>-…= and whose owner PID no longer exists, after a
+      5 s grace for the watchdogs; the default socket and every other socket
+      never match.
 
 *** Verification
     - Guard design. As for HL14, the writer is an =ah= child of a test, so
@@ -2591,6 +2607,51 @@
       =--fs-snapshots disable=, so no Git worktree is prepared and this
       change's launch code is not reached. cargo-test-catalog
       =run_test_suite_*= 9/9.
+    - Follow-up 2026-10-31 (TMUXLEAK, from FC4). On 2026-10-29 a nextest
+      timeout of
+      =e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session=
+      left its private tmux server (=tmux -L ahq98-<hex> … new-session -d -s t
+      … bash <tmp>/tui-claude-setup-token/claude-setup-token-tui.sh=) and the
+      pane's script running for a day after its temporary directory was
+      removed. Cause, confirmed by probe: the tmux server forks, calls
+      =setsid= and is reparented to init (=comm= =tmux: server=, PPID 1, its
+      own session), so it is outside the test's process group that nextest
+      signals, and the SIGKILLed test ran none of the per-file =Drop=
+      =kill-server= implementations. Fix in the deliverable above. The
+      watchdog is a =run-shell -b= job of the server, so it shares the
+      server's lifetime (tmux kills its jobs when it exits; checked by hand)
+      and its =#{pid}= fallback cannot name a reused PID; a reused owner PID
+      can only keep a server alive (then the suite guard catches it), never
+      kill a foreign one.
+    - Mutation proof. =a_killed_test_leaves_no_private_tmux_server= passes
+      (3.5 s) and fails with =owner_watchdog_args()= removed from
+      =PrivateTmux::start_running= ("a killed test left its private tmux
+      server running (server answers: true, pane process … alive: true) 10s
+      after the kill"). =run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left=
+      passes and fails with the wrapper's exit call to the guard replaced by
+      =true=. The guard by hand: a server on =ahtx-<dead pid>-0-x= was named,
+      stopped and the run failed (status 1).
+    - Suites (2026-10-31, dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=,
+      host load about 130): ah-cli =private_tmux_watchdog=,
+      =codex_hook_trust_e2e=, =recorder_terminal_input_e2e=,
+      =held_login_remote_launch_e2e=, =session_attach_placement_m6=,
+      =branch_m14_e2e= 59/59 (the real Claude, agy and Codex TUIs, the M6
+      tmux backend and the M14 tmux side effect ran), with the new guard
+      passing at the wrapper's exit; cargo-test-catalog
+      =run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left=,
+      =run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache=
+      and =detected_pty_test_sources_are_accounted_for_by_resource_group=
+      3/3. Clippy (=-D warnings=, tests) on ah-cli, cargo-test-catalog and
+      ide-e2e-emacs, and rustfmt are clean. The Emacs =multiplexer_dispatch=
+      e2e was compiled, not run.
+    - test_name: a_killed_test_leaves_no_private_tmux_server
+      description: A child process starts a private tmux server through `PrivateTmux`; while the child lives the server and its pane run; after SIGKILL of the child's process group (as nextest kills a timed-out test) the server stops answering and the pane's process is gone within 10 s.
+      file: crates/ah-cli/tests/private_tmux_watchdog.rs
+      status: passing 2026-10-31; fails with the owner watchdog removed from `PrivateTmux::start_running`
+    - test_name: run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left
+      description: `scripts/run-test-suite.sh` around a command that starts real tmux servers on private sockets: a server whose owner PID is alive is neither reported nor stopped; a server whose owner PID is gone fails the run although the command succeeded, is named, and is stopped.
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      status: passing 2026-10-31; fails with the wrapper's exit call to the guard replaced by `true`
 
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - The launch's worktree removal.
@@ -2598,6 +2659,9 @@
     - crates/ah-cli/src/task.rs - The Git-isolation test, now asserting removal at session end.
     - scripts/check-real-git-worktrees.sh - The suite guard.
     - scripts/run-test-suite.sh - Snapshot and verify around every run.
+    - crates/ah-cli/tests/common/private_tmux.rs - The owner watchdog and test socket names every test tmux server uses.
+    - scripts/check-test-tmux-servers.sh - The sweep and guard for tmux servers whose test is gone.
+    - crates/ah-cli/tests/private_tmux_watchdog.rs - The killed-test regression test.
     - crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The guard's own test.
 
 *** Outstanding Tasks

@@ -6480,11 +6480,11 @@ export interface LoginProvidersResponse {
 export interface CreateAccountRequest {
   /** The provider (`kimi`, `kimi-platform`, `zai`, `minimax`). */
   provider: string;
-  /** The method (`api_key`); the provider's preferred one when absent. */
+  /** The method (`api_key`, or `setup_token` for Claude); the provider's preferred one when absent. `setup_token` stores a pasted `token` and never starts the provider CLI. */
   method?: string;
   /** The account label; the provider key when absent. */
   label?: string;
-  /** The method's fields by name (`api_key`, `group_id`). */
+  /** The method's fields by name (`api_key`, `group_id`, `token`). */
   fields: Record<string, string>;
   /** Check the key with the provider first (default true). */
   probe?: boolean;

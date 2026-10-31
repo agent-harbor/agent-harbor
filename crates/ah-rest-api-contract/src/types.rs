@@ -11201,13 +11201,16 @@ pub struct CreateAccountRequest {
     /// The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the
     /// descriptor accepts).
     pub provider: String,
-    /// The method (`api_key`); the provider's preferred one when absent.
+    /// The method (`api_key`, or `setup_token` for Claude); the provider's
+    /// preferred one when absent. `setup_token` stores a token pasted into the
+    /// `token` field and never starts the provider CLI: a request without a
+    /// token answers 400 and names `ah accounts add`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// The account label; the provider key when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The method's fields by name (`api_key`, `group_id`).
+    /// The method's fields by name (`api_key`, `group_id`, `token`).
     #[serde(default)]
     pub fields: std::collections::BTreeMap<String, String>,
     /// Whether to check the key with the provider before storing it (default
@@ -11264,11 +11267,13 @@ pub struct CreateAccountResponse {
     pub label: String,
     /// The canonical provider key.
     pub provider: String,
-    /// The registry id (`opencode:<label>`).
+    /// The registry id (`opencode:<label>` for a key, `claude:<label>` for a
+    /// setup token).
     pub account_id: String,
-    /// The method used (`api_key`).
+    /// The method used (`api_key` or `setup_token`).
     pub method: String,
-    /// The credential kind stored (`static-key`).
+    /// The credential kind stored (`static-key`, or `long-lived-issued-token`
+    /// for a setup token).
     pub credential_kind: String,
     /// How the key was checked.
     pub probe: AccountProbeView,

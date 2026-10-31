@@ -35,6 +35,7 @@ pub mod types;
 pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
+pub mod workflow_run;
 
 pub use account_limits::*;
 pub use ah_domain_types::{

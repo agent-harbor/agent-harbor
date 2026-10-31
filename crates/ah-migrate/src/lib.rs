@@ -518,6 +518,41 @@ const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 /// (`validate_real_hosted_task_wait_events_posture`) asserts the same.
 const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
 
+/// `workflow_runs`: the durable workflow-graph runs of a task
+/// (Graph-Workflows.md, "Lowering and durable execution"; GW4).
+/// `WorkflowRunStore` (the REST workflow-run handlers, and the operation
+/// progress driver's run pass acting for one organization) inserts a run
+/// exclusively, reads and lists a task's runs, and commits each controller
+/// step by compare-and-swap on the run's revision, each statement in the
+/// owning org's signed tenant transaction. Nothing hosted deletes a run (rows
+/// go with their task through the foreign key's cascade), so the request role
+/// gets no DELETE; the text key has no sequence.
+///
+/// The product background login (`ah_session_delivery_worker`) has one
+/// consumer across organizations, the progress driver's run scan, which only
+/// READS: one SELECT-only policy scoped to that login
+/// ([`ah_local_db::HOSTED_RUN_PROGRESS_POLICY`],
+/// [`ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE`]: runs that are
+/// running or blocked) and a column-level SELECT of exactly
+/// [`ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS`], never the pinned
+/// definition, the asset bundle or the run document. Every write the driver
+/// then makes runs on the request login, signed for the run's organization.
+/// The platform worker gets nothing; maintenance keeps its gated SELECT. The
+/// real-hosted boot check (`validate_real_hosted_workflow_runs_posture`)
+/// asserts the same.
+const WORKFLOW_RUNS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// `workflow_node_instances`: the node instances a run's controller
+/// materialized (GW4). They are written only in the transaction that commits
+/// their run's step — inserted when materialized, updated as they advance —
+/// in the owning org's signed tenant transaction; nothing hosted deletes one
+/// (rows go with their run through the cascade). No worker principal has a
+/// consumer: the progress driver reads a run's instances with request
+/// authority signed for the run's organization. Maintenance keeps its gated
+/// SELECT. The real-hosted boot check
+/// (`validate_real_hosted_workflow_node_instances_posture`) asserts the same.
+const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
 /// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
@@ -2100,6 +2135,55 @@ async fn converge_session_delivery_policy(
                     "GRANT {TASK_WAIT_EVENTS_REQUEST_PRIVILEGES} ON TABLE {task_wait_events} \
                        TO {request}; \
                      GRANT SELECT ON TABLE {task_wait_events} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Workflow runs: request traffic owns them in signed org
+                // transactions — the progress driver's run steps included —
+                // and the background login only lists the runs with work left,
+                // SELECT only, through one named policy and a column-level
+                // grant. See `WORKFLOW_RUNS_REQUEST_PRIVILEGES`.
+                let workflow_runs = format!("{schema}.\"workflow_runs\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &workflow_runs,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY {run_policy} ON {workflow_runs} \
+                       FOR SELECT TO {delivery_worker} USING ({run_predicate}); \
+                     GRANT {WORKFLOW_RUNS_REQUEST_PRIVILEGES} ON TABLE {workflow_runs} \
+                       TO {request}; \
+                     GRANT SELECT ({run_columns}) ON TABLE {workflow_runs} \
+                       TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {workflow_runs} TO {maintenance}",
+                    run_columns = ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS.join(", "),
+                    run_policy = ah_local_db::HOSTED_RUN_PROGRESS_POLICY,
+                    run_predicate = ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Node instances: written only with their run's step, in
+                // signed org transactions; no worker reaches them. See
+                // `WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES`.
+                let node_instances = format!("{schema}.\"workflow_node_instances\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &node_instances,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES} ON TABLE {node_instances} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {node_instances} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;
