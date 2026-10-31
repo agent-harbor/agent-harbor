@@ -364,20 +364,24 @@ let daemonCredential: GuiCredential | null = null;
  */
 const accountLimitsNotifier = new AccountLimitsNotifier();
 const accountLimitsFeed = !isAutomationMode
-  ? new AccountLimitsEventFeed(event => {
-      const gui = getGuiConfig();
-      const settings = {
-        enabled: gui.accountLimitsNotifications,
-        pinnedAccounts: gui.pinnedAccounts,
-      };
-      for (const notification of accountLimitsNotifier.handle(event, settings)) {
-        showNotification({
-          title: notification.title,
-          body: notification.body,
-          onClick: () => openAccountLimits(notification.accountId),
-        });
-      }
-    })
+  ? new AccountLimitsEventFeed(
+      event => {
+        const gui = getGuiConfig();
+        const settings = {
+          enabled: gui.accountLimitsNotifications,
+          pinnedAccounts: gui.pinnedAccounts,
+        };
+        for (const notification of accountLimitsNotifier.handle(event, settings)) {
+          showNotification({
+            title: notification.title,
+            body: notification.body,
+            onClick: () => openAccountLimits(notification.accountId),
+          });
+        }
+      },
+      // A reconnected stream's first snapshot is a baseline (AL21, AL41).
+      { onOpen: () => accountLimitsNotifier.rebaseline() },
+    )
   : null;
 
 /** Start or stop the account limits stream to match the settings and the credential. */
