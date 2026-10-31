@@ -1216,22 +1216,27 @@ impl SyncWorkerHandle {
         self.status.clear();
     }
 
-    /// Hand each manual refresh of `refresh` over to the hub (milestone
+    /// Hand each manual refresh of `hand_over` over to the hub (milestone
     /// AL40; spec § "Real-time updates", "A refresh's result"): when a manual
-    /// refresh of an account ends and a hub is configured, wake this worker
-    /// to push, and send `refresh_pushed` on the account limits stream once
+    /// refresh of an account ends, wake this worker to push, and, when a hub
+    /// is configured, send `refresh_pushed` on the account limits stream once
     /// the hub acknowledged the push (`acked: true`) or it failed, or after
     /// [`REFRESH_HAND_OVER_TIMEOUT`] (`false`). `clock` stamps the event.
+    ///
+    /// `hand_over` was subscribed before the worker was set up
+    /// ([`RefreshHandOver::subscribe`]), so a refresh that ends meanwhile, or
+    /// before the worker's first exchange, is handed over too.
     #[must_use]
     pub fn with_refresh_hand_over(
         mut self,
-        refresh: super::manual::ManualRefresh,
+        hand_over: Option<RefreshHandOver>,
         clock: SyncClock,
     ) -> Self {
         if let Some(previous) = self.hand_over.take() {
             previous.abort();
         }
-        self.hand_over = spawn_refresh_hand_over(refresh, self.status.clone(), clock);
+        self.hand_over = hand_over
+            .map(|hand_over| spawn_refresh_hand_over(hand_over, self.status.clone(), clock));
         self
     }
 }
@@ -1253,16 +1258,38 @@ impl Drop for SyncWorkerHandle {
 /// timeouts.
 pub const REFRESH_HAND_OVER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The refresh hand-over task ([`SyncWorkerHandle::with_refresh_hand_over`]);
-/// `None` when `refresh` has no event channel.
-fn spawn_refresh_hand_over(
+/// The manual refreshes a sync worker hands over to the hub
+/// ([`SyncWorkerHandle::with_refresh_hand_over`]), subscribed to before the
+/// worker exists.
+pub struct RefreshHandOver {
     refresh: super::manual::ManualRefresh,
+    events: broadcast::Receiver<super::manual::RefreshEvent>,
+}
+
+impl RefreshHandOver {
+    /// Subscribe to `refresh`'s events now; `None` when it has no event
+    /// channel. The daemon subscribes before it sets its sync worker up, so
+    /// that a refresh ending meanwhile is not missed.
+    pub fn subscribe(refresh: &super::manual::ManualRefresh) -> Option<Self> {
+        Some(Self {
+            refresh: refresh.clone(),
+            events: refresh.subscribe()?,
+        })
+    }
+}
+
+/// The refresh hand-over task ([`SyncWorkerHandle::with_refresh_hand_over`]).
+fn spawn_refresh_hand_over(
+    hand_over: RefreshHandOver,
     sync: SyncStatusHandle,
     clock: SyncClock,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> tokio::task::JoinHandle<()> {
     use super::manual::RefreshEvent;
-    let mut events = refresh.subscribe()?;
-    Some(tokio::spawn(async move {
+    let RefreshHandOver {
+        refresh,
+        mut events,
+    } = hand_over;
+    tokio::spawn(async move {
         loop {
             let finished = match events.recv().await {
                 // A manual refresh's own event (an unattended one names its
@@ -1274,15 +1301,17 @@ fn spawn_refresh_hand_over(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            // Only a daemon with a hub tells the stream about the push.
-            if sync.status().is_none_or(|status| status.server.is_none()) {
-                continue;
-            }
+            // Whether a hub is configured is the push's to say (`NoHub`), not
+            // the published status's: before the worker's first exchange
+            // there is none, and a refresh made then (the one a command that
+            // starts the daemon asks for) would get no `refresh_pushed`.
             let (refresh, sync, clock) = (refresh.clone(), sync.clone(), clock.clone());
             tokio::spawn(async move {
                 let acked =
                     match tokio::time::timeout(REFRESH_HAND_OVER_TIMEOUT, sync.push_now()).await {
                         Ok(PushOutcome::Acked) => true,
+                        // Only a daemon with a hub tells the stream about the
+                        // push.
                         Ok(PushOutcome::NoHub) => return,
                         Ok(PushOutcome::Failed) | Err(_) => false,
                     };
@@ -1294,7 +1323,7 @@ fn spawn_refresh_hand_over(
                 });
             });
         }
-    }))
+    })
 }
 
 /// The wait after a round: [`ROUND_PERIOD`] after a success or with no
@@ -1817,6 +1846,69 @@ mod tests {
         // request.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(fixture.posts(), 2, "no request follows the push");
+        handle.shutdown().await;
+    }
+
+    /// AL40, the refresh hand-over (spec § "Real-time updates", "A refresh's
+    /// result"): a manual refresh that ends while the daemon is still setting
+    /// its sync worker up, before any exchange with the hub, gets its
+    /// `refresh_pushed` once the worker's first push is acknowledged; an
+    /// unattended refresh gets none. A command that starts the daemon and
+    /// refreshes at once makes exactly that refresh, and waits for the event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_ended_before_the_first_exchange_is_handed_over() {
+        use super::super::manual::{ManualRefresh, RefreshEvent};
+        let fixture = Fixture::new().await;
+        let refresh = ManualRefresh::default();
+        let mut stream = refresh.subscribe().expect("the refresh events");
+        let hand_over = RefreshHandOver::subscribe(&refresh);
+        let finished = |refresh_id: &str, trigger: Option<&str>| {
+            RefreshEvent::Finished(ah_rest_api_contract::AccountLimitsRefreshFinished {
+                refresh_id: refresh_id.to_string(),
+                account_id: "claude:work-a".to_string(),
+                outcome: "ok".to_string(),
+                collector: Some("provider_api".to_string()),
+                windows: 1,
+                until_ms: None,
+                detail: None,
+                now_ms: 1_000,
+                trigger: trigger.map(str::to_string),
+            })
+        };
+        // Both refreshes end before the worker exists.
+        refresh.emit(finished("al40-unattended", Some("stale")));
+        refresh.emit(finished("al40-manual", None));
+        assert!(fixture.status.status().is_none(), "no exchange yet");
+
+        let handle =
+            spawn_sync_worker(fixture.worker()).with_refresh_hand_over(hand_over, Arc::new(|| 7));
+        let pushed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match stream.recv().await {
+                    Ok(RefreshEvent::Pushed(pushed)) => return pushed,
+                    Ok(_) => {}
+                    Err(error) => panic!("the refresh events ended: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("refresh_pushed for the refresh made before the first exchange");
+        assert_eq!(pushed.refresh_id, "al40-manual", "{pushed:?}");
+        assert!(pushed.acked, "{pushed:?}");
+        assert_eq!(pushed.now_ms, 7);
+        assert!(fixture.posts() >= 1, "the hub acknowledged a push");
+        let another = tokio::time::timeout(Duration::from_millis(1_500), async {
+            loop {
+                if let Ok(RefreshEvent::Pushed(pushed)) = stream.recv().await {
+                    return pushed;
+                }
+            }
+        })
+        .await;
+        assert!(
+            another.is_err(),
+            "an unattended refresh gets no refresh_pushed: {another:?}"
+        );
         handle.shutdown().await;
     }
 

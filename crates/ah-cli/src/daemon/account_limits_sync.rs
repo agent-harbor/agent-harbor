@@ -69,10 +69,14 @@ pub async fn start(
     status: SyncStatusHandle,
     refresh: ah_rest_server::account_limits::manual::ManualRefresh,
 ) -> Option<SyncWorkerHandle> {
-    match build(database_path, status, refresh.clone()).await {
-        Ok(worker) => {
-            Some(spawn_sync_worker(worker).with_refresh_hand_over(refresh, Arc::new(device_clock)))
-        }
+    // Subscribed before the worker is set up: a manual refresh that ends
+    // meanwhile (one the command that started this daemon asked for) is
+    // still handed over.
+    let hand_over = ah_rest_server::account_limits::sync::RefreshHandOver::subscribe(&refresh);
+    match build(database_path, status, refresh).await {
+        Ok(worker) => Some(
+            spawn_sync_worker(worker).with_refresh_hand_over(hand_over, Arc::new(device_clock)),
+        ),
         Err(error) => {
             warn!(
                 error = %format!("{error:#}"),

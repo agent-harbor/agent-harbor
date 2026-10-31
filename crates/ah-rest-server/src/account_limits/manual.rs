@@ -152,7 +152,7 @@ impl ManualRefresh {
         self.inner.events.as_ref().map(broadcast::Sender::subscribe)
     }
 
-    fn emit(&self, event: RefreshEvent) {
+    pub(crate) fn emit(&self, event: RefreshEvent) {
         if let Some(events) = &self.inner.events {
             // No subscriber is not an error: the refresh still happened.
             let _ = events.send(event);
