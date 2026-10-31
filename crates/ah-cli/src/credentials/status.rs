@@ -363,7 +363,7 @@ async fn run_daemon_view(
         Err(ConnectError::Unreachable(reason)) => {
             tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
             eprintln!("{OFFLINE_NOTE}");
-            let store = OfflineStore::open(credentials).await?;
+            let store = OfflineStore::open(credentials).await.map_err(no_local_copy)?;
             if options.refresh {
                 // A refresh is the daemon's scheduler's: show what is stored,
                 // and fail, so a script does not take it for a refresh.
@@ -868,6 +868,16 @@ impl<'a> OfflineStore<'a> {
     }
 }
 
+/// No hub is configured, no daemon answers, and the daemon database cannot
+/// be read (none, unreadable, or one without the account limits store): the
+/// local copy, all there is, does not exist, so nothing is printed (spec
+/// `CLI/account-limits.md` § Exit status, 4). The reason goes to stderr
+/// first, since `main` adds nothing to a [`LimitsExit`].
+fn no_local_copy(error: anyhow::Error) -> anyhow::Error {
+    eprintln!("{error:#}");
+    LimitsExit::new(EXIT_NOTHING_PRINTED).into()
+}
+
 /// The daemon database, opened read-only, once it is known to hold the
 /// account limits store. It is never migrated or written.
 pub(super) async fn open_daemon_database_read_only() -> Result<ah_local_db::AnyPool> {
@@ -957,8 +967,11 @@ async fn run_history(
         Err(ConnectError::Unreachable(reason)) => {
             tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
             eprintln!("{OFFLINE_NOTE}");
-            let mut answer =
-                OfflineStore::open(credentials).await?.history(&account_id, &query).await?;
+            let mut answer = OfflineStore::open(credentials)
+                .await
+                .map_err(no_local_copy)?
+                .history(&account_id, &query)
+                .await?;
             answer.view = Some(super::hub_view::local_only_view());
             answer
         }
