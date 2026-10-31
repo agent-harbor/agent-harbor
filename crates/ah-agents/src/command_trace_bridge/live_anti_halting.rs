@@ -7110,6 +7110,157 @@ mod tests {
         live.finish().await;
     }
 
+    /// The live monitor of an in-place session persists a concluded stall's
+    /// bundle in the session's working tree — `.ah/diagnostics` anchored at
+    /// `--repo`, as `ah agent record` resolves it — and the queued
+    /// `stall.concluded` names that bundle, yet the working copy's
+    /// `git status` stays clean: the evidence is never committed.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_live_conclusion_leaves_the_working_copys_status_clean() {
+        use ah_command_trace_server::anti_halting::{
+            DEFAULT_EVIDENCE_DIR, ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            STALL_CONCLUDED, register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-evidence";
+        const SESSION: &str = "ses_evidence_in_place";
+        let mut log = TakeoverLog::new("live_conclusion_status_clean");
+        let git = |log: &mut TakeoverLog, dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .expect("run git");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            log.line(format!(
+                "$ git {}\n{stdout}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(output.status.success(), "git {args:?} failed: {log}");
+            stdout
+        };
+
+        // The session's working copy: a repository with its own tracked
+        // `.ah/config.toml`, clean before the session runs.
+        let repo = tempfile::tempdir().expect("working copy");
+        std::fs::create_dir_all(repo.path().join(".ah")).expect("create .ah");
+        std::fs::write(repo.path().join(".ah/config.toml"), "[anti_halting]\n")
+            .expect("write the repository's configuration");
+        git(&mut log, repo.path(), &["init", "-q", "-b", "main"]);
+        git(&mut log, repo.path(), &["add", "-A"]);
+        git(&mut log, repo.path(), &["commit", "-q", "-m", "init"]);
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "clean before the session: {log}"
+        );
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:evidence"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(repo.path().join(DEFAULT_EVIDENCE_DIR))
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Monitor,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        let follow_up = events
+            .iter()
+            .find(|event| event.kind.as_str() == STALL_CONCLUDED)
+            .and_then(|event| event.follow_up.clone())
+            .unwrap_or_else(|| panic!("a stall.concluded with a follow-up: {events:#?}"));
+        let evidence = repo.path().join(DEFAULT_EVIDENCE_DIR);
+        let evidence = evidence.to_str().expect("utf-8 path");
+        assert!(
+            follow_up.contains(evidence),
+            "the follow-up names a bundle in the working tree: {follow_up}"
+        );
+
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "the persisted bundle must not show in git status: {log}"
+        );
+        git(&mut log, repo.path(), &["add", "-A"]);
+        assert_eq!(
+            git(&mut log, repo.path(), &["diff", "--cached", "--name-only"]),
+            "",
+            "git add -A stages no evidence: {log}"
+        );
+        live.finish().await;
+    }
+
     /// A takeover transport that cannot complete the detach degrades to the
     /// queue just like no transport at all.
     #[cfg(unix)]

@@ -1072,7 +1072,8 @@ fn drain_ladder(
     events
 }
 
-/// Every regular file under `root`, recursively.
+/// Every regular file under `root`, recursively, but the evidence
+/// directory's own `.gitignore`.
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1081,7 +1082,7 @@ fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else {
+            } else if path != root.join(".gitignore") {
                 files.push(path);
             }
         }
@@ -1181,6 +1182,131 @@ fn test_an_unpersistable_bundle_still_concludes_without_a_reference() {
         drain_ladder(&mut ladder),
         vec![LadderEvent::Concluded(conclusion)]
     );
+}
+
+/// Run `git` in `dir` with no system or user configuration, logging the
+/// invocation and its output to `log`; returns stdout and the exit status.
+fn isolated_git(log: &mut TestLog, dir: &std::path::Path, args: &[&str]) -> (String, bool) {
+    let output = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run git");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.line(format!(
+        "$ git {} (in {})\n{stdout}{}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (stdout, output.status.success())
+}
+
+/// Conclude a stall whose evidence directory is `working_copy/.ah/diagnostics`
+/// and return the persisted bundle's path.
+fn conclude_into(working_copy: &std::path::Path) -> PathBuf {
+    use ah_hang_diag::{Classification, HangEvidenceBundle};
+
+    let evidence_dir = working_copy.join(DEFAULT_EVIDENCE_DIR);
+    let (mut monitor, _ladder) =
+        monitor_with_ladder(AntiHaltingConfig::default().with_evidence_dir(&evidence_dir));
+    monitor.start_command(31, "npm init").expect("start");
+    let conclusion = monitor
+        .conclude_stall(HangEvidenceBundle::new(31, Classification::unknown()))
+        .expect("conclude");
+    conclusion.bundle_path.expect("the bundle was persisted")
+}
+
+/// A bundle persisted into a Git working copy never shows in `git status`
+/// and so is never committed — in an ordinary checkout and in a linked
+/// worktree — while the rest of `.ah/` (the repository's own configuration)
+/// stays visible to Git (`specs/Agent-Anti-Halting.md` § "Configuration").
+#[test]
+fn test_a_bundle_persisted_into_a_working_copy_is_kept_out_of_git() {
+    let mut log = TestLog::new("bundle_kept_out_of_git");
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(repo.join(".ah")).expect("create .ah");
+    std::fs::write(repo.join(".ah/config.toml"), "[anti_halting]\n").expect("write config");
+    let (_, ok) = isolated_git(&mut log, &repo, &["init", "-q", "-b", "main"]);
+    assert!(ok, "git init: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["add", ".ah/config.toml"]);
+    assert!(ok, "git add: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["commit", "-q", "-m", "config"]);
+    assert!(ok, "git commit: {log}");
+    let linked = root.path().join("linked");
+    let linked_arg = linked.to_str().expect("utf-8 path");
+    let (_, ok) = isolated_git(
+        &mut log,
+        &repo,
+        &["worktree", "add", "-q", "-b", "side", linked_arg],
+    );
+    assert!(ok, "git worktree add: {log}");
+
+    for working_copy in [&repo, &linked] {
+        // An untracked file elsewhere in `.ah/` must stay visible.
+        std::fs::write(working_copy.join(".ah/notes.toml"), "x = 1\n").expect("write notes");
+        let bundle = conclude_into(working_copy);
+        assert!(
+            bundle.starts_with(working_copy) && bundle.is_file(),
+            "the bundle is in the working copy: {bundle:?}"
+        );
+
+        let (status, ok) = isolated_git(
+            &mut log,
+            working_copy,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        assert!(ok, "git status: {log}");
+        assert_eq!(
+            status.lines().collect::<Vec<_>>(),
+            vec!["?? .ah/notes.toml"],
+            "only the user's own untracked file is reported, never the bundle \
+             ({}): {log}",
+            working_copy.display()
+        );
+        let (ignored, _) = isolated_git(
+            &mut log,
+            working_copy,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+            ],
+        );
+        let ignored: Vec<_> = ignored.lines().filter(|line| line.starts_with("!! ")).collect();
+        assert!(
+            !ignored.is_empty()
+                && ignored.iter().all(|line| line.starts_with("!! .ah/diagnostics/")),
+            "the evidence directory, and nothing else of .ah/, is ignored: {log}"
+        );
+        let (_, config_ignored) = isolated_git(
+            &mut log,
+            working_copy,
+            &["check-ignore", "-q", ".ah/config.toml"],
+        );
+        assert!(!config_ignored, ".ah/config.toml is not ignored: {log}");
+        // Adding everything stages nothing of the evidence directory.
+        let (_, ok) = isolated_git(&mut log, working_copy, &["add", "-A"]);
+        assert!(ok, "git add -A: {log}");
+        let (staged, _) =
+            isolated_git(&mut log, working_copy, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged.lines().collect::<Vec<_>>(),
+            vec![".ah/notes.toml"],
+            "git add -A stages no evidence: {log}"
+        );
+    }
 }
 
 /// The ladder exhausting its extensions is the monitor's conclusion: the

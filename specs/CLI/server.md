@@ -1156,6 +1156,10 @@ DESCRIPTION
 ARGS
   <BUNDLE>                 The bundle path the notification's `follow_up` names
                            (`<evidence dir>/<YYYY-MM-DD>/<diagnosis id>.json`).
+                           The evidence directory (default `.ah/diagnostics` in
+                           the session's working tree) ignores itself in Git
+                           (Agent-Anti-Halting.md § "The conclusion, and what
+                           reaches the agent's queue").
 
 OUTPUT
   The labelled rendering; with `--json`, the bundle itself.

@@ -1921,6 +1921,12 @@ fn degraded_bundle(process: &MonitoredProcess, why: &str, error: &DiagError) -> 
 ///
 /// Absolute because the path is the reference a notification carries, and a
 /// reader runs the follow-up command from its own working directory.
+///
+/// The evidence directory is usually in the session's working tree, so it is
+/// made to ignore itself in Git before the bundle is written
+/// ([`ArtifactStore::keep_out_of_git`]). Failing to do so is logged and does
+/// not stop the bundle from being persisted: evidence collection must not
+/// suppress the conclusion it supports.
 fn persist_bundle(
     evidence_dir: &std::path::Path,
     bundle: &HangEvidenceBundle,
@@ -1930,7 +1936,18 @@ fn persist_bundle(
     } else {
         std::env::current_dir()?.join(evidence_dir)
     };
-    ArtifactStore::new(base).store_bundle(bundle)
+    let store = ArtifactStore::new(base);
+    if let Err(error) = store.keep_out_of_git() {
+        tracing::warn!(
+            component = "ah-command-trace-server",
+            operation = "anti_halting_persist_evidence",
+            diagnosis_id = %bundle.diagnosis_id,
+            evidence_dir = %store.base_path().display(),
+            "could not keep the evidence directory out of Git; the bundle is persisted \
+             anyway and may show in `git status`: {error}"
+        );
+    }
+    store.store_bundle(bundle)
 }
 
 /// Action recommended based on hang detection.
