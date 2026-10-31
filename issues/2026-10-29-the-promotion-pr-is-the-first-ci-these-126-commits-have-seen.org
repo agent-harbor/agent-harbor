@@ -447,3 +447,78 @@
    measurements in this file are worth more than the conclusions drawn from
    them in the same hour, and where a repository already argues a case in a
    comment, that argument is evidence too.
+
+* 2026-10-30/31: run 41032450004 -- two more gates green, and two fixes that moved a failure forward
+
+  The run of the whole batch. Two required gates went from red to green and
+  `lint` went from six failing hooks to two.
+
+  | gate                             | 40975859051 | 41006370744 | 41032450004 |
+  |----------------------------------+-------------+-------------+-------------|
+  | Commercial platform Postgres     | artifact    | success     | real tests  |
+  | Sandbox isolation \vert x86_64-linux | log lock    | 185m setup  | *success*   |
+  | TypeScript \vert embed-protocol    | success     | ENOENT      | *success*   |
+  | TypeScript \vert milestones-file   | failure     | success     | success     |
+  | TypeScript \vert embed             | failure     | success     | cancelled   |
+  | Editor support benchmarks        | cancelled   | success     | success     |
+  | lint                             | step 21     | 6 hooks     | 2 hooks     |
+
+** =Sandbox isolation= is the one this campaign can claim outright
+
+   `f8cff2cee1` pointed the sandboxed child's `AH_LOG_FILE` inside the
+   workspace, reproduced before and after on home-pc, and the gate is green in
+   CI. The 185-minute `Setup Nix` of the previous run did not recur, which is
+   consistent with that entry's reading: the cap was never the defect, the
+   cold-store fetch was, and this time the cache served it.
+
+** Both lint fixes moved a failure forward rather than away
+
+   Worth recording as a pattern, because it happened twice in one run and both
+   times the second failure was only reachable because the first was fixed.
+
+   clippy no longer fails on `'stdio.h' file not found`. The log now carries
+   `cargo:rerun-if-changed=/nix/store/...glibc-2.42-61-dev/include/stdio.h` --
+   bindgen found the header and registered it -- and the build stops one step
+   later on `failed to execute command: No such file or directory ... is
+   `cmake` not installed?`. It is not: the dev shell declared
+   `llvmPackages.libclang` "for whisper-rs-sys" and not the cmake that
+   `crates/ah-cli/Cargo.toml` names in the same breath ("whisper.cpp via
+   whisper-rs needs CMake + libclang"). Hidden twice over: `cmake` is a normal
+   thing to have in a user profile, so the shell looked complete while the
+   profile was answering, and in CI the bindgen failure came first.
+   `585ec9a579` declares it.
+
+   eslint failed on
+   `@agent-harbor/webui-shared/viewmodel/account-limits-vm` being unresolvable
+   from `electron-app`, while `tray-activity.ts` imported
+   `viewmodel/mockup-disclaimer-vm` from the same package in the same job and
+   passed. Not a code difference: electron-app had no path mapping for that
+   package, so both resolved through its `exports` map into `dist`, and the
+   runner's `webui/shared/dist` predated one file and not the other.
+   `f281b7c13f` adds the mapping that `ide-plugins/vscode` and both
+   `webui/app` tsconfigs already have.
+
+** That makes three gates decided by the age of a leftover build
+
+   | gate                          | artifact whose age decided the verdict |
+   |-------------------------------+----------------------------------------|
+   | TypeScript \vert embed-protocol | the `platform` submodule checkout      |
+   | lint (clippy)                 | `whisper-rs-sys` in CARGO_TARGET_DIR   |
+   | lint (eslint)                 | `webui/shared/dist`                    |
+
+   Each passed or failed on what a previous job happened to leave in a
+   persistent workspace, and in each the fix was to stop depending on the
+   leftover rather than to refresh it. `eslint.config.mjs` had already written
+   the principle down for its own case -- "Keep lint strict without making it
+   depend on a prior build" -- which is the same thing the other two needed.
+
+** What is still open, and whose it is
+
+   | item                                   | why it is not fixed here |
+   |----------------------------------------+--------------------------|
+   | `Rust tests \vert windows-x64` x3        | runner image has no `caches.conf` (2026-10-10 issue) |
+   | `Cache substitution \vert windows-x64`   | same, and it is the check that reports it |
+   | `commitlint`                           | five published commit headers over 120 chars; operator's call |
+   | `ah-proc-contain` stopped leftover     | reproduces only where `/proc` is restricted, i.e. only on runners |
+   | darwin `Extras package tests`, `opencode` stdin, keychain partition | not yet diagnosed |
+   | linux `gosti binding gate`             | not yet diagnosed |
