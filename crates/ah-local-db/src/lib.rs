@@ -193,11 +193,12 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
-    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
-    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
-    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
-    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
+    DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
+    HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
+    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from

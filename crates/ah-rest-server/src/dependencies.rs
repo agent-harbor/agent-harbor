@@ -160,7 +160,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -178,6 +178,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
     "cache_gap_samples",
     "session_prompt_snapshots",
     "direct_sessions",
