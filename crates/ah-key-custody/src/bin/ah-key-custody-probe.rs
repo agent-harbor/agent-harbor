@@ -11,6 +11,8 @@
 //!
 //! * `request <socket> <hex message>`: ask the custodian for a MAC and print
 //!   its response line.
+//! * `fetch <socket> <id>`: ask the custody service to fetch content entry
+//!   `id` and print its response line (SDS21: a budgeted, masked query).
 //! * `request-on-stdin <socket> <hex message>`: connect, print `CONNECTED`,
 //!   wait for a line on stdin, then ask. Lets a test change the process's
 //!   situation (delete its executable) between start and request.
@@ -63,6 +65,14 @@ fn run(args: &[String]) -> Result<String, String> {
             let mut client =
                 Client::connect(Path::new(socket)).map_err(|error| error.to_string())?;
             let response = client.request(&request).map_err(|error| error.to_string())?;
+            Ok(response.encode())
+        }
+        ["fetch", socket, id] => {
+            let id = id.parse::<u64>().map_err(|_| "the id is not a number".to_string())?;
+            let mut client =
+                Client::connect(Path::new(socket)).map_err(|error| error.to_string())?;
+            let response =
+                client.request(&Request::Fetch(id)).map_err(|error| error.to_string())?;
             Ok(response.encode())
         }
         ["request-on-stdin", socket, message] => {

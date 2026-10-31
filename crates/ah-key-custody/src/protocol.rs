@@ -8,9 +8,20 @@
 //! ```text
 //! custodian -> client   AH-KEY-CUSTODY/1 READY
 //! client -> custodian   MAC <hex message>
+//!                     | SEARCH <hex query>
+//!                     | FETCH <decimal id>
+//!                     | DEBUG
 //! custodian -> client   SERVED <hex HMAC-SHA256>
+//!                     | CONTENT <hex masked bytes>
 //!                     | REFUSED <code> <detail>
 //! ```
+//!
+//! `MAC` is the SDS13 proof that the caller was served a key operation (an
+//! HMAC under the key, never the key). `SEARCH`, `FETCH` and `DEBUG` are the
+//! SDS21 custody-service queries: their answers are **masked** and **charged to
+//! the caller's read budget**, and no answer — to any request type, including
+//! a malformed or unknown one — ever carries key bytes (see
+//! [`crate::service`]).
 //!
 //! The greeting exists so a client sends its request only after the
 //! custodian has accepted the connection and armed per-message credentials on
@@ -30,27 +41,56 @@ pub const MAX_MESSAGE: usize = 1024;
 /// A client request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// HMAC the message under the read key.
+    /// HMAC the message under the read key (the SDS13 served-proof).
     Mac(Vec<u8>),
+    /// Search sensitive content for a query; the answer is a masked snippet,
+    /// charged to the read budget as a snippet (SDS21).
+    Search(Vec<u8>),
+    /// Fetch one stored content entry by id; the answer is masked content,
+    /// charged to the read budget as a session plus its bytes (SDS21).
+    Fetch(u64),
+    /// A debug/introspection request. It is answered with a masked status
+    /// that never contains key material, so the presence of a debug verb
+    /// cannot be used to extract the key (SDS21).
+    Debug,
 }
 
 impl Request {
-    /// Parse one request line (without its newline).
+    /// Parse one request line (without its newline). An unrecognized verb is
+    /// an error, which a custodian turns into [`RefusalCode::Malformed`].
     pub fn parse(line: &str) -> Result<Self, String> {
-        let Some(hex_message) = line.strip_prefix("MAC ") else {
-            return Err("unknown request".to_string());
-        };
-        let message = hex::decode(hex_message).map_err(|_| "the message is not hex".to_string())?;
-        if message.len() > MAX_MESSAGE {
-            return Err(format!("the message exceeds {MAX_MESSAGE} bytes"));
+        if let Some(hex_message) = line.strip_prefix("MAC ") {
+            let message =
+                hex::decode(hex_message).map_err(|_| "the message is not hex".to_string())?;
+            if message.len() > MAX_MESSAGE {
+                return Err(format!("the message exceeds {MAX_MESSAGE} bytes"));
+            }
+            return Ok(Self::Mac(message));
         }
-        Ok(Self::Mac(message))
+        if let Some(hex_query) = line.strip_prefix("SEARCH ") {
+            let query = hex::decode(hex_query).map_err(|_| "the query is not hex".to_string())?;
+            if query.len() > MAX_MESSAGE {
+                return Err(format!("the query exceeds {MAX_MESSAGE} bytes"));
+            }
+            return Ok(Self::Search(query));
+        }
+        if let Some(id) = line.strip_prefix("FETCH ") {
+            let id = id.parse::<u64>().map_err(|_| "the id is not a number".to_string())?;
+            return Ok(Self::Fetch(id));
+        }
+        if line == "DEBUG" {
+            return Ok(Self::Debug);
+        }
+        Err("unknown request".to_string())
     }
 
     /// The request line, without its newline.
     pub fn encode(&self) -> String {
         match self {
             Self::Mac(message) => format!("MAC {}", hex::encode(message)),
+            Self::Search(query) => format!("SEARCH {}", hex::encode(query)),
+            Self::Fetch(id) => format!("FETCH {id}"),
+            Self::Debug => "DEBUG".to_string(),
         }
     }
 }
@@ -85,6 +125,12 @@ pub enum RefusalCode {
     InspectionFailed,
     /// The client is not signed by the pinned signer (Windows).
     NotSigned,
+    /// The caller's read budget for the window is exhausted (an agent, which
+    /// never steps up, gets this; see SDS6).
+    BudgetExhausted,
+    /// The read needs a step-up the caller has not performed (a human path;
+    /// the UIs turn this into a step-up prompt; see SDS6).
+    StepUpRequired,
 }
 
 impl RefusalCode {
@@ -102,11 +148,13 @@ impl RefusalCode {
             Self::ForeignCode => "foreign-code",
             Self::InspectionFailed => "inspection-failed",
             Self::NotSigned => "not-signed",
+            Self::BudgetExhausted => "budget-exhausted",
+            Self::StepUpRequired => "step-up-required",
         }
     }
 
     /// Every code, for parsing.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Malformed,
         Self::NoSenderIdentity,
         Self::PeerExited,
@@ -118,6 +166,8 @@ impl RefusalCode {
         Self::ForeignCode,
         Self::InspectionFailed,
         Self::NotSigned,
+        Self::BudgetExhausted,
+        Self::StepUpRequired,
     ];
 
     /// The code a wire spelling names.
@@ -161,8 +211,13 @@ impl fmt::Display for Refusal {
 /// A custodian's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
-    /// The request was served: the MAC under the read key.
+    /// The request was served: the MAC under the read key (the SDS13
+    /// served-proof — an HMAC, never the key).
     Served([u8; 32]),
+    /// Masked content, hex-encoded (an SDS21 `SEARCH`/`FETCH`/`DEBUG` answer).
+    /// It is hex-encoded so arbitrary masked bytes cannot forge a second line,
+    /// and it carries only masked content, never key material.
+    Content(Vec<u8>),
     /// The request was refused.
     Refused(Refusal),
 }
@@ -173,6 +228,7 @@ impl Response {
     pub fn encode(&self) -> String {
         match self {
             Self::Served(mac) => format!("SERVED {}", hex::encode(mac)),
+            Self::Content(bytes) => format!("CONTENT {}", hex::encode(bytes)),
             Self::Refused(refusal) => format!(
                 "REFUSED {} {}",
                 refusal.code,
@@ -189,6 +245,11 @@ impl Response {
                 bytes.try_into().map_err(|_| "the MAC is not 32 bytes".to_string())?;
             return Ok(Self::Served(mac));
         }
+        if let Some(hex_content) = line.strip_prefix("CONTENT ") {
+            let bytes =
+                hex::decode(hex_content).map_err(|_| "the content is not hex".to_string())?;
+            return Ok(Self::Content(bytes));
+        }
         if let Some(rest) = line.strip_prefix("REFUSED ") {
             let (code, detail) = rest.split_once(' ').unwrap_or((rest, ""));
             let code = RefusalCode::parse(code).ok_or_else(|| format!("unknown code {code}"))?;
@@ -204,10 +265,23 @@ mod tests {
 
     #[test]
     fn requests_round_trip_and_bad_ones_are_rejected() {
-        let request = Request::Mac(b"challenge".to_vec());
-        assert_eq!(Request::parse(&request.encode()), Ok(request));
+        for request in [
+            Request::Mac(b"challenge".to_vec()),
+            Request::Search(b"needle".to_vec()),
+            Request::Fetch(42),
+            Request::Debug,
+        ] {
+            assert_eq!(
+                Request::parse(&request.encode()),
+                Ok(request.clone()),
+                "{request:?}"
+            );
+        }
         assert!(Request::parse("GET key").is_err());
         assert!(Request::parse("MAC zz").is_err());
+        assert!(Request::parse("SEARCH zz").is_err());
+        assert!(Request::parse("FETCH notanumber").is_err());
+        assert!(Request::parse("DEBUG now").is_err());
         let too_long = format!("MAC {}", "00".repeat(MAX_MESSAGE + 1));
         assert!(Request::parse(&too_long).is_err());
         assert!(Request::parse(&format!("MAC {}", "00".repeat(MAX_MESSAGE))).is_ok());
@@ -217,11 +291,14 @@ mod tests {
     fn responses_round_trip() {
         let served = Response::Served([9u8; 32]);
         assert_eq!(Response::parse(&served.encode()), Ok(served));
+        let content = Response::Content(b"[redacted:openai-key] rest".to_vec());
+        assert_eq!(Response::parse(&content.encode()), Ok(content));
         for code in RefusalCode::ALL {
             let refused = Response::Refused(Refusal::new(code, "pid 42 runs /tmp/x"));
             assert_eq!(Response::parse(&refused.encode()), Ok(refused));
         }
         assert!(Response::parse("SERVED 00").is_err());
+        assert!(Response::parse("CONTENT zz").is_err());
         assert!(Response::parse("REFUSED no-such-code x").is_err());
     }
 

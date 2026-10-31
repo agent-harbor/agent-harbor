@@ -12,6 +12,7 @@ mod credentials;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+mod key_custody;
 #[cfg(unix)]
 mod leaks;
 mod local_state;
@@ -248,6 +249,11 @@ impl HealthArgs {
         // every migration root. Constants of this binary; opens no store.
         let local_state = local_state::collect();
 
+        // Key custody (SDS21): the active Tier-1/Tier-2 protection level and
+        // the read budget it tightens to. Reads only presence markers; never
+        // touches a key.
+        let key_custody = key_custody::collect();
+
         // Leaked resources: ZFS objects that outlived their owner and
         // sandboxes whose launcher is gone — the leak GC's own selection,
         // read-only (`specs/Task-Resource-Management.md` § "Owner death and
@@ -329,6 +335,10 @@ impl HealthArgs {
                     serde_json::to_value(&local_state).unwrap_or_default(),
                 );
                 map.insert(
+                    "key_custody".to_string(),
+                    serde_json::to_value(&key_custody).unwrap_or_default(),
+                );
+                map.insert(
                     "session_root".to_string(),
                     serde_json::to_value(&session_root).unwrap_or_default(),
                 );
@@ -381,6 +391,7 @@ impl HealthArgs {
             }
             print!("{}", environment::format_human(&environment_caps));
             print!("{}", local_state::format_human(&local_state));
+            print!("{}", key_custody::format_human(&key_custody));
             print!(
                 "{}",
                 crate::server::session_root_probe::format_human(&session_root)
