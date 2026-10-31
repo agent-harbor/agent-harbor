@@ -607,6 +607,113 @@ async fn mint_ui_login_code(State(state): State<AppState>) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The hub a mock daemon relays (milestone AL41)
+// ---------------------------------------------------------------------------
+
+/// The hub file of [`file_hub_relay_setup`]: what a daemon's user
+/// configuration and server catalog say about its hub (`sync-server`, the
+/// `[servers.<name>]` entry and its key, `hub-timeout`), in one invented
+/// fixture a test writes and removes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MockHubFile {
+    /// The catalog name the view names.
+    name: String,
+    /// The hub's base URL (`http://127.0.0.1:<port>`).
+    url: String,
+    /// The daemon's API key on the hub.
+    api_key: String,
+    /// `credentials.account-limits.hub-timeout` in milliseconds; the
+    /// default (3 s) when absent. 1 s to 60 s, as the setting.
+    #[serde(default)]
+    hub_timeout_ms: Option<u64>,
+}
+
+/// The hub file as last read, and what it resolved to.
+type CachedResolution = Option<(String, ah_account_limits_hub::HubResolution)>;
+
+/// The hub `path` names now: no file is no hub (`local_only`); a file that
+/// does not parse, or whose URL gives no client, is a configured hub that
+/// cannot be read (`local_fallback`, `refused`), as an unusable catalog entry
+/// is. An unchanged file reuses its client, as the daemon's resolver does.
+fn resolve_hub_file(
+    path: &std::path::Path,
+    cached: &Mutex<CachedResolution>,
+) -> ah_account_limits_hub::HubResolution {
+    use ah_account_limits_hub::{HubChoice, HubResolution, HubTarget, ReaderSettings};
+
+    let not_configured = || HubResolution {
+        choice: HubChoice::NotConfigured,
+        settings: ReaderSettings::default(),
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return not_configured();
+    };
+    let mut cached = cached.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((read, resolution)) = cached.as_ref() {
+        if *read == text {
+            return resolution.clone();
+        }
+    }
+    let resolution = match serde_json::from_str::<MockHubFile>(&text) {
+        Err(_) => HubResolution {
+            choice: HubChoice::Unusable {
+                name: "mock-hub".to_string(),
+            },
+            settings: ReaderSettings::default(),
+        },
+        Ok(file) => {
+            let settings = ReaderSettings {
+                hub_timeout: file
+                    .hub_timeout_ms
+                    .map(Duration::from_millis)
+                    .filter(|timeout| {
+                        (Duration::from_secs(1)..=Duration::from_secs(60)).contains(timeout)
+                    })
+                    .unwrap_or(ReaderSettings::default().hub_timeout),
+                ..ReaderSettings::default()
+            };
+            let transport = ah_rest_client::RestClient::from_url(
+                &file.url,
+                ah_rest_client::AuthConfig::with_api_key(file.api_key.clone()),
+            )
+            .ok()
+            .and_then(|client| ah_account_limits_hub::RestHubTransport::new(client).ok());
+            let choice = match transport {
+                Some(transport) => HubChoice::Hub(HubTarget {
+                    identity: format!("{}\n{}", file.name, file.url),
+                    name: file.name,
+                    transport: Arc::new(transport),
+                }),
+                None => HubChoice::Unusable { name: file.name },
+            };
+            HubResolution { choice, settings }
+        }
+    };
+    *cached = Some((text, resolution.clone()));
+    resolution
+}
+
+/// A relay of the device daemon's account limits reads to the hub the JSON
+/// file at `path` names (milestone AL41; [`MockHubFile`]), re-read on every
+/// read as the daemon re-reads its configuration. The `mock_server` binary
+/// installs it with `--account-limits-hub-config`, so the WebUI e2e can give
+/// the mock daemon a real hub (a second `mock_server`, which relays nothing
+/// and is therefore a hub) and take it away again: until the file exists the
+/// daemon has no hub and answers `local_only`, as a daemon without a
+/// `sync-server` does. The relay itself is the daemon's own
+/// (`account_limits::relay`); only where its configuration comes from differs.
+pub fn file_hub_relay_setup(
+    path: std::path::PathBuf,
+) -> crate::account_limits::relay::HubRelaySetup {
+    let cached: Mutex<CachedResolution> = Mutex::new(None);
+    crate::account_limits::relay::HubRelaySetup::new(
+        Arc::new(move || resolve_hub_file(&path, &cached)),
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+}
+
 /// The account limits mock-control routes; see the module documentation.
 pub fn mock_account_limits_router() -> Router<AppState> {
     Router::new()
@@ -781,5 +888,64 @@ mod tests {
         let error = with_observation_id::<WindowValues>(serde_json::json!([]), "observed_at_ms")
             .expect_err("not an object");
         assert!(error.contains("object"), "{error}");
+    }
+
+    /// AL41: the mock daemon's hub follows its file, as a daemon's follows
+    /// its configuration. No hub is contacted: what is under test is what the
+    /// file resolves to (the relay over a real hub is the WebUI e2e and
+    /// `tests/account_limits_hub_relay.rs`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_mock_hub_follows_its_file() {
+        use ah_account_limits_hub::HubChoice;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hub.json");
+        let cached = Mutex::new(None);
+        // No file: no hub (`local_only`).
+        assert!(matches!(
+            resolve_hub_file(&path, &cached).choice,
+            HubChoice::NotConfigured
+        ));
+
+        std::fs::write(
+            &path,
+            r#"{"name":"al41-hub","url":"http://127.0.0.1:9","api_key":"al41-invented-key","hub_timeout_ms":1500}"#,
+        )
+        .expect("write");
+        let first = resolve_hub_file(&path, &cached);
+        let HubChoice::Hub(target) = &first.choice else {
+            panic!("a hub: {:?}", first.choice);
+        };
+        assert_eq!(target.name, "al41-hub");
+        assert_eq!(first.settings.hub_timeout, Duration::from_millis(1500));
+        // An unchanged file keeps its client.
+        let HubChoice::Hub(again) = resolve_hub_file(&path, &cached).choice else {
+            panic!("still a hub");
+        };
+        assert!(Arc::ptr_eq(&target.transport, &again.transport));
+
+        // An out-of-range timeout is the default; a file that does not
+        // parse is a configured hub that cannot be read.
+        std::fs::write(
+            &path,
+            r#"{"name":"al41-hub","url":"http://127.0.0.1:9","api_key":"k","hub_timeout_ms":5}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            resolve_hub_file(&path, &cached).settings.hub_timeout,
+            Duration::from_secs(3)
+        );
+        std::fs::write(&path, r#"{"name":"al41-hub","url":"#).expect("write");
+        assert!(matches!(
+            resolve_hub_file(&path, &cached).choice,
+            HubChoice::Unusable { .. }
+        ));
+        // Removed again: no hub.
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(
+            resolve_hub_file(&path, &cached).choice,
+            HubChoice::NotConfigured
+        ));
     }
 }

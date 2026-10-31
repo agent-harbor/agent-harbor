@@ -34,7 +34,23 @@
  * All account names and device ids are invented fixtures. The rows live in
  * the mock's default organization, which no other spec writes account limits
  * to; the tests run serially and reset the rows first.
+ *
+ * AL41 — the page on the hub's view. The mock daemon runs the daemon's real
+ * read-through relay (`account_limits::relay`, AL40), configured from a hub
+ * file the harness names (`--account-limits-hub-config`), and the hub is a
+ * second `mock_server` process: a server that relays nothing is a hub, with
+ * the same handlers, database and named-key authentication. The test starts,
+ * kills and restarts that process (`test-helpers/account-limits-hub.ts`), so
+ * the outage the page sees is a real one: a refused connection, an upstream
+ * stream that ends. Nothing on the path between the page and either server is
+ * replaced. What the harness cannot provide is the daemon's sync worker (the
+ * AL16 pull), so its copy has never merged the hub's rows and its fallback is
+ * this device's own readings (`scope: own_device`); the merged copy's line
+ * is covered by the view model and component tests.
  */
+
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { test, expect, type Page } from '@playwright/test';
 
@@ -45,6 +61,15 @@ import {
   signInWebUi,
   type WindowSeed,
 } from '../../test-helpers/account-limits';
+import {
+  connectDaemonToHub,
+  createHubKey,
+  disconnectDaemonFromHub,
+  removeHubKey,
+  startHub,
+  type HubKey,
+  type HubProcess,
+} from '../../test-helpers/account-limits-hub';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -690,5 +715,127 @@ test.describe('Account limits dashboard', () => {
       await page.getByTestId(testId).scrollIntoViewIfNeeded();
       await expect(page.getByTestId(testId), testId).toBeVisible();
     }
+  });
+});
+
+// =============================================================================
+// AL41: the page on the hub's view, and its fallback
+// =============================================================================
+
+/** The hub's invented catalog name, and the daemon's invented key on it. */
+const HUB_NAME = 'al41-hub';
+const HUB_KEY_NAME = 'al41-workstation';
+const HUB_KEY = 'al41-invented-hub-key-not-a-secret-7d3f';
+/** Another device the hub's view holds readings of (an invented executor). */
+const EXECUTOR_DEVICE = 'al41-executor-invented';
+/** This device, as the daemon's own reading names it (invented). */
+const OWN_DEVICE = 'al41-workstation-invented';
+
+/** The hub's rows: this device's account and one only another device used. */
+async function seedHub(hubUrl: string): Promise<void> {
+  const now = Date.now();
+  await seedAccountLimits(
+    {
+      registry: [
+        { agent: 'claude', name: 'al41-own' },
+        { agent: 'claude', name: 'al41-fleet' },
+      ],
+      windows: [
+        claudeWindow('al41-own', {
+          used_percent: 30,
+          reset_at_ms: now + 2 * HOUR,
+          window_seconds: 18_000,
+          device_id: OWN_DEVICE,
+        }),
+        claudeWindow('al41-fleet', {
+          used_percent: 70,
+          reset_at_ms: now + 3 * HOUR,
+          window_seconds: 18_000,
+          device_id: EXECUTOR_DEVICE,
+        }),
+      ],
+    },
+    hubUrl,
+  );
+}
+
+test.describe('Account limits page on the hub view (AL41)', () => {
+  test.describe.configure({ mode: 'serial' });
+  test.setTimeout(180_000);
+
+  let hub: HubProcess | null = null;
+  let key: HubKey | null = null;
+
+  test.afterEach(async () => {
+    // The other specs read a daemon without a hub, as before.
+    await disconnectDaemonFromHub();
+    await hub?.stop();
+    hub = null;
+    if (key) await removeHubKey(key);
+    key = null;
+    await resetAccountLimits();
+  });
+
+  test('account limits page follows the hub and its fallback', async ({ page, baseURL }) => {
+    const logFile = join(process.env.TEST_RUN_DIR ?? tmpdir(), 'al41-hub.log');
+    await resetAccountLimits();
+    // The daemon's own store: this device's reading of its own account only.
+    await seedAccountLimits({
+      registry: [{ agent: 'claude', name: 'al41-own' }],
+      windows: [
+        claudeWindow('al41-own', {
+          used_percent: 30,
+          reset_at_ms: Date.now() + 2 * HOUR,
+          window_seconds: 18_000,
+          device_id: OWN_DEVICE,
+        }),
+      ],
+    });
+    key = await createHubKey(HUB_KEY_NAME, HUB_KEY);
+    hub = await startHub(key, 0, logFile);
+    await seedHub(hub.url);
+    await connectDaemonToHub(HUB_NAME, hub, key);
+
+    await signInWebUi(page.context(), baseURL!);
+    await page.goto('/portal/account-limits');
+    const view = page.getByTestId('account-limits-view');
+    const own = page.locator('[data-account-id="claude:al41-own"]');
+    const fleet = page.locator('[data-account-id="claude:al41-fleet"]');
+
+    // The hub's view: the account only another device used is listed.
+    await expect(view).toHaveText(`Fleet view from hub ${HUB_NAME} · live`, { timeout: 30_000 });
+    await expect(view).toHaveAttribute('role', 'status');
+    await expect(view).toHaveAttribute('data-banner', 'false');
+    await expect(fleet).toBeVisible();
+    await expect(own).toBeVisible();
+
+    // The hub goes away: the open page turns into the marked local copy.
+    const port = hub.port;
+    await hub.stop();
+    hub = null;
+    await expect(view).toHaveAttribute('data-banner', 'true', { timeout: 30_000 });
+    await expect(view).toHaveAttribute('data-origin', 'local_fallback');
+    await expect(view).toContainText(`Hub ${HUB_NAME} unreachable`);
+    // This daemon has never merged the hub's rows (no sync worker runs in
+    // the harness), so the copy is this device's own readings only. The
+    // harness's daemon names no device of its own, so it holds none: its
+    // registry's account is listed without them, and the account only the
+    // other device used is gone.
+    await expect(view).toContainText("showing this device's own readings only");
+    await expect(view).not.toContainText('Fleet view');
+    await expect(fleet).toHaveCount(0);
+    await expect(own).toBeVisible();
+    // A reload reads the same marked copy, at once.
+    await page.reload();
+    await expect(view).toHaveAttribute('data-banner', 'true', { timeout: 15_000 });
+    await expect(fleet).toHaveCount(0);
+
+    // The hub comes back on the same port (an empty database, so it is
+    // seeded again): the page returns to the hub's view on its own.
+    hub = await startHub(key, port, logFile);
+    await seedHub(hub.url);
+    await expect(view).toHaveAttribute('data-banner', 'false', { timeout: 60_000 });
+    await expect(view).toHaveText(`Fleet view from hub ${HUB_NAME} · live`);
+    await expect(fleet).toBeVisible();
   });
 });
