@@ -1422,3 +1422,63 @@ async fn e2e_al40_relayed_and_fallback_answers_carry_no_secret() {
     scan("B's log", &b.logs());
     hub.spawn().await;
 }
+
+/// AL40, no regression of `ah credentials status --refresh` while the daemon
+/// relays the hub: the command refreshes this device's accounts only (the
+/// hub's view also lists another device's account, which this device's
+/// scheduler cannot refresh), waits for `refresh_pushed`, and prints the
+/// hub's view holding the refreshed reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_credentials_status_refresh_prints_the_hubs_refreshed_view() {
+    let (_provider, provider_url, _provider_task) = usage_provider().await;
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let a = start_workstation(
+        "al40-a-",
+        &hub.url(),
+        KEY_A,
+        DEVICE_A,
+        0,
+        account_limits_fleet::claude_accounts(&["al40-only-a"]),
+        &[],
+    )
+    .await;
+    record(
+        &a,
+        &fresh_reading(DEVICE_A, "claude:al40-only-a", 31.0, "al40-only-a"),
+        now_ms(),
+    )
+    .await;
+    let b = al40_b_with_login(&hub, &provider_url).await;
+    let api = b.daemon_api().await;
+    wait_until(
+        "B relays the hub's view with A's account and B's",
+        &[&hub.node, &a, &b],
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && account(&list, "claude:al40-only-a").is_some()
+                && account(&list, "claude:work-b").is_some()
+        },
+    )
+    .await;
+
+    let asked_at = now_ms();
+    let (stdout, stderr) = b.status(&["--refresh", "--json"]).await;
+    let printed: AccountLimitsList = serde_json::from_str(&stdout).expect("the JSON list");
+    assert_eq!(origin_of(&printed), Some("hub"), "{stdout}");
+    let work_b = account(&printed, "claude:work-b").expect("work-b in the hub's view");
+    assert!(
+        work_b.windows.iter().any(|window| window.device_id == DEVICE_B
+            && window.source == "provider_api"
+            && window.observed_at_ms >= asked_at - MINUTE_MS),
+        "the printed hub view holds the refreshed reading: {work_b:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("refresh claude:work-b:"),
+        "this device's account is refreshed: {stderr}"
+    );
+    assert!(
+        !stderr.contains("al40-only-a"),
+        "another device's account is not asked for: {stderr}"
+    );
+}

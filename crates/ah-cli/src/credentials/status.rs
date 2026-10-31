@@ -47,7 +47,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
@@ -56,10 +56,11 @@ use ah_credentials::CredentialsConfig;
 use ah_credentials::account_health::{AccountHealthRecord, HealthState};
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
-    ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
-    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
-    AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
+    ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_VIEW_EVENT,
+    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor, AccountCredentialFacts,
+    AccountCredentialSummary, AccountCredentialsUpdated, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished, AccountLimitsRefreshPushed,
     AccountLimitsRefreshRefused, AccountLimitsSort, AccountResetCredits,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -247,7 +248,11 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
     match connection {
         Ok(connection) => {
             if options.refresh {
-                let list = select_accounts(connection.list(&query).await?, selection.as_ref())?;
+                // This device's accounts: the daemon's scheduler refreshes
+                // its own registry, and the hub's view (milestone AL40) also
+                // lists other devices' accounts, which it cannot refresh.
+                let list =
+                    select_accounts(connection.list_local(&query).await?, selection.as_ref())?;
                 let outcomes = tokio::select! {
                     outcomes = refresh_accounts(&connection, &list, options.refresh_timeout) => outcomes?,
                     () = interrupt.recv() => return Ok(()),
@@ -491,9 +496,24 @@ impl DaemonConnection {
 
     /// `GET /api/v1/account-limits`.
     async fn list(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
+        self.list_from(self.url("", query)?).await
+    }
+
+    /// `GET /api/v1/account-limits?view=local` (milestone AL40): the daemon's
+    /// own copy rather than the hub's view it relays, so the accounts are this
+    /// device's, the ones its scheduler can refresh. A daemon older than AL40
+    /// ignores the parameter and answers its own store, which is the same.
+    async fn list_local(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
+        let mut url = self.url("", query)?;
+        url.query_pairs_mut()
+            .append_pair("view", ah_rest_api_contract::ACCOUNT_LIMITS_VIEW_LOCAL);
+        self.list_from(url).await
+    }
+
+    async fn list_from(&self, url: reqwest::Url) -> Result<AccountLimitsList> {
         let response = self
             .http
-            .get(self.url("", query)?)
+            .get(url)
             .header(reqwest::header::AUTHORIZATION, self.authorization())
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -1190,6 +1210,15 @@ pub const NO_REFRESH_OFFLINE: &str =
 /// scheduler costs it once, not once per account.
 const SCHEDULER_STARTUP_GRACE: Duration = Duration::from_secs(20);
 
+/// How long `--refresh` waits, after an account's `refresh_finished`, for its
+/// `refresh_pushed` while the daemon relays the hub's view (milestone AL40):
+/// a push to a hub that answers takes well under a second, and one that does
+/// not answer is reported (`acked: false`) as soon as it fails. The bound
+/// covers a daemon that sends no `refresh_pushed` at all (one whose sync
+/// worker could not start); the command then reads the hub as it is. Never
+/// longer than `--timeout-seconds`.
+const REFRESH_PUSH_WAIT: Duration = Duration::from_secs(15);
+
 /// How one account's manual refresh ended, as the command saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RefreshResult {
@@ -1321,8 +1350,24 @@ async fn refresh_accounts(
         }
     }
     let mut parser = SseParser::default();
-    while !waiting.is_empty() {
-        let chunk = match tokio::time::timeout_at(deadline, events.chunk()).await {
+    // Milestone AL40: while the daemon relays the hub's view, the list printed
+    // next is the hub's, which holds a refresh's reading only once the
+    // daemon's push reached it. So after its `refresh_finished` each refresh
+    // also waits for its `refresh_pushed` (by refresh id, until when), at
+    // most [`REFRESH_PUSH_WAIT`]; not when the stream serves a local copy,
+    // which holds the reading already.
+    let mut relays_hub = false;
+    let mut awaiting_push: BTreeMap<String, tokio::time::Instant> = BTreeMap::new();
+    let mut pushed: BTreeSet<String> = BTreeSet::new();
+    while !waiting.is_empty() || !awaiting_push.is_empty() {
+        let wake_at = awaiting_push.values().min().map_or(deadline, |at| (*at).min(deadline));
+        let chunk = match tokio::time::timeout_at(wake_at, events.chunk()).await {
+            Err(_elapsed) if wake_at < deadline => {
+                // A push wait ran out: read the hub as it is.
+                let now = tokio::time::Instant::now();
+                awaiting_push.retain(|_, until| *until > now);
+                continue;
+            }
             Err(_elapsed) => break,
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
@@ -1332,8 +1377,33 @@ async fn refresh_accounts(
             }
         };
         for frame in parser.push(&chunk) {
-            if frame.event != ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT {
-                continue;
+            match frame.event.as_str() {
+                ACCOUNT_LIMITS_SNAPSHOT_EVENT | ACCOUNT_LIMITS_VIEW_EVENT => {
+                    // The snapshot carries the view; a `view` event is one.
+                    let value =
+                        serde_json::from_str::<serde_json::Value>(&frame.data).unwrap_or_default();
+                    let view = if frame.event == ACCOUNT_LIMITS_VIEW_EVENT {
+                        &value
+                    } else {
+                        &value["view"]
+                    };
+                    relays_hub = view["origin"] == ah_rest_api_contract::view_origin::HUB;
+                    if !relays_hub {
+                        awaiting_push.clear();
+                    }
+                    continue;
+                }
+                ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT => {
+                    if let Ok(event) =
+                        serde_json::from_str::<AccountLimitsRefreshPushed>(&frame.data)
+                    {
+                        awaiting_push.remove(&event.refresh_id);
+                        pushed.insert(event.refresh_id);
+                    }
+                    continue;
+                }
+                ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT => {}
+                _ => continue,
             }
             let Ok(finished) = serde_json::from_str::<AccountLimitsRefreshFinished>(&frame.data)
             else {
@@ -1341,6 +1411,12 @@ async fn refresh_accounts(
             };
             let key = (finished.refresh_id.clone(), finished.account_id.clone());
             if waiting.remove(&key) {
+                if relays_hub && !pushed.contains(&finished.refresh_id) {
+                    awaiting_push.insert(
+                        finished.refresh_id.clone(),
+                        tokio::time::Instant::now() + REFRESH_PUSH_WAIT,
+                    );
+                }
                 results.push((
                     finished.account_id,
                     RefreshResult::Ended {
@@ -4442,6 +4518,155 @@ claude:work-a
             posts.load(Ordering::SeqCst) >= 1,
             "the POST was retried on 503"
         );
+        server.abort();
+    }
+
+    /// A daemon for the `refresh_pushed` wait (milestone AL40): its stream's
+    /// snapshot carries a view of `origin`; a refresh POST answers `202`, and
+    /// the stream then sends `refresh_finished`, and, 1.5 s later, after
+    /// marking `pushed`, `refresh_pushed` (when `sends_pushed`).
+    ///
+    /// Mock justification: an axum listener stands in for the daemon because
+    /// the property is the order of two events and a read: the hub holds the
+    /// reading only after `refresh_pushed`, and a real daemon's push races the
+    /// command's read too closely to show a read made too early
+    /// deterministically. The real daemon's events are covered by
+    /// `ah-cli/tests/account_limits_hub_view.rs`
+    /// (`e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement`); the
+    /// client code under test (`refresh_accounts`) is the production code.
+    async fn push_waiting_daemon(
+        origin: &'static str,
+        sends_pushed: bool,
+    ) -> (
+        DaemonConnection,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let posted = Arc::new(tokio::sync::Notify::new());
+        let pushed = Arc::new(AtomicBool::new(false));
+        let (stream_posted, stream_pushed) = (posted.clone(), pushed.clone());
+        let app =
+            axum::Router::new()
+                .route(
+                    "/api/v1/account-limits/events",
+                    axum::routing::get(move || {
+                        let (posted, pushed) = (stream_posted.clone(), stream_pushed.clone());
+                        async move {
+                            let event = |name: &str, data: serde_json::Value| {
+                                Ok::<_, std::convert::Infallible>(
+                                    axum::response::sse::Event::default()
+                                        .event(name)
+                                        .data(data.to_string()),
+                                )
+                            };
+                            let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+                            tokio::spawn(async move {
+                                let _ = frames.send(event(
+                                    "snapshot",
+                                    serde_json::json!({
+                                        "now_ms": NOW, "accounts": [],
+                                        "view": {"origin": origin, "as_of_ms": NOW}
+                                    }),
+                                ));
+                                posted.notified().await;
+                                let _ = frames.send(event("refresh_finished", serde_json::json!({
+                                "refresh_id": "al40-refresh-1", "account_id": "claude:work-a",
+                                "outcome": "ok", "windows": 2, "now_ms": NOW
+                            })));
+                                if sends_pushed {
+                                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                    pushed.store(true, Ordering::SeqCst);
+                                    let _ = frames.send(event("refresh_pushed", serde_json::json!({
+                                    "refresh_id": "al40-refresh-1", "account_id": "claude:work-a",
+                                    "acked": true, "now_ms": NOW
+                                })));
+                                }
+                                // The stream stays open, as a daemon's does.
+                                std::future::pending::<()>().await;
+                            });
+                            axum::response::sse::Sse::new(
+                                tokio_stream::wrappers::UnboundedReceiverStream::new(received),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/account-limits/:account_id/refresh",
+                    axum::routing::post(move || {
+                        let posted = posted.clone();
+                        async move {
+                            posted.notify_one();
+                            (
+                                axum::http::StatusCode::ACCEPTED,
+                                axum::Json(serde_json::json!({
+                                    "refresh_id": "al40-refresh-1",
+                                    "accounts": ["claude:work-a"]
+                                })),
+                            )
+                        }
+                    }),
+                );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (control, _peer) = tokio::io::duplex(64);
+        let connection = DaemonConnection {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{address}"),
+            token: UiToken("invented-ui-token".to_string()),
+            _control: Box::new(control),
+        };
+        (connection, pushed, server)
+    }
+
+    /// Milestone AL40: while the daemon relays the hub's view, `--refresh`
+    /// returns (and the command reads the hub) only after the refresh's
+    /// `refresh_pushed`, so the printed view holds the refreshed reading;
+    /// while it serves a local copy it does not wait for one.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn refresh_waits_for_the_push_while_the_daemon_relays_the_hub() {
+        use std::sync::atomic::Ordering;
+        let list = AccountLimitsList {
+            accounts: vec![bare("claude", "work-a", "anthropic")],
+            ..sample_list()
+        };
+
+        let (connection, pushed, server) = push_waiting_daemon("hub", true).await;
+        let results = tokio::time::timeout(
+            Duration::from_secs(20),
+            refresh_accounts(&connection, &list, Duration::from_secs(30)),
+        )
+        .await
+        .expect("the refresh ends")
+        .expect("a report");
+        assert!(
+            pushed.load(Ordering::SeqCst),
+            "the refresh returned before refresh_pushed: the hub would be read without the reading"
+        );
+        assert!(
+            matches!(&results[..], [(_, RefreshResult::Ended { outcome, .. })] if outcome == "ok"),
+            "{results:?}"
+        );
+        server.abort();
+
+        let (connection, pushed, server) = push_waiting_daemon("local_fallback", false).await;
+        let started = std::time::Instant::now();
+        let results = refresh_accounts(&connection, &list, Duration::from_secs(30))
+            .await
+            .expect("a report");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a local copy holds the reading: no wait ({:?})",
+            started.elapsed()
+        );
+        assert!(!pushed.load(Ordering::SeqCst));
+        assert_eq!(results.len(), 1, "{results:?}");
         server.abort();
     }
 }
