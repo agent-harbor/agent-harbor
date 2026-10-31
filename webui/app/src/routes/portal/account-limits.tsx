@@ -50,10 +50,12 @@
  *   stream's `view` event (a fresh `snapshot` follows it).
  *   `device_status_updated` (another device's collector state or refreshes
  *   changed) re-reads the accounts it names and applies their refresh marks
- *   and records in place; it re-reads the list when it names an account the
- *   page does not hold, or many. While the page shows the hub's view, a
- *   manual refresh's outcome line waits for the daemon's `refresh_pushed`
- *   before it says the hub has the reading.
+ *   and records in place, one re-read at a time (the events that arrive
+ *   meanwhile are re-read together after it, so a burst costs two rounds);
+ *   it re-reads the list when it names an account the page does not hold,
+ *   or many. While the page shows the hub's view, a manual refresh's
+ *   outcome line waits for the daemon's `refresh_pushed` before it says the
+ *   hub has the reading.
  */
 
 import { Title } from '@solidjs/meta';
@@ -272,7 +274,7 @@ export default function PortalAccountLimitsPage() {
     // AL39/AL41: a device's collector state or refreshes changed on the hub;
     // the event names the accounts only, so they are re-read.
     if (event.type === 'device_status_updated') {
-      void applyDeviceStatusEvent(event.data, receivedAt);
+      queueDeviceStatus(event.data, receivedAt);
       return;
     }
     if (current === null) {
@@ -285,6 +287,58 @@ export default function PortalAccountLimitsPage() {
         : applyCredentialsUpdated(current, event.data, receivedAt);
     if (result.applied) setData(result.state);
     else void reload();
+  };
+
+  /**
+   * The `device_status_updated` events not yet re-read: the union of the
+   * accounts they name, with the latest event's time. A hub sends one per
+   * accepted push of every device (each device pushes on every local write,
+   * debounced 250 ms), so a fleet's busy minute is a burst of them.
+   */
+  let deviceStatusPending: {
+    deviceId: string;
+    accounts: Set<string>;
+    nowMs: number;
+    receivedAt: number;
+  } | null = null;
+  /** A re-read is in flight; events meanwhile wait in {@link deviceStatusPending}. */
+  let deviceStatusRunning = false;
+
+  /**
+   * Queue a `device_status_updated` and drain the queue: at most one re-read
+   * (of at most {@link DEVICE_STATUS_REREAD_LIMIT} accounts, or the list) is
+   * in flight at a time, and the events that arrive meanwhile are re-read
+   * together once it ends, so a burst costs two rounds, not one per event,
+   * and an older answer never lands after a newer one.
+   */
+  const queueDeviceStatus = (event: AccountLimitsDeviceStatusUpdated, receivedAt: number) => {
+    const pending = deviceStatusPending ?? {
+      deviceId: event.device_id,
+      accounts: new Set<string>(),
+      nowMs: event.now_ms,
+      receivedAt,
+    };
+    for (const accountId of event.accounts) pending.accounts.add(accountId);
+    pending.deviceId = event.device_id;
+    pending.nowMs = event.now_ms;
+    pending.receivedAt = receivedAt;
+    deviceStatusPending = pending;
+    if (deviceStatusRunning) return;
+    deviceStatusRunning = true;
+    void (async () => {
+      try {
+        while (deviceStatusPending !== null && !disposed) {
+          const batch = deviceStatusPending;
+          deviceStatusPending = null;
+          await applyDeviceStatusEvent(
+            { device_id: batch.deviceId, accounts: [...batch.accounts], now_ms: batch.nowMs },
+            batch.receivedAt,
+          );
+        }
+      } finally {
+        deviceStatusRunning = false;
+      }
+    })();
   };
 
   /**

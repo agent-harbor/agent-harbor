@@ -145,7 +145,7 @@ let refreshAnswer: () => Response;
 /** The one-account reads the page made (AL41: `device_status_updated`), by path. */
 let accountReads: string[] = [];
 /** The answer to a one-account read; `404` unless a test scripts one. */
-let accountAnswer: (path: string) => Response;
+let accountAnswer: (path: string) => Response | Promise<Response>;
 
 /** Let the page's promise chains (fetch, JSON, `.then`) settle. */
 async function settle(): Promise<void> {
@@ -930,5 +930,43 @@ describe('the account limits page on the hub view (AL41)', () => {
     });
     await settle();
     expect(line.textContent).toBe('Refreshed from the provider API (2 windows); the hub has it');
+  });
+
+  it('coalesces a burst of device_status_updated into one re-read at a time', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    // Each re-read hangs until the test answers it, as a slow hub would.
+    const pending: Array<() => void> = [];
+    accountAnswer = () =>
+      new Promise<Response>(resolve => {
+        pending.push(() => resolve(json(200, account())));
+      });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const callsBefore = listCalls;
+    const burst = () =>
+      stream.emit('device_status_updated', {
+        device_id: 'device-al41-other',
+        accounts: ['claude:work-a'],
+        now_ms: Date.now(),
+      });
+    burst();
+    await settle();
+    expect(accountReads).toHaveLength(1);
+    // Ten more while the first is in flight: none starts a request now.
+    for (let i = 0; i < 10; i += 1) burst();
+    await settle();
+    expect(accountReads).toHaveLength(1);
+    // The first answers: the ten are re-read once, together.
+    pending.shift()!();
+    await settle();
+    expect(accountReads).toHaveLength(2);
+    pending.shift()!();
+    await settle();
+    expect(accountReads).toHaveLength(2);
+    expect(pending).toHaveLength(0);
+    expect(listCalls).toBe(callsBefore);
   });
 });
