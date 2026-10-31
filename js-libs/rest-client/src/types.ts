@@ -8337,6 +8337,8 @@ export interface AccountLimits {
    * Absent when the server reads no registry or the account has none.
    */
   vault_credentials?: AccountVaultCredential[];
+  /** Where the one-account answer comes from (AL40); set on `GET /account-limits/{account_id}` only. */
+  view?: AccountLimitsView;
 }
 
 /**
@@ -8510,6 +8512,31 @@ export interface AccountLimitsList {
   accounts: AccountLimits[];
   /** The device daemon's server synchronization (AL16); omitted by a server and by older daemons. */
   sync_status?: AccountLimitsSyncStatus;
+  /** Where the answer comes from (AL40); omitted by an older daemon. */
+  view?: AccountLimitsView;
+}
+
+/**
+ * Where an account limits answer comes from (AL40;
+ * specs/Account-Limits-Dashboard.md § "The `view` object"): the hub's fleet
+ * view, or a marked local copy. On every list, one-account answer, history
+ * answer and SSE `snapshot`, and as the SSE `view` event when it changes (a
+ * fresh `snapshot` follows). An answer without it (an older daemon) reads as
+ * `local`.
+ */
+export interface AccountLimitsView {
+  /** `hub`, `local_fallback` (the hub could not be read), `local` (asked for), `local_only` (no hub configured). */
+  origin: 'hub' | 'local_fallback' | 'local' | 'local_only' | (string & {});
+  /** The hub's `[servers.<name>]` catalog name, when one is configured; never its URL. */
+  hub?: string;
+  /** `hub`: the hub's `now_ms`; otherwise the local copy's last merge with the hub, or `null` when it never merged (Unix ms). */
+  as_of_ms: number | null;
+  /** `local_fallback`: the first failure of the current outage (Unix ms). */
+  hub_unreachable_since_ms?: number;
+  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; never response text. */
+  reason?: string;
+  /** `fleet` (the merged copy) or `own_device` (this device's rows only: the copy is older than `fallback-max-age`). */
+  scope?: 'fleet' | 'own_device' | (string & {});
 }
 
 /** Where a device daemon's merged view comes from (AL16; SSE `sync_status`). */
@@ -8602,6 +8629,8 @@ export interface AccountLimitHistory {
   truncated: boolean;
   /** Oldest first. */
   rows: AccountLimitHistoryRow[];
+  /** Where the answer comes from (AL40); omitted by an older server. */
+  view?: AccountLimitsView;
 }
 
 /** SSE `window_updated`. */
@@ -8706,7 +8735,9 @@ export type AccountLimitsEvent =
   | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
   | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
   | { type: 'sync_status'; data: AccountLimitsSyncStatus }
-  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated };
+  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated }
+  | { type: 'view'; data: AccountLimitsView }
+  | { type: 'refresh_pushed'; data: AccountLimitsRefreshPushed };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8818,6 +8849,19 @@ export interface AccountLimitsDeviceRefreshRecord {
 export interface AccountLimitsDeviceStatusUpdated {
   device_id: string;
   accounts: string[];
+  now_ms: number;
+}
+
+/**
+ * SSE `refresh_pushed` (AL40): after a manual refresh, the daemon pushed its
+ * rows to the hub; `acked` says whether the hub acknowledged them. Sent only
+ * by a daemon with a hub; the reading then arrives as the hub's
+ * `window_updated`.
+ */
+export interface AccountLimitsRefreshPushed {
+  refresh_id: string;
+  account_id: string;
+  acked: boolean;
   now_ms: number;
 }
 

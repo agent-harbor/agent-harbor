@@ -57,6 +57,27 @@ pub const ACCOUNT_LIMITS_SYNC_STATUS_EVENT: &str = "sync_status";
 /// or refresh records on the hub ([`AccountLimitsDeviceStatusUpdated`],
 /// milestone AL39).
 pub const ACCOUNT_LIMITS_DEVICE_STATUS_UPDATED_EVENT: &str = "device_status_updated";
+/// SSE event name of a changed [`AccountLimitsView`] (milestone AL40): sent
+/// whenever the stream's origin changes (the hub became unreachable, or
+/// answers again), and always followed by a fresh `snapshot` of the new
+/// origin.
+pub const ACCOUNT_LIMITS_VIEW_EVENT: &str = "view";
+/// SSE event name of a manual refresh's rows reaching the hub, or failing to
+/// ([`AccountLimitsRefreshPushed`], milestone AL40).
+pub const ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT: &str = "refresh_pushed";
+
+/// The `detail` of the `404` problem document of
+/// `GET /account-limits/{account_id}` and its history for an account the
+/// server does not list. A hub-view reader passes a `404` with this detail
+/// on as the answer (the account does not exist in the fleet view); any other
+/// `404` means the server does not serve the routes (milestone AL40).
+pub const ACCOUNT_LIMITS_NO_SUCH_ACCOUNT: &str = "no such account";
+
+/// The largest answer a hub-view reader accepts from the hub, and the largest
+/// event of its stream (milestone AL40; spec § "Pull: every display surface
+/// from the hub"): beyond it the answer is refused and the local copy is
+/// served, marked `unavailable`.
+pub const ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Request header in which a workstation daemon names its device id with its
 /// observations batch (milestone AL16). The server binds the device id to
@@ -401,6 +422,11 @@ pub struct AccountLimits {
     /// server reads no registry, or the account has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_credentials: Vec<AccountVaultCredential>,
+    /// Where the answer comes from (milestone AL40): set on the one-account
+    /// answer (`GET /account-limits/{account_id}`) only; an account inside a
+    /// list leaves it to the list's `view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
 }
 
 /// The scope of an account's banked-reset row among its `windows` (a
@@ -912,6 +938,139 @@ pub struct AccountLimitsList {
     /// that predates AL16.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_status: Option<AccountLimitsSyncStatus>,
+    /// Where the answer comes from (milestone AL40): the hub, or a marked
+    /// local copy. Omitted only by a server that predates it; a client then
+    /// reads the answer as `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
+}
+
+/// The values of [`AccountLimitsView::origin`] (milestone AL40).
+pub mod view_origin {
+    /// The hub's answer.
+    pub const HUB: &str = "hub";
+    /// The hub is configured and could not be read: the device's local copy.
+    pub const LOCAL_FALLBACK: &str = "local_fallback";
+    /// The caller asked for the local copy (`?view=local`, `--local`).
+    pub const LOCAL: &str = "local";
+    /// No hub is configured: the device's local store.
+    pub const LOCAL_ONLY: &str = "local_only";
+}
+
+/// The values of [`AccountLimitsView::reason`] (milestone AL40), a fixed
+/// vocabulary: never response text.
+pub mod view_reason {
+    /// The hub could not be reached (connection refused, no route, DNS).
+    pub const UNREACHABLE: &str = "unreachable";
+    /// The hub did not answer within `hub-timeout`, or its stream was silent
+    /// for 45 s.
+    pub const TIMEOUT: &str = "timeout";
+    /// The hub refused the credential (`401`, `403`), or the catalog entry
+    /// the configuration names does not exist or has no usable credential.
+    pub const REFUSED: &str = "refused";
+    /// The hub failed (`5xx`), or its answer was larger than
+    /// [`super::ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES`].
+    pub const UNAVAILABLE: &str = "unavailable";
+    /// The catalog entry does not serve the account-limit routes (`404` on
+    /// the list, `503`, or a `2xx` answer that is not the contract).
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// The caller asked for the local copy.
+    pub const FORCED_LOCAL: &str = "forced_local";
+    /// No hub is configured.
+    pub const NOT_CONFIGURED: &str = "not_configured";
+}
+
+/// The values of [`AccountLimitsView::scope`] (milestone AL40).
+pub mod view_scope {
+    /// The merged copy: this device's rows and every row the last pull
+    /// brought from the hub.
+    pub const FLEET: &str = "fleet";
+    /// Only this device's own rows: the copy's last merge with the hub is
+    /// older than `fallback-max-age`, or it never merged.
+    pub const OWN_DEVICE: &str = "own_device";
+}
+
+/// Where an account limits answer comes from (milestone AL40;
+/// `specs/Account-Limits-Dashboard.md` § "The `view` object"). Every list,
+/// one-account answer, history answer and SSE `snapshot` carries one, and the
+/// stream sends it as a `view` event whenever it changes. It names the hub by
+/// its catalog name, never by its URL or credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsView {
+    /// [`view_origin`]: `hub`, `local_fallback`, `local` or `local_only`.
+    pub origin: String,
+    /// The hub's `[servers.<name>]` catalog name, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+    /// `hub`: the hub's `now_ms`. Otherwise the last time the local copy
+    /// merged the hub's rows, or `null` when it never has (Unix
+    /// milliseconds).
+    #[serde(default)]
+    pub as_of_ms: Option<i64>,
+    /// `local_fallback`: the first failure of the current outage (Unix
+    /// milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_unreachable_since_ms: Option<i64>,
+    /// [`view_reason`], for every origin but `hub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// [`view_scope`], for `local_fallback` and `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl AccountLimitsView {
+    /// The view a hub serves of its own store at `now_ms`; a hub-view reader
+    /// adds the hub's catalog name.
+    pub fn hub(now_ms: i64) -> Self {
+        Self {
+            origin: view_origin::HUB.to_string(),
+            hub: None,
+            as_of_ms: Some(now_ms),
+            hub_unreachable_since_ms: None,
+            reason: None,
+            scope: None,
+        }
+    }
+
+    /// Whether the answer is the hub's (every other origin is a local copy).
+    pub fn is_hub(&self) -> bool {
+        self.origin == view_origin::HUB
+    }
+}
+
+/// `?view=` of the account limits read routes (milestone AL40). `local` asks
+/// a device daemon for its local copy instead of the hub's view; it is
+/// handled by the daemon and never forwarded to the hub. Any other value is
+/// refused (`400`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitsViewQuery {
+    /// `local`: this device's local copy, marked `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+}
+
+/// The one value of [`AccountLimitsViewQuery::view`].
+pub const ACCOUNT_LIMITS_VIEW_LOCAL: &str = "local";
+
+/// SSE `refresh_pushed` (milestone AL40): after a manual refresh, the device
+/// daemon woke its sync worker, and the push that carried the refresh's rows
+/// was acknowledged by the hub (`acked: true`) or failed (`false`). Sent only
+/// by a daemon with a hub configured; the refreshed reading then arrives as
+/// the hub's `window_updated`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshPushed {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// Whether the hub acknowledged the push.
+    pub acked: bool,
+    /// The daemon's time of the event (Unix milliseconds).
+    pub now_ms: i64,
 }
 
 /// Where a device daemon's merged view comes from (spec § Multi-device
@@ -1113,6 +1272,10 @@ pub struct AccountLimitHistory {
     pub truncated: bool,
     /// Oldest first.
     pub rows: Vec<AccountLimitHistoryRow>,
+    /// Where the answer comes from (milestone AL40); omitted only by a server
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
 }
 
 /// SSE `window_updated`: a window changed or appeared.

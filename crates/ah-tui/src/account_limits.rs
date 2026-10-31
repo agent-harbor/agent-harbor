@@ -425,6 +425,7 @@ pub mod stubs {
                 now_ms: 0,
                 accounts: Vec::new(),
                 sync_status: None,
+                view: None,
             });
             *mock.failure.lock().expect("mu") = Some(message.to_string());
             mock

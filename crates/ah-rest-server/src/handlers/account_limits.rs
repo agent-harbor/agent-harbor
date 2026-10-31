@@ -743,6 +743,8 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
             .max_by_key(|fallback| fallback.finished_at_ms)
             .cloned(),
         vault_credentials: rows.vault_credentials.clone(),
+        // The routes set the one-account answer's view (milestone AL40).
+        view: None,
     }
 }
 
@@ -868,6 +870,7 @@ fn list_view(
                     .map(|(entry, rows)| account_view(&entry.account_id, rows, now_ms))
                     .collect(),
                 sync_status: None,
+                view: None,
             }
         }
         AccountLimitsSort::Provider => {
@@ -884,6 +887,7 @@ fn list_view(
                     .map(|(account_id, rows)| account_view(account_id, rows, now_ms))
                     .collect(),
                 sync_status: None,
+                view: None,
             }
         }
     }
@@ -1262,6 +1266,7 @@ pub async fn read_account_limit_history(
         limit,
         truncated: page.truncated,
         rows,
+        view: None,
     })
 }
 

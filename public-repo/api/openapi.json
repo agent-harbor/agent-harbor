@@ -630,6 +630,17 @@
             "type": "boolean",
             "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`."
           },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40); omitted only by a server\nthat predates it."
+              }
+            ]
+          },
           "window_kind": {
             "type": "string",
             "description": "The window's period."
@@ -1477,6 +1488,17 @@
             },
             "description": "The credentials minted in the account, as the vault records them and\nas `ah credentials list --json` shows them under `credentials`\n(`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,\ndecision Q90). Named `vault_credentials` here because `credentials`\nalready carries the per-device credential facts. Omitted when the\nserver reads no registry, or the account has none."
           },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40): set on the one-account\nanswer (`GET /account-limits/{account_id}`) only; an account inside a\nlist leaves it to the list's `view`."
+              }
+            ]
+          },
           "windows": {
             "type": "array",
             "items": {
@@ -1641,6 +1663,17 @@
                 "description": "The device daemon's synchronization with its server (milestone AL16);\nomitted by a server, by the CLI's offline reading, and by a daemon\nthat predates AL16."
               }
             ]
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40): the hub, or a marked\nlocal copy. Omitted only by a server that predates it; a client then\nreads the answer as `local`."
+              }
+            ]
           }
         }
       },
@@ -1773,6 +1806,35 @@
             "format": "int32",
             "description": "Windows recorded.",
             "minimum": 0
+          }
+        }
+      },
+      "AccountLimitsRefreshPushed": {
+        "type": "object",
+        "description": "SSE `refresh_pushed` (milestone AL40): after a manual refresh, the device\ndaemon woke its sync worker, and the push that carried the refresh's rows\nwas acknowledged by the hub (`acked: true`) or failed (`false`). Sent only\nby a daemon with a hub configured; the refreshed reading then arrives as\nthe hub's `window_updated`.",
+        "required": [
+          "refresh_id",
+          "account_id",
+          "acked",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "acked": {
+            "type": "boolean",
+            "description": "Whether the hub acknowledged the push."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The daemon's time of the event (Unix milliseconds)."
+          },
+          "refresh_id": {
+            "type": "string",
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
           }
         }
       },
@@ -2064,6 +2126,69 @@
             ],
             "format": "int64",
             "description": "Only rows written after this time (the server's Unix milliseconds;\na pulling device sends the previous answer's `now_ms` less an\noverlap). All rows when omitted."
+          }
+        }
+      },
+      "AccountLimitsView": {
+        "type": "object",
+        "description": "Where an account limits answer comes from (milestone AL40;\n`specs/Account-Limits-Dashboard.md` § \"The `view` object\"). Every list,\none-account answer, history answer and SSE `snapshot` carries one, and the\nstream sends it as a `view` event whenever it changes. It names the hub by\nits catalog name, never by its URL or credential.",
+        "required": [
+          "origin"
+        ],
+        "properties": {
+          "as_of_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`hub`: the hub's `now_ms`. Otherwise the last time the local copy\nmerged the hub's rows, or `null` when it never has (Unix\nmilliseconds)."
+          },
+          "hub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The hub's `[servers.<name>]` catalog name, when one is configured."
+          },
+          "hub_unreachable_since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`local_fallback`: the first failure of the current outage (Unix\nmilliseconds)."
+          },
+          "origin": {
+            "type": "string",
+            "description": "[`view_origin`]: `hub`, `local_fallback`, `local` or `local_only`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "[`view_reason`], for every origin but `hub`."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "[`view_scope`], for `local_fallback` and `local`."
+          }
+        }
+      },
+      "AccountLimitsViewQuery": {
+        "type": "object",
+        "description": "`?view=` of the account limits read routes (milestone AL40). `local` asks\na device daemon for its local copy instead of the hub's view; it is\nhandled by the daemon and never forwarded to the hub. Any other value is\nrefused (`400`).",
+        "properties": {
+          "view": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`local`: this device's local copy, marked `local`."
           }
         }
       },

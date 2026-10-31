@@ -90,6 +90,7 @@ fn account(
         limit_eta: None,
         created_at_ms: None,
         vault_credentials: Vec::new(),
+        view: None,
     }
 }
 
@@ -126,6 +127,7 @@ fn list() -> AccountLimitsList {
             unreachable_since_ms: None,
             reason: None,
         }),
+        view: None,
     }
 }
 
@@ -325,6 +327,7 @@ fn the_page_draws_its_rows() {
             now_ms: NOW_MS,
             accounts: Vec::new(),
             sync_status: None,
+            view: None,
         },
         NOW_MS,
     );

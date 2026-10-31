@@ -3064,6 +3064,7 @@ mod tests {
             limit_eta: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
+            view: None,
         }
     }
 
@@ -3268,6 +3269,7 @@ mod tests {
             now_ms: NOW,
             accounts: vec![stale],
             sync_status: None,
+            view: None,
         };
         let view = render_details(&list, &HeldCells::default());
         assert!(
@@ -3588,6 +3590,7 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![claude(usable)],
                 sync_status: None,
+                view: None,
             },
             &HeldCells::default(),
         );
@@ -3605,6 +3608,7 @@ mod tests {
                     now_ms: NOW,
                     accounts: vec![plain],
                     sync_status: None,
+                    view: None,
                 },
                 false
             )
@@ -3615,6 +3619,7 @@ mod tests {
             now_ms: NOW,
             accounts: vec![both.clone()],
             sync_status: None,
+            view: None,
         };
         assert!(render_table(&list, false).contains("resets: 3 banked"));
         let details = render_details(&list, &HeldCells::default());
@@ -3783,6 +3788,7 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![waiting.clone()],
                 sync_status: None,
+                view: None,
             },
             false,
         );
@@ -3807,6 +3813,7 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![sourceless],
                 sync_status: None,
+                view: None,
             },
             false,
         );
@@ -3863,6 +3870,7 @@ mod tests {
                     now_ms: NOW,
                     accounts,
                     sync_status: None,
+                    view: None,
                 },
                 false,
             );
@@ -3983,6 +3991,7 @@ mod tests {
             now_ms: NOW,
             accounts: vec![work_a, fresh, ci, team, grok, amp],
             sync_status: None,
+            view: None,
         }
     }
 
@@ -4043,6 +4052,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let table = render_table(&list, false);
         assert!(
@@ -4070,6 +4080,7 @@ amp:main                       -     -           -          no limit source  unk
                     now_ms: NOW,
                     accounts: Vec::new(),
                     sync_status: None,
+                    view: None,
                 },
                 false
             ),
@@ -4109,6 +4120,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![one],
             sync_status: None,
+            view: None,
         };
         let view = render_view(&list, false, &HeldCells::default(), true);
         for line in [
@@ -4131,6 +4143,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![list.accounts[0].clone()],
             sync_status: None,
+            view: None,
         };
         let view = render_view(&one, false, &HeldCells::default(), true);
         let expected = "\
@@ -4167,6 +4180,7 @@ claude:work-a
                 now_ms: NOW,
                 accounts: vec![fresh],
                 sync_status: None,
+                view: None,
             },
             false,
             &HeldCells::default(),
@@ -4213,6 +4227,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let id = list.accounts[0].account_id.clone();
         let mut held = HeldCells::default();
@@ -4252,6 +4267,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let mut session = facts(Some("browser-session"));
         session.session_expires_at_ms = Some(NOW + 2 * DAY);
@@ -4319,6 +4335,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let mut changed = window("rolling_5h", "", "fresh");
         changed.used_percent = Some(90.0);
