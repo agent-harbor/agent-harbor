@@ -2884,6 +2884,10 @@
       description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copies the user's =config.toml= with a trusted =[hooks]= entry. Codex starts without a review, and its =/hooks= browser shows =UserPromptSubmit= 2 installed / 2 active (the user's hook and Agent Harbor's notification hook, installed through a =--version= seam that reports 0.162.1) and =PostToolUse= 1 / 1; the user's =config.toml= is byte-identical afterwards.
       file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
       status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0. The first fails with the carry disabled (the review opens)
+    - test_name: real_codex_host_home_account_keeps_the_users_settings_and_hooks
+      description: The real Codex TUI through =ah codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= in a private tmux pane, the caller's =~/.codex= (scratch, via =_AH_TEST_HOME=) holding its own API-key login, a =hooks.json= =UserPromptSubmit= hook trusted under that directory's path, and a =config.toml= selecting a provider of its own (a local stand-in recording each request), a model nobody else uses and the working copy as a trusted project; the stored API-key account in a scratch =AH_HOME= registry. Codex starts without "Hooks need review"; a submitted prompt reaches the stand-in for the caller's model with the account's key as its bearer and Codex shows the answer; the hook ran; while it runs the projection's =.codex= links =config.toml= and =hooks.json= and owns =auth.json=; afterwards the caller's =auth.json= and =hooks.json= are byte-identical and its =config.toml= keeps every setting and trust entry and gains only Codex's own =[tui]= state, the account's key is in no file under the caller's HOME, and the projection home is gone.
+      file: crates/ah-cli/tests/codex_host_home_account_e2e.rs
+      status: passing 2026-10-31 with Codex 0.165.0 and the dev shell's 0.154.0, with =codex_hook_trust_e2e=. Mutation checks: with the links disabled (=link_host_codex_config= returning at once) no request reaches the caller's provider; with the carry limited to isolated homes again, Codex 0.165 opens "Hooks need review / 1 hook is new or changed". Codex 0.165 records its own =[tui]= state in the caller's =config.toml= through the link, as it does without an account; the test admits that table and nothing else
     - test_name: real_codex_isolated_home_still_reviews_a_changed_hook
       description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copying the user's =config.toml=: the same hook recorded with another hash (changed since trusted) still opens "Hooks need review / 1 hook is new or changed".
       file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
@@ -2911,6 +2915,7 @@
 
 *** Key Source Files
     - crates/ah-agents/src/codex_hook_trust.rs - Re-keying and merging the user's hook trust.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - =link_host_codex_config= (2026-10-31).
     - crates/ah-agents/src/codex.rs - Isolated session homes carry the trust.
     - crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs - =codex_args_with_carried_hook_trust=.
     - crates/ah-cli/src/agent/remote_llm_proxy.rs - =wrap_in_relay= applies it to Codex's arguments.
@@ -2920,12 +2925,30 @@
     - [ ] Verify on a fleet host (interactive =ai --ah-lite codex= on the
       fleet proxy's held login, with the operator's own trusted
       =~/.codex/hooks.json=).
-    - [ ] A host-home =--account= launch in local mode runs Codex with a
+    - [X] A host-home =--account= launch in local mode runs Codex with a
       projection =CODEX_HOME= holding only =auth.json= (HL5), so the user's
       =config.toml= and =hooks.json= are not read at all there: no review,
       but the user's settings and hooks are absent. Not changed here.
+      Done 2026-10-31 (decision Q109, =Credentials-Management.md= § "Stored
+      accounts with the host HOME"): the projection's =.codex= links every
+      entry of the caller's Codex directory (an exported =CODEX_HOME=, else
+      =~/.codex=) except =auth.json= and files named after it, the layout of
+      a held-login directory (=host_home_projection::link_host_codex_config=;
+      a linked login found there is removed before the account's is
+      written). The Codex adapter carries the user's hook trust onto whatever
+      relocated =CODEX_HOME= it runs with, not only an isolated one, with the
+      same =codex_hook_trust= helper. Writes through the links follow the
+      held-login decision: Agent Harbor writes nothing; Codex's own edits of
+      =config.toml= (a trusted project, a saved model) and its sessions land
+      in the caller's files as without an account, and its login stays the
+      projection's =auth.json=. Verified by
+      =real_codex_host_home_account_keeps_the_users_settings_and_hooks=
+      (below) and the updated =host_home_account_projection_never_writes_real_home=.
     - [ ] An ACP client's bridged Codex on a held login (Q96) gets no carry:
-      its arguments are the client's.
+      its arguments are the client's. Re-checked 2026-10-31: the helper
+      would apply, but the trust travels only as =-c= arguments, and the
+      bridge is the client's own =--acp-agent-cmd= command line, which
+      Agent Harbor does not rewrite; left open.
 
 ** HL19: agy's "not signed in" interstitial does not stay above its session (UXFIX 7, from FC4)
    :PROPERTIES:

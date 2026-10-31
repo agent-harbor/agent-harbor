@@ -8136,8 +8136,8 @@ impl AgentStartArgs {
                 Some(cwd) => cwd.clone(),
                 None => std::env::current_dir().context("Failed to get current directory")?,
             };
-            let cwd_in_entered_branch = crate::branch_context::inherited_branch_view()
-                .is_some_and(|view| {
+            let cwd_in_entered_branch =
+                crate::branch_context::inherited_branch_view().is_some_and(|view| {
                     path_is_inside_entered_branch(&effective_cwd, view.visible_path())
                 });
             if isolated_launch_lacks_its_workspace(
@@ -13081,6 +13081,17 @@ impl AgentStartArgs {
             host_home_projection::mirror_host_home_for_agy(&projected.home, &config.home_dir)
                 .await?;
         }
+        if account.agent == AgentSoftware::Codex && self.host_home_codex_uses_projection_home() {
+            // Codex reads its settings and hooks from the `CODEX_HOME` that
+            // holds its login, so the projection's `.codex` links the
+            // caller's (decision Q109). The caller's own `CODEX_HOME` when it
+            // names one, as a host-home launch without an account would use.
+            let host_codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.home_dir.join(".codex"));
+            host_home_projection::link_host_codex_config(&projected.home, &host_codex_home)?;
+        }
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
@@ -13177,6 +13188,14 @@ impl AgentStartArgs {
         config
     }
 
+    /// Whether a host-home Codex launch with a stored account runs with the
+    /// projection home's `CODEX_HOME`: unless it is routed to a custom
+    /// endpoint (`--llm-api`, `--llm-api-proxy-url`), where the adapter
+    /// keeps an API-key home of its own.
+    fn host_home_codex_uses_projection_home(&self) -> bool {
+        self.llm_api.is_none() && self.llm_api_proxy_url.is_none()
+    }
+
     /// The host-home half of [`Self::apply_projected_account_env`].
     fn apply_host_home_config_dirs(
         &self,
@@ -13213,14 +13232,16 @@ impl AgentStartArgs {
                 );
             }
             AgentSoftware::Codex => {
-                // A `CODEX_HOME` holding only the account's `auth.json` makes
-                // it Codex's sole login, ChatGPT or API key alike. A launch
+                // A `CODEX_HOME` whose only own entry is the account's
+                // `auth.json` (every other entry links the caller's, decision
+                // Q109) makes it Codex's sole login, ChatGPT or API key alike,
+                // under the caller's settings and hooks. A launch
                 // routed to a custom endpoint (`--llm-api`,
                 // `--llm-api-proxy-url`) needs API-key auth against that
                 // endpoint instead, which the Codex adapter arranges in a
                 // home of its own; the account then travels as the key
                 // (above) or through the proxy.
-                if self.llm_api.is_none() && self.llm_api_proxy_url.is_none() {
+                if self.host_home_codex_uses_projection_home() {
                     config = config.env(
                         "CODEX_HOME",
                         home.join(".codex").to_string_lossy().to_string(),
