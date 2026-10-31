@@ -304,6 +304,18 @@
           # The whisper-rs crate uses bindgen which needs libclang to generate
           # Rust FFI bindings from whisper.cpp C headers.
           pkgs.llvmPackages.libclang
+          # And cmake, which the same crate shells out to for whisper.cpp
+          # itself -- `ah-cli/Cargo.toml` says so ("whisper.cpp via whisper-rs
+          # needs CMake + libclang") and only half of that was ever declared
+          # here. The missing half was invisible on a developer machine,
+          # because `cmake` is a common thing to have in a user profile
+          # (`~/.nix-profile/bin/cmake` on the author's Mac), and invisible in
+          # CI for as long as the bindgen step failed first and never reached
+          # it. With `8d1fa25a85` fixing bindgen, the clippy hook's
+          # `--all-features` build got one step further and stopped on
+          # `failed to execute command: No such file or directory ... is
+          # `cmake` not installed?` -- 2026-10-30, run 41032450004.
+          pkgs.cmake
           pkgs.onnxruntime
         ]
         ++ pkgs.lib.optionals isLinux [
