@@ -18,9 +18,9 @@
   change, not a defect, so no issue was filed for it; Open Questions 16-22
   hold what it left undecided. Specifying it surfaced one doc/behaviour
   mismatch (the spec said a sync batch carries credential facts; as built it
-  carries windows only), recorded as
-  [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][an issue]]
-  that AL39 closes. They are numbered from AL39 because the
+  carries windows only), recorded as an issue
+  (=2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org=)
+  that AL39 closed (the file is deleted; git history keeps it). They are numbered from AL39 because the
   subscription-model campaign's AL33-AL38 landed meanwhile: AL39 and AL40
   deliver its AL33 (the hub source, handed to this campaign), AL42 moves
   its AL34 verb onto the hub, and AL43 finishes its AL35 page on the hub.
@@ -7971,7 +7971,7 @@
 
 ** AL39: Hub view completeness: credential facts, the roster and device status reach the hub
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL16 AL17 AL25 AL26
    :prior_milestones: AL6 AL7 AL10
    :complexity: large
@@ -7989,14 +7989,38 @@
     real device daemons and an enrolled executor, the hub's list holds every
     device's facts, the union of the rosters and every device's status, each
     with its device, and a reading recorded on a device reaches the hub
-    within about one round trip. Closes
-    [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][the batch-payload facts issue]].
+    within about one round trip. Closes the batch-payload facts issue
+    (=issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org=,
+    deleted by this milestone).
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every Rust verification test passes under =cargo nextest= (PostgreSQL legs
+    through =scripts/with-ephemeral-postgres.sh=); each falsifying mutation
+    below was applied, turned its test red, and was reverted. Outstanding: the
+    just-recipe leg (snapshot daemon restart pending operator sudo) and the
+    NEEDS-LIVE steps. Spec changes made with it: § "Push: every collection
+    point to the hub", "As implemented (AL39)" (a facts row carries
+    =account_id= and =observation_id=; a session token's batch with members
+    is refused like a proxy's; a hub's own registry counts as its roster; the
+    single-valued =refreshing= / =last_refresh= serve the newest device's;
+    the 30 s restatement; =hub_partial= re-offers after 10 minutes; a roster
+    is not sent when the registry cannot be read); § Batch payload, § Sync
+    status (=hub_partial=), § REST API, the Implementation Status row, and
+    =specs/REST-Service/API.md=. The issue the milestone closes is deleted.
+    The AL16 harness moved to =crates/ah-cli/tests/common/account_limits_fleet.rs=,
+    which both test files use. Reviewed 2026-10-31: every falsifying mutation
+    below was re-applied and turned its test red; the review fixed the WebUI
+    stream handler (=webui/app/src/routes/portal/account-limits.tsx= no longer
+    type-checked once =device_status_updated= joined =AccountLimitsEvent=),
+    made the no-secret test fail when the hub's database file is missing or
+    holds no pushed roster, made the roster test wait for both daemons' first
+    round before asserting their sync status, and added the session-token and
+    sync-worker tests
+    below.
 
 *** Deliverables
-    - [ ] *Contract.* =AccountLimitObservationsBatch= gains the optional
+    - [x] *Contract.* =AccountLimitObservationsBatch= gains the optional
       =facts= (=AccountCredentialFactsUpload=, the facts fields without
       =device_id=, at most 500), =roster= (={accounts: [{account_id, agent,
       name, created_at_ms?}]}=, at most 2000) and =device_status=
@@ -8005,30 +8029,30 @@
       =last_fallback= gain an optional =device_id=. The SSE
       =device_status_updated= event. OpenAPI and the TypeScript mirror
       regenerated. Every addition optional on the wire.
-    - [ ] *Store, both backends.* A migration adds the hub-side tables: the
+    - [x] *Store, both backends.* A migration adds the hub-side tables: the
       latest roster per =(org_id, device_id)= and the latest device status
       per =(org_id, device_id)= (no history); facts reuse
       =account_credential_facts= by =(account_id, device_id)=. A
       =refreshing= entry not restated for 2 minutes is not served.
-    - [ ] *Ingest.* The batch route and the executor report
+    - [x] *Ingest.* The batch route and the executor report
       (=report_executor_observations=) store =facts= under the
       credential's device in the batch's transaction; the REST route also
       stores =roster= and =device_status=; a proxy service token's batch
       carrying any of them is refused =403= and stores nothing; an
       executor's carrying =roster= or =device_status= is refused
       =bad_request=.
-    - [ ] *Listing.* The hub's list, one-account route and SSE =snapshot=
+    - [x] *Listing.* The hub's list, one-account route and SSE =snapshot=
       list exactly the union of the devices' latest rosters when any roster
       exists (else every account with rows, as today), with
       =created_at_ms= the earliest stated, every device's facts, and every
       device's status entries with =device_id=. A daemon fills its own
       =device_id=.
-    - [ ] *Device sender.* The AL16 worker sends unacknowledged own facts,
+    - [x] *Device sender.* The AL16 worker sends unacknowledged own facts,
       the roster when it changed or every 10 minutes, and the device status
       when it changed; it reads =accepted= and reports
       =sync_status.reason= =hub_partial= when the hub stored none of them.
       The AL17 executor sender sends its facts.
-    - [ ] *Push on write.* The worker is woken by every local write to the
+    - [x] *Push on write.* The worker is woken by every local write to the
       account-limit tables (the store's change notification, debounced 250
       ms); the 5 s round remains the floor.
 
@@ -8036,39 +8060,60 @@
     - test_name: e2e_al39_facts_roster_and_device_status_reach_the_hub
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A real hub process (=ah server start=, SQLite) and two real device daemons with named keys, as =account_limits_sync.rs= starts them. Daemon A's registry holds =claude:work-a= and =claude:fresh-b= (no reading), with facts (a setup token expiring in 355 days) and a collector row; daemon B's holds =claude:work-a= with OAuth facts. The hub's =GET /api/v1/account-limits= lists exactly both accounts, =fresh-b= with no windows, both devices' facts each with its =device_id=, and A's collector with A's =device_id=; =credential_summary= is computed over both devices.
-      status: pending (not implemented)
       allowed_mocks: none (real processes and databases); readings and facts are recorded directly through each daemon's store, as in AL16, so no provider is called
-      falsifying_mutation: the worker sends no =roster=: =fresh-b= is not listed on the hub
+      status: passing (2026-10-31, 1/1 under cargo nextest; A's =work-a= has a real invented setup-token credential file, B's an invented OAuth one, so AL6 derives the facts in each daemon; the hub also holds a row of =claude:retired-z=, which no roster names and which is not listed)
+      falsifying_mutation: the worker sends no =roster=: =fresh-b= is not listed on the hub (verified 2026-10-31: the hub, whose own registry is empty, lists neither account and the wait times out)
     - test_name: e2e_al39_a_reading_reaches_the_hub_on_write_not_on_the_round
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: With the round interval raised to 60 s for the test (a =test-support= override), a reading recorded on daemon A is in the hub's list within 2 s.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; =ROUND_PERIOD_OVERRIDE_ENV= = 60000; the reading is recorded from the test's own connection, another process, so the wake-up comes from the SQLite watcher)
       allowed_mocks: none
-      falsifying_mutation: the write wake-up removed: the reading waits for the 60 s round and the test times out
+      falsifying_mutation: the write wake-up removed: the reading waits for the 60 s round and the test times out (verified 2026-10-31)
     - test_name: e2e_al39_an_executor_reports_its_credential_facts
       file: crates/ah-rest-server/tests/account_limits_executor_report.rs
       description: An enrolled executor's report carrying =facts= over its SVID-authenticated QUIC connection is stored under =executor:<executor id>=; the hub's list shows them for the account; a report carrying =roster= is refused =bad_request= and stores nothing of the batch.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the executor's facts are derived by AL6's =derive_registry_credential_facts= from an invented OAuth credential and stored in its database; they reach the server through the production =EnrollmentPool= and gateway and are stored as derived under =executor:<id>=; =read_account_limits_list= shows them; no secret marker in the list or the stored rows; a report with a =roster=, and one with a =device_status=, are =bad_request= and store neither their window nor their facts; the same report without them is stored with =accepted: ["facts"]=)
+      falsifying_mutation: the executor's worker sends no facts (=push_members= returns for a worker without =DaemonMembers=): the test times out waiting for the executor's facts (verified 2026-10-31)
       allowed_mocks: none (the real gateway and executor connection of AL17's test)
     - test_name: test_al39_rosters_device_status_and_pushed_facts_on_both_backends
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: On SQLite and PostgreSQL: a roster replaces the device's previous one whole; the listed accounts are the union of the latest rosters, every account with rows when there is none; a replayed facts row is stored once and an older one never replaces a newer one; a device status replaces the previous one and a =refreshing= entry older than 2 minutes is not served.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, SQLite and PostgreSQL through scripts/with-ephemeral-postgres.sh; also: an empty roster is still a roster, a status whose column is not a JSON list is refused with nothing of its batch stored, another organization sees no roster)
+      falsifying_mutation: the 2-minute filter of =device_statuses= removed: "not restated for two minutes" is red (verified 2026-10-31)
     - test_name: e2e_al39_only_a_device_credential_pushes_roster_facts_and_status
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: A proxy service token's batch with =facts=, =roster= or =device_status= is =403= and stores nothing (its windows neither); a named key's is stored under the device its header binds; a GUI token and the WebUI cookie are =403= as for windows.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; each member alone and all three are =403= for the proxy token with nothing stored; its windows-only batch is stored; the named key's batch is acknowledged with =accepted: [facts, roster, device_status]= and the list shows the facts and the collector under the header's device, not the one the payload named, and the roster-only account with its =created_at_ms=)
+      falsifying_mutation: =check_members_allowed= not called: the proxy's =facts= batch is 200 (verified 2026-10-31)
     - test_name: e2e_al39_an_older_hub_is_told_apart
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Against a hub that ignores the new members (a =test-support= switch that drops them and answers no =accepted=), the daemon keeps pushing windows and its =sync_status.reason= is =hub_partial=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the hub stores no roster, status or facts of A; a later reading still reaches it)
+      falsifying_mutation: the device ignores =accepted=: its reason never becomes =hub_partial= and the test times out (verified 2026-10-31)
     - test_name: e2e_al39_pushed_members_carry_no_secret
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Seeded secret byte strings (a token in the credential file, a cookie value, a TOTP seed) appear in no captured batch, executor report, hub response or SSE frame.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; a byte-recording TCP relay between daemon A and the hub (justified in the file header) captures every batch and answer; vacuity guard: the captured bytes carry =facts=, =roster=, =device_status=, the factor label and the browser account; also scanned: the hub's list and both one-account answers, 25 s of the hub's SSE frames, the executor report built from A's facts with the executor sender's =facts_upload_of=, and the hub's database files)
     - test_name: just test-rust-package ah-cli account_limits_hub_view
       description: The recipe leg of the hub-view tests.
-      status: pending (not implemented)
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: test_al39_a_database_before_the_hub_view_tables_has_no_roster_or_status
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Added. A reader that never migrates (the CLI's offline reading) opening a database an older daemon last migrated reads no roster and no device status instead of failing the whole list on a missing table.
+      status: passing (2026-10-31, 1/1)
+    - test_name: e2e_al39_a_session_token_pushes_no_members
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Added in review. A session token (the daemon's own proxies, sink (b)) whose batch carries =facts=, a =roster= or a =device_status= is =403= and stores nothing, its window neither, although its session's ledger shows the account; its windows-only batch is stored.
+      status: passing (2026-10-31, 1/1)
+      falsifying_mutation: a session token given the device's member policy: the facts batch is 200 (verified 2026-10-31)
+    - test_name: a_push_with_nothing_new_sends_no_request, an_older_hub_is_offered_the_members_again_only_after_ten_minutes, the_workers_own_writes_wake_it_without_a_request_or_a_loop, a_registry_that_cannot_be_read_sends_no_roster
+      file: crates/ah-rest-server/src/account_limits/sync.rs
+      description: Added in review. The worker over a real database with a counting transport (justified in the module): a pass with nothing new makes no request; a changed roster is sent alone and an unchanged one after ten minutes; an older hub is offered nothing for ten minutes, then again; the running worker's own cursor writes wake it within a second to no request and no further wake-up (at most 4 passes in 3 s), and a reading is pushed on its write; an unreadable registry, or none configured, sends no roster.
+      status: passing (2026-10-31, 4/4)
+      falsifying_mutation: the "nothing to send" return removed: the quiet passes post (verified 2026-10-31); the device ignoring =accepted=: the older-hub test is red (verified 2026-10-31); the write wake-up removed: the reading is not pushed within 1.5 s (verified 2026-10-31)
+    - test_name: regression runs of the touched packages
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. With the ephemeral PostgreSQL (=scripts/with-ephemeral-postgres.sh=): every test of ah-rest-api-contract (the OpenAPI golden included), ah-account-limits, ah-executor-control-proto, ah-local-db (migration checksums and policy included) and ah-migrate (the unserved-tenant-table posture), ah-rest-server's lib and every =account_limit*= binary, and the account-limit tests of ah-connectivity and llm-api-proxy: 2864/2864 (review run, 2026-10-31). ah-cli's =account_limits_hub_view=, =account_limits_sync= (the AL16 e2e tests on the shared harness), =credentials_status= and the lib's account-limit and enrollment-pool tests: 52/52. Each AL39 test, the review's included, 5 runs in a row: one failure of =e2e_al39_facts_roster_and_device_status_reach_the_hub= (its output lost; it did not recur in 12 runs alone), whose one race, asserting the daemons' sync status before their first round had ended, the review closed; then 6 runs in a row, all 17 green. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on the touched crates. TypeScript: =tsc --noEmit= clean for js-libs/rest-client and webui/app (after the review's fix of the WebUI stream handler, which the new =device_status_updated= union member broke), vitest 197/197 (rest-client), 6864/6864 (webui/app), 153/153 (webui/shared); the Electron app's =tsc --noEmit= reports only two errors in =chat-history-gemini.test.ts=, a file AL39 does not touch.
+      status: passing (2026-10-31)
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on their hub, workstation and one enrolled

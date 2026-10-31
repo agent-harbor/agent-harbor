@@ -5688,18 +5688,19 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
-☐ Planned (milestones AL39 and AL40, operator decision of 2026-10-30;
-[Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
+Milestones AL39 (✓) and AL40 (☐), operator decision of 2026-10-30
+([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
-the **hub**, and every display surface reads the fleet view from it. The
-reads below gain an optional `view` object (`origin` `hub`,
+the **hub**, and every display surface reads the fleet view from it. ☐ AL40:
+the reads below gain an optional `view` object (`origin` `hub`,
 `local_fallback`, `local` or `local_only`, the hub's catalog name, the
 copy's time and a reason), and the stream a `view` event; a device daemon
 with a hub answers the four reads from the hub as a read-through relay and
-accepts `view=local` for its local copy. The batch route gains the optional
-`facts`, `roster` and `device_status` members, the hub's list then names
-every device's credential facts, collector state and refreshes (with
-`device_id`), and its stream adds `device_status_updated`.
+accepts `view=local` for its local copy. ✓ AL39: the batch route takes the
+optional `facts`, `roster` and `device_status` members (below), the hub's list
+then names every device's credential facts, collector state and refreshes
+(with `device_id`) and lists the union of the devices' rosters, and its stream
+adds `device_status_updated` (`{device_id, accounts, now_ms}`).
 
 - `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
   → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
@@ -5781,6 +5782,22 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   is `403` `device_identity_required` until a REST credential names an
   enrolled device (AL16); a write for an account outside the ledger is `403`
   and stores nothing of the batch.
+
+  From milestone AL39 the body may also carry `facts` (at most 500
+  `AccountCredentialFactsUpload` rows: the credential facts fields without
+  `device_id`, with `account_id` and `observation_id`), `roster`
+  (`{accounts: [{account_id, agent, name, created_at_ms?}]}`, at most 2000)
+  and `device_status` (`{collectors, refreshing, last_refresh}`, each entry
+  naming its `account_id`), and the answer gains `accepted`, the members
+  stored (omitted for a batch that carried none). They are stored under the
+  credential's device in the batch's transaction: facts by the facts' merge
+  key (a replay is a no-op), the roster and the status each replacing the
+  device's previous one. Only a credential bound to a device (a named key with
+  its `X-AH-Device-Id`) pushes them; a proxy service token's or a session
+  token's batch carrying any is `403` and stores nothing, its windows
+  neither. An enrolled executor's QUIC report may carry `facts` (stored under
+  `executor:<executor id>`) but neither a roster nor a status (`bad_request`).
+
 - `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
   manual refresh of one account on the daemon's account limits refresh
   scheduler, whether or not `credentials.account-limits.refresh-enabled` is
