@@ -527,3 +527,170 @@ pub fn listed(list: &AccountLimitsList) -> Listed {
         })
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// A daemon's REST API, as the Electron app reads it (milestone AL40)
+// ---------------------------------------------------------------------------
+
+/// A daemon's `/api/v1/account-limits*` routes, read with the GUI token
+/// `ah webui --gui-token` mints over the daemon's control socket, as the
+/// Electron app reads them.
+pub struct DaemonApi {
+    pub base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl Node {
+    /// This daemon's REST API with a fresh GUI token.
+    pub async fn daemon_api(&self) -> DaemonApi {
+        let mut command = self.base_command();
+        command
+            .env_remove("RUST_LOG")
+            .args(["webui", "--gui-token"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
+            .await
+            .expect("`ah webui --gui-token` finished")
+            .expect("run ah webui --gui-token");
+        assert!(
+            output.status.success(),
+            "ah webui --gui-token failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("the GUI token is one JSON line");
+        DaemonApi {
+            base: printed["url"].as_str().expect("url").trim_end_matches('/').to_string(),
+            token: printed["token"].as_str().expect("token").to_string(),
+            http: reqwest::Client::new(),
+        }
+    }
+}
+
+impl DaemonApi {
+    /// The GUI token, for scanning output for it.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("{}/api/v1/account-limits{path}", self.base))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("AhUiToken {}", self.token),
+            )
+    }
+
+    /// `GET /api/v1/account-limits{path}`: its status and body.
+    pub async fn get(&self, path: &str) -> (reqwest::StatusCode, String) {
+        let response =
+            self.request(reqwest::Method::GET, path).send().await.expect("reach the daemon");
+        let status = response.status();
+        (status, response.text().await.expect("the daemon's answer"))
+    }
+
+    /// `GET /api/v1/account-limits`.
+    pub async fn list(&self) -> AccountLimitsList {
+        let (status, body) = self.get("").await;
+        assert!(status.is_success(), "the daemon's list: {status} {body}");
+        serde_json::from_str(&body).expect("the daemon's list")
+    }
+
+    /// `POST /api/v1/account-limits{path}`: its status and body.
+    pub async fn post(&self, path: &str) -> (reqwest::StatusCode, String) {
+        let response = self
+            .request(reqwest::Method::POST, path)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+            .expect("reach the daemon");
+        let status = response.status();
+        (status, response.text().await.expect("the daemon's answer"))
+    }
+
+    /// `GET /api/v1/account-limits/events`, read frame by frame.
+    pub async fn events(&self) -> EventReader {
+        let response = self
+            .request(reqwest::Method::GET, "/events")
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .expect("open the daemon's stream");
+        assert!(
+            response.status().is_success(),
+            "the stream: {}",
+            response.status()
+        );
+        EventReader {
+            body: Box::pin(response.bytes_stream()),
+            buffer: String::new(),
+            seen: Vec::new(),
+        }
+    }
+}
+
+/// An SSE stream read as `(event, data)` frames; keep-alive comments are
+/// skipped. Every frame read is kept (`seen`) for a scan.
+pub struct EventReader {
+    body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
+    buffer: String,
+    pub seen: Vec<(String, String)>,
+}
+
+impl EventReader {
+    /// The next frame within `within`, or `None` when none came.
+    pub async fn next(&mut self, within: Duration) -> Option<(String, String)> {
+        use futures::StreamExt as _;
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let mut event = String::from("message");
+                let mut data = Vec::new();
+                for line in block.lines() {
+                    if let Some(name) = line.strip_prefix("event:") {
+                        event = name.trim().to_string();
+                    } else if let Some(value) = line.strip_prefix("data:") {
+                        data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+                    }
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                let frame = (event, data.join("\n"));
+                self.seen.push(frame.clone());
+                return Some(frame);
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.body.next()).await.ok()??;
+            let chunk = chunk.ok()?;
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+
+    /// Read frames until one named `event` satisfies `pick`, within
+    /// `within`; the frames read meanwhile are returned too.
+    pub async fn until(
+        &mut self,
+        within: Duration,
+        mut pick: impl FnMut(&str, &serde_json::Value) -> bool,
+    ) -> Option<(Vec<(String, String)>, serde_json::Value)> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut read = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (event, data) = self.next(left).await?;
+            let value: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+            read.push((event.clone(), data));
+            if pick(&event, &value) {
+                return Some((read, value));
+            }
+        }
+    }
+}

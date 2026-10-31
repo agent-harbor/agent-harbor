@@ -10,6 +10,14 @@
 //! every device's facts and status, and a reading recorded on a device
 //! reaches the hub on the write, not on the next round.
 //!
+//! And every surface reads it (milestone AL40; spec § "Pull: every display
+//! surface from the hub", "The local fallback copy", "Failure modes"): a
+//! device daemon's `GET /api/v1/account-limits*` routes relay the hub's view,
+//! read with the daemon's GUI token as the Electron app reads them; when the
+//! hub is stopped they answer the daemon's local copy, marked
+//! `local_fallback`, and when it comes back the hub's view again; a manual
+//! refresh is followed by `refresh_pushed` once the hub has its rows.
+//!
 //! Every test runs the real `ah` binary as separate processes on 127.0.0.1,
 //! each in a namespace of its own (`common/account_limits_fleet.rs`, shared
 //! with the AL16 tests): a hub (`ah server start`, SQLite) with named
@@ -38,8 +46,11 @@
 //! daemon actually sent can be scanned; it forwards every byte unchanged in
 //! both directions and answers nothing itself (justification: the batches
 //! travel inside the daemon process, and the only place to read them as sent
-//! is the wire). Every account, device id, key and secret is an invented
-//! fixture.
+//! is the wire). The AL40 refresh test calls the provider through the real
+//! Anthropic usage collector, at `ah-cred-test-server` standing in for
+//! `api.anthropic.com` (spec § Tests and fixtures: no real accounts, external
+//! determinism, blast radius). Every account, device id, key and secret is
+//! an invented fixture.
 
 #![cfg(unix)]
 
@@ -771,4 +782,643 @@ async fn e2e_al39_pushed_members_carry_no_secret() {
         "vacuity: the scanned database files hold the pushed roster"
     );
     assert_no_secret("the hub's database files", &scanned);
+}
+
+// ===========================================================================
+// Milestone AL40: the daemon's relay to the hub and the marked local fallback
+// ===========================================================================
+
+/// The catalog name the workstations give the hub (`workstation_config`).
+const HUB_NAME: &str = "hub";
+
+/// Whether `node`'s own database holds a window of `account_id` that
+/// `device` observed at `used` percent: the local copy, not the hub.
+async fn store_holds(node: &Node, device: &str, account_id: &str, used: f64) -> bool {
+    let database = node.database().await;
+    AccountLimitStore::new(database.pool())
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the local copy")
+        .iter()
+        .any(|row| {
+            row.values.account_id == account_id
+                && row.values.device_id == device
+                && row.values.used_percent.is_some_and(|value| (value - used).abs() < 1e-9)
+        })
+}
+
+/// Whether `list` holds a window of `account_id` that `device` observed at
+/// `used` percent.
+fn lists_device_reading(
+    list: &AccountLimitsList,
+    device: &str,
+    account_id: &str,
+    used: f64,
+) -> bool {
+    account(list, account_id).is_some_and(|account| {
+        account.windows.iter().any(|window| {
+            window.device_id == device
+                && window.used_percent.is_some_and(|value| (value - used).abs() < 1e-9)
+        })
+    })
+}
+
+fn origin_of(list: &AccountLimitsList) -> Option<&str> {
+    list.view.as_ref().map(|view| view.origin.as_str())
+}
+
+/// The hub and workstations A (`work-a`) and B (`work-a`, `work-b`), B
+/// started with the extra environment `b_env`.
+async fn al40_fleet(b_env: &[(&str, &str)]) -> (Hub, Node, Node) {
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let a = start_workstation(
+        "al40-a-",
+        &hub.url(),
+        KEY_A,
+        DEVICE_A,
+        0,
+        account_limits_fleet::claude_accounts(&["work-a"]),
+        &[],
+    )
+    .await;
+    let b = start_workstation(
+        "al40-b-",
+        &hub.url(),
+        KEY_B,
+        DEVICE_B,
+        0,
+        account_limits_fleet::claude_accounts(&["work-a", "work-b"]),
+        b_env,
+    )
+    .await;
+    (hub, a, b)
+}
+
+/// Record A's and B's readings and wait until B's local copy holds A's
+/// (pulled) and B's daemon answers the hub's view holding both.
+async fn al40_seeded(hub: &Hub, a: &Node, b: &Node, api: &account_limits_fleet::DaemonApi) {
+    let now = now_ms();
+    record(
+        a,
+        &fresh_reading(DEVICE_A, "claude:work-a", 44.0, "al40-a"),
+        now,
+    )
+    .await;
+    record(
+        b,
+        &fresh_reading(DEVICE_B, "claude:work-b", 22.0, "al40-b"),
+        now,
+    )
+    .await;
+    wait_until(
+        "B's local copy holds A's reading",
+        &[&hub.node, a, b],
+        || async { store_holds(b, DEVICE_A, "claude:work-a", 44.0).await },
+    )
+    .await;
+    wait_until(
+        "B answers the hub's view holding both readings",
+        &[&hub.node, a, b],
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && lists_device_reading(&list, DEVICE_A, "claude:work-a", 44.0)
+                && lists_device_reading(&list, DEVICE_B, "claude:work-b", 22.0)
+        },
+    )
+    .await;
+}
+
+/// AL40: daemon B's list is the hub's, marked `hub` with the catalog name;
+/// a reading recorded on daemon A reaches B's answer and B's stream (as
+/// `window_updated`) within 3 s, while B's own pull runs only every 60 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_the_daemon_list_is_the_hubs_view() {
+    let round = [(
+        ah_account_limits::sync_test_support::ROUND_PERIOD_OVERRIDE_ENV,
+        "60000",
+    )];
+    let (hub, a, b) = al40_fleet(&round).await;
+    let api = b.daemon_api().await;
+    record(
+        &b,
+        &fresh_reading(DEVICE_B, "claude:work-b", 21.0, "al40-b"),
+        now_ms(),
+    )
+    .await;
+    wait_until(
+        "B answers the hub's view with both rosters",
+        &[&hub.node, &a, &b],
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && account_ids(&list) == ["claude:work-a", "claude:work-b"]
+                && lists_device_reading(&list, DEVICE_B, "claude:work-b", 21.0)
+                && account_limits_fleet::listed(&list)
+                    == account_limits_fleet::listed(&hub.list(KEY_B).await)
+                && account_ids(&hub.list(KEY_B).await) == account_ids(&list)
+        },
+    )
+    .await;
+    let relayed = api.list().await;
+    let direct = hub.list(KEY_B).await;
+    let view = relayed.view.clone().expect("a view");
+    assert_eq!(view.origin, "hub");
+    assert_eq!(
+        view.hub.as_deref(),
+        Some(HUB_NAME),
+        "the catalog name, never the URL"
+    );
+    assert!(view.reason.is_none() && view.hub_unreachable_since_ms.is_none());
+    let hub_view = direct.view.clone().expect("the hub marks its own list");
+    assert_eq!(hub_view.origin, "hub");
+    assert_eq!(hub_view.hub, None, "a hub does not know its catalog name");
+    // The same accounts, windows and facts; the times at which freshness is
+    // computed differ, the stored values do not.
+    assert_eq!(account_ids(&relayed), account_ids(&direct));
+    assert_eq!(
+        account_limits_fleet::listed(&relayed),
+        account_limits_fleet::listed(&direct)
+    );
+    for direct_account in &direct.accounts {
+        let relayed_account = account(&relayed, &direct_account.account_id).expect("relayed");
+        assert_eq!(fact_devices(relayed_account), fact_devices(direct_account));
+        assert_eq!(relayed_account.created_at_ms, direct_account.created_at_ms);
+    }
+    assert!(direct.sync_status.is_none());
+    assert!(relayed.sync_status.is_some(), "B's own synchronization");
+
+    let mut events = api.events().await;
+    events
+        .until(Duration::from_secs(20), |event, _| event == "snapshot")
+        .await
+        .expect("the stream's snapshot");
+    let recorded_at = std::time::Instant::now();
+    record(
+        &a,
+        &fresh_reading(DEVICE_A, "claude:work-a", 63.0, "al40-a-63"),
+        now_ms(),
+    )
+    .await;
+    wait_until_within(
+        "B's answer holds A's new reading",
+        Duration::from_secs(3),
+        &[&hub.node, &a, &b],
+        || async { lists_device_reading(&api.list().await, DEVICE_A, "claude:work-a", 63.0) },
+    )
+    .await;
+    let left = Duration::from_secs(3).saturating_sub(recorded_at.elapsed());
+    let updated = events
+        .until(left, |event, value| {
+            event == "window_updated"
+                && value["account_id"] == "claude:work-a"
+                && value["window"]["device_id"] == DEVICE_A
+                && value["window"]["used_percent"].as_f64() == Some(63.0)
+        })
+        .await;
+    assert!(
+        updated.is_some(),
+        "no window_updated for A's reading on B's stream within 3 s: {:?}",
+        events.seen
+    );
+    assert!(
+        !store_holds(&b, DEVICE_A, "claude:work-a", 63.0).await,
+        "B's own pull did not bring it: it came through the hub"
+    );
+}
+
+/// AL40: the hub is killed. Every read route of daemon B answers the marked
+/// local copy at once, the open stream sends `view` then a snapshot of the
+/// copy, and a second read waits for no timeout; the hub is restarted on the
+/// same port and database, and within 30 s the stream and the list are the
+/// hub's again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_a_stopped_hub_turns_every_read_into_the_marked_fallback() {
+    let (mut hub, a, b) = al40_fleet(&[]).await;
+    let api = b.daemon_api().await;
+    al40_seeded(&hub, &a, &b, &api).await;
+    let mut events = api.events().await;
+    let (_, snapshot) = events
+        .until(Duration::from_secs(20), |event, _| event == "snapshot")
+        .await
+        .expect("the stream's snapshot");
+    assert_eq!(snapshot["view"]["origin"], "hub");
+
+    hub.node.stop();
+    let started = std::time::Instant::now();
+    let list = api.list().await;
+    let first = started.elapsed();
+    assert!(
+        first < Duration::from_secs(3) + Duration::from_secs(2),
+        "{first:?}"
+    );
+    let view = list.view.clone().expect("a view");
+    assert_eq!(view.origin, "local_fallback", "{view:?}");
+    assert_eq!(view.reason.as_deref(), Some("unreachable"));
+    assert_eq!(view.hub.as_deref(), Some(HUB_NAME));
+    assert_eq!(view.scope.as_deref(), Some("fleet"));
+    let since = view.hub_unreachable_since_ms.expect("the outage's start");
+    let last_sync = list.sync_status.as_ref().and_then(|status| status.last_sync_at_ms);
+    assert!(last_sync.is_some(), "B synchronized before the outage");
+    assert_eq!(view.as_of_ms, last_sync, "the copy's time is B's last sync");
+    // Vacuity guard: the copy holds a row of A's (pulled) and one of B's.
+    assert!(
+        lists_device_reading(&list, DEVICE_A, "claude:work-a", 44.0),
+        "{list:?}"
+    );
+    assert!(
+        lists_device_reading(&list, DEVICE_B, "claude:work-b", 22.0),
+        "{list:?}"
+    );
+
+    let started = std::time::Instant::now();
+    let again = api.list().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        again.view.as_ref().and_then(|v| v.hub_unreachable_since_ms),
+        Some(since)
+    );
+    for path in [
+        "/claude%3Awork-a",
+        "/claude%3Awork-a/history?window_kind=rolling_5h",
+    ] {
+        let started = std::time::Instant::now();
+        let (status, body) = api.get(path).await;
+        assert!(status.is_success(), "{path}: {status} {body}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{path}");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(value["view"]["origin"], "local_fallback", "{path}: {body}");
+        assert_eq!(value["view"]["reason"], "unreachable", "{path}");
+        assert_eq!(value["view"]["hub_unreachable_since_ms"], since, "{path}");
+    }
+    let (_, history) = api.get("/claude%3Awork-a/history?window_kind=rolling_5h").await;
+    assert!(
+        history.contains(DEVICE_A),
+        "the copy's history holds A's row: {history}"
+    );
+
+    let (read, view_event) = events
+        .until(Duration::from_secs(10), |event, _| event == "view")
+        .await
+        .unwrap_or_else(|| {
+            let seen: Vec<&String> = events.seen.iter().map(|(event, _)| event).collect();
+            panic!("no view event: {seen:?}\n{}", b.logs())
+        });
+    assert_eq!(view_event["origin"], "local_fallback", "{read:?}");
+    let (event, data) = events.next(Duration::from_secs(10)).await.expect("a snapshot");
+    assert_eq!(event, "snapshot");
+    let fallback: AccountLimitsList = serde_json::from_str(&data).expect("a list");
+    assert_eq!(origin_of(&fallback), Some("local_fallback"));
+    assert!(lists_device_reading(
+        &fallback,
+        DEVICE_A,
+        "claude:work-a",
+        44.0
+    ));
+    assert!(lists_device_reading(
+        &fallback,
+        DEVICE_B,
+        "claude:work-b",
+        22.0
+    ));
+
+    hub.spawn().await;
+    let restarted = std::time::Instant::now();
+    let (_, back) = events
+        .until(Duration::from_secs(30), |event, value| {
+            event == "view" && value["origin"] == "hub"
+        })
+        .await
+        .unwrap_or_else(|| panic!("no view `hub` within 30 s: {:?}", events.seen));
+    assert_eq!(back["hub"], HUB_NAME);
+    let (event, data) = events.next(Duration::from_secs(10)).await.expect("a snapshot");
+    assert_eq!(event, "snapshot");
+    assert_eq!(
+        origin_of(&serde_json::from_str(&data).expect("a list")),
+        Some("hub")
+    );
+    let left = Duration::from_secs(30).saturating_sub(restarted.elapsed());
+    wait_until_within(
+        "the list is the hub's again",
+        left,
+        &[&hub.node, &a, &b],
+        || async { origin_of(&api.list().await) == Some("hub") },
+    )
+    .await;
+}
+
+/// AL40: with `fallback-max-age` 1 s and the hub stopped, the fallback holds
+/// only B's own rows (`own_device`); with the default bound, the fleet copy
+/// with A's rows too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_a_copy_older_than_the_bound_shows_only_this_devices_rows() {
+    let (mut hub, a, b) = al40_fleet(&[]).await;
+    let api = b.daemon_api().await;
+    al40_seeded(&hub, &a, &b, &api).await;
+    hub.node.stop();
+    let list = api.list().await;
+    let view = list.view.clone().expect("a view");
+    assert_eq!(view.origin, "local_fallback");
+    assert_eq!(
+        view.scope.as_deref(),
+        Some("fleet"),
+        "the default bound is 24 h"
+    );
+    assert!(lists_device_reading(&list, DEVICE_A, "claude:work-a", 44.0));
+    assert!(lists_device_reading(&list, DEVICE_B, "claude:work-b", 22.0));
+
+    std::fs::write(
+        b.home().join("config.toml"),
+        format!(
+            "{}fallback-max-age = \"1s\"\n",
+            workstation_config(&hub.url(), KEY_B)
+        ),
+    )
+    .expect("set fallback-max-age");
+    wait_until_within(
+        "the fallback narrows to B's rows",
+        Duration::from_secs(15),
+        &[&b],
+        || async {
+            api.list()
+                .await
+                .view
+                .is_some_and(|view| view.scope.as_deref() == Some("own_device"))
+        },
+    )
+    .await;
+    let own = api.list().await;
+    assert_eq!(origin_of(&own), Some("local_fallback"));
+    assert!(
+        lists_device_reading(&own, DEVICE_B, "claude:work-b", 22.0),
+        "{own:?}"
+    );
+    for listed in &own.accounts {
+        for window in &listed.windows {
+            assert_eq!(
+                window.device_id, DEVICE_B,
+                "{}: {window:?}",
+                listed.account_id
+            );
+        }
+        for facts in &listed.credentials {
+            assert_eq!(facts.device_id, DEVICE_B, "{}", listed.account_id);
+        }
+    }
+    hub.spawn().await;
+}
+
+/// The fixture provider (`ah-cred-test-server` as `api.anthropic.com`) the
+/// refresh test's daemon calls, its resets moved into the future.
+async fn usage_provider() -> (
+    ah_cred_test_server::AppState,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    let state = ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, task) = ah_cred_test_server::serve(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        state.clone(),
+    )
+    .await
+    .expect("serve the usage fixture");
+    let mut body = ah_cred_test_server::usage::anthropic_usage_body();
+    let in_two_hours = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let in_three_days = (Utc::now() + chrono::Duration::days(3)).to_rfc3339();
+    body["five_hour"]["resets_at"] = in_two_hours.into();
+    for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+        body[key]["resets_at"] = in_three_days.clone().into();
+    }
+    use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
+    state.set_usage_script(
+        UsageScript::default().with(UsageFixture::Anthropic, UsageReply::json(body)),
+    );
+    (state, format!("http://{address}"), task)
+}
+
+/// Invented secrets of the AL40 tests: B's OAuth login, the hub's key.
+const AL40_ACCESS: &str = "sk-ant-oat01-AL40MARKER-work-b-access-6d1f";
+const AL40_REFRESH: &str = "sk-ant-ort01-AL40MARKER-work-b-refresh-0b7e";
+
+/// B's namespace for the refresh and secret tests: `work-b` holds an
+/// invented OAuth login, unattended refreshes are off, and the Anthropic
+/// usage calls go to `provider`.
+async fn al40_b_with_login(hub: &Hub, provider: &str) -> Node {
+    let work_b = Account::new("work-b".to_string(), AgentSoftware::Claude);
+    let mut b = Node::new(
+        "al40-b-",
+        &format!(
+            "{}auto-refresh = false\n",
+            workstation_config(&hub.url(), KEY_B)
+        ),
+        vec![work_b.clone()],
+    )
+    .await;
+    ah_credentials::storage::write_account_credentials(
+        &credentials_of(b.home()),
+        &work_b,
+        &serde_json::json!({"claudeAiOauth": {
+            "accessToken": AL40_ACCESS,
+            "refreshToken": AL40_REFRESH,
+            "expiresAt": now_ms() + 6 * HOUR_MS
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the OAuth fixture");
+    start_as_workstation(
+        &mut b,
+        DEVICE_B,
+        0,
+        &[(
+            ah_account_limits::api_collectors::ANTHROPIC_BASE_URL_OVERRIDE_ENV,
+            provider,
+        )],
+    )
+    .await;
+    b
+}
+
+/// AL40: a manual refresh on daemon B yields `refresh_finished` then
+/// `refresh_pushed` with `acked: true`, after which the hub's list holds the
+/// reading; with the hub stopped, `refresh_pushed` says `acked: false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement() {
+    let (provider, provider_url, _provider_task) = usage_provider().await;
+    let mut hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let b = al40_b_with_login(&hub, &provider_url).await;
+    let api = b.daemon_api().await;
+    // The hand-over runs with the sync worker, which starts after the REST
+    // server: wait until it has exchanged with the hub.
+    wait_until(
+        "B relays the hub and synchronizes with it",
+        &[&hub.node, &b],
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && list.sync_status.is_some_and(|status| status.state == "connected")
+        },
+    )
+    .await;
+    let mut events = api.events().await;
+    events
+        .until(Duration::from_secs(20), |event, _| event == "snapshot")
+        .await
+        .expect("snapshot");
+
+    let asked_at = now_ms();
+    // The scheduler is installed once it runs, after the REST server
+    // (`503` until then).
+    let mut answer = api.post("/claude%3Awork-b/refresh").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while answer.0 == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        answer = api.post("/claude%3Awork-b/refresh").await;
+    }
+    let (status, body) = answer;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+    let refresh_id = serde_json::from_str::<serde_json::Value>(&body).expect("json")["refresh_id"]
+        .as_str()
+        .expect("a refresh id")
+        .to_string();
+    let (read, pushed) = events
+        .until(Duration::from_secs(90), |event, value| {
+            event == "refresh_pushed" && value["refresh_id"] == refresh_id.as_str()
+        })
+        .await
+        .unwrap_or_else(|| panic!("no refresh_pushed: {:?}\n{}", events.seen, b.logs()));
+    let finished_at = read
+        .iter()
+        .position(|(event, data)| event == "refresh_finished" && data.contains(&refresh_id));
+    assert!(
+        finished_at.is_some(),
+        "refresh_finished comes first: {read:?}"
+    );
+    assert!(
+        read[finished_at.unwrap()].1.contains("\"outcome\":\"ok\""),
+        "{read:?}"
+    );
+    assert_eq!(pushed["acked"], true, "{pushed}");
+    assert_eq!(pushed["account_id"], "claude:work-b");
+    assert!(provider.usage_calls().get("anthropic").copied().unwrap_or(0) >= 1);
+    // The hub holds the refreshed reading when `refresh_pushed` says so.
+    let list = hub.list(KEY_B).await;
+    let work_b = account(&list, "claude:work-b").expect("work-b on the hub");
+    assert!(
+        work_b.windows.iter().any(|window| window.device_id == DEVICE_B
+            && window.source == "provider_api"
+            && window.observed_at_ms >= asked_at - MINUTE_MS),
+        "{work_b:?}"
+    );
+
+    hub.node.stop();
+    let (status, body) = api.post("/claude%3Awork-b/refresh").await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+    let refresh_id = serde_json::from_str::<serde_json::Value>(&body).expect("json")["refresh_id"]
+        .as_str()
+        .expect("a refresh id")
+        .to_string();
+    let (_, pushed) = events
+        .until(Duration::from_secs(90), |event, value| {
+            event == "refresh_pushed" && value["refresh_id"] == refresh_id.as_str()
+        })
+        .await
+        .unwrap_or_else(|| panic!("no refresh_pushed: {:?}\n{}", events.seen, b.logs()));
+    assert_eq!(pushed["acked"], false, "{pushed}");
+}
+
+/// AL40: seeded secrets (B's OAuth tokens, the hub's API key, the GUI token)
+/// appear in no relayed answer, fallback answer, SSE frame or daemon log line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al40_relayed_and_fallback_answers_carry_no_secret() {
+    let (_provider, provider_url, _provider_task) = usage_provider().await;
+    let mut hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let b = al40_b_with_login(&hub, &provider_url).await;
+    // Vacuity: the secrets are where a leak would come from.
+    let config = std::fs::read_to_string(b.home().join("config.toml")).expect("B's config");
+    assert!(
+        config.contains(KEY_B),
+        "B's catalog entry holds the hub's key"
+    );
+    let api = b.daemon_api().await;
+    record(
+        &b,
+        &fresh_reading(DEVICE_B, "claude:work-b", 27.0, "al40-secret"),
+        now_ms(),
+    )
+    .await;
+    wait_until(
+        "B relays the hub's view of its reading",
+        &[&hub.node, &b],
+        || async { lists_device_reading(&api.list().await, DEVICE_B, "claude:work-b", 27.0) },
+    )
+    .await;
+    let markers = [AL40_ACCESS, AL40_REFRESH, KEY_A, KEY_B, api.token()];
+    let scan = |what: &str, text: &str| {
+        for marker in markers {
+            assert!(
+                !text.contains(marker),
+                "{what} holds secret material ({} bytes)",
+                text.len()
+            );
+        }
+    };
+    let routes = [
+        "",
+        "/claude%3Awork-b",
+        "/claude%3Awork-b/history?window_kind=rolling_5h",
+    ];
+    let mut events = api.events().await;
+    let mut origins = Vec::new();
+    for path in routes {
+        let (status, body) = api.get(path).await;
+        assert!(status.is_success(), "{path}: {status}");
+        origins.push(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["view"]["origin"]
+                .clone(),
+        );
+        scan(&format!("the relayed answer of {path:?}"), &body);
+    }
+    record(
+        &b,
+        &fresh_reading(DEVICE_B, "claude:work-b", 29.0, "al40-secret-2"),
+        now_ms(),
+    )
+    .await;
+    events
+        .until(Duration::from_secs(20), |event, _| {
+            event == "window_updated"
+        })
+        .await
+        .expect("a relayed window_updated");
+    hub.node.stop();
+    for path in routes {
+        let (status, body) = api.get(path).await;
+        assert!(status.is_success(), "{path}: {status}");
+        origins.push(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["view"]["origin"]
+                .clone(),
+        );
+        scan(&format!("the fallback answer of {path:?}"), &body);
+    }
+    events
+        .until(Duration::from_secs(20), |event, value| {
+            event == "snapshot" && value["view"]["origin"] == "local_fallback"
+        })
+        .await
+        .expect("the fallback's snapshot");
+    assert!(origins.iter().any(|origin| origin == "hub"));
+    assert!(origins.iter().any(|origin| origin == "local_fallback"));
+    for (event, data) in &events.seen {
+        scan(&format!("the SSE frame {event}"), data);
+    }
+    scan("B's log", &b.logs());
+    hub.spawn().await;
 }
