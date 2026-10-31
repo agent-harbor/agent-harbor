@@ -17,8 +17,9 @@
 //! ends the stream, or another read of the reader starts an outage), the
 //! stream sends a `view` (`local_fallback`) and a
 //! `snapshot` of the local copy, then a fresh `snapshot` after each burst of
-//! writes to the copy. When the reader's background probe finds the hub
-//! answering again, the stream reconnects and sends a `view` (`hub`) and the
+//! writes to the copy that changed what it lists. When the reader's
+//! background probe finds the hub answering again, the stream reconnects
+//! and sends a `view` (`hub`) and the
 //! hub's `snapshot`. A `view` event is sent whenever the origin, the reason,
 //! the scope or the hub changes, and is always followed by a `snapshot`.
 
@@ -28,7 +29,8 @@ use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_DEVICE_STATUS_UPDATED_EVENT,
     ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES, ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_VIEW_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialsUpdated, AccountLimitWindowUpdated,
-    AccountLimitsDeviceStatusUpdated, AccountLimitsList, AccountLimitsQuery, AccountLimitsView,
+    AccountLimits, AccountLimitsDeviceStatusUpdated, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsView,
 };
 use ah_rest_client::event_stream::{SseEvent, SseItem};
 use futures::StreamExt as _;
@@ -212,6 +214,10 @@ pub(crate) fn events(
         let mut recovered = reader.recovered();
         // Whether the local copy changed since its last snapshot was sent.
         let mut local_dirty = true;
+        // The accounts of the last snapshot of the local copy sent, so that
+        // a write that changed nothing this stream shows (the sync worker's
+        // own cursor, after every round) sends no snapshot.
+        let mut last_local: Option<Vec<AccountLimits>> = None;
         loop {
             let resolution = reader.resolve();
             let target = match (mode, &resolution.choice) {
@@ -270,6 +276,7 @@ pub(crate) fn events(
                 }
                 // The local copy is served next, whatever it was before.
                 local_dirty = true;
+                last_local = None;
             }
 
             // The local copy: forced, without a hub, or during an outage.
@@ -277,7 +284,11 @@ pub(crate) fn events(
             let changed = view_changed(last_view.as_ref(), &view);
             if changed || local_dirty {
                 match reader.local().list(&query, scope).await {
+                    Ok(list) if !changed && last_local.as_ref() == Some(&list.accounts) => {
+                        local_dirty = false;
+                    }
                     Ok(list) => {
+                        last_local = Some(list.accounts.clone());
                         let snapshot = Viewed::new(list, view.clone());
                         if changed && last_view.is_some() {
                             yield StreamFrame::View(view.clone());

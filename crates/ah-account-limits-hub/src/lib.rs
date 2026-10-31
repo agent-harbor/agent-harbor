@@ -230,7 +230,7 @@ pub trait LocalCopy: Send + Sync {
     async fn last_merged_at_ms(&self) -> Option<i64>;
 
     /// A notification of every write to the copy, for a stream serving it:
-    /// the stream sends a fresh `snapshot` after a burst of them. `None`
+    /// the stream re-reads the copy after a burst of them. `None`
     /// when the copy has none (the stream then serves one snapshot).
     fn changes(&self) -> Option<BoxStream<'static, ()>>;
 }
@@ -734,8 +734,9 @@ impl HubViewReader {
     /// `GET /account-limits/events` for `query`: a `snapshot` carrying its
     /// view, then the hub's `window_updated`, `credentials_updated` and
     /// `device_status_updated`; on a failure a `view` and a `snapshot` of the
-    /// local copy (then a fresh `snapshot` after each burst of local writes),
-    /// and when the hub answers again a `view` and a `snapshot` from the hub.
+    /// local copy (then a fresh `snapshot` after each burst of local writes
+    /// that changed what it lists), and when the hub answers again a `view`
+    /// and a `snapshot` from the hub.
     /// The stream never ends by itself.
     ///
     /// A caller that takes `query` from a request checks it with
@@ -1413,6 +1414,94 @@ mod tests {
             Some(view_reason::NOT_CONFIGURED)
         );
         assert_eq!(list.view().hub, None);
+    }
+
+    /// A local copy whose content and write notifications the test drives.
+    struct DrivenCopy {
+        account: std::sync::Mutex<&'static str>,
+        changes: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+    }
+
+    #[async_trait]
+    impl LocalCopy for DrivenCopy {
+        async fn list(
+            &self,
+            _query: &AccountLimitsQuery,
+            _scope: CopyScope,
+        ) -> Result<AccountLimitsList, LocalError> {
+            let account = *self.account.lock().unwrap();
+            Ok(serde_json::from_value(list_json(account, 2_000, false)).unwrap())
+        }
+        async fn account(&self, _: &str, _: CopyScope) -> Result<AccountLimits, LocalError> {
+            Err(LocalError::NotFound)
+        }
+        async fn history(
+            &self,
+            _: &str,
+            _: &AccountLimitHistoryQuery,
+            _: CopyScope,
+        ) -> Result<AccountLimitHistory, LocalError> {
+            Err(LocalError::NotFound)
+        }
+        async fn last_merged_at_ms(&self) -> Option<i64> {
+            Some(9_000)
+        }
+        fn changes(&self) -> Option<BoxStream<'static, ()>> {
+            let receiver = self.changes.lock().unwrap().take()?;
+            Some(Box::pin(futures::stream::unfold(
+                receiver,
+                |mut receiver| async move { receiver.recv().await.map(|()| ((), receiver)) },
+            )))
+        }
+    }
+
+    /// A stream serving the local copy sends a fresh snapshot after a write
+    /// that changed what it lists, and none after a write that changed
+    /// nothing it shows (the sync worker writes its cursor after every round,
+    /// and each write notifies).
+    #[tokio::test]
+    async fn the_fallback_stream_sends_a_snapshot_only_for_a_change() {
+        let (notify, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let copy = Arc::new(DrivenCopy {
+            account: std::sync::Mutex::new(LOCAL_ACCOUNT),
+            changes: std::sync::Mutex::new(Some(receiver)),
+        });
+        let resolution = HubResolution {
+            choice: HubChoice::NotConfigured,
+            settings: ReaderSettings::default(),
+        };
+        let reader = HubViewReader::new(
+            Arc::new(move || resolution.clone()),
+            copy.clone(),
+            Arc::new(|| 10_000),
+        );
+        let mut events = reader.events(AccountLimitsQuery::default(), ReadMode::Hub);
+        async fn next(
+            events: &mut BoxStream<'static, StreamFrame>,
+        ) -> Result<Option<StreamFrame>, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(2), events.next()).await
+        }
+        let first = next(&mut events).await.expect("the first snapshot").expect("a frame");
+        assert!(matches!(first, StreamFrame::Snapshot(_)), "{first:?}");
+
+        for _ in 0..3 {
+            notify.send(()).unwrap();
+        }
+        let quiet = next(&mut events).await;
+        assert!(
+            quiet.is_err(),
+            "a write that changed nothing sends no snapshot: {quiet:?}"
+        );
+
+        *copy.account.lock().unwrap() = HUB_ACCOUNT;
+        notify.send(()).unwrap();
+        match next(&mut events).await.expect("a snapshot of the change") {
+            Some(StreamFrame::Snapshot(list)) => {
+                assert_eq!(list.value().accounts[0].account_id, HUB_ACCOUNT);
+                assert_eq!(list.view().origin, view_origin::LOCAL_ONLY);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The query is encoded from its typed form, and an account id is one
