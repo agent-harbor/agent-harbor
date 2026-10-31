@@ -394,6 +394,8 @@ ah-access-pointd = { workspace = true }
 # agent implies (`limit_provider_for`), to show a differing one inline. The
 # `credentials_status` tests also seed the daemon database with its types.
 ah-account-limits = { workspace = true }
+# The hub-view reader (milestone AL40): the daemon's relay resolves its hub.
+ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }

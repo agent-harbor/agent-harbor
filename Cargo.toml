@@ -35,6 +35,10 @@ members = [
   # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
   # It must never depend on ah-credentials, which holds the login drivers.
   "crates/ah-account-limits",
+  # The account limits hub-view reader (Account-Limits-Dashboard.md, AL40):
+  # the fleet view pulled from the hub, with the marked local fallback, shared
+  # by the daemon's relay, the CLI and the TUI.
+  "crates/ah-account-limits-hub",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
@@ -481,6 +485,7 @@ agentharborfs-test-helper = { path = "./crates/agentharborfs-test-helper" }
 agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-account-limits = { path = "./crates/ah-account-limits" }
+ah-account-limits-hub = { path = "./crates/ah-account-limits-hub" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }

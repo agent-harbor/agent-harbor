@@ -778,6 +778,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-account-limits-hub"
+version = "0.6.16"
+dependencies = [
+ "ah-account-limits",
+ "ah-local-db",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
+ "async-stream",
+ "async-trait",
+ "chrono",
+ "futures",
+ "percent-encoding",
+ "proptest",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-acp-bridge"
 version = "0.6.16"
 dependencies = [
@@ -1252,6 +1276,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-access-pointd",
  "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",
@@ -3581,6 +3606,7 @@ dependencies = [
  "agentharborfs-core",
  "ah-access-pointd",
  "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-agents",
  "ah-ampa-manifest",
