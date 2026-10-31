@@ -5,7 +5,7 @@
   :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`).
   :last_updated: 2026-10-31
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees; a test killed on a timeout no longer leaves its private tmux server (and the agent in it) running, and the suite fails a run that leaves one (2026-10-31). HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session. HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees; a test killed on a timeout no longer leaves its private tmux server (and the agent in it) running, and the suite fails a run that leaves one (2026-10-31). HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session; with --no-viewer the headless mirror redraws it on the pane too (2026-10-31). HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
   :END:
 
 * Introduction
@@ -2980,19 +2980,52 @@
    (=--no-viewer=) still keeps the interstitial; recorded in
    =issues/2026-10-29-the-recorder-ignored-an-agents-leave-from-the-alternate-screen.org=.
 
+   2026-10-31, the headless mirror. =HeadlessPaneFilter=, which writes the
+   agent's output to the pane with =--no-viewer=, stripped the same switches
+   (with the mouse modes) so tmux keeps the pane on its main screen: the pane
+   keeps its history for copy-mode and =#{alternate_on}= stays 0, so a wheel
+   scroll enters copy-mode even in a dead pane. It ignored the leave, so the
+   pane kept the interstitial. Passing the switches through would give up
+   that property for every full-screen agent, so the mirror now emulates
+   them: it keeps a model of the pane (a vt100 parser fed exactly what it
+   writes, resized with the PTY), saves its main screen at the switch, and at
+   the leave writes the redraw of the saved screen in the leave's place in
+   the stream (=ah_recorder::SavedMainScreen=, now shared with
+   =TerminalState=). The redraw's =CSI H CSI J= makes tmux scroll the
+   interstitial's last frame into the pane's history. Spec:
+   =ah-agent-record.md= § 7.2, "Alternate screen in the headless mirror";
+   the issue is closed (its file deleted).
+
 *** Deliverables
     - [X] =ah_recorder::terminal_state=: =split_alternate_screen_sequences=
       reports the switches in their place in the stream;
       =TerminalState= saves the main screen at a switch and redraws it at the
       leave, after capturing the last frame into the frame scrollback.
     - [X] Spec: =ah-agent-record.md= § 7.2 "Alternate screen".
-    - [X] Issue: the headless mirror's leave (open).
+    - [X] Issue: the headless mirror's leave (closed 2026-10-31).
+    - [X] =HeadlessPaneFilter= (=crates/ah-tui/src/record.rs=) emulates the
+      switches on the pane: saves its model's main screen at a switch and
+      writes the redraw at the leave (2026-10-31).
+    - [X] Spec: =ah-agent-record.md= § 7.2 "Alternate screen in the headless
+      mirror" (2026-10-31).
 
 *** Verification
     - test_name: e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
       description: The real agy TUI through =ah agy --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host= (recorded) in remote mode on the proxy's Google login (real =ah-rest-server=, real =llm-api-proxy serve-remote=, the Google simulator and Cloud Code test server, the relay refusing local tunnels), in a private tmux pane (=tmux -L <unique>=, own =TMUX_TMPDIR=), with the device user's own agy state and login in the caller's HOME (=_AH_TEST_HOME=). No screen of agy's session shows "You are currently not signed in" or "Select login method", a submitted prompt is answered, and every request upstream carries the proxy's access token, never the placeholder or the user's own login.
       file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
       status: passing 2026-10-29 with agy 1.4.9 and 1.3.5. With the redraw disabled (a one-line mutation of =leave_alternate_screen=) it fails with the operator's screen (29 session screens showing the interstitial). Skips without agy or tmux
+    - test_name: e2e_real_agy_tui_with_no_viewer_on_a_proxy_google_login_leaves_no_not_signed_in_banner
+      description: The same launch with =--no-viewer=, so the recorder's headless mirror writes agy's output to the pane. No screen of agy's session shows the interstitial or the sign-in menu, a submitted prompt is answered, and every request upstream carries the proxy's access token.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-10-31 with agy 1.3.5. With the mirror's redraw disabled (a one-line mutation of =HeadlessPaneFilter::switch_screen=) it fails with 27 session screens showing the interstitial. Skips without agy or tmux
+    - test_name: headless_mirror_leaves_no_alternate_screen_banner_in_the_pane
+      description: =ah claude --no-viewer= on a stand-in with agy's byte shape (a main-screen line, the interstitial on the alternate screen, the leave, the session drawn from the restored cursor clearing only from there down) in a private tmux pane. The pane shows the main-screen line with the session right under it and no interstitial, =#{alternate_on}= is 0, and the interstitial is in the pane's history.
+      file: crates/ah-cli/tests/recorder_terminal_input_e2e.rs
+      status: passing 2026-10-31; fails with the same mutation. Skips without tmux
+    - test_name: record::headless_pane_filter_tests::headless_filter_leave_redraws_the_main_screen
+      description: The mirror's output for agy's byte shape, rendered on a vt100 screen, has the main-screen line and the session under it and no interstitial or menu; no switch reaches the pane. Its siblings =headless_filter_leave_redraws_across_chunk_boundaries=, =headless_filter_emulates_combined_and_repeated_switches= and =headless_filter_redraw_follows_a_resize= check one-byte chunks, switches combined with other modes, a second switch and a stray leave, and a resized pane.
+      file: crates/ah-tui/src/record.rs
+      status: passing 2026-10-31; all four fail with the same mutation
     - test_name: terminal_state::tests::leaving_the_alternate_screen_redraws_the_main_screen
       description: agy's byte shape: the interstitial is gone after the leave, the main screen's earlier line is back, the session lines follow, the cursor stays hidden, and the interstitial is in the frame scrollback.
       file: crates/ah-recorder/src/terminal_state.rs
@@ -3011,12 +3044,14 @@
 
 *** Key Source Files
     - crates/ah-recorder/src/terminal_state.rs - The alternate-screen switch and leave.
+    - crates/ah-tui/src/record.rs - The headless mirror's emulation of the switches.
     - crates/ah-cli/tests/held_login_remote_launch_e2e.rs - The real agy TUI check.
+    - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The headless mirror's pane check.
 
 *** Outstanding Tasks
     - [ ] Verify on a fleet host (interactive =ai --ah-lite agy=).
-    - [ ] The headless mirror (=--no-viewer=) redraws nothing at the leave
-      (see the issue above).
+    - [X] The headless mirror (=--no-viewer=) redraws the main screen at the
+      leave (2026-10-31).
 
 
 ** HL20: A remote-mode launch rides out a server or proxy unreachable for a moment (UXFIX 9, from FC4)

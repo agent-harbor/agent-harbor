@@ -28,6 +28,10 @@
 //!   after it (neither ends the session nor shows a prompt of the
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
 //!   multi-line paste; F10 ends the session and is not written to the agent.
+//! * `headless_mirror_leaves_no_alternate_screen_banner_in_the_pane`: with
+//!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
+//!   a stand-in's leave from the alternate screen redraws the main screen
+//!   there (HL19), so its sign-in interstitial is not left on the pane.
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -478,6 +482,120 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         "F10 is the recorder's, never the agent's; log: {}",
         log.path.display()
     );
+}
+
+/// A stand-in agent with agy's alternate-screen shape (HL19,
+/// `specs/ah-agent-record.md` § 7.2): a line on the main screen, then the
+/// sign-in interstitial on the alternate screen, then the leave and the
+/// session drawn from the cursor the leave restores, clearing only from
+/// there down. It then runs until the file `$HL19_DONE` exists, so the pane
+/// can be read while it runs.
+const ALT_SCREEN_AGENT: &str = r#"#!/usr/bin/env bash
+printf 'HL19 MAIN LINE\r\n'
+printf '\033[?1049h\033[H\033[2J'
+printf 'Welcome to the Antigravity CLI. You are currently not signed in.\r\nSigning in...\r\n'
+sleep 1
+printf '\033[?1049l'
+printf 'HL19 SESSION READY >\033[J'
+while [ ! -e "$HL19_DONE" ]; do sleep 0.2; done
+"#;
+
+/// The headless mirror (`--no-viewer`) emulates an agent's alternate-screen
+/// leave on the pane, as the session viewer does (HL19): the pane shows the
+/// main screen's line and the session under it, never the interstitial,
+/// and tmux was never put on its alternate screen (`#{alternate_on}` stays
+/// 0, so the pane keeps its scrollback for copy-mode). The interstitial's
+/// last frame is in the pane's history (tmux's `scroll-on-clear`). Fails
+/// with the leave ignored, as before HL19.
+///
+/// Stand-in, and why: the exact byte shape (a leave, then a clear from the
+/// cursor down only) is what leaves the banner; the real agy, which needs a
+/// login, is checked by `held_login_remote_launch_e2e`.
+#[test]
+fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
+    let name = "headless_mirror_leaves_no_alternate_screen_banner";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("alt-screen-agent");
+    std::fs::write(&agent, ALT_SCREEN_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let done = world.root.path().join("hl19-done");
+    let script = world.launch_script(
+        "claude",
+        &["--home-isolation", "host", "--no-viewer"],
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("HL19_DONE", done.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "hl19", &script);
+    // A headless launch shows nothing until the agent draws, and on a busy
+    // host its startup took over a minute; wait longer than SCREEN_TIMEOUT.
+    let screen = tmux
+        .wait_until(
+            Duration::from_secs(240),
+            |_| {},
+            |screen| screen.contains("HL19 SESSION READY") || screen.contains("AH-EXITED"),
+        )
+        .unwrap_or_else(|screen| {
+            log.line(format!("== the stand-in's session: TIMEOUT\n{screen}"));
+            panic!(
+                "timed out waiting for the stand-in's session; screen:\n{screen}\nstderr: {}",
+                std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+            )
+        });
+    assert!(
+        !screen.contains("AH-EXITED"),
+        "ah ended before the session; screen:\n{screen}\nstderr: {}",
+        std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+    );
+    // Let any late output land before the pane is judged.
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = tmux.screen();
+    log.line(format!("== the pane\n{screen}"));
+    assert!(
+        !screen.contains("not signed in") && !screen.contains("Signing in"),
+        "the interstitial is not on the pane; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    let main = screen.lines().position(|line| line.contains("HL19 MAIN LINE"));
+    let session = screen.lines().position(|line| line.contains("HL19 SESSION READY"));
+    assert!(
+        matches!((main, session), (Some(main), Some(session)) if session == main + 1),
+        "the main screen's line is back, the session right under it; screen:\n{screen}"
+    );
+    let alternate_on = tmux
+        .command()
+        .args(["display-message", "-p", "-t", "t", "#{alternate_on}"])
+        .output()
+        .expect("tmux display-message");
+    assert_eq!(
+        String::from_utf8_lossy(&alternate_on.stdout).trim(),
+        "0",
+        "the pane stays on tmux's main screen"
+    );
+    let history = tmux
+        .command()
+        .args(["capture-pane", "-p", "-t", "t", "-S", "-", "-E", "-1"])
+        .output()
+        .expect("tmux capture-pane history");
+    let history = String::from_utf8_lossy(&history.stdout);
+    log.line(format!("== the pane's history\n{history}"));
+    assert!(
+        history.contains("not signed in"),
+        "the interstitial's last frame is in the pane's history; history:\n{history}"
+    );
+    // End the stand-in, so the recorder ends on its own.
+    std::fs::write(&done, "").expect("signal the stand-in");
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
+        screen.contains("AH-EXITED")
+    });
 }
 
 /// Claude Code's own record of a user who has run it before: onboarding done,
