@@ -5726,7 +5726,16 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   Both are optional on the wire (a server before AL28 omits them) and are in
   the list, the one-account route and the SSE `snapshot`
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). Freshness (`held`,
+  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). From milestone
+  AL44 every account also carries `limit_eta {rolling_5h?: {state, at_ms},
+weekly?: {state, at_ms}}`: when each account-wide window runs out at the
+  current burn rate (`state` is `exhausts_at`, `not_before_reset`, `limited`,
+  `idle` or `unknown`; `at_ms` is the projected exhaustion of `exhausts_at`
+  and the reset of `limited`, else `null`; a window the account does not
+  report is left out), computed beside `pacing` from the same inputs and
+  optional on the wire in the same way
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  "The ETA to a limit"). Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the
@@ -5799,7 +5808,12 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   (Account-Limits-Dashboard.md § "The fallback chain of an active refresh").
 - `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
   account, under the same pacing: always `202` `{ "refresh_id", "accounts",
-"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+"skipped": [{account_id, reason, until_ms?, detail?}] }`. From AL44 an
+  accepted account that the per-host cap defers at run time waits for a slot
+  (up to two waits of at most a minute each) instead of ending `host_cap` at
+  once, so every account the `202` lists is refreshed unless its own
+  refresh fails
+  ([Account-Limits-Dashboard.md § Refresh scheduler](../Account-Limits-Dashboard.md#refresh-scheduler)).
 
   Both refresh routes are data endpoints of the `account-limits` source. The
   WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`

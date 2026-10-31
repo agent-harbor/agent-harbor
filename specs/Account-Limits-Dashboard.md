@@ -108,6 +108,7 @@ wait-out, which today read the merged snapshot.
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. Open: the element the operator questioned (Open Question 23) and the NEEDS-LIVE check                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Hub view completeness (facts, roster, device status)    | ☐      | AL39 (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status`, executor facts, push on every local write, the hub's roster-union listing and `device_id` on device-local fields. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Hub-view reader, daemon relay and the local fallback    | ☐      | AL40: `ah_account_limits_hub` (`HubViewReader`), the daemon's read-through relay of the four read routes, the `view` object and event, `hub-timeout`, `fallback-max-age`, `refresh_pushed`. See [Pull: every display surface from the hub](#pull-every-display-surface-from-the-hub) and [The local fallback copy](#the-local-fallback-copy)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -930,7 +931,13 @@ never stored:
   "reset at <time>; not observed since". They show `used_percent` as
   _presumed_ 0, and `status` is `unknown` until a new observation arrives.
   This is what lets the dashboard answer "available now?" correctly for an
-  account nobody has used since its reset.
+  account nobody has used since its reset. A refresh that reads the window
+  again ends the presumption: from AL44 a reading that says no instance is
+  open (nothing used, no reset time: the Claude usage API's answer between
+  windows) replaces the rolled-over row under the merge rule's _idle_
+  instance ([Merge rule](#multi-device-synchronization)), so the row is
+  fresh at 0 % rather than presumed. Whether the dashboard should show the
+  presumed 0 at all is Open Question 23.
 - **fresh**: neither of the above, and
   `now - observed_at <= freshness_budget(row)`.
 - **stale**: neither of the above, and older than that budget. The values
@@ -1063,6 +1070,35 @@ window's start is not known.
 Ties fall to `account_id` in every order. The chosen order is a per-browser preference, kept in
 `localStorage` under `agent-harbor.account-limits.sort` like the WebUI's theme. A value the page
 does not know reads as the default.
+
+**The ETA to a limit (AL44, operator request 2026-10-30).** From the same inputs as the score, the
+dashboard says when a window runs out at the current burn rate. It is defined per window, for the
+account-wide `rolling_5h` and `weekly` windows (`ah_account_limits::limit_eta` and `limit_etas`,
+beside `pacing` in `crates/ah-account-limits/src/pacing.rs`). With `u`, `L` and `start` as above
+for that window (a `weekly` window with no stated length is 7 days long):
+
+```text
+elapsed   = max(now - start, 60 000 ms)      (the score's one-minute floor)
+exhausted = start + elapsed / u              (the burn since the window opened, extended to 100 %)
+```
+
+- **`exhausts_at`** with `at_ms = exhausted` when `exhausted < reset_at`: the window runs out
+  before it resets. Since `u < 1` below depletion and `elapsed >= now - start`, `exhausted` is
+  never before `now`. The projection is rounded to the millisecond, so one that lands on the reset
+  within floating-point error is the reset.
+- **`not_before_reset`** when `exhausted >= reset_at`: the window resets first. A reading observed
+  after its own reset (not presumed rolled over) is here too.
+- **`limited`** with `at_ms = reset_at` (or none, when the provider gave no reset) for a depleted
+  window (`limited`, or at least 100 % used).
+- **`idle`** when `u = 0`, a rolled-over window's presumed 0 included: there is no burn to project.
+- **`unknown`** for a window with no `used_percent`, or a share without a `reset_at` or a known
+  length: its start, and so its rate, is not known.
+
+REST serves it as `limit_eta: {rolling_5h?: {state, at_ms}, weekly?: {state, at_ms}}` beside
+`pacing` ([REST API](#rest-api)). The WebUI view model evaluates the same arithmetic at render time
+(`limitEtaOf`), as it does the score, and the shared vectors
+`crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json` are checked by the tests of both.
+The dense table shows it under each bar ([WebUI dashboard](#webui-dashboard)).
 
 **Cross-reference: account selection.** Credential selection uses the same pacing metric:
 [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
@@ -2173,6 +2209,35 @@ access token ends as `awaiting_agent_refresh`; nothing renews it. A second
 POST for an account whose refresh is still running answers that refresh's
 id. A server has no scheduler, so its refresh routes answer `503`.
 
+**An accepted refresh waits for the per-host cap (AL44).** The POST checks
+each account alone against the cap of the current minute without taking a
+slot, so "Refresh all" accepts every account of a host while one slot is
+free, and the unattended turns take slots meanwhile. The background task
+runs the accepted accounts one after another; when the cap defers one
+(`host_cap` at run time), the task waits until the minute's oldest call
+leaves it and runs that account again, up to two waits (each at most a
+minute), and only then ends it `host_cap` with the time a slot frees up.
+The cap itself still holds: no more than six calls reach a host in any
+minute. Before AL44 an account deferred at run time ended `host_cap` at
+once, so with more than six accounts on one host (every Claude account
+shares `api.anthropic.com`) "Refresh all" left the rest stale, and the
+outcome showed only inside each row's closed detail. A POST made while the
+minute's cap is already spent still answers `409 host_cap` (one account) or
+lists the account in `skipped` (all accounts), as before.
+
+**Refresh all, per row (AL44).** Every account that "Refresh all" does not
+refresh says so in its own row, not only in its detail: an account the
+POST skipped (`no_collector`, `credential_unavailable`, `backoff`,
+`host_cap`, a sign-out stop) and an account whose refresh ended without
+reading anything show a short reason in the row's Data cell ("no refresh
+path", "backing off until 14:32"), with the full sentence of its outcome
+line on hover and to assistive technology; an account that is accepted but
+still waits for its turn reads "queued". An account the refresh read shows
+its new reading and age. The 120 s result timeout of a queued account runs
+from the last progress of its refresh (any of its accounts starting or
+finishing), and from its own `refresh_started` once it starts, so a long
+"Refresh all" does not time out the accounts at its end.
+
 #### Staleness-triggered refresh and the setup-token probe
 
 Serves: AL-AREQ3, AL-AREQ7, AL-AREQ11 (and its one exception). Milestone
@@ -3118,6 +3183,33 @@ component by component:
      `ceiling(row)`;
    - any other row with a `reset_at` takes the smaller of its reset bucket
      and `ceiling(row)`;
+   - an **idle** row (AL44), a reading of the provider's usage API (source
+     `provider_api`) that is not limited, with `used_percent` exactly 0 and
+     no `reset_at`, takes `ceiling(row) - 1`, its observation's own bucket.
+     Such a reading says that no instance of the window is open (the Claude
+     usage API answers `{"utilization": 0.0, "resets_at": null}` between
+     windows; a usage API states a reset whenever an instance is open). A
+     0 % reading without a reset from any other source is not idle: a header,
+     a page or an agent's screen may state no reset for a running window
+     (the Grok page never states one), and were its 0 % idle it would outrank
+     every later share of that source, however much newer. No key avoids
+     that for an idle row: it must outrank a rolled-over row, which outranks
+     a share without a reset, so it cannot also rank below a newer such
+     share. Every instance that had already reset when it was observed is
+     at most that bucket, so it replaces a rolled-over row on component 2;
+     an instance whose reset falls in a later bucket, and a live limited row
+     within its own bucket, keep their row. Exactly: an idle row replaces a
+     row observed after it only when that row is neither live limited nor
+     idle and either has no `reset_at` or resets in a bucket before the
+     idle row's observation bucket; so a delayed idle reading never hides a
+     newer live limited or idle row, or a newer reading of a window that was
+     still open when the idle reading was taken. Like a row with a reset
+     time, an idle row outranks every row that takes `i64::MIN` (a share
+     with no `reset_at`), whichever was observed first. An idle row lifts a
+     live limited row only when it is observed at or after the end `E` of
+     the limited row's observation bucket. Before AL44 such a reading
+     took `i64::MIN`, so a refresh that read the window idle reported `ok`
+     and left the rolled-over row in place, presumed and then stale;
    - any other row without a `reset_at` takes the lowest instance (`i64::MIN`),
      so it never replaces a row that has a reset time or is live limited.
 
@@ -3161,10 +3253,12 @@ component by component:
    outranks a later reading that is not live limited only when that
    reading's `reset_at` is before `E`, and such a reading has rolled over
    by `E`, or when it has no `reset_at` at all (the rule for rows without
-   a reset time above). Every later reading whose `reset_at` is at or
-   after `E` outranks `L`, and every reading of the next window instance is
-   one: its reset is at least one bucket after `L`'s observation. So does
-   every newer live limited reading. The case this costs is a limit that
+   a reset time above), unless it is an idle reading observed at or after
+   `E` (AL44). Every later reading whose `reset_at` is at or after `E`
+   outranks `L`, and so does every later idle reading observed at or after
+   `E`. Every reading of the next window instance has such a reset: it is
+   at least one bucket after `L`'s observation. Every newer live limited
+   reading outranks `L` too. The case this costs is a limit that
    lifts without a reset (a rejection the provider withdraws): the later
    `ok` readings of the same instance stay hidden until the instance
    resets.
@@ -3696,6 +3790,16 @@ open (the WebUI) evaluates the rule at its own render time, since the expected s
 the clock and `window_updated` carries windows only. The `sort` query parameter is unchanged; the
 underutilization order is the WebUI's, and a client orders by `pacing` itself.
 
+From AL44 ([The ETA to a limit](#pacing-and-the-underutilization-score)) every account also
+carries `limit_eta: {rolling_5h?: {state, at_ms}, weekly?: {state, at_ms}}`
+(`ah_account_limits::limit_etas` over its windows as served, at the response's `now_ms`), beside
+`pacing`, in the list, the one-account route and the SSE `snapshot`. `state` is `exhausts_at`,
+`not_before_reset`, `limited`, `idle` or `unknown`; `at_ms` is the projected exhaustion of
+`exhausts_at` and the reset of `limited`, else `null`. A window the account does not report is
+left out. The field is optional on the wire: a server that predates AL44 omits it, and a client
+evaluates the same rule over `windows` (the WebUI always does, at its render time, for the reason
+given for `pacing`).
+
 ☐ From AL39 and AL40 ([Hub as the source of truth](#hub-as-the-source-of-truth)): the list, the
 one-account route, the history route and the SSE `snapshot` carry `view` (`{origin, hub?,
 as_of_ms, hub_unreachable_since_ms?, reason?, scope}`; [The `view` object](#the-view-object)), and
@@ -4211,30 +4315,61 @@ The page shows:
   provider and by state (available, limited, signed out, stale).
 - **Dense table (AL28, AL-WEBUI-DENSE, operator requirement 2026-10-26).** One compact row per
   account, information first. The row's columns, most important first:
-  1. **Account**: the name, the agent as a badge, then the provider label and the plan when
-     known.
-  2. **5h limit**: a bar of the account-wide `rolling_5h` window's used share, the numeric
-     percentage, and the **ideal-burn marker**, a vertical line at `expected_pct = elapsed /
-length × 100`. The fill is green at or left of the marker (under ideal burn) and amber right
-     of it (over). A depleted window is drawn full and red.
+  1. **Account**: the provider's **icon** (AL44), then the name, and under it the agent as a
+     badge and the plan when known. The icon replaces the provider label to save width: a
+     rounded monogram badge in a per-provider hue (`Cl` Claude subscription, `CG` ChatGPT / Codex,
+     `GC` Gemini Code Assist, `Co` GitHub Copilot, …; the view model's `providerMark`), never a
+     provider's logo or other brand artwork. Its accessible name and hover text are the provider
+     label (`role="img"`, `aria-label`, `title`), and a provider without a mark gets a neutral
+     grey badge with the first letters of its id.
+  2. **5h limit**: a bar of the account-wide `rolling_5h` window's used share and the
+     **ideal-burn marker**, a vertical line at `expected_pct = elapsed / length × 100`. The fill is
+     green at or left of the marker (under ideal burn) and amber right of it (over). A depleted
+     window is drawn full and red. From AL44 no percentage is printed beside the bar (the bar
+     shows the consumption): the share stays in the meter's `aria-valuenow`, its value text and
+     hover text, and in the row detail. Under the bar, the window's **ETA to its limit**
+     ([The ETA to a limit](#pacing-and-the-underutilization-score)) in a compact phrase:
+     "limit in ~1h40m" (`exhausts_at`; amber), "ok until reset" (`not_before_reset`), "limited"
+     (`limited`; red), "idle" (`idle`), and nothing for `unknown`; the absolute time is on
+     hover ("At this rate the 5h limit is reached at Thu 15:00").
   3. **Weekly limit**: the same, for the account-wide `weekly` window.
   4. **Resets in**: the compact time to the 5-hour and the weekly reset (`2h14m`, `3d6h`), with
-     the clock time on hover.
-  5. **Bankable**: the card field `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`,
-     `1 available`, `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale
-     reading `stale`. With no reading the column tells two cases apart (the card field
+     the friendly absolute time on hover.
+  5. **Resets** (named "Bankable" before AL44; the operator's rename): the card field
+     `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`, `1 available`,
+     `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale reading
+     `stale`. With no reading the column tells two cases apart (the card field
      `bankableSupported`): a provider without the feature (any but Claude and Codex) shows a
-     greyed dash titled "This provider reports no bankable resets", and a Claude or Codex account
+     greyed dash titled "This provider reports no reset count", and a Claude or Codex account
      whose count was not observed yet shows a plain dash titled "No reset count observed yet"
-     (the feature is there; the reading is not yet).
-  6. **Data**: freshness, age and source of the newest reading (`fresh · 3m ago · proxy`), or
-     "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the stream).
+     (the feature is there; the reading is not yet). The test ids (`account-limits-bankable-…`)
+     and the card field names keep the AL27 word.
+  6. **Data**: freshness and age of the newest reading, then its source (`fresh · 3m ago ·
+proxy`), or "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the
+     stream). The dot is green for fresh, amber with the word "stale" for stale, red for held,
+     grey for "reset since". From AL44 a manual refresh's result for the row shows here too: an
+     account "Refresh all" skipped or could not refresh reads its short reason, and an accepted
+     account still waiting for its turn reads "queued" ([Refresh scheduler](#refresh-scheduler),
+     "Refresh all, per row").
+
+  **Times (AL44).** No raw timestamp appears on the page: a time is relative ("in 3h 10m",
+  "2d ago", the compact `2h14m` in the table), and its absolute form is a friendly local time,
+  in the browser's time zone, on hover and in the detail: "15:00" today, "Thu 15:00" within the
+  coming or past week, "Oct 31, 09:30" beyond it, and "Oct 21, 2025" with a year other than the
+  current one. A credential factor's enrolment date and an implausibly distant expiry read the
+  same way.
+
+  **Style (AL44).** The table uses the portal's design tokens only. Its header is small
+  uppercase muted text on the inset surface, rows have even padding and hover with the hover
+  surface, numbers are tabular, and the bars are 6 px rounded tracks of the same width with a
+  1 px marker, legible in both themes. The open row's detail sits on the inset surface with its
+  sections in two columns from `md` up.
 
   The row's colors always come with words: each bar is a `role="meter"` whose value text says
   "5h limit 42% used, ideal burn 50% by now (under ideal burn)". **Responsive collapse**, least
   important first: below `lg` the Data column drops its source, below `md` the Data column goes
-  and its dot moves into the Account cell, and below `sm` the provider and plan line goes. The
-  bars, the reset times and the bankable count stay. On the narrowest screens the table scrolls
+  and its dot moves into the Account cell, and below `sm` the agent and plan line goes. The
+  bars, the reset times and the Resets count stay. On the narrowest screens the table scrolls
   sideways inside its frame.
 
 - **Row detail (accordion; AL28).** The account's name is a button (`aria-expanded`,
@@ -4919,6 +5054,25 @@ status` keeps its table and badges as the credential-centric view;
     the table of both. - Option C: `ah credentials status` drops its limits table and keeps
     the badges, `--refresh` and `--history`.
 
+23. **Open (AL44, the operator, 2026-10-30): an element of the dashboard the operator questioned.**
+    The operator named one element of the dense table as one they do not think should exist ("what
+    is this presumed thing? I do not think it should exist") and has not yet identified it on the
+    page. The likely one is the presumed 0 % of a rolled-over window
+    ([Staleness and presumed resets](#staleness-and-presumed-resets): the "0% (presumed)" label of
+    `percentLabel` in `account-limits-vm.ts`, the dashed empty bar and "reset 14:05 — not observed
+    since"). Nothing is removed until the operator identifies it. The options for the presumed 0:
+    - Option A: keep it, since it is what lets the page answer "available now?" for an account
+      nobody used since its reset, and rely on refresh (AL25's stale turn, AL44's "Refresh all" and
+      the idle merge instance) to replace it with a real reading quickly.
+    - Option B: show a rolled-over window as "reset at 14:05" with no share and no bar, and keep
+      the presumed 0 only for the availability and the pacing order.
+    - Option C: remove the presumption on every surface, so a rolled-over window reads unknown
+      until it is read again. That changes the availability rule and the AL28 order. AL44's
+      deliverable box "Remove or justify the element the operator questioned" stays open until
+      this is answered. AL44's refresh fix already makes the presumption rarer: a rolled-over row
+      that "Refresh all" re-reads stops being presumed, whether the provider answers with a new
+      window or with an idle one.
+
 ## Planned Changes
 
 All of this document is planned work. Milestones AL1-AL43 in
@@ -4963,6 +5117,14 @@ the collectors follow:
    `--history` (AL18), the passive agent limit messages (AL19b), the
    DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry
    and notifications (AL21).
+8. **The dashboard polish (AL44, AL-WEBUI-POLISH, operator request
+   2026-10-30).** Provider icons, the "Resets" column, the bars without
+   printed percentages, the ETA to each limit
+   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)),
+   friendly local times, a restyled table, and a "Refresh all" that
+   refreshes every account it accepts and says per row why it skipped the
+   others ([Refresh scheduler](#refresh-scheduler)); the element the
+   operator questioned waits for Open Question 23.
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

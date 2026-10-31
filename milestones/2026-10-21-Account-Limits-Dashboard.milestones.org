@@ -8414,6 +8414,254 @@
     - =specs/TUI-Testing-Architecture.md=, =crates/ah-tui-test=
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (the dense table's rules to mirror)
 
+** AL44: AL-WEBUI-POLISH: provider icons, "Resets", the ETA to a limit, friendly times, and a "Refresh all" that leaves no row silently stale
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL11b AL25 AL26 AL27 AL28
+   :external_prereqs: none
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requests of 2026-10-30 on =/portal/account-limits= (the
+    page "is not pretty"), recorded in the spec and, for the defect, in
+    =issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org=.
+    Spec § "Pacing and the underutilization score" ("The ETA to a limit"),
+    § WebUI dashboard ("Dense table": the columns, "Times", "Style"),
+    § Staleness and presumed resets, § Merge rule (the idle instance),
+    § Refresh scheduler ("An accepted refresh waits for the per-host cap",
+    "Refresh all, per row"), § REST API (=limit_eta=), Open Question 23:
+    - (a) provider icons instead of the provider label in the dense table:
+      neutral monogram badges in a per-provider hue, named by the provider
+      label (=role="img"=, =aria-label=, =title=), a neutral fallback;
+    - (b) the "Bankable" column and label renamed "Resets" wherever the page
+      shows them (test ids and card field names keep the AL27 word);
+    - (c) "Refresh all" refreshes every account it accepts, and an account
+      it does not refresh says why in its own row;
+    - (d) no percentage printed beside the bars; the share stays in the
+      meter's accessible value and value text and in the row detail;
+    - (e) the ETA to each limit at the current burn rate, defined beside the
+      pacing score, served as =limit_eta=, shown under the 5-hour and weekly
+      bars, with shared vectors so the server and the view model cannot
+      drift;
+    - (f) human-friendly times: relative, and a friendly absolute in the
+      browser's time zone on hover and in the detail; no raw ISO timestamp;
+    - (g) a restrained restyle of the dense table within the portal's tokens,
+      keeping the collapse order and keyboard access;
+    - (h) the element the operator questioned ("what is this presumed
+      thing?") is held, not removed: it waits for the operator to name it.
+
+*** Status
+    Partially completed (2026-10-31). Every deliverable but the held one,
+    the just-recipe legs and the NEEDS-LIVE step is implemented and its
+    automated verification passes.
+
+    Runs (2026-10-31, re-run in review, =AH_TEST_RESOURCE_GUARD=1 cargo
+    nextest run= inside =scripts/nix-env.sh=, the PostgreSQL legs under
+    =scripts/with-ephemeral-postgres.sh=): ah-account-limits and
+    ah-rest-api-contract --all-features 501 of 503, the two failures the
+    OpenAPI golden tests (=public_contract_tests=), which fail identically
+    on =84407b1a0b= in a clean worktree: =public-repo/api/openapi.json=
+    lacks a description b303ef46ec changed in =types.rs= (another
+    campaign's; recorded in
+    =issues/2026-10-31-the-published-openapi-document-lags-the-session-proxy-silence-detail-description.org=);
+    the generated document differs from the committed one in that string
+    only, so AL44's schemas are what the generator emits; ah-rest-server
+    --all-features (lib and the eight account-limits binaries) 1527 of
+    1527, Postgres included; ah-local-db =account_limits_store= with the
+    account-limits, scheduler and API binaries 251 of 251; ah-cli
+    (account-limits-test-support: =credentials_status=, lib
+    =credentials::status=) with ah-tui =account_limits_view_tests= 54 of 54,
+    after the AL31 =subscription= field was admitted to the =--json=
+    additions check (it failed on =84407b1a0b= too); every new Rust test
+    (20, merge properties included) five times, 100 of 100; clippy
+    =--all-targets -D warnings= clean for ah-account-limits,
+    ah-rest-api-contract, ah-rest-server, ah-local-db, ah-tui
+    (--all-features) and ah-cli (account-limits-test-support);
+    =cargo fmt --check= clean. WebUI: the full app vitest suite 267 files,
+    6864 tests passing; =tsc -b --noEmit= (app) and the rest-client =tsc=
+    clean; eslint (app, shared view model, the e2e spec) and prettier
+    clean; the Playwright spec 6 of 6 (=just webui-test=).
+
+    Falsifying mutations, each run red and restored (=cmp=): the idle merge
+    instance disabled (the merge and idle-refresh tests red); the host-cap
+    wait absent (the refresh-all test red: =work-06=, =work-07= =host_cap=);
+    the ETA's one-minute floor removed in Rust (edge cases and shared vectors
+    red) and in the view model (shared vectors and the live test red); the
+    row note never shown (five view model, component and page tests red).
+    In review: the idle instance raised to the ceiling (three merge tests
+    red, the new idle property among them); the idle clause dropped from
+    the live-limited property (red).
+
+    *Refresh-all root causes* (evidence: the two daemon tests below, red
+    before the fix):
+    1. =ManualRefresh::refresh_all= accepts every account of a host while
+       one per-host slot is free (=prepare_refresh= checks each alone without
+       taking a slot); the background run then met the cap of six calls a
+       minute and ended the rest =host_cap= at once. Every Claude account
+       shares =api.anthropic.com=, so with more than six (fewer, while stale
+       turns run) the last rows stayed stale. Red run: eight accounts, the
+       last two =host_cap=.
+    2. An idle reading (=used_percent= 0, no reset: the Claude usage API's
+       answer between windows) took the merge rule's =i64::MIN= instance
+       and never replaced a rolled-over row: the refresh said =ok= with one
+       window and the row kept its four-hour-old observation.
+    3. The page showed a skipped or refused account's reason only inside its
+       closed row detail, and gave queued accounts no mark and a timeout
+       from the =202=.
+    Checked and ruled out: the request names every registry account (the
+    list is exactly the registry), a duplicate reading still advances
+    =observed_at_ms=, and the SSE feed sends a =window_updated= for every
+    changed row.
+
+    *Interaction with the held item (h)*: the idle merge instance and the
+    host-cap wait make the presumed 0 rarer. A rolled-over row that "Refresh
+    all" re-reads stops being presumed, whether the provider answers with a
+    new window or idle; only a row nothing re-reads stays presumed.
+
+    *Design decisions* (recorded in the spec):
+    - *The ETA is per window, from the score's inputs*: =start = reset -
+      L=, =exhausted = start + max(now - start, 1 min) / u= (the score's
+      floor), rounded to the millisecond; =exhausts_at= before the reset,
+      else =not_before_reset=; =limited= (until the reset) for a depleted
+      window; =idle= for =u = 0= (a presumed 0 included); =unknown= without a
+      share, a reset or a length. The manager's "none" for =u = 0= is
+      spelled =idle= on the wire, to say why there is no ETA.
+    - *Served and evaluated*: =limit_eta {rolling_5h?, weekly?}= beside
+      =pacing=; the view model's =limitEtaOf= evaluates it at render time
+      (the projection moves with the clock), and
+      =crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json= is
+      asserted by both.
+    - *The wait keeps the cap*: an accepted account the cap defers at run
+      time waits on the scheduler's clock (=SchedulerClock::wait_until=; the
+      test clock moves itself) until the minute's oldest call leaves it, up
+      to two waits, then ends =host_cap= as before. A POST made while the
+      cap is spent is still refused or skipped up front.
+    - *Idle instance*: =ceiling - 1= (the observation's own bucket), so the
+      delayed-batch guard and the live-limited guarantee still hold; a
+      non-zero share without a reset stays =i64::MIN=. Narrowed in review to
+      readings of the provider's usage API (=provider_api=): as first written
+      any source's 0 % without a reset was idle, so one 0 % reading of a
+      page that never states a reset (Grok's) outranked every later reading
+      of it for good, and the AL18 prune test (=ah-local-db=
+      =account_limits_store=, whose first weekly row is 0 %) went red.
+    - *Per-row word*: the view model's =rowRefreshNote= ("queued", "no
+      refresh path", "backing off until 14:32", …; the outcome sentence on
+      hover, "Not refreshed:" for assistive technology); it goes once a
+      newer reading arrives or a timed wait ends. A queued account's
+      timeout restarts at each progress of its refresh.
+    - *Times*: =formatClockTime= now reads "15:00" today, "Thu 15:00" within
+      six days, "Oct 31, 09:30" beyond, with the year when not the current
+      one; =formatFriendlyDate= for date-only values. The AL5 test that
+      expected the date one day ahead now expects the weekday (the spec
+      change), with a new assertion for the date form.
+    - *Icons*: no icon set is in the WebUI's dependencies and the repo ships
+      no provider icons, so the marks are monograms (=providerMark=), never
+      logos.
+
+*** Deliverables
+    - [X] Issue: =issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org= (searched first; grounded in § Refresh scheduler, § Staleness and presumed resets, § Merge rule).
+    - [X] Spec: § Pacing ("The ETA to a limit"), § Staleness and presumed resets, § Merge rule (the idle instance), § Refresh scheduler ("An accepted refresh waits for the per-host cap", "Refresh all, per row"), § REST API (=limit_eta=), § WebUI dashboard (the dense table's columns, "Times", "Style", the collapse order), Open Question 23, Implementation Status, Planned Changes; =specs/REST-Service/API.md= (=limit_eta=, the refresh-all wait); =specs/WebUI-PRD.md= § Account Limits Page.
+    - [X] Data layer: =ah_account_limits::{limit_eta, limit_etas, LimitEta, LimitEtaState, LimitEtas}= beside =pacing= (=pacing.rs=), re-exported; =merge::is_idle= and the idle instance.
+    - [X] Contract and REST: =AccountLimitEta=, =AccountLimitEtas=, =limit_eta_state=, =AccountLimits.limit_eta= (optional on the wire), registered in the OpenAPI document (=public-repo/api/openapi.json=, additions only); =limit_eta_view= in =handlers/account_limits.rs= (the list, the one-account route, the snapshot); TS types in =js-libs/rest-client=.
+    - [X] Refresh-all fix: =manual::run_within_host_cap= (=HOST_CAP_WAITS=), =SchedulerClock::wait_until= (the system clock sleeps, =ManualClock= moves), =AccountLimitsScheduler::wait_until=.
+    - [X] WebUI view model: =limitEtaOf=, =toLimitEtaModel=, =LimitBarModel.eta=; =providerMark=; =formatClockTime= (weekday and year), =formatFriendlyDate=, =ExpiryRowModel.at=, =ProvenanceModel.observedAt=, no ISO date in the render model; =toRowRefreshNote= and =AccountCardModel.rowRefreshNote=; the running state's =started= and the queued timeout (=withQueuedProgress=); "each row says why".
+    - [X] WebUI component: =ProviderIcon= in the Account cell (the agent and plan line under the name), the "Resets" header and titles, no printed percentage, the ETA under each bar, the Data cell's colored freshness word, hover time and per-row refresh word, the restyle (header, padding, bar tracks, hover, focus ring, detail spacing).
+    - [X] Tests updated, none weakened: the row percentage assertions read the meter's accessible value (and assert that no percentage is printed), the provider-label assertions read the icon's accessible name, the summary line reads "each row says why", the clock assertions follow the new forms.
+    - [ ] Remove or justify the element the operator questioned (awaiting identification; likely the presumed 0 % of a rolled-over window: =percentLabel= "0% (presumed)" in =account-limits-vm.ts=, the dashed empty bar and "reset … not observed since"; spec Open Question 23). Nothing removed until the operator names it.
+    - [ ] Run =just test-rust-package ah-account-limits= and =just test-rust-package ah-rest-server account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: test_al44_refresh_all_waits_for_the_host_cap_instead_of_dropping_accounts
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: Eight invented accounts on one host; "Refresh all" accepts all eight, every =refresh_finished= is =ok=, eight calls, never more than six in any minute, and the clock moved a minute for the last two.
+      status: passing
+      falsifying_mutation: before the fix (=run_refresh= without the wait): red, =work-06= and =work-07= =host_cap=.
+    - test_name: test_al44_an_idle_refresh_replaces_a_rolled_over_window
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: A rolled-over 5-hour row; a manual refresh reads it idle (0 %, no reset); the latest row is the new observation, fresh.
+      status: passing
+      falsifying_mutation: the idle instance disabled: red (refresh =ok=, 1 window, the row still four hours old).
+    - test_name: test_al44_an_idle_reading_replaces_a_rolled_over_row_but_no_live_window
+      file: crates/ah-account-limits/src/merge.rs
+      description: An idle reading after the reset replaces the rolled-over row in every arrival order; its instance is its own bucket; a delayed idle reading, a running window of a later bucket and a live limited row within its bucket keep their row; a non-zero share without a reset stays =NO_INSTANCE=.
+      status: passing
+      falsifying_mutation: the idle instance removed: red.
+    - test_name: test_al44_the_host_cap_wait_is_bounded_and_never_exceeds_the_cap
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: (Added in review.) Eight invented accounts on one host under a clock whose wait never moves it: six are called, the other two wait twice each and end =host_cap=; six calls in all, four waits, the clock unmoved.
+      status: passing
+    - test_name: test_al44_idle_orders_against_idle_and_a_share_without_reset
+      file: crates/ah-account-limits/src/merge.rs
+      description: (Added in review.) Idle against idle orders by observation time, and two idle rows observed together still order one way; an idle row outranks a share without a reset (=NO_INSTANCE=) observed before or after it; a reading with no share is not idle.
+      status: passing
+    - test_name: test_merge_key_idle_row_against_a_later_row_is_exactly_bounded
+      file: crates/ah-account-limits/src/merge.rs
+      description: (Added in review; proptest, 256 cases.) The generator now draws =used_percent= from 0, 40 and none, so idle rows occur in every merge property; against a later row an idle row wins exactly when that row is neither live limited nor idle and has no reset or resets in an earlier bucket. =test_merge_key_live_limited_cost_is_exactly_bounded= now states that a later idle row observed at or after =E= lifts a live limited row (it was red against idle rows before the amendment).
+      status: passing
+    - test_name: test_al44_the_eta_projects_the_burn_since_the_window_opened
+      file: crates/ah-account-limits/src/pacing.rs
+      description: 50 % an hour in runs out in an hour; on pace lands on the reset (=not_before_reset=); under pace resets first; a projection is never before now.
+      status: passing
+    - test_name: test_al44_the_eta_edge_cases
+      file: crates/ah-account-limits/src/pacing.rs
+      description: u = 0 (with and without a reset) is idle; 100 % and a limited status are limited until the reset; the one-minute floor; a rolled-over window as served is idle; no share, no reset and no length are unknown; =limit_etas= leaves out a window the account lacks.
+      status: passing
+    - test_name: test_al44_the_shared_eta_vectors_hold_for_the_server_rule
+      file: crates/ah-account-limits/src/pacing.rs
+      description: The fifteen vectors of =tests/fixtures/pacing/eta_vectors.json= hold exactly (state and =at_ms=). The view model's test reads the same file.
+      status: passing
+    - test_name: test_al44_the_account_carries_its_limit_eta_and_reads_without_it
+      file: crates/ah-rest-api-contract/src/account_limits.rs
+      description: An account from a server that predates AL44 decodes with no =limit_eta= and keeps it off the wire; =exhausts_at= with =at_ms=, =not_before_reset= with =null=, a missing window left out; each round-trips.
+      status: passing
+    - test_name: e2e_al44_the_list_carries_each_accounts_limit_eta
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A real server over SQLite with a real registry: Claude A's 5-hour window =exhausts_at= at the projected time and its held weekly window =limited=; a share without a reset =unknown=; an account with no window has neither; every account's served value equals =ah_account_limits::limit_etas= over its served windows; the one-account route carries the same.
+      status: passing
+    - test_name: credentials_status --json additions list (AL44 update)
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: (Updated: =e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet=.) The additions list names =limit_eta= beside AL28's fields. In review it also admits AL31's =subscription=, present exactly for the account whose limit provider is =xai=; without that the test failed on =84407b1a0b= already (its own commit).
+      status: passing
+    - test_name: account-limits view model polishes the dense table (AL44)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Eight tests. "agrees with the server rule on every shared ETA vector"; "projects the ETA live: edge cases and a window that rolls over while open"; "labels the ETA compactly, with the friendly time on hover"; "names each provider with a neutral monogram and falls back for an unknown one"; "formats times relative and friendly in the given zone, never as raw ISO" (Asia/Tokyo, a fixed clock); "says per row why an account was not refreshed, and nothing once it was"; "measures a queued account's timeout from its refresh's last progress"; "puts the note on the card through the dashboard model".
+      status: passing
+    - test_name: AccountLimitsDashboard polish (AL44)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Five tests. "shows a provider icon with an accessible name instead of the provider label"; "heads the bankable column \"Resets\" and prints no percentage beside the bars"; "shows the ETA to each limit under its bar, with the friendly time on hover"; "shows Refresh all's per-row outcome in the Data cell: queued, and why not refreshed"; "colors a stale reading in the Data cell, so it stands out".
+      status: passing
+    - test_name: Refresh all: queued rows, a skipped row says why in its row, and a read row turns fresh (AL44)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: The real route over a faked =fetch= and =EventSource= (the file's mock justification): two stale accounts; "Refresh all" accepts one and skips one; without opening a row the accepted one reads "queued" and the skipped one "Not refreshed: no refresh path"; its =refresh_started=, =window_updated= and =refresh_finished= make it fresh with no note, while the skipped one stays stale with its reason.
+      status: passing
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts (AL44 additions)
+      description: Provider icons with accessible names, the "Resets" header, no percentage text in a row, the ETA cell, no ISO timestamp in the page text, "Refresh all" leaving no stale row for the refreshable accounts, and the narrow-viewport collapse order.
+      status: passing (2026-10-31, 6 of 6 through =just webui-test=; =start-servers.sh= provisions only =scripts/with-ephemeral-postgres.sh=, no AgentHarborFS or snapshot daemon. One assertion of the first test predated R13 (an unobserved Claude reset count expected =data-supported="false"=) and failed before any AL44 change; it now asserts R13's =true= with =data-observed="false"=.)
+    - test_name: just test-rust-package ah-account-limits / ah-rest-server account_limits
+      description: The new tests through the just recipe.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries AL44; reported by account kind and provider only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= (=ah webui --open=, then Account limits). Success: each row starts with a small coloured monogram badge (hover names the provider), and no provider label is printed in the row.
+    2. The fifth column is headed "Resets" (no "Bankable" anywhere on the page).
+    3. No percentage is printed beside the 5-hour and weekly bars; hovering a bar says "5h limit 42% used, ideal burn …", and opening the row shows the percentages.
+    4. Under each bar a short ETA: "limit in ~1h40m" (amber) on an account burning faster than its window allows, "ok until reset" otherwise, "limited" on a limited window, "idle" with nothing used; hovering it gives a local time ("Thu 15:00").
+    5. Times: "Resets in" shows =5h 2h14m= / =wk 3d6h= with a local time on hover; the detail's resets, expiries and refresh lines read local times ("14:05", "Thu 15:00", "Oct 31, 09:30"), and no raw timestamp (=2026-…T…Z=) appears anywhere.
+    6. Press "Refresh all". Success: every row the daemon can refresh turns fresh within a couple of minutes (accounts beyond six on one host read "queued" first); a row it cannot refresh says why in its Data cell ("no refresh path", "backing off until 14:32"), with the full reason on hover; no row is left stale without a word.
+    7. Narrow the window: the Data column goes first, then the agent and plan line; the icon, the bars, the reset times and the Resets count remain.
+    8. Name the element that should not exist (Open Question 23), so the held deliverable can be closed.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/pacing.rs= (=limit_eta=), =merge.rs= (=instance=, =is_idle=); =tests/fixtures/pacing/eta_vectors.json=.
+    - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

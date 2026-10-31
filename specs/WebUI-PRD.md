@@ -1848,13 +1848,18 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   (available, limited, signed out, stale).
 - **Dense table (AL28).** One compact row per account
   ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
-  "Dense table"): the account with its agent, provider and plan; a 5-hour and
-  a weekly bar, each with the percentage and an ideal-burn marker at the
-  elapsed share of the window (green under it, amber over it, red and full
-  when depleted); the compact times to the resets; the bankable resets (a
-  greyed dash for a provider without them, a plain dash for a count not
-  observed yet); and the freshness, age and source of the newest reading, or
-  "Refreshing…" while a refresh runs. The least important columns collapse
+  "Dense table"): the account with its provider icon (a monogram badge named
+  by the provider, AL44), agent and plan; a 5-hour and a weekly bar, each with
+  an ideal-burn marker at the elapsed share of the window (green under it,
+  amber over it, red and full when depleted) and, from AL44, no printed
+  percentage (the share is in the meter's accessible value and the row
+  detail) but the window's ETA to its limit under it ("limit in ~1h40m", "ok
+  until reset"); the compact times to the resets; the **Resets** column (the
+  bankable resets, named "Bankable" before AL44; a greyed dash for a provider
+  without them, a plain dash for a count not observed yet); and the
+  freshness, age and source of the newest reading, "Refreshing…" while a
+  refresh runs, or why "Refresh all" did not refresh the account. Times are
+  relative, with a friendly local time on hover ("Thu 15:00"). The least important columns collapse
   first on narrow screens. The account's name opens its **row detail**, one at
   a time (`aria-expanded`, Enter or Space), which holds everything below.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
