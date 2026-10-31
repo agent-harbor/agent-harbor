@@ -333,6 +333,22 @@ impl CredentialsProvider for RegistryCredentialsProvider {
         .await?)
     }
 
+    async fn add_setup_token_account(
+        &self,
+        owner: &CredentialOwner,
+        submission: ah_credentials::onboarding::SetupTokenSubmission,
+    ) -> Result<
+        ah_credentials::onboarding::OnboardOutcome,
+        crate::credentials_provider::AddAccountError,
+    > {
+        if !self.owns(owner) {
+            return Err(crate::credentials_provider::AddAccountError::Forbidden(
+                "accounts can only be added to this device's own credential store".to_string(),
+            ));
+        }
+        Ok(ah_credentials::onboarding::onboard_setup_token(&self.registry, &submission).await?)
+    }
+
     async fn list(&self, owner: &CredentialOwner) -> Vec<CredentialHealthView> {
         if !self.owns(owner) {
             return Vec::new();

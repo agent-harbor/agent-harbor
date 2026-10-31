@@ -52,6 +52,24 @@ pub enum SubmissionError {
         /// The method's label.
         method: String,
     },
+    /// The method mints a token with the provider's own CLI, which needs the
+    /// operator's terminal and browser. `POST /api/v1/accounts` never starts
+    /// that CLI (`specs/Hard-Credential-Enrollment-and-Transfer.md` section
+    /// 1.5.2); it stores a token pasted into the secret field.
+    #[error(
+        "{provider}'s `{method}` method mints a token with the provider's own CLI on the \
+         operator's machine, which this endpoint never starts; run `ah accounts add \
+         {provider_key} --method setup-token` there, or send a token already minted by \
+         `claude setup-token` in the `token` field"
+    )]
+    MintsLocally {
+        /// The provider's display name.
+        provider: String,
+        /// The provider's canonical key, for the command to run.
+        provider_key: String,
+        /// The method's label.
+        method: String,
+    },
     /// A field the method does not declare.
     #[error("{provider} has no field '{field}'")]
     UnknownField {
@@ -81,6 +99,13 @@ pub fn key_submission(
         provider: caps.display_name.clone(),
         wanted: wanted.unwrap_or("preferred").to_string(),
     })?;
+    if method.kind == OnboardingMethodKind::SetupToken {
+        return Err(SubmissionError::MintsLocally {
+            provider: caps.display_name.clone(),
+            provider_key: caps.provider.clone(),
+            method: method.label.clone(),
+        });
+    }
     let plan = KeyPlan::from_provider(&caps.provider)
         .filter(|_| method.kind == OnboardingMethodKind::ApiKey)
         .ok_or_else(|| SubmissionError::NotKeyShaped {
@@ -114,6 +139,117 @@ pub fn key_submission(
         api_key,
         companions,
         probe,
+        replace,
+    })
+}
+
+/// What a submission asks for, decided once for the CLI and the REST endpoint
+/// (`specs/Account-Onboarding.md` OB3/OB5).
+#[derive(Debug, Clone)]
+pub enum SubmissionPlan {
+    /// A key-shaped method: probe, then seal.
+    Key(KeySubmission),
+    /// The `setup_token` method. `token` is a pre-minted token pasted into the
+    /// secret field, or `None` when the caller asks for one to be minted. Only
+    /// the CLI mints: it runs `claude setup-token` on the operator's terminal
+    /// and browser. The REST endpoint never starts the provider CLI
+    /// (`specs/Hard-Credential-Enrollment-and-Transfer.md` section 1.5.2), so
+    /// it stores a pasted token and refuses the rest with
+    /// [`SubmissionError::MintsLocally`].
+    SetupToken {
+        /// The provider's display name.
+        provider: String,
+        /// The provider's canonical key.
+        provider_key: String,
+        /// The method's label.
+        method: String,
+        /// The account label.
+        label: String,
+        /// The pasted token, if any. `Debug` redacts it.
+        token: Option<RedactedToken>,
+        /// Whether a different token under the label may be replaced.
+        replace: bool,
+    },
+}
+
+impl SubmissionPlan {
+    /// The refusal for a plan that needs a token minted on the operator's
+    /// machine, which the REST endpoint never does. `None` when the plan
+    /// carries what it needs (a key, or a pasted token).
+    pub fn local_mint_refusal(&self) -> Option<SubmissionError> {
+        match self {
+            SubmissionPlan::SetupToken {
+                provider,
+                provider_key,
+                method,
+                token: None,
+                ..
+            } => Some(SubmissionError::MintsLocally {
+                provider: provider.clone(),
+                provider_key: provider_key.clone(),
+                method: method.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A token value whose `Debug` prints nothing of it.
+#[derive(Clone)]
+pub struct RedactedToken(String);
+
+impl RedactedToken {
+    /// The token text; the one place it leaves the wrapper.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// [`key_submission`] generalised to the setup-token method: the method
+/// `wanted` names (else the preferred one) decides whether the submission is a
+/// key to probe and seal or a setup token to store or mint. Login-shaped
+/// methods that nothing drives yet (`cli_login`, `browser_session`) keep the
+/// [`SubmissionError::NotKeyShaped`] refusal.
+pub fn submission_plan(
+    caps: &LoginCapabilitiesResponse,
+    wanted: Option<&str>,
+    label: Option<&str>,
+    mut fields: BTreeMap<String, String>,
+    probe: bool,
+    replace: bool,
+) -> Result<SubmissionPlan, SubmissionError> {
+    let method = caps.onboarding_method(wanted).ok_or_else(|| SubmissionError::NoMethod {
+        provider: caps.display_name.clone(),
+        wanted: wanted.unwrap_or("preferred").to_string(),
+    })?;
+    if method.kind != OnboardingMethodKind::SetupToken {
+        return key_submission(caps, wanted, label, fields, probe, replace)
+            .map(SubmissionPlan::Key);
+    }
+    let secret = method.fields.iter().find(|field| field.secret).map(|field| field.name.clone());
+    let token = secret.and_then(|name| fields.remove(&name));
+    if let Some(field) = fields.into_keys().next() {
+        return Err(SubmissionError::UnknownField {
+            provider: caps.display_name.clone(),
+            field,
+        });
+    }
+    Ok(SubmissionPlan::SetupToken {
+        provider: caps.display_name.clone(),
+        provider_key: caps.provider.clone(),
+        method: method.label.clone(),
+        label: label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&caps.provider)
+            .to_string(),
+        token: token.filter(|token| !token.trim().is_empty()).map(RedactedToken),
         replace,
     })
 }
@@ -482,9 +618,11 @@ mod tests {
     #[serial_test::parallel(env)]
     fn key_submission_refuses_login_shaped_and_absent_methods() {
         let claude = super::super::login_capabilities_for("claude");
+        // The setup-token method is not a key either, but its refusal says
+        // where a token comes from rather than "not driven yet".
         assert!(matches!(
             key_submission(&claude, None, None, BTreeMap::new(), true, false),
-            Err(SubmissionError::NotKeyShaped { .. })
+            Err(SubmissionError::MintsLocally { .. })
         ));
         let kimi = super::super::login_capabilities_for("kimi");
         assert!(matches!(
@@ -509,6 +647,97 @@ mod tests {
             ),
             Err(SubmissionError::NoMethod { .. })
         ));
+    }
+
+    /// Acceptance 4/8/9: the setup-token method has its own plan. A pasted
+    /// token becomes a store plan, no token a mint plan that the REST endpoint
+    /// refuses with a message of its own (never "do not drive yet"), and the
+    /// login-shaped methods nothing drives keep the old refusal.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn submission_plan_separates_a_pasted_token_a_mint_and_the_undriven_methods() {
+        let claude = super::super::login_capabilities_for("claude");
+        let pasted = submission_plan(
+            &claude,
+            Some("setup-token"),
+            Some(" work "),
+            fields(&[("token", "sk-ant-oat01-PLANMARKER-token")]),
+            true,
+            true,
+        )
+        .expect("a plan");
+        assert!(pasted.local_mint_refusal().is_none());
+        match &pasted {
+            SubmissionPlan::SetupToken {
+                label,
+                token,
+                replace,
+                ..
+            } => {
+                assert_eq!(label, "work");
+                assert!(*replace);
+                assert_eq!(
+                    token.as_ref().map(RedactedToken::expose),
+                    Some("sk-ant-oat01-PLANMARKER-token")
+                );
+            }
+            other => panic!("expected a setup-token plan, got {other:?}"),
+        }
+        assert!(
+            !format!("{pasted:?}").contains("PLANMARKER"),
+            "Debug redacts the token"
+        );
+
+        let mint = submission_plan(&claude, None, None, BTreeMap::new(), true, false)
+            .expect("the preferred method is the setup token");
+        let refusal = mint.local_mint_refusal().expect("a mint is refused over REST");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("never starts") && message.contains("ah accounts add claude"),
+            "{message}"
+        );
+        assert!(!message.contains("do not drive yet"), "{message}");
+
+        let unknown = submission_plan(
+            &claude,
+            Some("setup-token"),
+            None,
+            fields(&[("api_key", "x")]),
+            true,
+            false,
+        )
+        .expect_err("undeclared field");
+        assert!(matches!(unknown, SubmissionError::UnknownField { .. }));
+
+        // cli_login and browser_session are still not driven.
+        for (provider, method) in [("chatgpt", None), ("claude", Some("browser-session"))] {
+            let refused = submission_plan(
+                &super::super::login_capabilities_for(provider),
+                method,
+                None,
+                BTreeMap::new(),
+                true,
+                false,
+            )
+            .expect_err("not driven");
+            assert!(
+                matches!(refused, SubmissionError::NotKeyShaped { .. })
+                    && refused.to_string().contains("do not drive yet"),
+                "{provider}: {refused}"
+            );
+        }
+
+        // A key-shaped method still plans a key.
+        let key = submission_plan(
+            &super::super::login_capabilities_for("zai"),
+            None,
+            None,
+            fields(&[("api_key", "k")]),
+            true,
+            false,
+        )
+        .expect("a plan");
+        assert!(matches!(key, SubmissionPlan::Key(_)));
     }
 
     #[test]

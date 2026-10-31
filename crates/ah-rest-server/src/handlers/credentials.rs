@@ -279,6 +279,7 @@ fn map_add_account_error(err: crate::credentials_provider::AddAccountError) -> S
             let message = error.to_string();
             match error {
                 OnboardError::MissingField { .. } => ServerError::BadRequest(message),
+                OnboardError::MalformedToken { .. } => ServerError::UnprocessableEntity(message),
                 OnboardError::KeyRefused { .. } => ServerError::UnprocessableEntity(message),
                 OnboardError::ProbeUnavailable { .. } => ServerError::ServiceUnavailable(message),
                 OnboardError::LabelTaken { .. } | OnboardError::AliasTaken { .. } => {
@@ -323,10 +324,14 @@ fn account_response(
     }
 }
 
-/// `POST /api/v1/accounts` — add an account with a key-shaped onboarding
-/// method (`specs/Account-Onboarding.md` OB5): the provider's descriptor
-/// decides the fields, the key is checked with the provider, and it is stored
-/// only if accepted. The response and every error carry no field value.
+/// `POST /api/v1/accounts` — add an account (`specs/Account-Onboarding.md`
+/// OB5): the provider's descriptor decides the fields. A key-shaped method is
+/// checked with the provider and stored only if accepted; the `setup_token`
+/// method stores a token the operator minted elsewhere. This route never
+/// starts a provider CLI on behalf of a request
+/// (`specs/Hard-Credential-Enrollment-and-Transfer.md` section 1.5.2), so a
+/// `setup_token` request without a token answers 400 and names
+/// `ah accounts add`. The response and every error carry no field value.
 pub async fn create_account(
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
@@ -337,8 +342,24 @@ pub async fn create_account(
     Json<ah_rest_api_contract::CreateAccountResponse>,
 )> {
     let owner = resolve_owner(&team_ctx, &principal)?;
+    let (status, response) = add_account(provider(&state)?.as_ref(), &owner, request).await?;
+    Ok((status, Json(response)))
+}
+
+/// The body of [`create_account`], over any provider: decide the plan once
+/// ([`crate::handlers::login::submission_plan`], the CLI's rule too), then
+/// store. Nothing here spawns a process.
+async fn add_account(
+    provider: &dyn CredentialsProvider,
+    owner: &CredentialOwner,
+    request: ah_rest_api_contract::CreateAccountRequest,
+) -> ServerResult<(
+    axum::http::StatusCode,
+    ah_rest_api_contract::CreateAccountResponse,
+)> {
+    use crate::handlers::login::SubmissionPlan;
     let caps = crate::handlers::login::login_capabilities_for(&request.provider);
-    let submission = crate::handlers::login::key_submission(
+    let plan = crate::handlers::login::submission_plan(
         &caps,
         request.method.as_deref(),
         request.label.as_deref(),
@@ -347,16 +368,32 @@ pub async fn create_account(
         request.replace,
     )
     .map_err(|error| ServerError::BadRequest(error.to_string()))?;
-    let outcome = provider(&state)?
-        .add_key_account(&owner, submission)
-        .await
-        .map_err(map_add_account_error)?;
+    if let Some(refusal) = plan.local_mint_refusal() {
+        return Err(ServerError::BadRequest(refusal.to_string()));
+    }
+    let outcome = match plan {
+        SubmissionPlan::Key(submission) => provider.add_key_account(owner, submission).await,
+        SubmissionPlan::SetupToken {
+            label,
+            token,
+            replace,
+            ..
+        } => {
+            let submission = ah_credentials::onboarding::SetupTokenSubmission {
+                label,
+                token: token.map(|token| token.expose().to_string()).unwrap_or_default(),
+                replace,
+            };
+            provider.add_setup_token_account(owner, submission).await
+        }
+    }
+    .map_err(map_add_account_error)?;
     let status = if outcome.changed {
         axum::http::StatusCode::CREATED
     } else {
         axum::http::StatusCode::OK
     };
-    Ok((status, Json(account_response(outcome))))
+    Ok((status, account_response(outcome)))
 }
 
 #[cfg(test)]
@@ -412,10 +449,166 @@ mod create_account_tests {
             (AddAccountError::Forbidden("no".into()), |e| {
                 matches!(e, ServerError::Forbidden(_))
             }),
+            // A pasted value that is not a setup token: 422, and the message
+            // does not echo it.
+            (
+                AddAccountError::Onboard(OnboardError::MalformedToken { provider: "claude" }),
+                |e| matches!(e, ServerError::UnprocessableEntity(m) if m.contains("setup token")),
+            ),
         ];
         for (error, expected) in cases {
             let label = format!("{error:?}");
             assert!(expected(&map_add_account_error(error)), "{label}");
         }
+    }
+
+    fn request(
+        provider: &str,
+        method: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> ah_rest_api_contract::CreateAccountRequest {
+        ah_rest_api_contract::CreateAccountRequest {
+            provider: provider.to_string(),
+            method: method.map(str::to_string),
+            label: Some("work".to_string()),
+            fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            probe: true,
+            replace: false,
+        }
+    }
+
+    fn owner() -> CredentialOwner {
+        CredentialOwner {
+            tenant: "invented-org".to_string(),
+            user_id: "operator".to_string(),
+        }
+    }
+
+    /// Section 1.5.2 of `Hard-Credential-Enrollment-and-Transfer.md`: the REST
+    /// route never starts the provider CLI. A fake `claude` first on `PATH`
+    /// records any invocation; a `setup_token` request without a token is
+    /// refused with its own 400 (not the "do not drive yet" one) and the
+    /// record stays empty. The cli_login / browser_session refusal keeps its
+    /// text.
+    ///
+    /// Mock: the fake `claude` script, because the point is to prove the real
+    /// one is never run; the in-memory provider, because no refusal reaches a
+    /// store.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_route_never_spawns_the_ceremony_and_refuses_with_distinct_messages() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let bin = tempfile::tempdir().expect("bin dir");
+        let record = bin.path().join("invocations");
+        let script = bin.path().join("claude");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", record.display()),
+        )
+        .expect("fake claude");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        std::env::set_var("PATH", path);
+
+        let provider = crate::credentials_provider::InMemoryCredentialsProvider::default();
+        let refused = add_account(
+            &provider,
+            &owner(),
+            request("claude", Some("setup-token"), &[]),
+        )
+        .await
+        .expect_err("a mint is refused");
+        let message = match refused {
+            ServerError::BadRequest(message) => message,
+            other => panic!("expected 400, got {other:?}"),
+        };
+        assert!(message.contains("never starts"), "{message}");
+        assert!(
+            message.contains("ah accounts add claude --method setup-token"),
+            "{message}"
+        );
+        assert!(!message.contains("do not drive yet"), "{message}");
+
+        for (provider_key, method) in [("chatgpt", None), ("claude", Some("browser-session"))] {
+            let refused = add_account(&provider, &owner(), request(provider_key, method, &[]))
+                .await
+                .expect_err("not driven");
+            assert!(
+                matches!(&refused, ServerError::BadRequest(m) if m.contains("do not drive yet")),
+                "{provider_key}: {refused:?}"
+            );
+        }
+        assert!(
+            !record.exists(),
+            "the route started `claude`: {:?}",
+            std::fs::read_to_string(&record)
+        );
+    }
+
+    /// A token pasted into the secret field is stored through the provider's
+    /// setup-token write, answers 201 then 200 for the same token, reports the
+    /// shared kind, and echoes nothing.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_pasted_setup_token_answers_the_create_account_shape() {
+        use crate::registry_credentials_provider::RegistryCredentialsProvider;
+        const TOKEN: &str = "sk-ant-oat01-RESTMARKER-pasted-setup-token-01";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = std::sync::Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let registry = ah_credentials::CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..ah_credentials::CredentialsConfig::default()
+        };
+        let provider = RegistryCredentialsProvider::new(registry, database);
+        let owner = CredentialOwner {
+            tenant: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+            user_id: "operator".to_string(),
+        };
+        let paste = || request("claude", Some("setup-token"), &[("token", TOKEN)]);
+
+        let (status, created) = add_account(&provider, &owner, paste()).await.expect("created");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(created.account_id, "claude:work");
+        assert_eq!(created.method, "setup_token");
+        assert_eq!(created.credential_kind, "long-lived-issued-token");
+        assert!(created.changed);
+        let shown = format!(
+            "{created:?} {}",
+            serde_json::to_string(&created).expect("json")
+        );
+        assert!(!shown.contains("RESTMARKER"), "{shown}");
+
+        let (status, again) = add_account(&provider, &owner, paste()).await.expect("unchanged");
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!again.changed);
+
+        let malformed = add_account(
+            &provider,
+            &owner,
+            request(
+                "claude",
+                Some("setup-token"),
+                &[("token", "RESTMARKER-not-a-token")],
+            ),
+        )
+        .await
+        .expect_err("malformed");
+        assert!(
+            matches!(&malformed, ServerError::UnprocessableEntity(m) if !m.contains("RESTMARKER")),
+            "{malformed:?}"
+        );
     }
 }
