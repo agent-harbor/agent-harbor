@@ -212,9 +212,10 @@ pub enum CredentialCommands {
         services: bool,
     },
     /// Show usage-limit windows, reset times, availability and credential
-    /// expiry for every account (or one), from the daemon's account limits
-    /// store. Never prints a secret. With no daemon reachable it reads the
-    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    /// expiry for every account (or one): the hub's fleet view, or this
+    /// device's local copy, marked, when the hub cannot be read (exit status
+    /// 3); without a hub, the local daemon's store. Never prints a secret
+    /// (`specs/Account-Limits-Dashboard.md` § CLI).
     Status {
         /// One account: `<agent>:<name>`, a registry name or an alias.
         account: Option<String>,
@@ -227,6 +228,9 @@ pub enum CredentialCommands {
         /// The order of the accounts.
         #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
         sort: crate::credentials::status::StatusSort,
+        /// The hub and the local copy (milestone AL42).
+        #[command(flatten)]
+        hub: crate::credentials::hub_view::HubArgs,
         /// Machine-readable output (the REST list shape); with `--watch`, one
         /// JSON event per line (NDJSON).
         #[arg(long)]
@@ -1329,6 +1333,7 @@ impl CredentialsArgs {
                 provider,
                 agent,
                 sort,
+                hub,
                 json,
                 watch,
                 refresh,
@@ -1355,7 +1360,9 @@ impl CredentialsArgs {
                         account,
                         provider,
                         agent,
-                        sort,
+                        sort: sort.into(),
+                        hub,
+                        dense: false,
                         json: json || self.json,
                         watch,
                         refresh,
@@ -1476,7 +1483,9 @@ impl CredentialsArgs {
                             account,
                             provider: None,
                             agent: None,
-                            sort: crate::credentials::status::StatusSort::Provider,
+                            sort: crate::credentials::status::LimitsSort::Provider,
+                            hub: Default::default(),
+                            dense: false,
                             json: self.json || json,
                             watch: false,
                             refresh: true,

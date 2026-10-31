@@ -1,79 +1,75 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah account-limits`: every account's usage limits, as a verb of its own
-//! (milestone AL34 of
+//! `ah account-limits`: the account limits dashboard on the command line
+//! (milestones AL34 and AL42 of
 //! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`;
-//! `specs/Account-Limits-Dashboard.md` § CLI).
+//! `specs/CLI/account-limits.md`; `specs/Account-Limits-Dashboard.md` § CLI,
+//! "`ah account-limits`").
 //!
-//! "What are my limits" is its own question, and answering it by reaching for
-//! `ah credentials status` — whose subject is a credential's health, and which
-//! grew the limits table as a second job — is the kind of thing nobody guesses
-//! right the first time.
+//! **The form is AL34's.** `ah account-limits [ACCOUNT] [OPTIONS]`: no
+//! ACCOUNT prints the table, an ACCOUNT the one-account detail, and
+//! `ACCOUNT --history <WINDOW>` one window's history. The verb owns no
+//! reader: it maps its arguments onto [`StatusOptions`] and calls
+//! [`run_status`], the entry point `ah credentials status` calls, so the
+//! reading path, the `--json` shape (the REST list with `view`), `--watch`,
+//! `--refresh`, the history and the exit statuses are one implementation.
 //!
-//! **One renderer, by construction.** This verb owns no view. It maps its
-//! arguments onto [`StatusOptions`] and calls [`run_status`], the same entry
-//! point `ah credentials status` calls, so the table, the single-account view,
-//! the `--json` shape, `--watch`, `--refresh`, the offline fallback and the
-//! sync note are all literally the same code. The two verbs cannot drift,
-//! which is the property the milestone asks for; a test below pins the
-//! mapping so a new option cannot be added to one and forgotten in the other.
+//! **Milestone AL42.** Every form reads the **hub** through the hub-view
+//! reader (`credentials::hub_view`, the hub implementation of the seam AL34
+//! kept), with `--hub <NAME>`, `--local`, `--no-fallback` and
+//! `--hub-timeout`; the local copy, marked on stderr and in `view`, with exit
+//! status 3, when the hub cannot be read. The table is the WebUI dashboard's
+//! dense table (`credentials::dense_table`): its columns, its default
+//! 5-hour underutilization order and its other orders. That is where this
+//! verb's table stops being `ah credentials status`'s (Open Question 22);
+//! the `--json` shape stays shared.
 //!
-//! **Where the hub comes in.** The reading path has exactly one seam:
-//! `credentials::status`'s `DaemonConnection`, which finds (or starts) the
-//! local daemon and reads `GET /api/v1/account-limits`. AL33 makes the fleet
-//! hub the source a client pulls the merged view from — every reporting
-//! device's readings, not just this machine's — and it switches that one type.
-//! Nothing in this module names a transport, so this verb and the AL35 TUI
-//! page move to hub-pull without a line changing here.
-//!
-//! No `LimitsSource` trait is introduced yet on purpose: with one
-//! implementation it would be a layer that hides where the reading comes from
-//! while buying nothing. AL33 adds the second implementation and the choice
-//! between them at the same time, which is when the abstraction earns its
-//! place.
+//! The help text is the command surface of `specs/CLI/account-limits.md`; a
+//! test below holds the two to the same synopsis and options.
 
 use anyhow::Result;
 use clap::Args;
 
 use crate::config::ConfigResult;
-use crate::credentials::status::{HistoryRequest, StatusOptions, StatusSort, run_status};
+use crate::credentials::hub_view::HubArgs;
+use crate::credentials::status::{HistoryRequest, LimitsSort, StatusOptions, run_status};
 
 /// `ah account-limits [ACCOUNT]`.
-///
-/// Every option is one of [`StatusOptions`]'s, with the same spelling, default
-/// and help text as `ah credentials status`'s: the two are the same view.
 #[derive(Debug, Clone, Args)]
 pub struct AccountLimitsArgs {
-    /// One account: `<agent>:<name>`, a registry name or an alias.
+    /// <agent>:<name>, a registry name or an alias (a name several agents
+    /// share selects each). No match is an error (exit 1).
     pub account: Option<String>,
-    /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
-    #[arg(long)]
+    /// Only accounts of this limit provider.
+    #[arg(long, value_name = "P")]
     pub provider: Option<String>,
-    /// Only accounts of this agent (`claude`, `codex`, …).
-    #[arg(long)]
+    /// Only accounts of this agent.
+    #[arg(long, value_name = "A")]
     pub agent: Option<String>,
-    /// The order of the accounts.
-    #[arg(long, value_enum, default_value_t = StatusSort::Provider)]
-    pub sort: StatusSort,
-    /// Machine-readable output (the REST list shape); with `--watch`, one
-    /// JSON event per line (NDJSON).
-    #[arg(long)]
-    pub json: bool,
-    /// Keep the view live over the daemon's event stream until Ctrl-C.
+    /// The order of the accounts: the WebUI dashboard's orders.
+    #[arg(long, value_name = "ORDER", value_enum, default_value_t = LimitsSort::Underutilization)]
+    pub sort: LimitsSort,
+    /// Keep the view live over the hub's event stream until Ctrl-C; redrawn on
+    /// every event and every second. Origin changes are shown as they happen.
     #[arg(long)]
     pub watch: bool,
-    /// Ask the daemon to refresh the listed accounts from their providers
-    /// first (even with unattended refresh off), wait for it, then print the
-    /// refreshed view. Says per account why one was not refreshed.
+    /// Machine-readable output: the list ({now_ms, accounts, view}), or one
+    /// account in the REST shape with view; with --watch, NDJSON events
+    /// {"event": <name>, "data": <payload>}, starting with "snapshot".
+    #[arg(long)]
+    pub json: bool,
+    /// Ask the local daemon to refresh the listed accounts (starting it when
+    /// it is not running), wait for each refresh to finish and to reach the
+    /// hub (refresh_pushed), then print the hub's view.
     #[arg(long)]
     pub refresh: bool,
-    /// The longest wait for `--refresh`, in seconds.
-    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    /// The longest wait for --refresh, in seconds.
+    #[arg(long, value_name = "N", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub timeout_seconds: u64,
-    /// Print the stored history of one window of ACCOUNT instead of the view:
-    /// a window kind (`5h` or `rolling_5h`, `weekly`, `daily`, `monthly`,
-    /// `per_minute`, `credits`, `overage`, `other`).
+    /// The hub's stored history of one window of ACCOUNT (requires ACCOUNT; a
+    /// name several agents share is refused): 5h (or rolling_5h), weekly,
+    /// daily, monthly, per_minute, credits, overage, other.
     #[arg(
         long,
         value_name = "WINDOW",
@@ -81,27 +77,31 @@ pub struct AccountLimitsArgs {
         conflicts_with_all = ["watch", "refresh"]
     )]
     pub history: Option<String>,
-    /// With `--history`: only rows observed since then, a duration back from
-    /// now (`7d`, `36h`, `90m`, `2w`) or an RFC 3339 time.
+    /// With --history: only readings observed since then (90m, 36h, 7d, 2w, or
+    /// an RFC 3339 time).
     #[arg(long, value_name = "DURATION|RFC3339", requires = "history")]
     pub since: Option<String>,
-    /// With `--history`: the window's scope (`opus`, `sonnet`, …); the
+    /// With --history: the window's scope (opus, sonnet, ...); the
     /// account-wide window when omitted.
-    #[arg(long, requires = "history")]
+    #[arg(long, value_name = "SCOPE", requires = "history")]
     pub scope: Option<String>,
-    /// With `--history`: at most this many rows, the newest (1-5000).
+    /// With --history: at most N rows, the newest.
     #[arg(
         long,
+        value_name = "N",
         requires = "history",
         default_value_t = ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT,
         value_parser = clap::value_parser!(i64).range(1..=ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT)
     )]
     pub limit: i64,
+    /// The hub and the local copy.
+    #[command(flatten)]
+    pub hub: HubArgs,
 }
 
 impl AccountLimitsArgs {
     /// The options [`run_status`] is called with. Separate from [`Self::run`]
-    /// so a test can read it without a daemon.
+    /// so a test can read it without a hub or a daemon.
     pub fn options(self, now_ms: i64) -> Result<StatusOptions> {
         let history = self
             .history
@@ -120,6 +120,8 @@ impl AccountLimitsArgs {
             provider: self.provider,
             agent: self.agent,
             sort: self.sort,
+            hub: self.hub,
+            dense: true,
             json: self.json,
             watch: self.watch,
             refresh: self.refresh,
@@ -139,9 +141,10 @@ impl AccountLimitsArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser};
 
     #[derive(Debug, Parser)]
+    #[command(name = "ah account-limits")]
     struct Cli {
         #[command(flatten)]
         limits: AccountLimitsArgs,
@@ -153,24 +156,25 @@ mod tests {
 
     const NOW_MS: i64 = 1_800_000_000_000;
 
-    /// The defaults are the ones `ah credentials status` serves, so running
-    /// the verb with no arguments prints the same view.
+    /// The bare verb asks for the whole view from the configured hub, in the
+    /// WebUI's default order, in the dense form.
     #[test]
     #[serial_test::parallel(env)]
-    fn the_bare_verb_asks_for_the_whole_view_in_provider_order() {
+    fn the_bare_verb_asks_for_the_hubs_view_in_underutilization_order() {
         let options = parse(&[]).options(NOW_MS).expect("options");
         assert_eq!(options.account, None);
         assert_eq!(options.provider, None);
         assert_eq!(options.agent, None);
-        assert_eq!(options.sort, StatusSort::Provider);
+        assert_eq!(options.sort, LimitsSort::Underutilization);
+        assert_eq!(options.hub, HubArgs::default());
+        assert!(options.dense);
         assert!(!options.json && !options.watch && !options.refresh);
         assert_eq!(options.refresh_timeout, std::time::Duration::from_secs(120));
         assert!(options.history.is_none());
     }
 
-    /// Every option reaches [`StatusOptions`]. This is what stops the two
-    /// verbs from drifting: a flag added to one and not mapped here shows up
-    /// as a failure rather than as a silently ignored argument.
+    /// Every option reaches [`StatusOptions`]: a flag added here and not
+    /// mapped shows up as a failure rather than as an ignored argument.
     #[test]
     #[serial_test::parallel(env)]
     fn every_option_is_carried_into_the_shared_options() {
@@ -181,20 +185,33 @@ mod tests {
             "--agent",
             "opencode",
             "--sort",
-            "availability",
+            "nearest-reset",
             "--json",
             "--watch",
             "--timeout-seconds",
             "7",
+            "--hub",
+            "hub-b",
+            "--no-fallback",
+            "--hub-timeout",
+            "5s",
         ])
         .options(NOW_MS)
         .expect("options");
         assert_eq!(options.account.as_deref(), Some("opencode:kimi"));
         assert_eq!(options.provider.as_deref(), Some("kimi-code"));
         assert_eq!(options.agent.as_deref(), Some("opencode"));
-        assert_eq!(options.sort, StatusSort::Availability);
+        assert_eq!(options.sort, LimitsSort::NearestReset);
         assert!(options.json && options.watch);
         assert_eq!(options.refresh_timeout, std::time::Duration::from_secs(7));
+        assert_eq!(options.hub.hub.as_deref(), Some("hub-b"));
+        assert!(options.hub.no_fallback && !options.hub.local);
+        assert_eq!(
+            options.hub.hub_timeout,
+            Some(std::time::Duration::from_secs(5))
+        );
+        let local = parse(&["--local"]).options(NOW_MS).expect("options");
+        assert!(local.hub.local);
     }
 
     /// `--history` is parsed by the same `HistoryRequest::parse` the other
@@ -223,12 +240,13 @@ mod tests {
         assert_eq!(history.since_ms, Some(NOW_MS - 7 * 24 * 60 * 60 * 1000));
     }
 
-    /// The guards are the other verb's: history needs an account and excludes
-    /// the live views, and `--since` without `--history` is refused rather
-    /// than ignored.
+    /// The guards: history needs an account and excludes the live views,
+    /// `--since` without `--history` is refused rather than ignored,
+    /// `--local` and `--no-fallback` exclude each other, and `--hub` takes a
+    /// catalog name, never a URL (a usage error: exit status 2).
     #[test]
     #[serial_test::parallel(env)]
-    fn the_argument_guards_match_the_other_verb() {
+    fn the_argument_guards_refuse_what_the_spec_refuses() {
         for args in [
             vec!["--history", "weekly"],
             vec!["claude:work", "--history", "weekly", "--watch"],
@@ -236,11 +254,147 @@ mod tests {
             vec!["claude:work", "--since", "7d"],
             vec!["claude:work", "--scope", "opus"],
             vec!["--timeout-seconds", "0"],
+            vec!["--local", "--no-fallback"],
+            vec!["--hub", "https://example.com"],
+            vec!["--hub-timeout", "0s"],
+            vec!["--sort", "bankable"],
         ] {
             let parsed = Cli::try_parse_from(
                 std::iter::once("ah-account-limits").chain(args.iter().copied()),
             );
-            assert!(parsed.is_err(), "{args:?} must be refused");
+            let error = parsed.expect_err(&format!("{args:?} must be refused"));
+            assert_eq!(error.exit_code(), 2, "{args:?}: a usage error");
         }
+    }
+
+    /// The fenced blocks of `specs/CLI/account-limits.md`: the synopsis line
+    /// of "## ah account-limits" and every option entry (two leading spaces,
+    /// then `--flag`, an optional `<VALUE>`) of that block and of the "Hub
+    /// selection and the local copy" block, which every form takes.
+    fn spec_blocks() -> (String, Vec<(String, Option<String>)>) {
+        let spec = include_str!("../../../specs/CLI/account-limits.md");
+        let block_after = |heading: &str| -> String {
+            let start = spec.find(heading).unwrap_or_else(|| panic!("{heading} in the spec"));
+            let rest = &spec[start..];
+            let open = rest.find("```text\n").expect("a text block") + "```text\n".len();
+            let close = rest[open..].find("```").expect("the block's end");
+            rest[open..open + close].to_string()
+        };
+        let options = |block: &str| -> Vec<(String, Option<String>)> {
+            block
+                .lines()
+                .filter(|line| line.starts_with("  --"))
+                .map(|line| {
+                    let mut words = line.split_whitespace();
+                    let flag = words.next().expect("a flag").to_string();
+                    let value = words
+                        .next()
+                        .filter(|word| word.starts_with('<') && word.ends_with('>'))
+                        .map(|word| word.trim_matches(|c| c == '<' || c == '>').to_string());
+                    (flag, value)
+                })
+                .collect()
+        };
+        let verb = block_after("\n## ah account-limits\n");
+        let hub = block_after("\n## Hub selection and the local copy\n");
+        let synopsis = verb.lines().next().expect("the synopsis").trim().to_string();
+        let mut all = options(&verb);
+        all.extend(options(&hub));
+        all.sort();
+        // `--json` is in both blocks.
+        all.dedup();
+        (synopsis, all)
+    }
+
+    /// Milestone AL42: the clap help's synopsis and options equal the blocks
+    /// in `specs/CLI/account-limits.md`: the same flags, each with the same
+    /// value name, the sort orders the spec lists and the defaults it states.
+    /// Read from the real `ah` command tree, so the usage line is the one
+    /// `ah account-limits --help` prints.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_account_limits_help_matches_the_cli_spec() {
+        let (synopsis, spec_options) = spec_blocks();
+        let (usage, mut help_options, orders, defaults) = crate::on_ah_main_stack(|| {
+            let mut root = crate::Cli::command();
+            root.build();
+            let command = root
+                .find_subcommand_mut("account-limits")
+                .expect("the account-limits verb")
+                .clone();
+            let usage = command.clone().render_usage().to_string();
+            let options: Vec<(String, Option<String>)> = command
+                .get_arguments()
+                // `ah`'s global flags are documented once, globally.
+                .filter(|argument| !argument.is_global_set())
+                .filter_map(|argument| {
+                    let long = argument.get_long()?;
+                    // Clap's own `--help` and `--version`, on every command.
+                    if long == "help" || long == "version" {
+                        return None;
+                    }
+                    let value = argument
+                        .get_value_names()
+                        .and_then(|names| names.first())
+                        .map(|name| name.to_string())
+                        .filter(|_| argument.get_action().takes_values());
+                    Some((format!("--{long}"), value))
+                })
+                .collect();
+            let orders: Vec<String> = command
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some("sort"))
+                .expect("--sort")
+                .get_possible_values()
+                .iter()
+                .map(|value| value.get_name().to_string())
+                .collect();
+            let defaults: Vec<(String, String)> = ["sort", "timeout-seconds", "limit"]
+                .into_iter()
+                .map(|long| {
+                    let value = command
+                        .get_arguments()
+                        .find(|argument| argument.get_long() == Some(long))
+                        .and_then(|argument| argument.get_default_values().first())
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (long.to_string(), value)
+                })
+                .collect();
+            (usage, options, orders, defaults)
+        });
+        // Clap's usage line, without its "Usage: " prefix, is the synopsis.
+        let usage = usage.trim_start_matches("Usage:").trim();
+        assert_eq!(usage, synopsis, "the synopsis");
+        help_options.sort();
+        assert_eq!(
+            help_options, spec_options,
+            "the options and their value names"
+        );
+
+        let spec = include_str!("../../../specs/CLI/account-limits.md");
+        assert_eq!(
+            orders,
+            [
+                "underutilization",
+                "nearest-reset",
+                "alphabetical",
+                "age",
+                "availability",
+                "provider"
+            ]
+        );
+        assert!(
+            spec.contains(
+                "underutilization (default), nearest-reset,\n                                alphabetical, age, availability, provider"
+            ),
+            "the spec lists the same orders, underutilization the default"
+        );
+        let defaults: std::collections::BTreeMap<String, String> = defaults.into_iter().collect();
+        assert_eq!(defaults["sort"], "underutilization");
+        assert_eq!(defaults["timeout-seconds"], "120");
+        assert!(spec.contains("(default 120,\n                                1-3600)"));
+        assert_eq!(defaults["limit"], "1000");
+        assert!(spec.contains("(1-5000, default 1000)"));
     }
 }

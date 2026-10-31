@@ -450,9 +450,10 @@ pub enum Commands {
     /// Add, list, show and remove provider accounts: the one front door over
     /// `ah credentials` (`specs/Account-Onboarding.md`).
     Accounts(accounts::AccountsArgs),
-    /// Every account's usage limits: windows, resets and availability
-    /// (`specs/Account-Limits-Dashboard.md` § CLI). The same view
-    /// `ah credentials status` serves, as a verb of its own.
+    /// Every account's usage limits from the hub: the fleet's limit windows,
+    /// reset times, bankable resets and the age of the newest reading, in the
+    /// WebUI dashboard's columns and order (`specs/CLI/account-limits.md`).
+    #[command(override_usage = "ah account-limits [ACCOUNT] [OPTIONS]")]
     AccountLimits(account_limits::AccountLimitsArgs),
     /// Account-centric repository policy: which repositories an account may
     /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.

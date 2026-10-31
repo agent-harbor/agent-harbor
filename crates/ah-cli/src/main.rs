@@ -893,12 +893,25 @@ async fn run() -> Result<()> {
             // rather than adding a second, vaguer line under it.
             Err(error) => match error.downcast_ref::<ah_cli::credentials::login::LoginExit>() {
                 Some(exit) => std::process::exit(exit.code),
-                None => Err(error),
+                // `credentials status` (milestone AL42): the fallback (3) or
+                // nothing printed (4), said on stderr already.
+                None => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                    Some(exit) => std::process::exit(exit.code),
+                    None => Err(error),
+                },
             },
             Ok(()) => Ok(()),
         },
         Some(Commands::Accounts(args)) => args.run(&config_result).await,
-        Some(Commands::AccountLimits(args)) => args.run(&config_result).await,
+        // Exit statuses 2, 3 and 4 (`specs/CLI/account-limits.md` § Exit
+        // status), each said on stderr already.
+        Some(Commands::AccountLimits(args)) => match args.run(&config_result).await {
+            Err(error) => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                Some(exit) => std::process::exit(exit.code),
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
+        },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
