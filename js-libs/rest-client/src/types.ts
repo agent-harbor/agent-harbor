@@ -8314,6 +8314,13 @@ export interface AccountLimits {
    */
   pacing?: AccountPacing;
   /**
+   * When the account-wide 5-hour and weekly windows run out at the current
+   * burn rate, as of the list's `now_ms` (AL44; spec § "Pacing and the
+   * underutilization score", "The ETA to a limit"). Absent from a server that
+   * predates it; the view model evaluates the same rule over `windows`.
+   */
+  limit_eta?: AccountLimitEtas;
+  /**
    * When the account was added to the credential registry (Unix ms; AL28,
    * the "account age" order). Absent for an account known only from stored
    * observations, and from a server that predates it.
@@ -8345,6 +8352,24 @@ export interface AccountPacing {
   depleted_window: string | null;
   /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
   nearest_reset_at_ms: number | null;
+}
+
+/**
+ * One window's ETA to its limit (AL44; `ah_account_limits::limit_eta`): the
+ * burn since the window opened (`reset_at - length`) reaches the limit at
+ * `start + max(now - start, 1 min) / u`.
+ */
+export interface AccountLimitEta {
+  /** A state a later server adds reads as `unknown`. */
+  state: 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown' | (string & {});
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known. Unix ms. */
+  at_ms: number | null;
+}
+
+/** The ETAs of the account-wide `rolling_5h` and `weekly` windows (AL44); absent without one. */
+export interface AccountLimitEtas {
+  rolling_5h?: AccountLimitEta;
+  weekly?: AccountLimitEta;
 }
 
 /**

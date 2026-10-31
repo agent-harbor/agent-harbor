@@ -416,6 +416,55 @@
           }
         }
       },
+      "AccountLimitEta": {
+        "type": "object",
+        "description": "One window's ETA to its limit (milestone AL44): with `u` its used share\nand the window opened at `reset_at - length`, the burn since then reaches\nthe limit at `start + max(now - start, 1 min) / u`.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `exhausts_at`, the projected exhaustion; for `limited`, the reset\nthe limit holds until; `null` otherwise (and for a `limited` window\nwith no reset time). Unix milliseconds."
+          },
+          "state": {
+            "type": "string",
+            "description": "`exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`\n([`limit_eta_state`]); a client reads a state it does not know as\n`unknown`."
+          }
+        }
+      },
+      "AccountLimitEtas": {
+        "type": "object",
+        "description": "The ETAs of an account's account-wide `rolling_5h` and `weekly` windows\n(milestone AL44), what the dashboard shows beside each bar.",
+        "properties": {
+          "rolling_5h": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEta",
+                "description": "The account-wide `rolling_5h` window's; omitted without one."
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEta",
+                "description": "The account-wide `weekly` window's; omitted without one."
+              }
+            ]
+          }
+        }
+      },
       "AccountLimitHistory": {
         "type": "object",
         "description": "`GET /account-limits/{account_id}/history` (milestone AL18).",
@@ -1181,6 +1230,17 @@
               {
                 "$ref": "#/components/schemas/AccountLastRefresh",
                 "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
+          "limit_eta": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEtas",
+                "description": "When the account-wide `rolling_5h` and `weekly` windows run out at the\ncurrent burn rate (milestone AL44; `specs/Account-Limits-Dashboard.md`\n§ \"Pacing and the underutilization score\", \"The ETA to a limit\"),\ncomputed by `ah_account_limits::limit_etas` over `windows` at the\nresponse's `now_ms`, beside `pacing` and from the same inputs. Omitted\nonly by a server that predates it; a client then evaluates the same\nrule over `windows`."
               }
             ]
           },

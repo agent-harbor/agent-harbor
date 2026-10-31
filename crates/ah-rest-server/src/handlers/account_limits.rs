@@ -68,9 +68,9 @@ use ah_rest_api_contract::{
     ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
-    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort, AccountPacing, AccountResetCredits,
+    AccountLimitCollector, AccountLimitEta, AccountLimitEtas, AccountLimitRefusedRequest,
+    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
+    AccountLimitsQuery, AccountLimitsSort, AccountPacing, AccountResetCredits,
 };
 use axum::{
     Extension, Json,
@@ -515,8 +515,10 @@ fn credential_summary(rows: &AccountRows) -> AccountCredentialSummary {
 /// list (the WebUI evaluates the same rule). The windows were rendered from
 /// typed rows, so every kind and status parses; one that did not would be
 /// left out rather than guessed.
-fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
-    let inputs: Vec<PacingWindow<'_>> = windows
+/// The pacing rules' view of the windows as served (a window whose kind or
+/// status this server cannot parse is left out).
+fn pacing_inputs(windows: &[AccountLimitWindow]) -> Vec<PacingWindow<'_>> {
+    windows
         .iter()
         .filter_map(|window| {
             Some(PacingWindow {
@@ -528,8 +530,11 @@ fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
                 window_seconds: window.window_seconds,
             })
         })
-        .collect();
-    let read = ah_account_limits::pacing(&inputs, now_ms);
+        .collect()
+}
+
+fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
+    let read = ah_account_limits::pacing(&pacing_inputs(windows), now_ms);
     AccountPacing {
         state: read.state.as_str().to_string(),
         score: read.score,
@@ -537,6 +542,20 @@ fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
         expected_fraction: read.expected_fraction,
         depleted_window: read.depleted_window.map(|kind| kind.as_str().to_string()),
         nearest_reset_at_ms: read.nearest_reset_at_ms,
+    }
+}
+
+/// The ETAs to the limits of the account-wide 5-hour and weekly windows
+/// (milestone AL44), by the one rule over the windows as served.
+fn limit_eta_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountLimitEtas {
+    let read = ah_account_limits::limit_etas(&pacing_inputs(windows), now_ms);
+    let view = |eta: ah_account_limits::LimitEta| AccountLimitEta {
+        state: eta.state.as_str().to_string(),
+        at_ms: eta.at_ms,
+    };
+    AccountLimitEtas {
+        rolling_5h: read.rolling_5h.map(view),
+        weekly: read.weekly.map(view),
     }
 }
 
@@ -581,6 +600,9 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         // Milestone AL28: the 5-hour underutilization score and its inputs, by
         // the one rule over the windows as served.
         pacing: Some(pacing_view(&windows, now_ms)),
+        // Milestone AL44: when the 5-hour and weekly windows run out at the
+        // current burn rate, from the same inputs.
+        limit_eta: Some(limit_eta_view(&windows, now_ms)),
         created_at_ms: rows.created_at_ms,
         windows,
         credentials: rows.facts.iter().map(facts_view).collect(),

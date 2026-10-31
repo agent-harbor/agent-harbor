@@ -1156,6 +1156,65 @@ async fn e2e_al28_the_list_carries_each_accounts_pacing_and_age() {
     assert!(one["created_at_ms"].is_i64());
 }
 
+/// Milestone AL44: each account carries the ETA to its 5-hour and weekly
+/// limits beside its pacing, computed by `ah_account_limits::limit_etas`
+/// over the windows as served at the list's `now_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al44_the_list_carries_each_accounts_limit_eta() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al44_limit_eta");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let now = list["now_ms"].as_i64().expect("now_ms");
+    let seeded = server.seeded_at_ms;
+
+    // claude:work-a: 42.5 % two hours into a 5-hour window that resets three
+    // hours after seeding runs out before it resets; its weekly window is
+    // held at its limit, limited until its reset.
+    let work_a = find(&list, "claude:work-a");
+    let eta = &work_a["limit_eta"];
+    assert_eq!(eta["rolling_5h"]["state"], "exhausts_at", "{work_a}");
+    let start = seeded + 3 * HOUR_MS - 5 * HOUR_MS;
+    let projected = start + ((now - start) as f64 / 0.425).round() as i64;
+    assert_eq!(eta["rolling_5h"]["at_ms"], projected, "{work_a}");
+    assert_eq!(eta["weekly"]["state"], "limited", "{work_a}");
+    assert!(eta["weekly"]["at_ms"].is_i64(), "{work_a}");
+
+    // codex:quiet has a share but no reset time: unknown; claude:idle has no
+    // window, so neither ETA is served.
+    assert_eq!(
+        find(&list, "codex:quiet")["limit_eta"]["rolling_5h"]["state"],
+        "unknown"
+    );
+    let idle = &find(&list, "claude:idle")["limit_eta"];
+    assert!(
+        idle.get("rolling_5h").is_none() && idle.get("weekly").is_none(),
+        "{idle}"
+    );
+
+    // The served value is the crate's rule over the served windows, for
+    // every account.
+    for account in list["accounts"].as_array().expect("accounts") {
+        let read = ah_account_limits::limit_etas(&pacing_inputs(account), now);
+        for (key, eta) in [("rolling_5h", read.rolling_5h), ("weekly", read.weekly)] {
+            let served = &account["limit_eta"][key];
+            match eta {
+                None => assert!(served.is_null(), "{key}: {account}"),
+                Some(eta) => {
+                    assert_eq!(served["state"], eta.state.as_str(), "{key}: {account}");
+                    assert_eq!(served["at_ms"].as_i64(), eta.at_ms, "{key}: {account}");
+                }
+            }
+        }
+    }
+
+    // The single-account route carries the same.
+    let one = get_json(&http, &server.url("/claude%3Awork-a"), &auth).await;
+    assert_eq!(one["limit_eta"]["weekly"]["state"], "limited", "{one}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_limits_rest_lists_last_variant() {
     let server = start_server(None).await;

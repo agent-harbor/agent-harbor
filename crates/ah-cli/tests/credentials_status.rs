@@ -1239,12 +1239,13 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
         );
         extra.retain(|key| key.as_str() != "subscription");
         // AL28 adds the pacing (the dashboard's default order) and the
-        // registry account's creation time.
+        // registry account's creation time; AL44 the ETA to each limit.
         assert_eq!(
             extra,
             [
                 "created_at_ms",
                 "credential_summary",
+                "limit_eta",
                 "pacing",
                 "vault_credentials"
             ],

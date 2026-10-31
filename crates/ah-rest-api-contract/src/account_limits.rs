@@ -366,6 +366,15 @@ pub struct AccountLimits {
     /// same rule over `windows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pacing: Option<AccountPacing>,
+    /// When the account-wide `rolling_5h` and `weekly` windows run out at the
+    /// current burn rate (milestone AL44; `specs/Account-Limits-Dashboard.md`
+    /// § "Pacing and the underutilization score", "The ETA to a limit"),
+    /// computed by `ah_account_limits::limit_etas` over `windows` at the
+    /// response's `now_ms`, beside `pacing` and from the same inputs. Omitted
+    /// only by a server that predates it; a client then evaluates the same
+    /// rule over `windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_eta: Option<AccountLimitEtas>,
     /// When the account was added to the credential registry (Unix
     /// milliseconds; milestone AL28, the dashboard's "account age" order).
     /// Omitted for an account the server knows only from stored observations,
@@ -514,6 +523,50 @@ pub struct AccountPacing {
     /// reset" order. `null` when none is ahead.
     #[serde(default)]
     pub nearest_reset_at_ms: Option<i64>,
+}
+
+/// The `state` of [`AccountLimitEta`] (milestone AL44).
+pub mod limit_eta_state {
+    /// The projection reaches the limit before the reset, at `at_ms`.
+    pub const EXHAUSTS_AT: &str = "exhausts_at";
+    /// The projection reaches the limit at or after the reset.
+    pub const NOT_BEFORE_RESET: &str = "not_before_reset";
+    /// The window is depleted; limited until `at_ms`, its reset, when known.
+    pub const LIMITED: &str = "limited";
+    /// Nothing is used: no burn to project.
+    pub const IDLE: &str = "idle";
+    /// No share, or no reset time or length to place the window's start.
+    pub const UNKNOWN: &str = "unknown";
+}
+
+/// One window's ETA to its limit (milestone AL44): with `u` its used share
+/// and the window opened at `reset_at - length`, the burn since then reaches
+/// the limit at `start + max(now - start, 1 min) / u`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitEta {
+    /// `exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`
+    /// ([`limit_eta_state`]); a client reads a state it does not know as
+    /// `unknown`.
+    pub state: String,
+    /// For `exhausts_at`, the projected exhaustion; for `limited`, the reset
+    /// the limit holds until; `null` otherwise (and for a `limited` window
+    /// with no reset time). Unix milliseconds.
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+}
+
+/// The ETAs of an account's account-wide `rolling_5h` and `weekly` windows
+/// (milestone AL44), what the dashboard shows beside each bar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitEtas {
+    /// The account-wide `rolling_5h` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_5h: Option<AccountLimitEta>,
+    /// The account-wide `weekly` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<AccountLimitEta>,
 }
 
 /// One credential minted in an account (decision Q90): never a secret, only
@@ -1492,6 +1545,55 @@ mod tests {
         assert_eq!(encoded["pacing"]["state"], "depleted");
         assert!(encoded["pacing"]["score"].is_null());
         assert_eq!(encoded["pacing"]["depleted_window"], "weekly");
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+    }
+
+    #[test]
+    fn test_al44_the_account_carries_its_limit_eta_and_reads_without_it() {
+        // From a server that predates AL44: absent, and kept off the wire.
+        let older: AccountLimits =
+            serde_json::from_value(pre_al28_account()).expect("an older server's account");
+        assert_eq!(older.limit_eta, None);
+        let encoded = serde_json::to_value(&older).expect("encode");
+        assert!(encoded.get("limit_eta").is_none());
+
+        // A 5-hour window that runs out before its reset and a weekly window
+        // that resets first; an absent window is left out, not `null`.
+        let mut account = older.clone();
+        account.limit_eta = Some(AccountLimitEtas {
+            rolling_5h: Some(AccountLimitEta {
+                state: limit_eta_state::EXHAUSTS_AT.into(),
+                at_ms: Some(1_792_587_600_000),
+            }),
+            weekly: Some(AccountLimitEta {
+                state: limit_eta_state::NOT_BEFORE_RESET.into(),
+                at_ms: None,
+            }),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["limit_eta"]["rolling_5h"]["state"], "exhausts_at");
+        assert_eq!(
+            encoded["limit_eta"]["rolling_5h"]["at_ms"],
+            1_792_587_600_000_i64
+        );
+        assert_eq!(encoded["limit_eta"]["weekly"]["state"], "not_before_reset");
+        assert!(encoded["limit_eta"]["weekly"]["at_ms"].is_null());
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+        account.limit_eta = Some(AccountLimitEtas {
+            rolling_5h: None,
+            weekly: Some(AccountLimitEta {
+                state: limit_eta_state::LIMITED.into(),
+                at_ms: Some(1_792_600_000_000),
+            }),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert!(encoded["limit_eta"].get("rolling_5h").is_none());
         assert_eq!(
             serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
             account

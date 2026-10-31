@@ -701,6 +701,8 @@ export type {
   AccountLimitsRefreshRecorded,
   AccountResetCredits,
   AccountPacing,
+  AccountLimitEta,
+  AccountLimitEtas,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
