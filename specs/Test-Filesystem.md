@@ -192,6 +192,25 @@ permission is missing.
 ZFS and Btrfs readiness additionally requires tool binaries on `PATH` and either
 root privileges or a reachable daemon socket.
 
+### Real-ZFS tests stay on the test dataset
+
+A test that allocates a ZFS workspace (`ah sandbox --fs-snapshots zfs`,
+`ah branch create --fs-snapshots zfs`) snapshots whichever dataset holds its
+fixture, through whichever daemon its socket names. Such a test therefore:
+
+- puts its fixtures on the ZFS test dataset, never in `CARGO_TARGET_TMPDIR`
+  or another directory on the developer's own datasets;
+- passes the worktree's own daemon socket (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`, or
+  the dev-mode path above) to every `ah` it runs, and refuses to run when that
+  socket resolves to the machine-wide `/run/agentharborfsd`, whose daemon may
+  snapshot the host's datasets;
+- ends by checking that no `ah_snapshot_branch` snapshot appeared outside the
+  test dataset and its clones;
+- fails rather than skips when the test dataset or the daemon is missing.
+
+`crates/ah-cli/tests/common/host_zfs_isolation.rs` implements these checks for
+the `ah-cli` suites.
+
 ## Windows Setup Flow
 
 ```bash

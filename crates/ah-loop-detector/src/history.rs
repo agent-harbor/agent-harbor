@@ -44,6 +44,7 @@
 //! assert_eq!(history.len(), 3);
 //! ```
 
+use crate::shorten_for_display;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -270,11 +271,7 @@ impl AgentAction {
         match self {
             Self::Command { command, .. } => {
                 // Truncate long commands for display
-                if command.len() > 50 {
-                    format!("{}...", &command[..47])
-                } else {
-                    command.clone()
-                }
+                shorten_for_display(command, 50)
             }
             Self::FileRead { path, .. } | Self::FileWrite { path, .. } => {
                 // Show just the filename for brevity

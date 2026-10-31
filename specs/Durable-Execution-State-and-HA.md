@@ -164,12 +164,23 @@ default. An operator must pass `--apply`; the command still requires the local
 deployment owner, all five locally-set valid ZFS properties, expired lease,
 valid creation evidence, and the configured age gate. An
 `ephemeral-workspace` candidate additionally requires an exact clone/origin pair
-with complete matching closure identity. A `retained-snapshot` is instead a
+with complete matching closure identity, with one exception: an
+`ephemeral-workspace` **orphaned origin**, a snapshot whose clone is gone (a
+teardown that destroyed the clone and then failed, a crash between the two
+destroys), is a standalone candidate. Nothing names it in the inventory as an
+origin, and it must carry both names AH plans for a branch's private origin
+before creating it: the snapshot name `<dataset>@ah_snapshot_<ah:branch>` and
+the lease id `zfs-workspace:<ah:branch>`. A snapshot with AH properties under
+any other name, a starting point for example, stays protected. Its native ZFS
+`clones` property must be empty both when it is reported and again just before
+its destroy. That is ZFS's own record, independent of a `--dataset-prefix`
+that narrowed the inventory, so a clone created from it in between stops the
+destroy. A `retained-snapshot` is instead a
 standalone manual-GC candidate: it requires `--include-session-snapshots` but no
 clone/origin pair. That flag does not bypass the exact owner, lease, creation, or
 age gates. Pair deletion is exact and non-recursive, clone before snapshot, and
-preserves the origin when clone deletion fails; standalone retained deletion is
-one exact non-recursive snapshot destroy.
+preserves the origin when clone deletion fails; standalone retained and
+orphaned-origin deletion is one exact non-recursive snapshot destroy.
 
 Historical untagged resources are never adopted or deleted by production name
 matching. `scripts/cleanup-test-filesystems.sh` has a pair-level name-based

@@ -67,17 +67,17 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved by c80c7fd3ad, which relicenced `@agent-harbor/embed` and
-  # `@agent-harbor/embed-protocol` to Apache-2.0: the fingerprint hashes every
-  # workspace member's package.json, so two `license` fields moved it. The
-  # review this assertion exists to force: the dependency SET is unchanged --
-  # yarn.lock and .yarnrc.yml are untouched, and platform/package.json has not
-  # changed since its initial commit and declares no dependencies -- so the
-  # offline cache's CONTENT, and therefore the fixed-output hash below, is the
-  # same. Only this pin moves. Computed identically on aarch64-darwin and
-  # x86_64-linux, which is the cross-check that matters for a cache shared by
-  # all four flake systems.
-  expectedDependencyManifestFingerprint = "ad032f923cc383e0784a042609c61e28643e2b619a6ffc3d79019309818d8c5e";
+  # Moved for bd442f4bee, which added `@electron/fuses` (^1.8.0, the fuse
+  # flipper `electron-app/build-resources/flip-fuses.cjs` requires) to
+  # electron-app's devDependencies without a yarn.lock entry or a repin, and
+  # so broke evaluation on `agents`. The review this assertion exists to
+  # force: the dependency SET changed -- yarn.lock gains `@electron/fuses@1.8.0`
+  # and widens two existing descriptors (`chalk@^4.1.1`, `minimist@^1.2.5`)
+  # that resolve to the versions already locked -- so the offline cache's
+  # CONTENT changed and the fixed-output hash below moved with this pin.
+  # `scripts/hooks/check-webui-deps-fingerprint.py` recomputes this value at
+  # commit and push time, so the next such change is refused there.
+  expectedDependencyManifestFingerprint = "605805f67c68fea70180312a16e98ffc02e6b5636183f3787a9da3d8ddb7af2f";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -178,7 +178,7 @@ let
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
     # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
     # any workspace dependency set changes.
-    outputHash = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU=";
+    outputHash = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

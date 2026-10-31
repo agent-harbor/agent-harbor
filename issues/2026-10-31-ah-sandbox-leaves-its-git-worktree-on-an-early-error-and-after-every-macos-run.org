@@ -1,0 +1,140 @@
+#+TITLE: =ah sandbox= leaves its Git worktree in =~/.cache/ah/git-worktrees= when it fails after preparing it, and after every successful run on macOS, whose default launcher =execv=s over the process that owns it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
+  :area: crates/ah-cli/src/sandbox.rs (SandboxRunArgs::run, SandboxPreparedWorkspace), crates/ah-macos-launcher/src/lib.rs (launch_in_sandbox), crates/ah-cli/src/agent/data_source_grant.rs (directory_exposure)
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
+  :END:
+
+  HL16 found 16 leaked Git worktrees (1.7 GB) of a checkout in the real
+  cache, traced them to =ah agent start= returning early past its cleanup,
+  and fixed that launch with a drop guard (=GitWorktreeRemovedOnReturn=,
+  =crates/ah-cli/src/agent/start.rs=). The audit found that =ah sandbox=
+  has the same shape and no guard. This file covers =ah sandbox= only. The
+  other paths found by the same audit are recorded separately, because
+  their code and fixes are independent:
+  =2026-10-31-a-stop-signal-before-the-agent-spawns-or-in-a-delegated-scope-leaves-the-launchs-git-worktree.org=,
+  =2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree.org=,
+  =2026-10-31-the-rest-executor-forgets-the-git-workspaces-it-provisioned-when-the-daemon-restarts.org=.
+
+* Expected
+
+  specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup":
+
+  #+begin_quote
+  When a session ends or =cleanup(token)= is invoked:
+
+  - Remove worktrees created by the session: =git worktree remove --force <dir>=.
+  #+end_quote
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md § "Operational Notes":
+
+  #+begin_quote
+  Cleanup is explicit via =cleanup(token)=; the CLI ensures cleanup on normal
+  exit and on SIGINT via shutdown hooks.
+  #+end_quote
+
+  specs/CLI/gc.md describes =ah/git-worktrees= as holding "live session
+  worktrees", not leftovers kept for inspection. Unlike a ZFS clone, a Git
+  worktree has no owner-liveness reaper (specs/Task-Resource-Management.md,
+  "*ZFS objects.*" paragraph), so the process that created it is the only
+  thing that removes it.
+
+* Observed
+
+  =SandboxRunArgs::run= (=crates/ah-cli/src/sandbox.rs=) prepares the
+  workspace with =prepare_workspace_with_fallback_owned(…).await…?= (around
+  line 1772). It removes it with =prepared_workspace.cleanup(&workspace_path)=
+  only at the end of each platform block: Linux around line 2431, macOS
+  around 3035, Windows around 3879. =SandboxPreparedWorkspace= has no
+  =Drop=, and the platform blocks are plain blocks, not closures, so a =?=
+  inside them returns from =run= past the cleanup.
+
+  Early returns between the two that can leak a Git worktree:
+
+  | Platform | Site (=sandbox.rs=, approx. line) | Code |
+  |----------+-----------------------------------+------|
+  | Linux | 2272-2276 | =crate::agent::data_source_grant::directory_exposure(&configured_data_access_policy(), &[], &[])?= (it =bail!=s on a bad data-access policy) |
+  | Linux | 2279-2303 | =let mut sandbox = create_sandbox(SandboxArgs { … })?= |
+  | macOS | 2988 | =let session_server = SessionServer::start()?;= (Approach 1, daemon path) |
+  | Windows | 3869 | =let exit_code = launch_outcome.map_err(…)?;= (a launch failure) |
+
+  The =strip_prefix(&workspace_path)?= sites (around 2201, 2456, 3216) are
+  not reachable for a worktree in practice. The =?=s inside the
+  =.and_then= closure around 2074-2091 and the explicit returns at 1817,
+  1835, 2116, 3277, 3349, 3409 and 3530 already clean up.
+
+  *macOS: every successful run leaks.* The default macOS approach is 2
+  (=AH_MACOS_SANDBOX_APPROACH= unset, around line 2474), and it calls
+  =launch_in_sandbox(fallback_launcher_config)= (around 2977-2979; the
+  Approach 1 daemon-failure fallback does the same around 3019-3022). That
+  function (=crates/ah-macos-launcher/src/lib.rs=) is documented "It does
+  not return on success (the process is replaced via exec)" and calls
+  =execv=. So the cleanup at around line 3035 is never reached when the
+  launch succeeds. This is the same defect HL16 fixed for the plain
+  non-sandboxed =ah agent start=, which used to =exec= the agent over the
+  process that owned the worktree.
+
+  The audit counted four sandbox-availability probes in the ah-cli tests
+  (=ah sandbox -- true=) that prepared transient worktrees of the checkout
+  in the real cache. HL16 moved them into scratch directories, so the test
+  suite no longer exposes this. The production command still does.
+
+* Reproduction
+
+  Use a scratch repository and cache root. Never use the operator's real
+  =~/.cache=:
+
+  #+begin_src sh
+  scratch=$(mktemp -d); export AH_CACHE_HOME=$scratch/cache XDG_CACHE_HOME=$scratch/cache \
+    HOME=$scratch/home AH_HOME=$scratch/ah; mkdir -p "$HOME"
+  git init -q "$scratch/repo" && cd "$scratch/repo" && git commit -q --allow-empty -m init
+  #+end_src
+
+  - Linux, error path: make =create_sandbox= fail, for example in an
+    environment where unprivileged user namespaces are disabled
+    (=sysctl kernel.unprivileged_userns_clone=0= inside a VM or container,
+    not on the operator's host), or make =directory_exposure= refuse with a
+    malformed data-access policy in the scratch config. Then run
+    =ah --fs-snapshots git sandbox -- true=. Observed: the command fails,
+    and =ls $AH_CACHE_HOME/ah/git-worktrees= and =git worktree list= show a
+    new =ah_<pid>_…_0_main= entry. Expected: both empty.
+  - macOS (any fleet macOS host, for example m4), success path: the same
+    commands, =ah --fs-snapshots git sandbox -- true=, exit 0. Observed: the
+    worktree stays registered. Expected: removed.
+
+* Suggested test
+
+  =sandbox_run_removes_its_git_worktree_on_every_exit= (in an =ah-cli=
+  integration test, for example =crates/ah-cli/tests/sandbox_*.rs=): in a
+  scratch repository with a scratch =AH_CACHE_HOME= / =XDG_CACHE_HOME=,
+  run =ah --fs-snapshots git sandbox -- true=, =-- false= and a run forced
+  to fail after preparation. A test-only seam that fails =create_sandbox=,
+  or a refused data-access policy, would do; justify it in the file header
+  per the mocks rule. Assert that the cache directory is empty and
+  =git worktree list= shows only the main worktree afterwards. On macOS the
+  =-- true= case alone must fail on the current tree. Mirror
+  =agent_start_account_not_found_error=
+  (=crates/ah-cli/tests/account_selection_integration.rs=), the HL16
+  regression test for =ah agent start=.
+
+* Suggested direction
+
+  Arm a drop guard right after preparation, as =ah agent start= does
+  (=GitWorktreeRemovedOnReturn=; reuse or generalise it rather than copy
+  it). On macOS, do not =execv= when the workspace is a launch-owned Git
+  worktree: spawn the launcher and wait as the stand-in, forwarding signals
+  and keeping the exit code, then clean up. This is the same trade
+  HL16 made for =run_prepared_command_and_exit=.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16
+    (WTLEAK), Outstanding Tasks (first item).
+  - issues/2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org
+    (the test-suite side, fixed by HL16).
+  - The suite guard =scripts/check-real-git-worktrees.sh= catches a test
+    that reaches this path, but not a production run.
