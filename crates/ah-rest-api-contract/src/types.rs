@@ -4710,6 +4710,86 @@ pub struct SessionLlmTrafficCapReachedEvent {
     pub timestamp: u64,
 }
 
+/// The states a [`SessionProxySilenceEvent`] can be in.
+pub const PROXY_SILENCE_STATE_OPENED: &str = "opened";
+/// New LLM traffic arrived and closed the incident.
+pub const PROXY_SILENCE_STATE_CLOSED: &str = "closed";
+
+/// A session-silence incident the LLM proxy raised or closed (HD-AREQ2,
+/// `specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// The proxy saw no LLM request from the session for
+/// `[anti_halting.proxy_silence] threshold` and classified the silence by how
+/// the session's last exchange ended. One incident is recorded per silent
+/// period: an `opened` event when the threshold passes, and a `closed` one
+/// when new traffic arrives.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxySilenceEvent {
+    /// The incident; the `opened` and `closed` events share it. UTF-8.
+    #[serde(
+        rename = "incidentId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub incident_id: Vec<u8>,
+    /// [`PROXY_SILENCE_STATE_OPENED`] or [`PROXY_SILENCE_STATE_CLOSED`].
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub state: Vec<u8>,
+    /// The silence class: `awaiting_upstream`, `awaiting_tool`,
+    /// `error_returned` or `turn_ended`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub class: Vec<u8>,
+    /// The session's last exchange when the incident was raised: the
+    /// `exchangeId` of its captured traffic, when the session captures any.
+    /// Empty when there was none. UTF-8.
+    #[serde(
+        rename = "exchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub exchange_id: Vec<u8>,
+    /// A short description of that exchange
+    /// (`METHOD <endpoint family> -> status`), every part of it drawn from a
+    /// closed vocabulary rather than copied from the request: the agent
+    /// chooses its own request path, and this field is read by an
+    /// investigating agent. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub detail: Vec<u8>,
+    /// The `interventionId` of the open `AntiHaltingMonitor` incident this
+    /// silence is linked to, when one explains it; empty otherwise. UTF-8.
+    #[serde(
+        rename = "linkedInterventionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub linked_intervention_id: Vec<u8>,
+    /// How long the session had been silent when the incident was raised, ms.
+    #[serde(rename = "silentMs")]
+    pub silent_ms: u64,
+    /// `[anti_halting.proxy_silence] threshold`, ms.
+    #[serde(rename = "thresholdMs")]
+    pub threshold_ms: u64,
+    /// Whether the session was unattended: no human had typed into it since
+    /// the turn ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// Context files tracking event — reports which files are in the agent's context.
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -5753,6 +5833,12 @@ pub enum SessionEvent {
     LlmTraffic(SessionLlmTrafficEvent),
     /// The session's LLM traffic capture reached its size cap and stopped.
     LlmTrafficCapReached(SessionLlmTrafficCapReachedEvent),
+    /// The LLM proxy saw no request from this session for the configured
+    /// silence threshold, or new traffic closed the incident that said so
+    /// (HD-AREQ2, `specs/Halt-Discovery.md` § "Session silence detection").
+    /// Appended after every earlier variant so their SSZ union indices are
+    /// unchanged.
+    ProxySilence(SessionProxySilenceEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5867,6 +5953,7 @@ impl SessionEvent {
             SessionEvent::PriorityChanged(event) => event.timestamp,
             SessionEvent::LlmTraffic(event) => event.timestamp,
             SessionEvent::LlmTrafficCapReached(event) => event.timestamp,
+            SessionEvent::ProxySilence(event) => event.timestamp,
         }
     }
 
@@ -6614,6 +6701,35 @@ impl SessionEvent {
         Self::DispatcherRestarted(SessionDispatcherRestartedEvent {
             campaign_id: campaign_id.into().into_bytes(),
             restart_seq,
+            timestamp,
+        })
+    }
+
+    /// A session-silence incident (HD-AREQ2, `specs/Halt-Discovery.md` §
+    /// "Session silence detection").
+    #[allow(clippy::too_many_arguments)]
+    pub fn proxy_silence(
+        incident_id: impl Into<String>,
+        state: impl Into<String>,
+        class: impl Into<String>,
+        exchange_id: impl Into<String>,
+        detail: impl Into<String>,
+        linked_intervention_id: impl Into<String>,
+        silent_ms: u64,
+        threshold_ms: u64,
+        unattended: bool,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxySilence(SessionProxySilenceEvent {
+            incident_id: incident_id.into().into_bytes(),
+            state: state.into().into_bytes(),
+            class: class.into().into_bytes(),
+            exchange_id: exchange_id.into().into_bytes(),
+            detail: detail.into().into_bytes(),
+            linked_intervention_id: linked_intervention_id.into().into_bytes(),
+            silent_ms,
+            threshold_ms,
+            unattended,
             timestamp,
         })
     }
@@ -11085,13 +11201,16 @@ pub struct CreateAccountRequest {
     /// The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the
     /// descriptor accepts).
     pub provider: String,
-    /// The method (`api_key`); the provider's preferred one when absent.
+    /// The method (`api_key`, or `setup_token` for Claude); the provider's
+    /// preferred one when absent. `setup_token` stores a token pasted into the
+    /// `token` field and never starts the provider CLI: a request without a
+    /// token answers 400 and names `ah accounts add`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// The account label; the provider key when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The method's fields by name (`api_key`, `group_id`).
+    /// The method's fields by name (`api_key`, `group_id`, `token`).
     #[serde(default)]
     pub fields: std::collections::BTreeMap<String, String>,
     /// Whether to check the key with the provider before storing it (default
@@ -11148,11 +11267,13 @@ pub struct CreateAccountResponse {
     pub label: String,
     /// The canonical provider key.
     pub provider: String,
-    /// The registry id (`opencode:<label>`).
+    /// The registry id (`opencode:<label>` for a key, `claude:<label>` for a
+    /// setup token).
     pub account_id: String,
-    /// The method used (`api_key`).
+    /// The method used (`api_key` or `setup_token`).
     pub method: String,
-    /// The credential kind stored (`static-key`).
+    /// The credential kind stored (`static-key`, or `long-lived-issued-token`
+    /// for a setup token).
     pub credential_kind: String,
     /// How the key was checked.
     pub probe: AccountProbeView,

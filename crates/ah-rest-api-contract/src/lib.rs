@@ -35,6 +35,7 @@ pub mod types;
 pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
+pub mod workflow_run;
 
 pub use account_limits::*;
 pub use ah_domain_types::{
@@ -189,6 +190,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
+            SessionProxySilenceEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,
@@ -661,7 +663,17 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountVaultCredentialState,
             account_limits::AccountLimitsRefreshRecorded,
             account_limits::AccountResetCredits,
-            account_limits::AccountPacing
+            account_limits::AccountPacing,
+            account_limits::AccountLimitEtas,
+            account_limits::AccountLimitEta,
+            account_limits::AccountCredentialFactsUpload,
+            account_limits::AccountLimitsRoster,
+            account_limits::AccountLimitsRosterAccount,
+            account_limits::AccountLimitsDeviceStatus,
+            account_limits::AccountLimitsDeviceCollector,
+            account_limits::AccountLimitsDeviceRefreshing,
+            account_limits::AccountLimitsDeviceRefreshRecord,
+            account_limits::AccountLimitsDeviceStatusUpdated
         ))
     )]
     struct ApiDoc;

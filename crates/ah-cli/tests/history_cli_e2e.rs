@@ -546,7 +546,7 @@ fn ah_mcp_history_serves_the_four_tools_under_the_session_token() {
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "ah-history");
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(4)
+        Some(5)
     );
     let sources = &responses[2]["result"];
     assert_eq!(sources["isError"], false, "{sources}");

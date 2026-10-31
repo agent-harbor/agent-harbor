@@ -1162,6 +1162,42 @@ security_critical_keys! {
         // absent floor: the default is the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[anti_halting.proxy_silence] on_silence` (HD-AREQ2/HD-AREQ3,
+    /// `specs/Halt-Discovery.md` § "Session silence detection" and
+    /// § "Investigation of silent sessions").
+    ///
+    /// `notify` records the silence incident and delivers it. `investigate`
+    /// **launches a new agent session** on a budget, which reads the stalled
+    /// session's evidence and files issues into a repository. A repository's
+    /// own `.agents/config.toml` deciding that a silence spawns agents and
+    /// writes issues is precisely what the monotonic floor exists to bound,
+    /// so only a trusted scope may ask for it.
+    ///
+    /// Settled before H4 ships rather than after: the key is accepted today
+    /// (and reported as not-yet-honoured), and a floor added after the
+    /// behaviour exists would be a floor added after the window it guards.
+    AntiHaltingProxySilenceOnSilence => "anti_halting.proxy_silence.on_silence",
+        Monotonicity::Ladder(&["investigate", "notify"]),
+        // absent floor: `notify` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant adds nothing the lattice does not already say:
+        // `investigate` is unreachable from any untrusted scope either way.
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingProxySilenceOnSilence`]'s
+    /// table.
+    ///
+    /// `[anti_halting]` is read under either spelling
+    /// (`ah_cli::live_anti_halting::ANTI_HALTING_KEBAB_KEY`), and the floor
+    /// matches the **literal** dotted path a layer wrote. One spelling
+    /// declared and the other not would be a floor with a bypass, which is
+    /// worse than no floor: it states a guarantee it does not keep. The
+    /// subsection's own keys accept one spelling each (the serde aliases
+    /// `proxy-silence` / `on-silence` are deliberately absent, and
+    /// `settings_notices` reports them), so these two entries close the set.
+    AntiHaltingProxySilenceOnSilenceKebab => "anti-halting.proxy_silence.on_silence",
+        Monotonicity::Ladder(&["investigate", "notify"]),
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2568,12 +2604,13 @@ mod tests {
         // exclusions.deny-apps, exclusions.deny-urls — SDS15) and 5
         // account-policy keys (allowed-classifications, allowed-organizations,
         // allowed-tags, allowed-repos, denied-repos — Fleet-Account-Repo-Policy
-        // FP3).
+        // FP3) and 2 proxy-silence keys (on_silence, under both the snake and
+        // kebab spellings of the anti_halting table — Halt-Discovery HD-AREQ2).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5,
-            68
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2,
+            70
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 68);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 70);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3143,6 +3180,17 @@ mod tests {
             (K::ScreenActivityPaused, AbsentFloor::LowerScopeStands),
             (K::ScreenActivityDenyApps, AbsentFloor::LowerScopeStands),
             (K::ScreenActivityDenyUrls, AbsentFloor::LowerScopeStands),
+            // Halt Discovery: `notify` is both the default and the safe rung;
+            // `investigate` spawns an agent session and files issues into a
+            // repository.
+            (
+                K::AntiHaltingProxySilenceOnSilence,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AntiHaltingProxySilenceOnSilenceKebab,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -3189,6 +3237,8 @@ mod tests {
                 "breakage-reports.enabled",
                 "credentials.account-limits.fallback-exercise.device-class",
                 "credentials.account-limits.probe.enabled",
+                "anti_halting.proxy_silence.on_silence",
+                "anti-halting.proxy_silence.on_silence",
             ]
         );
         // And the split is observable, not decorative: each half behaves

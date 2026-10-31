@@ -210,7 +210,8 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 | ControlResponse::StopSession(r)
                 | ControlResponse::SendSessionPrompt(r)
                 | ControlResponse::GetSessionDiff(r)
-                | ControlResponse::GetSessionTimeline(r) => r.request_id,
+                | ControlResponse::GetSessionTimeline(r)
+                | ControlResponse::AttachSessionTerminal(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -969,6 +970,59 @@ pub async fn route_session_on_stream(
         &reply.result_json,
     )
     .unwrap_or_else(|e| Err(format!("decode the {what} result: {e}")))
+}
+
+/// Self-Hosted-Fleet M13: ask a running daemon, on a fresh control stream it
+/// will consume, to attach the terminal of `session_id` wherever it runs.
+///
+/// On a `remote` reply the stream is the attached terminal from then on (the
+/// session-socket protocol, as a recorder's socket carries it) and is
+/// returned with the reply; every other reply returns the stream unchanged
+/// and still in request mode, beside the reply. `Err` means the daemon could
+/// not answer (no connection pool, a daemon that predates the request and
+/// closes the connection, a failed stream): behave as if no daemon brokered.
+pub async fn attach_session_terminal_on_stream(
+    mut stream: BoxedIpcStream,
+    session_id: &str,
+    server: Option<&str>,
+    options: &crate::upstream::TerminalAttachOptions,
+) -> std::result::Result<(crate::session_router::SessionRouteReply, BoxedIpcStream), String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::AttachSessionTerminal(
+        ah_core::control_plane_wire::AttachSessionTerminalRequest {
+            request_id,
+            session_id: session_id.as_bytes().to_vec(),
+            server: server.unwrap_or_default().as_bytes().to_vec(),
+            options_json: serde_json::to_vec(options)
+                .map_err(|e| format!("encode the attach options: {e}"))?,
+        },
+    );
+    req.write_to(&mut stream)
+        .await
+        .map_err(|e| format!("write AttachSessionTerminal: {e}"))?;
+    let resp = ControlResponse::read_from(&mut stream)
+        .await
+        .map_err(|e| format!("read the AttachSessionTerminal response: {e}"))?;
+    let reply = match resp {
+        ControlResponse::AttachSessionTerminal(r) if r.request_id == request_id => r,
+        ControlResponse::Error(e) => {
+            return Err(format!(
+                "daemon error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            ));
+        }
+        other => {
+            return Err(format!(
+                "unexpected reply to AttachSessionTerminal: {other:?}"
+            ));
+        }
+    };
+    let reply = serde_json::from_slice::<
+        std::result::Result<crate::session_router::SessionRouteReply, String>,
+    >(&reply.result_json)
+    .unwrap_or_else(|e| Err(format!("decode the AttachSessionTerminal result: {e}")))?;
+    Ok((reply, stream))
 }
 
 /// Federated-Remote-Daemon M2: ask a running daemon, on an already-connected

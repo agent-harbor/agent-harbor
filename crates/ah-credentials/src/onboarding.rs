@@ -279,6 +279,16 @@ pub enum OnboardError {
         /// The label.
         label: String,
     },
+    /// The pasted value is not shaped like the token the provider's tool
+    /// prints; nothing was stored. The message never contains the value.
+    #[error(
+        "the value is not a {provider} setup token (`claude setup-token` prints one that starts \
+         with `sk-ant-`); nothing was stored"
+    )]
+    MalformedToken {
+        /// The provider key.
+        provider: &'static str,
+    },
     /// The label is an alias of another account.
     #[error("'{label}' is already used as an account alias")]
     AliasTaken {
@@ -294,8 +304,10 @@ pub enum OnboardError {
     Credentials(#[from] crate::error::Error),
 }
 
-/// What [`onboard_key`] did.
+/// What [`onboard_key`] did. Serialized as the `--json` object of `ah accounts add`
+/// (`specs/Account-Onboarding.md`: camelCase, e.g. `credentialKind`).
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OnboardOutcome {
     /// The account label.
     pub label: String,
@@ -311,6 +323,135 @@ pub struct OnboardOutcome {
     pub probe: ProbeStatus,
     /// Whether anything was written.
     pub changed: bool,
+}
+
+/// A pre-minted Claude setup token submitted as text (`POST /api/v1/accounts`
+/// with the `setup_token` method and its `token` field). The token is held
+/// only here and never printed: `Debug` redacts it.
+#[derive(Clone)]
+pub struct SetupTokenSubmission {
+    /// The account label (a policy key; keep it stable).
+    pub label: String,
+    /// The `claude setup-token` output.
+    pub token: String,
+    /// Whether a different token already under `label` may be replaced.
+    pub replace: bool,
+}
+
+impl fmt::Debug for SetupTokenSubmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupTokenSubmission")
+            .field("label", &self.label)
+            .field("token", &"<redacted>")
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// The prefix every token `claude setup-token` prints carries.
+const CLAUDE_SETUP_TOKEN_PREFIX: &str = "sk-ant-";
+
+/// Approximate lifetime stamped on a stored setup token (the real expiry is
+/// inside the token; this metadata only drives refresh urgency), the same as
+/// `ah credentials mint` stamps.
+const CLAUDE_SETUP_TOKEN_APPROX_DAYS: i64 = 365;
+
+/// Whether `token` has the shape of a Claude setup token.
+fn looks_like_setup_token(token: &str) -> bool {
+    token.starts_with(CLAUDE_SETUP_TOKEN_PREFIX)
+        && token.len() >= 20
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Store a pre-minted Claude setup token as a shared `LongLivedIssuedToken`
+/// account (`specs/Account-Onboarding.md` OB5, `setup_token` method).
+///
+/// This never runs `claude setup-token`: minting needs the operator's
+/// terminal and browser (`specs/Hard-Credential-Enrollment-and-Transfer.md`
+/// section 1.5.2), so the daemon only accepts a token that was minted
+/// elsewhere. It is not probed (a probe spends model quota; the first use or
+/// `ah credentials verify` checks it), so the outcome is
+/// [`ProbeStatus::Unverified`]. The same token under the label is a no-op
+/// (`changed: false`); a different one is refused unless `replace` is set.
+pub async fn onboard_setup_token(
+    config: &CredentialsConfig,
+    submission: &SetupTokenSubmission,
+) -> Result<OnboardOutcome, OnboardError> {
+    let provider = "claude";
+    let label = submission.label.trim().to_string();
+    let token = submission.token.trim();
+    if token.is_empty() {
+        return Err(OnboardError::MissingField {
+            provider,
+            field: "token".into(),
+            help_url: "https://code.claude.com/docs/en/authentication",
+        });
+    }
+    if !looks_like_setup_token(token) {
+        return Err(OnboardError::MalformedToken { provider });
+    }
+    let expires_at = (Utc::now() + chrono::Duration::days(CLAUDE_SETUP_TOKEN_APPROX_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let payload = crate::login_driver::setup_token_credential_json(
+        &crate::login_driver::CapturedCredential {
+            provider: provider.to_string(),
+            access_token: token.to_string(),
+            expires_at: Some(expires_at),
+            mint_count: None,
+        },
+    );
+
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let existing = registry.find_account_by_name_and_agent(&label, &AgentSoftware::Claude).await;
+    if existing.is_none() && registry.is_alias_taken(&label).await {
+        return Err(OnboardError::AliasTaken { label });
+    }
+    let outcome = |changed: bool| OnboardOutcome {
+        label: label.clone(),
+        provider,
+        account_id: format!("{}:{label}", AgentSoftware::Claude.cli_arg()),
+        method: "setup_token",
+        credential_kind: CredentialKind::LongLivedIssuedToken.as_str(),
+        probe: if changed {
+            ProbeStatus::Unverified
+        } else {
+            ProbeStatus::Unchanged
+        },
+        changed,
+    };
+    if let Some(account) = &existing {
+        if account.encrypted {
+            return Err(crate::error::Error::Encryption(
+                "this account is encrypted; replace it with `ah credentials` instead".into(),
+            )
+            .into());
+        }
+        let stored = crate::storage::read_account_credentials(config, account, None).await.ok();
+        let same = stored
+            .as_ref()
+            .and_then(|stored| stored[crate::login_driver::CLAUDE_SETUP_TOKEN_ENV].as_str())
+            == Some(token);
+        if same {
+            return Ok(outcome(false));
+        }
+        if !submission.replace {
+            return Err(OnboardError::LabelTaken { provider, label });
+        }
+    }
+
+    let mut account =
+        existing.unwrap_or_else(|| Account::new(label.clone(), AgentSoftware::Claude));
+    account.status = AccountStatus::Active;
+    account.last_used = Utc::now();
+    account.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    crate::storage::write_account_credentials(config, &account, &payload, None, None).await?;
+    registry
+        .remove_account_by_name_and_agent(&label, &AgentSoftware::Claude)
+        .await?;
+    registry.add_account(account).await?;
+    registry.save().await?;
+    Ok(outcome(true))
 }
 
 /// The one request the probe makes. A trait so the CLI uses the production
@@ -1174,5 +1315,96 @@ mod tests {
             .await
             .expect("a collector reference");
         assert_eq!(reference.limit_provider, LimitProvider::Moonshot);
+    }
+
+    const SETUP_TOKEN: &str = "sk-ant-oat01-OB5MARKER-pasted-setup-token-0001";
+
+    fn token_submission(label: &str, token: &str, replace: bool) -> SetupTokenSubmission {
+        SetupTokenSubmission {
+            label: label.into(),
+            token: token.into(),
+            replace,
+        }
+    }
+
+    /// OB5 `setup_token`: a pasted token is stored as a shared
+    /// `LongLivedIssuedToken` that classifies the same way; the outcome, its
+    /// JSON and the submission's `Debug` carry no token; the same token again
+    /// changes nothing; a different one needs `replace`.
+    #[tokio::test]
+    async fn a_pasted_setup_token_is_stored_as_a_shared_long_lived_token() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let sub = token_submission("work", SETUP_TOKEN, false);
+
+        let outcome = onboard_setup_token(&config, &sub).await.expect("stored");
+        assert!(outcome.changed);
+        assert_eq!(outcome.account_id, "claude:work");
+        assert_eq!(outcome.method, "setup_token");
+        assert_eq!(outcome.credential_kind, "long-lived-issued-token");
+        assert_eq!(outcome.probe, ProbeStatus::Unverified);
+        let shown = format!(
+            "{outcome:?} {sub:?} {}",
+            serde_json::to_string(&outcome).unwrap()
+        );
+        assert!(!shown.contains("OB5MARKER"), "the token leaked: {shown}");
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("work", &AgentSoftware::Claude)
+            .await
+            .expect("registered");
+        assert_eq!(
+            account.credential_kind,
+            Some(CredentialKind::LongLivedIssuedToken)
+        );
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["CLAUDE_CODE_OAUTH_TOKEN"], SETUP_TOKEN);
+        assert_eq!(
+            CredentialKind::classify_deep(&AgentSoftware::Claude, &stored),
+            CredentialKind::LongLivedIssuedToken,
+            "the registry label and the payload agree"
+        );
+
+        let again = onboard_setup_token(&config, &sub).await.expect("idempotent");
+        assert!(!again.changed);
+        assert_eq!(again.probe, ProbeStatus::Unchanged);
+
+        let other = token_submission("work", "sk-ant-oat01-OB5MARKER-another-token-0002", false);
+        let refused = onboard_setup_token(&config, &other).await.expect_err("label taken");
+        assert!(
+            matches!(refused, OnboardError::LabelTaken { .. }),
+            "{refused:?}"
+        );
+        assert!(!refused.to_string().contains("OB5MARKER"));
+        let replaced = token_submission("work", &other.token, true);
+        assert!(onboard_setup_token(&config, &replaced).await.expect("replaced").changed);
+    }
+
+    /// An empty or malformed value is refused before anything is written, and
+    /// the refusal does not echo it.
+    #[tokio::test]
+    async fn a_blank_or_malformed_setup_token_stores_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let blank = onboard_setup_token(&config, &token_submission("work", "  ", false)).await;
+        assert!(
+            matches!(blank, Err(OnboardError::MissingField { ref field, .. }) if field == "token"),
+            "{blank:?}"
+        );
+        let bad = onboard_setup_token(&config, &token_submission("work", "OB5MARKER-nope", false))
+            .await
+            .expect_err("malformed");
+        assert!(
+            matches!(bad, OnboardError::MalformedToken { .. }),
+            "{bad:?}"
+        );
+        assert!(!bad.to_string().contains("OB5MARKER"));
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        assert!(registry.all_accounts().await.is_empty());
     }
 }

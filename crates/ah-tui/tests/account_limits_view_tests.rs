@@ -87,6 +87,7 @@ fn account(
         last_fallback: None,
         reset_credits: None,
         pacing: None,
+        limit_eta: None,
         created_at_ms: None,
         vault_credentials: Vec::new(),
     }

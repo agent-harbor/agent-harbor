@@ -18,6 +18,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-server/tests/common/recording_proxy.rs"]
 mod recording_proxy;
 
@@ -309,8 +312,9 @@ fn stderr_of(output: &std::process::Output) -> String {
 /// exactly that session — the request arriving on the connection that carries
 /// the daemon's lifecycle feed, the only connection the server ever saw.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_cli_brokering_stops_remote_session_transparently() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("brokered-stop");
     let fleet = Fleet::start(&mut log).await;
     let session = fleet.session.clone();
@@ -348,8 +352,9 @@ async fn test_cli_brokering_stops_remote_session_transparently() {
 /// connected server, with no `--server`: the daemon fetches the diff over its
 /// pooled connection and the CLI prints exactly what the server computes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_cli_brokering_fetches_remote_session_diff() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("brokered-diff");
     let fleet = Fleet::start(&mut log).await;
     let session = fleet.session.clone();
@@ -406,8 +411,9 @@ async fn test_cli_brokering_fetches_remote_session_diff() {
 /// servers that were asked; and once the server is offline, a command for its
 /// session fails with the server's connection status without reaching it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn cli_brokering_prompts_and_explains_unknown_sessions_and_offline_servers() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("brokered-prompt-unknown-offline");
     let fleet = Fleet::start(&mut log).await;
     let session = fleet.session.clone();

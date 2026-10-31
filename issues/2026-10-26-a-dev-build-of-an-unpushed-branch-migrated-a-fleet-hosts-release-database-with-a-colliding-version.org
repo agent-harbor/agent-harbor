@@ -173,6 +173,73 @@
     affected-host process steps of DBISO-M10, and the host is counted there
     without its name.
 
+* Update 2026-10-31 (two hosts repaired on request)
+
+  - The lockout came back on two fleet CI hosts when the fleet moved to the
+    pin =4ee2688b= on 2026-10-30. One of them is this record's host. On both,
+    the daemon degraded. Every interactive =ai --ah-lite= launch aborted with
+    status 134 ("Failed to create local task manager",
+    =crates/ah-tui/src/record.rs=). Non-interactive =-p= launches still
+    worked. Three stores had the shape described above: one migration
+    recorded under a version that a later merge of =origin/agents= into the
+    authoring branch gave to another migration. Each recorded checksum is
+    the full SHA-384 of the pinned migration it names below:
+    - host A, =state.db=, version =20261021000001=: the row is
+      =20261021000300_policy_decision_detail=; the pin has
+      =login_mailbox_channel_state= there. The old number is from
+      =sensitive-data-sources= at =2289962945=, renumbered in its merge
+      =54f594868b=.
+    - host B (this record's), =daemon.sqlite=, version =20261025000100=:
+      the row is =20261027000100_session_prompt_snapshots=; the pin has
+      =imported_sessions_recording_generation= there. The old number is from
+      =enabled-practices=: the name is in =e899860154=, and =0fbdb257c3=
+      renumbers it.
+    - host B, =state.db=, version =20261014000001=: the row is
+      =20261023000200_session_priority=; the pin has =workspace_feed=
+      there. No pushed commit has this name (the branch's first commit,
+      =7f6b51a82d=, numbers it =20261017000001=). It was applied on
+      2026-10-15 from an unpushed tree.
+  - The launch abort comes from the CLI's =state.db=, which
+    =LocalTaskManager= opens through =Database::default_path=. It does not
+    come from =daemon.sqlite=. On host A, =daemon.sqlite= already matched the
+    pin. Only its =state.db=, last written on 2026-10-21, was stale.
+  - No fleet pin had any of the old forms. The 16 fleet pins from
+    =77b3d292e= (2026-10-20) to =4ee2688b= agree on the normalized checksum
+    of every migration file they share. No first-parent =agents= commit has
+    any of the old file names. Mechanism 1 above, a dev build at the release
+    root, is the only way these rows got into the stores. The gates did what
+    their specification says (§ Why the interim gates did not catch it).
+  - Repair. The fleet manager asked for it on 2026-10-31, which replaces the
+    "no manual change" instruction above. =ah db repair= does not exist yet
+    (DBISO-M4 and DBISO-M6 are planned), and a repair landed on =agents=
+    could not run with the pinned build. Each store was therefore repaired
+    by hand. No AH process held the store, and its =.migrate.lock= was held
+    throughout. The steps were:
+    1. Copy the main file, =-wal= and =-shm= beside the store as
+       =<name>.bak-renumber-<UTC timestamp>=.
+    2. Check that the misplaced row's checksum equals the pinned file's.
+    3. In one transaction, apply that pinned file's own =.down.sql= and
+       delete the row.
+    4. On its next open, the pinned build applied every pending migration
+       in version order.
+
+    Undoing the migration lost nothing: each object it dropped was empty
+    (=policy_decision_log=, =sessions= and =session_prompt_snapshots= held
+    no rows). The repair was rehearsed on copies first. After the same
+    forward migration, each repaired copy had exactly the catalog of a fresh
+    database built from the pinned files.
+  - Result. All four stores on the two hosts are at 55 migrations, head
+    =20261030000200=, and match the pin. On both hosts the daemon starts,
+    =ah health --check-agent-credentials=skip= passes, and an interactive
+    launch reaches the agent's prompt.
+  - For the affected-host steps of DBISO-M10: the repaired stores are
+    ordinary stores of the retiring genesis and are reset like any other.
+    The as-found files stay beside them for =ah db import=. In those copies
+    the main file and the =-wal= are byte-identical to the originals; the
+    =-shm= is only the WAL index.
+  - The record stays open. DBISO-M2 is still planned, so a dev build at the
+    release root can do this again.
+
 * Related
 
   - =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=:

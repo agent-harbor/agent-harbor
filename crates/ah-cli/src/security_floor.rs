@@ -45,7 +45,40 @@ use ah_config_types::policy_floor::{
 use config_core::provenance::Provenance;
 use serde_json::Value as Json;
 
-/// Extract the per-scope requested history for every security-critical key.
+/// The `[anti_halting.proxy_silence] on_silence` action that is always safe:
+/// record the incident and deliver it, and launch nothing.
+pub const PROXY_SILENCE_SAFE_ACTION: &str = "notify";
+
+/// Replace `settings.on_silence` with what the policy floor allows.
+///
+/// `investigate` launches an agent session that reads a stalled session's
+/// evidence and files issues into a repository
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions"), so only
+/// a trusted scope may ask for it. The floor has already clamped a
+/// repository's request to `notify`; this writes that answer back over the
+/// value the merged document carried, which is the only copy the launcher
+/// goes on to read.
+pub fn floor_proxy_silence_on_silence(
+    clamped: &ClampedConsumerKeys,
+    settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
+) {
+    let Some(floored) = clamped.proxy_silence_on_silence() else {
+        return;
+    };
+    if floored.trim() != settings.on_silence.trim() {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "security_floor",
+            requested = %settings.on_silence,
+            effective = %floored,
+            "[anti_halting.proxy_silence] on_silence was clamped by the policy floor: only a \
+             trusted scope may make a silence launch an investigating session"
+        );
+        settings.on_silence = floored;
+    }
+}
+
+/// Extract the per-scope requested history for every security-critical key./// Extract the per-scope requested history for every security-critical key.
 ///
 /// The sweep is over [`SecurityCriticalKey::ALL`], so a key added to the closed
 /// set is picked up here with no edit — the alternative (a list in this module)
@@ -381,6 +414,42 @@ impl ClampedConsumerKeys {
     /// distinguishes *"the pin was applied"* from *"projection never happens"*.
     pub fn native_credential_projection(&self) -> FloorVerdict {
         self.boolean_verdict(SecurityCriticalKey::CredentialsNativeProjection)
+    }
+
+    /// The action `[anti_halting.proxy_silence] on_silence` resolves to after
+    /// the floor (HD-AREQ2/HD-AREQ3), or `None` when no layer named one.
+    ///
+    /// Text rather than a [`FloorVerdict`], which carries a bool: this is a
+    /// `Monotonicity::Ladder` key. Both spellings of the `[anti_halting]`
+    /// table are declared keys, and the stricter of the two answers, because
+    /// a layer may write either and the floor matches literal dotted paths.
+    ///
+    /// A non-text effective value for a ladder key is a floor bug, and the
+    /// fail-safe reading of one is the safe rung rather than the request.
+    pub fn proxy_silence_on_silence(&self) -> Option<String> {
+        [
+            SecurityCriticalKey::AntiHaltingProxySilenceOnSilence,
+            SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab,
+        ]
+        .into_iter()
+        .filter_map(|key| match self.report.row(key) {
+            None => None,
+            Some(row) if row.refusal().is_some() => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+            Some(row) => match &row.effective {
+                Some(SecurityValue::Text(action)) => Some(action.clone()),
+                Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+                None => None,
+            },
+        })
+        // Two tables naming different actions is not a shape the floor can
+        // order, so the safe rung wins.
+        .reduce(|a, b| {
+            if a == PROXY_SILENCE_SAFE_ACTION || b == PROXY_SILENCE_SAFE_ACTION {
+                PROXY_SILENCE_SAFE_ACTION.to_string()
+            } else {
+                a
+            }
+        })
     }
 
     /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the

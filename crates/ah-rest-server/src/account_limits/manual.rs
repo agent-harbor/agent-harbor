@@ -177,6 +177,7 @@ impl ManualRefresh {
                     started_at_ms: run.started_at_ms,
                     collector: Some(run.collector.to_string()),
                     trigger: run.trigger.as_str().to_string(),
+                    device_id: None,
                 });
             }
         }
@@ -186,6 +187,7 @@ impl ManualRefresh {
                 started_at_ms: *accepted_at_ms,
                 collector: None,
                 trigger: refresh_trigger::MANUAL.to_string(),
+                device_id: None,
             });
             // The operator's refresh started when its POST was accepted.
             if *accepted_at_ms < entry.started_at_ms {
@@ -439,7 +441,7 @@ impl ManualRefresh {
                     trigger: None,
                     collector: None,
                 }));
-                let outcome = scheduler.run_refresh(prepared).await;
+                let outcome = run_within_host_cap(&scheduler, prepared).await;
                 // Released before the event, so a client that POSTs again on
                 // `refresh_finished` starts a new refresh.
                 this.release(&account_id, &refresh_id);
@@ -462,6 +464,37 @@ impl ManualRefresh {
                 }
             }
         });
+    }
+}
+
+/// How many times one accepted account's refresh waits for a slot of the
+/// per-host cap before it ends `host_cap` (milestone AL44). Each wait lasts
+/// until the minute's oldest call leaves it, at most a minute.
+const HOST_CAP_WAITS: usize = 2;
+
+/// Run an accepted refresh, waiting for the per-host cap rather than
+/// dropping the account (milestone AL44; spec § Refresh scheduler, "Manual
+/// refresh"). The POST checked that a slot was free, but each account was
+/// checked alone: a refresh of all accounts accepts every account of a host
+/// while one slot is free, and the unattended turns take slots meanwhile. So
+/// a run the cap defers waits until a slot frees up (the cap still holds)
+/// and runs again, up to [`HOST_CAP_WAITS`] times; then it ends `host_cap`,
+/// as before, with the time a slot frees up.
+async fn run_within_host_cap(
+    scheduler: &AccountLimitsScheduler,
+    prepared: PreparedRefresh,
+) -> ManualRefreshOutcome {
+    let mut waits = 0;
+    loop {
+        match scheduler.run_refresh(prepared.clone()).await {
+            ManualRefreshOutcome::Refused(RefreshRefusal::HostCap { retry_at_ms })
+                if waits < HOST_CAP_WAITS =>
+            {
+                waits += 1;
+                scheduler.wait_until(retry_at_ms).await;
+            }
+            outcome => return outcome,
+        }
     }
 }
 
@@ -542,6 +575,8 @@ pub fn last_refresh_view(record: &LastRefresh) -> AccountLastRefresh {
                 called: attempt.called,
             })
             .collect(),
+        // The routes fill the daemon's own device (milestone AL39).
+        device_id: None,
     }
 }
 

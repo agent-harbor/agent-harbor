@@ -1,0 +1,53 @@
+#+TITLE: =ah session participants= and =snapshots= print nothing, with success, for an attached session that keeps no snapshots
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: the fleet's pinned ah 0.6.16 (agent-harbor 4ee2688b), against an interactive =ai --ah-lite claude= session; reproduced on agent-harbor d64b90934f (debug =ah= built from origin/agents)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (get_session_participants, list_session_fs_snapshots), crates/ah-rest-api-contract/src/types.rs (SessionRoster), crates/ah-server/src/direct_upstream.rs, crates/ah-cli/src/session_cmd.rs
+  :END:
+
+* Observed
+
+  For an interactive direct session launched with =--fs-snapshots disable=,
+  with its own terminal attached on its machine and a read-only
+  =ah session attach <id> --read-only --server hub= connected from another
+  machine:
+
+  - =ah session participants <id>=, on the host and with =--server hub=:
+    no output, exit 0.
+  - =ah session snapshots <id>=, on the host and with =--server hub=: no
+    output, exit 0.
+
+* Expected
+
+  - specs/Session-Sharing.md (REST table) defines
+    =GET /api/v1/sessions/{id}/participants= as the "Live roster (viewers +
+    suggesters + drivers + agents)", and specs/CLI/session.md says
+    =ah session participants= "lists the live roster (viewers, suggesters,
+    drivers, agents)". specs/Multi-Participant-Sessions.md § "Roster
+    lifecycle": "The Owner is always in the roster." So the owner and both
+    attachments (the owner's terminal, the read-only viewer) should be listed.
+  - An empty result says that it is empty and why, for example "no
+    snapshots: filesystem snapshots are disabled for this session". Not
+    specified for these two commands. Proposed: the precedent of
+    =ah session logs= (specs/CLI/session.md), which says on stderr that a
+    session has no log output yet instead of printing nothing.
+
+* Evidence
+
+  The topology of crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs, with
+  the session launched interactively in a private tmux server and the
+  read-only attach running in a second tmux window.
+
+* Root cause
+
+  - =get_session_participants= builds the roster from recorded participant
+    events (=SessionRoster::from_events=) alone. Those are written only for
+    message deliverers (drive joins, suggestions, attributed deliveries). No
+    attachment, and not the owner, ever writes one, so a session nobody
+    co-drove has an empty roster. For a direct session the hub reads its own
+    copy of the uploaded events and knows nothing of the origin's terminals.
+  - The CLI prints one line per item and nothing for an empty list, for both
+    commands.

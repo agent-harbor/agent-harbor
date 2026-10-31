@@ -2,12 +2,14 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL31 in
+> **Status:** ☐ Planned. Milestones AL1-AL43 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
 > verified against `agents` @ `c7326da697` on 2026-10-21, and re-checked
-> against `agents` @ `65e7af5401` when the AL0 review was applied.
+> against `agents` @ `65e7af5401` when the AL0 review was applied. The
+> hub as the source of truth (AL39-AL43, operator decision of 2026-10-30)
+> is planned; see [Hub as the source of truth](#hub-as-the-source-of-truth).
 
 ## Overview
 
@@ -33,10 +35,14 @@ This spec defines an **account limits dashboard**:
   that already pass through the LLM proxy) to expensive (paced headless
   browser scraping);
 - a **refresh scheduler** in the daemon;
-- **synchronization** of observations from every device of the operator to
-  their self-hosted Agent Harbor server;
-- four **surfaces** over the same data: REST, the CLI, the WebUI and the
-  Electron app.
+- **synchronization** of observations from every collection point of the
+  operator (devices, executors, the remote proxy) to the **hub**, their
+  self-hosted Agent Harbor server;
+- five **surfaces** over the same data: REST, the CLI, the TUI (☐ AL43),
+  the WebUI and the Electron app. ☐ From AL39-AL43 every surface pulls the fleet-wide
+  view from the hub, which is the source of truth, and falls back to a
+  marked local copy when the hub cannot be reached
+  ([Hub as the source of truth](#hub-as-the-source-of-truth)).
 
 It is the reading side of the account-selection machinery in
 [Credentials-Management.md](Credentials-Management.md). The same windows
@@ -64,6 +70,13 @@ wait-out, which today read the merged snapshot.
   the automation host and its profiles.
 - [CLI/credentials.md](CLI/credentials.md): CLI syntax for
   `ah credentials`.
+- [CLI/account-limits.md](CLI/account-limits.md): CLI syntax for
+  `ah account-limits` (AL34; ☐ from AL42 it reads the fleet view from the hub).
+- [TUI-PRD.md](TUI-PRD.md): the `ah tui` dashboard, which gains a limits
+  page (started by AL35, ☐ AL43, [TUI limits page](#tui-limits-page)).
+- [Docs-Site-PRD.md](Docs-Site-PRD.md) (glossary, "Central Hub") and
+  [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md): the hub, which this spec
+  also calls "the server" (see [The hub](#the-hub)).
 
 ## Implementation Status
 
@@ -95,7 +108,13 @@ wait-out, which today read the merged snapshot.
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. Open: the element the operator questioned (Open Question 23) and the NEEDS-LIVE check                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Hub view completeness (facts, roster, device status)    | ⚠     | AL39 implemented (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status` and the acknowledgement's `accepted` (`hub_partial` against an older hub), executor facts, push on every local write (debounced 250 ms), the hub's tables (migration `20261031000100_account_limit_hub_view`), its roster-union listing and `device_id` on device-local fields, `device_status_updated`. The `just` recipe leg and the live steps have not run yet. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Hub-view reader, daemon relay and the local fallback    | ☐      | AL40: `ah_account_limits_hub` (`HubViewReader`), the daemon's read-through relay of the four read routes, the `view` object and event, `hub-timeout`, `fallback-max-age`, `refresh_pushed`. See [Pull: every display surface from the hub](#pull-every-display-surface-from-the-hub) and [The local fallback copy](#the-local-fallback-copy)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| WebUI and Electron on the hub view                      | ☐      | AL41: the view line and fallback banner (`toViewLine`), `device_status_updated`, notifications from the fleet stream with an origin switch as a baseline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| CLI `ah account-limits` on the hub view                 | ☐      | AL42: [CLI/account-limits.md](CLI/account-limits.md) (the verb itself exists since AL34, reading the local daemon); `ah credentials status` reads through the same reader and gains `--hub`, `--local`, `--no-fallback`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream; AL35 started its view module                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## Goals `[status:proposed]`
 
@@ -132,22 +151,38 @@ it. Rationale: stale limit data is worse than none, because it misleads
 selection and the operator. Observed: with refresh enabled and no operator
 action, the observed time of each window advances while the daemon runs.
 
-### AL-AREQ4: Queryable through REST, the CLI, the WebUI and the Electron app
+### AL-AREQ4: Queryable through REST, the CLI, the TUI, the WebUI and the Electron app
 
-The same data is available through the REST API, the `ah` CLI, the WebUI
-and the Electron app. Rationale: agents and scripts consume REST and the
-CLI; the operator reads the WebUI and the desktop app. Observed: the four
-surfaces show the same values for the same account at the same moment.
+The same data is available through the REST API, the `ah` CLI, the `ah tui`
+dashboard, the WebUI and the Electron app. Rationale: agents and scripts
+consume REST and the CLI; the operator reads the TUI, the WebUI and the
+desktop app. Observed: the five surfaces show the same values for the same
+account at the same moment, on any device, because each reads them from the
+hub.
+
+Amended 2026-10-30 (operator decision; see
+[Hub as the source of truth](#hub-as-the-source-of-truth)): the TUI joins
+the surfaces, and "the same values at the same moment" now holds across
+devices, not only on one device.
 
 ### AL-AREQ5: Observations from every device reach one place
 
-Usage observed on any of the operator's devices (the workstation daemon, the
-fleet executors, the remote LLM proxy) is merged on the operator's
-self-hosted Agent Harbor server. Every device shows the merged state when it
-can reach the server, and its own last known state when it cannot.
+Usage observed at any collection point of the operator (each device daemon,
+each fleet executor, the remote LLM proxy) is pushed to the operator's
+**hub**, their self-hosted Agent Harbor server, and merged there. The hub is
+the source of truth: every display surface pulls the fleet-wide view from
+it. When the hub cannot be reached, a surface shows the device's local
+copy, marked as such with its time, and never as the hub's view.
 Rationale: an account used on executor A changes what the workstation should
-choose. Observed: a usage spike recorded on an executor appears on the
-workstation's dashboard.
+choose, and two surfaces that read two different copies disagree. Observed:
+a usage spike recorded on an executor appears on the workstation's
+dashboard, CLI and TUI; with the hub stopped, each of them says that it
+shows the local copy and as of when.
+
+Amended 2026-10-30 (operator decision): it said that every device shows the
+merged state it last pulled, and its own last known state offline. The
+operator accepted the cost of the new wording: there is no purely offline
+fleet view, and a display read costs a round trip to the hub.
 
 ### AL-AREQ6: No secret on any surface
 
@@ -896,7 +931,13 @@ never stored:
   "reset at <time>; not observed since". They show `used_percent` as
   _presumed_ 0, and `status` is `unknown` until a new observation arrives.
   This is what lets the dashboard answer "available now?" correctly for an
-  account nobody has used since its reset.
+  account nobody has used since its reset. A refresh that reads the window
+  again ends the presumption: from AL44 a reading that says no instance is
+  open (nothing used, no reset time: the Claude usage API's answer between
+  windows) replaces the rolled-over row under the merge rule's _idle_
+  instance ([Merge rule](#multi-device-synchronization)), so the row is
+  fresh at 0 % rather than presumed. Whether the dashboard should show the
+  presumed 0 at all is Open Question 23.
 - **fresh**: neither of the above, and
   `now - observed_at <= freshness_budget(row)`.
 - **stale**: neither of the above, and older than that budget. The values
@@ -1029,6 +1070,35 @@ window's start is not known.
 Ties fall to `account_id` in every order. The chosen order is a per-browser preference, kept in
 `localStorage` under `agent-harbor.account-limits.sort` like the WebUI's theme. A value the page
 does not know reads as the default.
+
+**The ETA to a limit (AL44, operator request 2026-10-30).** From the same inputs as the score, the
+dashboard says when a window runs out at the current burn rate. It is defined per window, for the
+account-wide `rolling_5h` and `weekly` windows (`ah_account_limits::limit_eta` and `limit_etas`,
+beside `pacing` in `crates/ah-account-limits/src/pacing.rs`). With `u`, `L` and `start` as above
+for that window (a `weekly` window with no stated length is 7 days long):
+
+```text
+elapsed   = max(now - start, 60 000 ms)      (the score's one-minute floor)
+exhausted = start + elapsed / u              (the burn since the window opened, extended to 100 %)
+```
+
+- **`exhausts_at`** with `at_ms = exhausted` when `exhausted < reset_at`: the window runs out
+  before it resets. Since `u < 1` below depletion and `elapsed >= now - start`, `exhausted` is
+  never before `now`. The projection is rounded to the millisecond, so one that lands on the reset
+  within floating-point error is the reset.
+- **`not_before_reset`** when `exhausted >= reset_at`: the window resets first. A reading observed
+  after its own reset (not presumed rolled over) is here too.
+- **`limited`** with `at_ms = reset_at` (or none, when the provider gave no reset) for a depleted
+  window (`limited`, or at least 100 % used).
+- **`idle`** when `u = 0`, a rolled-over window's presumed 0 included: there is no burn to project.
+- **`unknown`** for a window with no `used_percent`, or a share without a `reset_at` or a known
+  length: its start, and so its rate, is not known.
+
+REST serves it as `limit_eta: {rolling_5h?: {state, at_ms}, weekly?: {state, at_ms}}` beside
+`pacing` ([REST API](#rest-api)). The WebUI view model evaluates the same arithmetic at render time
+(`limitEtaOf`), as it does the score, and the shared vectors
+`crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json` are checked by the tests of both.
+The dense table shows it under each bar ([WebUI dashboard](#webui-dashboard)).
 
 **Cross-reference: account selection.** Credential selection uses the same pacing metric:
 [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
@@ -2047,6 +2117,8 @@ browser-enabled = false
 agent-screen-enabled = false
 # Sync with a server from the [servers.<name>] catalog (see Multi-device).
 # Read from the user configuration only, and a catalog name, never a URL (AL16).
+# From AL40 it also names the hub every display surface reads (see Hub as the
+# source of truth, which adds hub-timeout and fallback-max-age).
 sync-server = ""               # empty = no sync
 # Staleness-triggered refresh (AL25): a stale reading is refreshed through
 # the account's quota-free path, whether or not refresh-enabled is on.
@@ -2136,6 +2208,35 @@ own reading, so fresh proxy observations do not suppress the call. An expired
 access token ends as `awaiting_agent_refresh`; nothing renews it. A second
 POST for an account whose refresh is still running answers that refresh's
 id. A server has no scheduler, so its refresh routes answer `503`.
+
+**An accepted refresh waits for the per-host cap (AL44).** The POST checks
+each account alone against the cap of the current minute without taking a
+slot, so "Refresh all" accepts every account of a host while one slot is
+free, and the unattended turns take slots meanwhile. The background task
+runs the accepted accounts one after another; when the cap defers one
+(`host_cap` at run time), the task waits until the minute's oldest call
+leaves it and runs that account again, up to two waits (each at most a
+minute), and only then ends it `host_cap` with the time a slot frees up.
+The cap itself still holds: no more than six calls reach a host in any
+minute. Before AL44 an account deferred at run time ended `host_cap` at
+once, so with more than six accounts on one host (every Claude account
+shares `api.anthropic.com`) "Refresh all" left the rest stale, and the
+outcome showed only inside each row's closed detail. A POST made while the
+minute's cap is already spent still answers `409 host_cap` (one account) or
+lists the account in `skipped` (all accounts), as before.
+
+**Refresh all, per row (AL44).** Every account that "Refresh all" does not
+refresh says so in its own row, not only in its detail: an account the
+POST skipped (`no_collector`, `credential_unavailable`, `backoff`,
+`host_cap`, a sign-out stop) and an account whose refresh ended without
+reading anything show a short reason in the row's Data cell ("no refresh
+path", "backing off until 14:32"), with the full sentence of its outcome
+line on hover and to assistive technology; an account that is accepted but
+still waits for its turn reads "queued". An account the refresh read shows
+its new reading and age. The 120 s result timeout of a queued account runs
+from the last progress of its refresh (any of its accounts starting or
+finishing), and from its own `refresh_started` once it starts, so a long
+"Refresh all" does not time out the accounts at its end.
 
 #### Staleness-triggered refresh and the setup-token probe
 
@@ -2812,6 +2913,14 @@ constraint (BI-AREQ2) in this subsystem's terms:
 
 Serves: AL-AREQ5.
 
+This section describes the push from every collection point to the server,
+which [Hub as the source of truth](#hub-as-the-source-of-truth) calls the
+**hub**, and the device's pull of the hub's rows into its local store. Both stay.
+What changes with that section (☐ AL39-AL43) is the display: surfaces stop
+reading the device's merged copy and read the hub, and the copy becomes
+selection's input and the surfaces' marked fallback. The "Offline" behaviour
+below is today's, until AL40.
+
 **Who observes.**
 
 - The workstation daemon observes through its proxies, its scheduler and
@@ -2986,7 +3095,11 @@ account_id, window or credential-facts fields, observed_at_raw_ms,
 reset_basis}`. The batch carries `sent_at_ms`. A batch holds at most 500
 observations. The server applies a batch in one transaction, and
 acknowledges it only after commit. `observation_id` is unique, so a replayed
-batch is a no-op.
+batch is a no-op. As built (AL16, AL17) a batch element is a window
+observation; from AL39 the credential-facts rows, the registry roster and the
+device status travel as the batch's own optional members, not as elements
+(see
+[Push: every collection point to the hub](#push-every-collection-point-to-the-hub)).
 
 **Clock skew.** Every merge, on the server and on every device, compares
 times on the server's clock, so that all of them pick the same latest row
@@ -3071,6 +3184,33 @@ component by component:
      `ceiling(row)`;
    - any other row with a `reset_at` takes the smaller of its reset bucket
      and `ceiling(row)`;
+   - an **idle** row (AL44), a reading of the provider's usage API (source
+     `provider_api`) that is not limited, with `used_percent` exactly 0 and
+     no `reset_at`, takes `ceiling(row) - 1`, its observation's own bucket.
+     Such a reading says that no instance of the window is open (the Claude
+     usage API answers `{"utilization": 0.0, "resets_at": null}` between
+     windows; a usage API states a reset whenever an instance is open). A
+     0 % reading without a reset from any other source is not idle: a header,
+     a page or an agent's screen may state no reset for a running window
+     (the Grok page never states one), and were its 0 % idle it would outrank
+     every later share of that source, however much newer. No key avoids
+     that for an idle row: it must outrank a rolled-over row, which outranks
+     a share without a reset, so it cannot also rank below a newer such
+     share. Every instance that had already reset when it was observed is
+     at most that bucket, so it replaces a rolled-over row on component 2;
+     an instance whose reset falls in a later bucket, and a live limited row
+     within its own bucket, keep their row. Exactly: an idle row replaces a
+     row observed after it only when that row is neither live limited nor
+     idle and either has no `reset_at` or resets in a bucket before the
+     idle row's observation bucket; so a delayed idle reading never hides a
+     newer live limited or idle row, or a newer reading of a window that was
+     still open when the idle reading was taken. Like a row with a reset
+     time, an idle row outranks every row that takes `i64::MIN` (a share
+     with no `reset_at`), whichever was observed first. An idle row lifts a
+     live limited row only when it is observed at or after the end `E` of
+     the limited row's observation bucket. Before AL44 such a reading
+     took `i64::MIN`, so a refresh that read the window idle reported `ok`
+     and left the rolled-over row in place, presumed and then stale;
    - any other row without a `reset_at` takes the lowest instance (`i64::MIN`),
      so it never replaces a row that has a reset time or is live limited.
 
@@ -3114,10 +3254,12 @@ component by component:
    outranks a later reading that is not live limited only when that
    reading's `reset_at` is before `E`, and such a reading has rolled over
    by `E`, or when it has no `reset_at` at all (the rule for rows without
-   a reset time above). Every later reading whose `reset_at` is at or
-   after `E` outranks `L`, and every reading of the next window instance is
-   one: its reset is at least one bucket after `L`'s observation. So does
-   every newer live limited reading. The case this costs is a limit that
+   a reset time above), unless it is an idle reading observed at or after
+   `E` (AL44). Every later reading whose `reset_at` is at or after `E`
+   outranks `L`, and so does every later idle reading observed at or after
+   `E`. Every reading of the next window instance has such a reset: it is
+   at least one bucket after `L`'s observation. Every newer live limited
+   reading outranks `L` too. The case this costs is a limit that
    lifts without a reset (a rejection the provider withdraws): the later
    `ok` readings of the same instance stay hidden until the instance
    resets.
@@ -3156,12 +3298,19 @@ row first.
 On reconnect it pushes from `last_acked_local_seq + 1` and pulls since its
 cursor. A device with no `sync-server` shows only local data and says so.
 
+☐ From AL40 the surfaces show this copy only as the
+[local fallback](#the-local-fallback-copy): with the hub's name and the
+copy's time, `view.origin` `local_fallback`, and only this device's own rows
+once the copy is older than `fallback-max-age`.
+
 **Sync status (AL16).** The daemon's list carries `sync_status`
 (`AccountLimitsSyncStatus`: `state` `local`, `connecting`, `connected` or
 `unreachable`; `server`, the catalog name; `last_sync_at_ms`;
 `unreachable_since_ms`, the first failure in a row; `reason` from a fixed
 vocabulary: `unreachable`, `refused`, `device_identity_required`,
-`not_configured`, `local_store`, never response text). A server's list, the
+`not_configured`, `local_store`, and with `connected` `hub_partial` (AL39: the hub
+stores this device's windows but none of its facts, roster or status), never
+response text). A server's list, the
 CLI's offline reading and an older daemon's list omit it. The SSE stream
 sends a `sync_status` event when the state, the server, the reason or the
 outage start changes, and every 30 s while `connected`, so a client's "last
@@ -3174,6 +3323,466 @@ device observed recently is therefore not polled again. The recommended
 setup enables `refresh-enabled` on one device per account: the one that
 holds the account's browser profile, usually the workstation. Every device
 records passively.
+
+### Hub as the source of truth
+
+> **Status:** ⚠ In progress. Operator decision of 2026-10-30 (approved;
+> relayed by the subscription campaign's manager); milestones AL39-AL43. AL39
+> (the push: facts, roster, device status, push on write, the hub's listing)
+> is implemented; the pull (AL40-AL43) is not.
+
+Serves: AL-AREQ4, AL-AREQ5, AL-AREQ6.
+
+Up to AL32 every collection point pushes its observations to the server,
+and every display surface reads **its own device daemon**: the daemon's
+store holds this device's rows merged with the rows it last pulled from the
+server ([Multi-device synchronization](#multi-device-synchronization)). Two
+surfaces on two devices can therefore show different values for the same
+account at the same moment, each as current as its own last pull.
+
+The decision changes the read side only:
+
+- **Push (unchanged in direction).** Every collection point (each device
+  daemon, each executor, the remote proxy) pushes its limit observations to
+  the hub. AL39 completes what is pushed: credential facts, the registry's
+  accounts and the device's collector state travel too, so the hub's view
+  is not poorer than a daemon's.
+- **Pull (new).** Every display surface (REST consumers, the WebUI, the
+  Electron app, the CLI and the TUI) reads the fleet-wide view **from the
+  hub**. The hub is the source of truth.
+- **The local copy stays.** The device daemon keeps pulling the hub's rows
+  into its store (AL16). That copy serves two readers: selection and the
+  rate-limit wait-out (AL9), which must work offline and are not display
+  surfaces, and the **local fallback** of every display surface when the
+  hub cannot be reached (below).
+
+**The trade-off.** A display surface now needs the hub to show the fleet
+view: there is no purely offline fleet view, and every first read costs a
+round trip to the hub instead of a read of the local database. The
+mitigation is the [local fallback copy](#the-local-fallback-copy), which is
+always marked as such and never presented as the hub's view.
+
+#### The hub
+
+The **hub** is the Agent Harbor server that a device's
+`credentials.account-limits.sync-server` names from the user
+configuration's `[servers.<name>]` catalog: an `ah server start`
+deployment, the open server that runs the same `ah-rest-server` and
+`ah-local-db` code as the daemon ([Assumptions](#assumptions)).
+[Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) calls the same process "the
+hub", and the glossary of [Docs-Site-PRD.md](Docs-Site-PRD.md) calls it the
+"Central Hub".
+
+Naming: earlier sections of this spec call it "the server", "the sync
+server" and "the operator's self-hosted Agent Harbor server". They are all
+the hub. "Server" stays where a sentence is about any `ah-rest-server`
+(the daemon's or the hub's), and "the daemon" is always the device's own.
+
+- **One hub per operator.** A device reads and writes the one hub its
+  `sync-server` names. The CLI may name another catalog entry with
+  `--hub <NAME>` for one run; it is always a catalog name, never a URL
+  (AL16: only a catalog entry carries the hub's credential, and a URL would
+  let a repository's configuration choose where the operator's account
+  names go).
+- **No hub.** A device whose `sync-server` is empty has no fleet view. Its
+  surfaces show the local store, marked `local_only`, as today.
+- **A hosted deployment is not a hub yet.** The real-hosted branch
+  classifies the account-limit tables as unserved, and a hosted executor
+  gateway stores no executor report
+  ([issue](../issues/2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org)).
+  A catalog entry that points at one answers the reads with `404` or `503`,
+  which the readers treat as `unsupported` (see
+  [Failure modes](#failure-modes)). Whether the hosted service becomes a
+  hub is Open Question 16.
+
+#### Push: every collection point to the hub
+
+The paths of [Multi-device synchronization](#multi-device-synchronization)
+stay as built. AL39 adds what a fleet view needs and today's push leaves
+out.
+
+| Collection point                             | Path (as built)                                                                                                   | Added by AL39                                                                          |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Device daemon (workstation)                  | `POST /api/v1/account-limits/observations:batch` with its named per-client key and `X-AH-Device-Id` (AL16)        | `facts`, `roster` and `device_status` in the batch; a push on every local write        |
+| Executor (enrolled)                          | `ReportAccountLimitObservations` on its SVID-authenticated QUIC connection, the REST batch as a JSON value (AL17) | `facts` in the batch; no roster (an executor holds no registry) and no `device_status` |
+| Remote proxy (`serve-remote`)                | The batch route with a proxy service token, `account-limits:write` (AL17, sink (c))                               | Nothing: the proxy reports windows only                                                |
+| Session proxies of a device (sinks (a), (b)) | Into the device's own store, then pushed by that device's daemon                                                  | Nothing                                                                                |
+
+**What was missing before AL39.** § Batch payload said a batch element carries
+"window or credential-facts fields". As built by AL16 and AL17 a batch carried
+window observations only (`AccountLimitObservationsBatch.observations` and
+`refreshed`, contract `crates/ah-rest-api-contract/src/account_limits.rs`),
+so no device's credential expiry reached the hub. The hub also listed only
+the accounts it held rows for, because it holds no credential registry: a
+registry account with no reading yet ("no data yet") was not on the hub.
+And the collector state, the in-flight refreshes and the refresh records
+were kept per device and served by that device's daemon alone. The facts
+gap was recorded as an issue (`2026-10-30-account-limit-sync-batches-carry-no-credential-facts`),
+which AL39 closed.
+
+**The batch grows three optional members** (all additive; each omitted when
+empty):
+
+- **`facts`**: the device's own `account_credential_facts` rows that the hub
+  has not acknowledged, at most 500 per batch, in the shape of
+  `AccountCredentialFacts` without `device_id` (the hub takes the device
+  from the credential, as for windows). Facts are latest-per
+  `(account_id, device_id)` and are not merged across devices (§ Merge
+  rule), so the hub stores each as the device's latest row by the facts'
+  merge key; a replay is a no-op. An executor sends the facts of the
+  credentials it holds, stored under `executor:<executor id>`.
+- **`roster`**: `{accounts: [{account_id, agent, name, created_at_ms?}]}`,
+  the device daemon's registry accounts (names and agents only; never a
+  credential), sent whole when it changed since the hub last acknowledged
+  it and at least every 10 minutes. The hub keeps the latest roster per
+  device and replaces it whole. A roster names at most 2000 accounts.
+- **`device_status`**: `{collectors: [...], refreshing: [...],
+last_refresh: [...]}`, this device's `collectors[]` rows, in-flight
+  refreshes and refresh records (§ REST API, AL10, AL25, AL26) for the
+  accounts it serves, sent when they change. The hub keeps the latest per
+  device and does not keep history. A `refreshing` entry the device has not
+  restated for 2 minutes is dropped, so a device that went away leaves no
+  refresh "in flight" for ever.
+
+The acknowledgement gains `accepted: ["facts", "roster", "device_status"]`,
+the members the hub stored. A hub older than AL39 ignores unknown members
+and names none, so the device keeps sending windows only and its sync
+status says `hub_partial` (§ Failure modes).
+
+**Push on write.** The AL16 worker runs a round every 5 s. From AL39 it is
+also woken by every local write (debounced 250 ms), so a reading recorded on
+a device reaches the hub in about one round trip, not up to 5 s later.
+Under the display-from-the-hub model, this device's own readings appear on
+its own dashboard only after the hub has them, which is why the push has to
+be prompt. The 5 s round stays as the floor that retries and pulls.
+
+**Which accounts the hub lists.** When at least one device has sent a
+roster, the hub lists exactly the union of the devices' latest rosters (the
+daemon's registry rule, § REST API, "Which accounts are listed", applied to
+the fleet). An account no current roster names is not listed; its rows stay
+stored. With no roster at all (every device older than AL39) the hub lists
+every account it holds rows for, as today. `created_at_ms` is the earliest
+any roster states. Whether an account removed on one device but still
+registered on another should be listed is Open Question 19.
+
+**Device-local fields gain a device.** `collectors[]` entries, `refreshing`
+and `last_refresh` / `last_fallback` gain an optional `device_id` (additive;
+a daemon fills its own). The hub serves every device's entries; a client
+that predates the field reads the first entry as before.
+
+**As implemented (AL39).** The contract is `AccountLimitObservationsBatch`'s
+`facts` (`AccountCredentialFactsUpload`), `roster` (`AccountLimitsRoster`) and
+`device_status` (`AccountLimitsDeviceStatus`), and the acknowledgement's
+`accepted`; the executor's `AccountLimitObservationsReported` carries
+`accepted` too. Where the text above left a choice open, it was made so:
+
+- **A facts row names its account and its observation.** A batch member
+  is not an element of an account, so each `facts` row carries `account_id`,
+  and `observation_id`, which the facts' merge key compares (§ Merge rule);
+  without it the hub could not tell a replay from a newer row of the same
+  time. `observed_at_ms` is stored as sent: facts are compared only with
+  facts of the same device, on that device's clock.
+- **What each sender may push.** A credential bound to a device pushes every
+  member; an executor's report `facts` only (a `roster` or `device_status`
+  is `bad_request` and stores nothing); a proxy service token's batch, and a
+  session token's (the daemon's own proxies, sink (b), which report windows
+  only), carrying any member is `403` and stores nothing, its windows
+  neither. Every member is validated before anything is stored, and the
+  windows, the facts, the roster and the status are stored in one
+  transaction (`AccountLimitStore::record_batch_with`).
+- **The hub's tables** (migration `20261031000100_account_limit_hub_view`,
+  both backends): `account_limit_device_rosters` and
+  `account_limit_device_status`, the latest per `(org_id, device_id)` as JSON
+  lists in the contract's shapes, each with the time the hub stored it. An
+  empty roster is a device with no accounts, still a roster. Facts go to
+  `account_credential_facts` under the credential's device.
+- **The 2 minutes.** The hub serves a device's `refreshing` entries only
+  while its status is at most 2 minutes old; a device restates its status
+  every 30 s while a refresh runs, besides whenever it changes.
+- **Which accounts.** A hub that also holds a registry of its own (the
+  `ah server start` hub has the registry of its host) counts it as its own
+  roster: with any roster stored, it lists the union of the rosters and its
+  registry, and `created_at_ms` is the earliest any of them states. Without
+  a roster it lists as before AL39: its registry's accounts when it holds
+  one, else every account it holds rows for.
+- **One `refreshing`, one `last_refresh` per account.** These fields hold
+  one value, so the hub serves the newest any device stated (by
+  `started_at_ms`, by `finished_at_ms`), with its `device_id`; a daemon
+  that both refreshes and receives pushes keeps the newer of its own and the
+  pushed one. `collectors[]` lists this server's own rows, with its device,
+  then every pushed row.
+- **The sender.** The AL16 worker (`account_limits::sync::SyncWorker`) sends
+  the members after the windows of each round: this device's own facts that
+  the hub has not acknowledged since the daemon started (a restart sends each
+  once more, and the hub stores a replay once), in batches of at most 500;
+  the roster (`DaemonMembers`, the registry's names and agents; none when
+  the registry cannot be read, since an empty roster would drop the
+  device's accounts from the list); and the status (its collector rows, and the
+  scheduler's in-flight refreshes and records). A hub that names a carried
+  member as not accepted gets the windows only, the status says `connected`
+  with the reason `hub_partial`, and the members are offered again after
+  10 minutes. The executor's worker has no `DaemonMembers`: it sends its
+  windows and its facts.
+- **Push on write.** The worker subscribes to its database's change
+  notification (`Database::watch_account_limit_changes`: this process's
+  writes at once, another process's within a second). A wake-up waits
+  250 ms, coalesces the burst, and pushes without pulling; the round (5 s,
+  or the backoff after a failure, during which wake-ups wait) still pulls.
+  A push that finds nothing to send makes no request, so the worker's own
+  cursor writes cost one quiet pass.
+- **The stream** sends `device_status_updated` when a device's entries for
+  an account change, one event per device naming the accounts.
+
+#### Pull: every display surface from the hub
+
+| Surface                                            | How it pulls the hub                                                                                                                   | Hub credential held by                                   |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| REST consumers of a device (agents, scripts)       | The daemon's `/api/v1/account-limits*` reads become a **read-through relay** to the hub (below); `?view=local` asks for the local copy | The daemon                                               |
+| REST consumers of the hub                          | The hub's own routes, with a REST credential of the hub                                                                                | The consumer                                             |
+| WebUI (`ah webui` on a device)                     | Unchanged client code: it reads the daemon, whose answer is the hub's view                                                             | The daemon                                               |
+| WebUI served by the hub                            | Reads the hub's own store; `view.origin` is `hub`                                                                                      | -                                                        |
+| Electron app                                       | The WebUI above, and its notifications read the daemon's (relayed) event stream                                                        | The daemon                                               |
+| CLI (`ah account-limits`, `ah credentials status`) | Directly from the hub, through the hub-view reader                                                                                     | The CLI process (`server_access::resolve_server_access`) |
+| TUI (`ah tui`)                                     | Directly from the hub, through the same reader                                                                                         | The TUI process                                          |
+
+**One rule decides direct or relayed.** A Rust process that can resolve the
+catalog entry's credential itself (the CLI, the TUI, the daemon) pulls the
+hub directly. A surface that runs in a browser or an Electron renderer pulls
+through the device daemon, because the hub's credential must never enter a
+renderer ([Sensitive-Data-Sources.md § SDS5](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)):
+a renderer holds only the daemon's GUI token or WebUI cookie, as today.
+
+**The hub-view reader.** One Rust module, `ah_account_limits_hub` (a new
+crate, so that the daemon, `ah-cli` and `ah-tui` share it without depending
+on each other), implements the pull and the fallback once:
+
+- `HubViewReader::list`, `account`, `history` and `events` read the hub's
+  routes with the catalog credential, within `hub-timeout`;
+- on a [failure](#failure-modes) they read the local copy instead (through a
+  `LocalCopy` trait: the daemon's store in the daemon; the daemon's routes
+  with `?view=local`, else the daemon database read-only, in the CLI and the
+  TUI) and mark the answer;
+- every answer carries the [`view`](#the-view-object) object, and no answer
+  leaves the reader without one.
+
+It is milestone AL33's hub source (handed to this campaign by the
+subscription-model campaign) and the second implementation behind the two
+client seams that campaign built: `credentials::status::DaemonConnection`,
+which `ah credentials status` and `ah account-limits` share (AL34), and
+`ah_tui::account_limits::AccountLimitsApi`, the TUI page's one `list()`
+(AL35). AL42 and AL43 implement them over `HubViewReader`; neither seam names a
+transport, so the verbs and the page change no rendering code to move.
+
+**The daemon's relay.** While its `sync-server` names a hub, the daemon
+answers `GET /account-limits`, `GET /account-limits/{account_id}`,
+`GET /account-limits/{account_id}/history` and `GET /account-limits/events`
+through its `HubViewReader`. Its rules:
+
+- The caller authenticates to the daemon exactly as today (SDS5 data
+  endpoint); the daemon calls the hub with **its own** catalog credential.
+  The caller's credential is never forwarded, and the relay takes no target
+  from the request: it reads only the hub the user configuration names, so
+  it cannot be pointed elsewhere.
+- The query parameters the route defines (`provider`, `agent`, `sort`,
+  `changed_since`, the history range) are validated by the daemon and
+  forwarded; `view=local` is handled by the daemon and never forwarded.
+- The hub's answer is decoded into the contract types and re-encoded, never
+  passed through as bytes, and is refused beyond 8 MiB. A field the
+  contract does not have does not reach the caller.
+- The refresh `POST`s stay the daemon's own: the scheduler runs on devices
+  ([Refresh scheduler](#refresh-scheduler)); the hub has none and answers
+  them `503`. A manual refresh is an action on this device, and its result
+  reaches the display through the hub (below).
+- A daemon without a `sync-server` serves its local store, marked
+  `local_only`.
+
+**What selection reads.** Selection, the wait-out and the scheduler's due
+times keep reading the device's local store (AL9, § Refresh scheduler,
+"Avoiding duplicate polling"). They are not display surfaces, they must not
+wait on a network round trip, and they must work while the hub is away.
+
+#### The hub's fleet view API
+
+The hub serves the routes of [§ REST API](#rest-api) in the shapes defined
+there. No new read route is added:
+
+| Route on the hub                                  | What the fleet view adds                                                                                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/account-limits`                      | Every device's windows merged (§ Merge rule), every device's facts, the roster union, every device's `device_status`, and `view`                |
+| `GET /api/v1/account-limits/{account_id}`         | The same for one account, with `view`                                                                                                           |
+| `GET /api/v1/account-limits/{account_id}/history` | Every device's stored history of the window (the hub keeps every pushed observation, pruned to the AL18 tiers), with `view`                     |
+| `GET /api/v1/account-limits/events`               | SSE as on the daemon, with `view` events; `window_updated` and `credentials_updated` for every device's writes; `device_status_updated` (below) |
+| `POST /api/v1/account-limits/observations:batch`  | The `facts`, `roster` and `device_status` members (above)                                                                                       |
+| `GET /api/v1/account-limits/sync/windows`         | Unchanged: what a device pulls into its local copy (AL16)                                                                                       |
+
+`device_status_updated` (`{device_id, accounts: [account_id], now_ms}`)
+tells a client that a device's collector state, in-flight refreshes or
+refresh records changed; the client re-reads those accounts, or applies the
+`refreshing` marks it carries (`refresh_started` and `refresh_finished` stay
+events of the daemon that ran the refresh).
+
+##### The `view` object
+
+Every list, one-account answer, history answer and SSE `snapshot` carries
+`view`, and the stream sends a `view` event whenever it changes:
+
+| Field                      | Meaning                                                                                                                                                                    |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `origin`                   | `hub` (the hub's answer), `local_fallback` (the hub was configured and could not be read), `local` (the caller asked for the local copy), `local_only` (no hub configured) |
+| `hub`                      | The hub's catalog name, when one is configured (never its URL)                                                                                                             |
+| `as_of_ms`                 | `hub`: the hub's `now_ms`. Otherwise the last time the local copy merged the hub's rows (`last_sync_at_ms`), or `null` when it never has                                   |
+| `hub_unreachable_since_ms` | `local_fallback`: the first failure of the current outage                                                                                                                  |
+| `reason`                   | From a fixed vocabulary, never response text: `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`                          |
+| `scope`                    | `fleet` (the merged copy) or `own_device` (only this device's rows: the copy is older than `fallback-max-age`)                                                             |
+
+The hub itself serves `{origin: "hub", as_of_ms}`; the reader adds `hub`.
+`view` replaces nothing: `sync_status` (AL16) still says whether **this
+device's own readings** reach the hub, which a hub view cannot show (see
+"The hub answers, but this device's push fails" below). A client of a
+daemon older than AL40 receives no `view` and treats the answer as `local`.
+
+#### Real-time updates
+
+- **The hub's stream.** `GET /api/v1/account-limits/events` on the hub is
+  the same route as on the daemon; its change detection works on both
+  backends (§ REST API, "Change detection for SSE"), so a pushed batch
+  reaches every subscriber within about a second of its commit.
+- **The relay.** The daemon keeps one upstream subscription to the hub
+  while at least one local subscriber is connected, however many there
+  are, and fans its events out. It adds its own action events
+  (`refresh_started`, `refresh_finished`, `refresh_recorded`, and the new
+  `refresh_pushed` below), which belong to this device.
+- **Direct readers.** The CLI's `--watch` and the TUI subscribe to the
+  hub's stream themselves.
+- **A refresh's result.** After a manual refresh, the daemon wakes its sync
+  worker, and sends `refresh_pushed` (`{refresh_id, account_id, acked,
+now_ms}`) once the hub has acknowledged the refresh's rows (`acked:
+true`), or once the push failed (`false`). The new reading then arrives
+  as the hub's `window_updated`. `ah credentials status --refresh` waits for
+  `refresh_pushed` before it reads the hub, bounded by its timeout.
+- **Expected latency.** A reading recorded on any collection point reaches
+  every connected surface in about the push round trip, plus up to a second
+  of the hub's change detection, plus the relay's hop: about 2 s on a LAN or
+  tailnet. The 5 s floor of the push round bounds it at about 7 s when the
+  write-triggered push is missed. Today a reading of another device takes
+  up to two 5 s rounds (its push, then this device's pull).
+
+#### The local fallback copy
+
+The fallback is the device daemon's own store: this device's rows, merged
+with the rows the AL16 pull last brought from the hub.
+
+- **When it is used.** Only when the hub is configured and its read
+  [fails](#failure-modes): it cannot be reached, it does not answer within
+  `hub-timeout` (default 3 s), it refuses the credential, it answers `5xx`,
+  or it does not serve the routes. Never because the hub's answer is
+  unwelcome: a hub's `404` for one account is the answer, not a reason to
+  fall back. And on request: `--local` on the CLI, `?view=local` on REST.
+- **How it is marked.** `view.origin` is `local_fallback` (or `local`), on
+  every answer and in the stream. Every surface shows a line that cannot be
+  mistaken for the hub's view, naming the hub and the copy's time:
+  - WebUI and Electron: a warning banner above the table, "Hub hub-a
+    unreachable since 13:02; showing this device's local copy as of 12:58";
+  - CLI: the same line on stderr, and exit status 3 (below);
+  - TUI: the same line in the page's header, in the warning style and with
+    the words, never by color alone.
+- **Its staleness bound.** `fallback-max-age` (default 24 h). While the
+  copy's last merge with the hub is younger, the fallback is the merged
+  fleet copy (`scope: fleet`), and each row keeps its own `device_id` and
+  freshness. When it is older, or the copy never merged the hub's rows, the
+  fallback shows **only this device's own rows** (`scope: own_device`),
+  which are current, and the line says so: "Hub hub-a unreachable since
+  Tuesday 13:02; showing this device's own readings only (the fleet copy
+  is older than 24 h)". Other devices' readings that old would mislead more
+  than they inform (AL-AREQ3).
+- **What it lacks.** The copy holds other devices' windows only (the AL16
+  pull carries windows), so in the fallback other devices' credential
+  facts, collector state and refreshes are absent; this device's are
+  present. The surfaces do not invent them.
+- **Never presented as the hub's view.** The reader sets `view` before an
+  answer leaves it, the relay never re-labels it, and the surfaces render
+  the line for every origin but `hub`. A JSON consumer reads
+  `view.origin`. The tests assert that no fallback answer, frame or CLI
+  output lacks the mark.
+- **Recovery.** After a failure the reader re-tries the hub in the
+  background (1 s, 2 s, 4 s, … up to 30 s, as AL16's worker) and serves the
+  fallback at once in the meantime, so only the first read after a failure
+  waits for the timeout. When the hub answers again, a stream sends a `view`
+  event and a fresh `snapshot` from the hub.
+
+#### Failure modes
+
+| Situation                                                                            | `view` and what the surface does                                                                                                                                                     |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Hub not reachable (connect refused, no route, DNS)                                   | `local_fallback`, `unreachable`                                                                                                                                                      |
+| No answer within `hub-timeout`; stream silent for 45 s (three keep-alives)           | `local_fallback`, `timeout`                                                                                                                                                          |
+| Hub refuses the credential (`401`, `403`)                                            | `local_fallback`, `refused`; the line names the catalog entry and `ah login`, never the response text                                                                                |
+| Hub `5xx`                                                                            | `local_fallback`, `unavailable`                                                                                                                                                      |
+| The catalog entry does not serve the account-limit routes (`404` on the list, `503`) | `local_fallback`, `unsupported` (a hosted deployment today)                                                                                                                          |
+| No hub configured                                                                    | `local_only`, `not_configured`: "This device's data only (no hub configured)"                                                                                                        |
+| The hub answers, but this device's push fails                                        | `hub`, with `sync_status` `unreachable` or `refused`: "This device's readings have not reached hub hub-a since 13:02". The hub's view is shown as it is; local rows are not overlaid |
+| The hub predates AL39 (ack names no `accepted` member)                               | `hub`; `sync_status.reason` `hub_partial`: "Hub hub-a does not store credential expiry or refresh state; update it"                                                                  |
+| The daemon is not running (CLI, TUI)                                                 | No effect on the hub read. The fallback reads the daemon database read-only                                                                                                          |
+| Neither the hub nor a local copy can be read                                         | The surface says so; the CLI exits 4                                                                                                                                                 |
+
+#### Authorization and scope
+
+- **Who may read the fleet view.** The hub's reads are SDS5 data endpoints
+  of the `account-limits` source, as on the daemon: a validated REST
+  credential of the hub (a named per-client API key, an `ah login` session,
+  the catalog entry's key), or, on the hub host, its GUI token and WebUI
+  cookie. A device's named key, which AL16 binds to its device for writes,
+  reads the whole fleet view, as its sync pull already reads every device's
+  windows today.
+- **Scope.** Every query is scoped to the credential's organization (the
+  tenant middleware). On the single-user OSS hub that is the operator's
+  whole fleet: every device, executor and proxy that pushed.
+- **Who may not.** An executor reads nothing: it pushes over QUIC and shows
+  no dashboard (AL17). A proxy service token with `account-limits:write`
+  writes and reads nothing. An agent session token reads only with the
+  `account-limits` grant, which none has by default.
+- **Who may push what.** `facts`, `roster` and `device_status` are accepted
+  only from a credential bound to a device (a named key with its
+  `X-AH-Device-Id`, AL16) or from an executor's SVID identity (`facts`
+  only); a proxy service token's batch that carries them is refused `403`
+  and stores nothing. An executor's report that carries `roster` or
+  `device_status` is refused `bad_request` and stores nothing. The device
+  always comes from the credential.
+
+#### Security
+
+AL-AREQ6 holds on every new path:
+
+- The hub credential stays in the processes that resolved it (the daemon,
+  the CLI, the TUI). It is never sent to a renderer, never in `view` (which
+  names the catalog entry, not its URL or key) and never logged.
+- `roster` carries account ids, agents, names and creation times;
+  `device_status` the existing collector, refresh and outcome fields. None
+  can carry a token, a cookie or a seed, and `reason` and `detail` values
+  come from fixed vocabularies.
+- The relay re-encodes typed values and forwards no caller credential and
+  no caller-chosen target.
+- The tests that scan every response, SSE frame and synchronization
+  payload for seeded secret byte strings extend to the relay's answers, the
+  new batch members, the `ExecutorControl` report with facts, and the
+  output of `ah account-limits` and the TUI page.
+
+#### Configuration
+
+```toml
+[credentials.account-limits]
+# The hub (see "The hub"): a [servers.<name>] catalog name, read from the user
+# configuration only; empty = no hub (local_only). Unchanged from AL16.
+sync-server = ""
+# How long a display read waits for the hub before it serves the local copy.
+hub-timeout = "3s"
+# The oldest fleet copy the fallback shows; older, it shows this device's own rows.
+fallback-max-age = "24h"
+```
+
+`hub-timeout` and `fallback-max-age` choose no destination, so any
+configuration scope may set them. The key keeps its AL16 name; whether it
+should be renamed is Open Question 21.
 
 ### REST API
 
@@ -3222,7 +3831,7 @@ this daemon reached also carries `last_refresh` and, when one fell back,
 `last_fallback`: `{finished_at_ms, trigger, served_by?, source?, outcome,
 windows, fell_back, attempts: [{collector, source, outcome, error_code?,
 called}]}`, in the list, the one-account route and the SSE `snapshot`; a
-server never has them. `refresh_started` of an unattended run also names
+server with no scheduler has only those its devices pushed (AL39). `refresh_started` of an unattended run also names
 its `collector`, and the stream sends `refresh_recorded` (`{account_id,
 last_refresh, last_fallback?, now_ms}`) after every refresh that called a
 path (after its `refresh_finished`, for an operator's refresh).
@@ -3248,6 +3857,27 @@ open (the WebUI) evaluates the rule at its own render time, since the expected s
 the clock and `window_updated` carries windows only. The `sort` query parameter is unchanged; the
 underutilization order is the WebUI's, and a client orders by `pacing` itself.
 
+From AL44 ([The ETA to a limit](#pacing-and-the-underutilization-score)) every account also
+carries `limit_eta: {rolling_5h?: {state, at_ms}, weekly?: {state, at_ms}}`
+(`ah_account_limits::limit_etas` over its windows as served, at the response's `now_ms`), beside
+`pacing`, in the list, the one-account route and the SSE `snapshot`. `state` is `exhausts_at`,
+`not_before_reset`, `limited`, `idle` or `unknown`; `at_ms` is the projected exhaustion of
+`exhausts_at` and the reset of `limited`, else `null`. A window the account does not report is
+left out. The field is optional on the wire: a server that predates AL44 omits it, and a client
+evaluates the same rule over `windows` (the WebUI always does, at its render time, for the reason
+given for `pacing`).
+
+From AL39 (✓) and AL40 (☐) ([Hub as the source of truth](#hub-as-the-source-of-truth)): ☐ AL40: the list, the
+one-account route, the history route and the SSE `snapshot` carry `view` (`{origin, hub?,
+as_of_ms, hub_unreachable_since_ms?, reason?, scope}`; [The `view` object](#the-view-object)), and
+the stream sends `view` when it changes. A device daemon whose `sync-server` names a hub answers
+these four reads from the hub (a read-through relay) and accepts `view=local` for its local copy.
+✓ AL39: the hub's list adds every device's credential facts, the union of the devices' rosters and every
+device's collector state, in-flight refreshes and refresh records, which gain an optional
+`device_id`; its stream adds `device_status_updated` (and, ☐ AL40, a device daemon's adds
+`refresh_pushed`). The batch route gains the optional `facts`, `roster` and `device_status`
+members, and its acknowledgement `accepted`. Every addition is optional on the wire.
+
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
 **Change detection for SSE.** The proxy writes observations straight into
@@ -3259,7 +3889,7 @@ SQLite's `PRAGMA data_version` on a connection of its own (it changes when
 another connection commits;
 <https://www.sqlite.org/pragma.html#pragma_data_version>). On Postgres the
 watcher compares a digest of the `xmin` of every row of the windows,
-facts and collector tables (the writing transaction's id: row counts with
+facts and collector tables (and, AL39, the hub's device rosters and statuses) (the writing transaction's id: row counts with
 `MAX(updated_at_ms)` would miss an update stamped no later than the
 maximum, because `updated_at_ms` is the writer's clock). One watcher runs per
 database however many subscribe (`ah_local_db::account_limit_changes`). On a
@@ -3430,7 +4060,7 @@ The command is **`ah credentials status`**. It fits the existing
 `ah credentials` group, where the domain spec places account and telemetry
 commands, and the naming of `encrypt-status` and `email-forwarding status`.
 A new top-level `ah accounts` would split one domain across two command
-trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md):
+trees. The syntax goes in [CLI/credentials.md](CLI/credentials.md).
 
 **`ah account-limits` (milestone AL34)** serves the same view under a verb of its
 own, because "what are my limits" is its own question and this command
@@ -3441,6 +4071,18 @@ are identical by construction, and a test pins the mapping. The reading path
 keeps its one seam — the daemon connection — which milestone AL33 switches to
 the fleet hub, so both verbs move to the merged fleet view together. Whether
 this command keeps its limits table afterwards is open (AL34).
+
+☐ The operator decision of 2026-10-30 makes `ah account-limits` the
+dashboard's own read verb, pulled from the hub (AL42; see
+[`ah account-limits`](#ah-account-limits) below). The reasoning above still
+holds for credential management: `ah account-limits` manages nothing. It
+is named as its REST path (`/api/v1/account-limits`) and its WebUI route
+(`/portal/account-limits`) are. `ah credentials status` stays the
+credential-centric view, with `--refresh` and `--history`.
+`ah accounts` ([Account-Onboarding.md](Account-Onboarding.md)) stays the
+front door for adding accounts.
+
+The syntax of `ah credentials status`:
 
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]
@@ -3634,6 +4276,25 @@ leaves a live token behind. A credits window prints its balance
 percentage. With no daemon, a database that has no account limits store yet
 is an error that says so; the reader never migrates it.
 
+☐ **Transport from AL42.** `ah credentials status` is a display surface,
+so it reads the hub through the hub-view reader
+([Pull](#pull-every-display-surface-from-the-hub)): directly, with the
+catalog entry's credential, not through the daemon. The daemon is no
+longer started for a plain read; the paragraph above becomes the fallback
+path. When the hub cannot be read, the command reads the local copy (the
+daemon's routes with `view=local`, else the daemon database read-only, as
+above), prints the fallback line on stderr ("Hub hub-a unreachable since
+13:02; showing this device's local copy as of 12:58") and exits 3, as
+`ah account-limits` does. The AL16 sync line becomes the view line. It
+gains `--hub <NAME>`, `--local` and `--no-fallback` with the meanings of
+[CLI/account-limits.md](CLI/account-limits.md). `--refresh` still asks the
+**local daemon**, whose scheduler is the one that refreshes (starting it as
+today), waits for each account's `refresh_finished` and then for
+`refresh_pushed`, and only then reads the hub, so the printed view holds
+the refreshed reading. `--history` reads the hub's history route, which
+holds every device's readings. The single-account view and the badges are
+unchanged; their facts now come from every device.
+
 **`ah credentials refresh-usage`** stays as a compatibility alias for
 `ah credentials status --refresh [ACCOUNT]`. Its foreground loop is removed.
 The `--once` flag is accepted and ignored. A manual pass no longer requires
@@ -3641,6 +4302,56 @@ the opt-in (milestone AL11 resolved the issue that recorded the old
 behaviour).
 `ah credentials verify --json` keeps its `usage` object, now read from the
 store.
+
+#### `ah account-limits`
+
+⚠ Built by AL34 as the same view as `ah credentials status`, reading the
+local daemon (above). ☐ AL42 (operator decision of 2026-10-30) makes it the
+dashboard on the command line: the fleet view, pulled from the hub. Its
+syntax, options and exit codes are in
+[CLI/account-limits.md](CLI/account-limits.md); this section states its
+design.
+
+- **The form stays AL34's.** `ah account-limits [ACCOUNT] [OPTIONS]`: no
+  ACCOUNT prints the table, an ACCOUNT the one-account detail, and
+  `ACCOUNT --history <WINDOW>` the window's stored history. Every form
+  reads the hub through the hub-view reader, with `--hub <NAME>` (a catalog
+  name, never a URL) or else `credentials.account-limits.sync-server`. The
+  reader is the hub implementation of the seam AL34 kept,
+  `credentials::status::DaemonConnection`, so `ah credentials status`
+  moves to the hub with it.
+- **The same table as the WebUI.** The table prints the
+  [dense table](#webui-dashboard)'s columns in its order (ACCOUNT, 5H,
+  WEEKLY, RESETS, BANKABLE, DATA), sorted by default by the
+  [5-hour underutilization score](#pacing-and-the-underutilization-score),
+  evaluated at the command's clock as the WebUI evaluates it at its render
+  time. `--sort` offers the WebUI's other orders besides AL34's
+  `availability` and `provider`. The ideal-burn marker is printed in words:
+  a 5H or WEEKLY cell reads `42% under` or `61% over` (the used share
+  against `expected_pct`), `100% full` for a depleted window, so the
+  comparison never rests on color. This is where the verb stops being
+  byte-identical to `ah credentials status` in its table (its `--json`
+  stays the shared REST shape, with `view`); whether it should is Open
+  Question 22.
+- **The detail** prints the row detail: every window with its status,
+  absolute reset, raw numbers, pace, source and device; the banked resets;
+  the availability; every device's collector state and last refresh; the
+  credential badges of `ah credentials status`.
+- **Real time.** `--watch` subscribes to the hub's event stream and redraws
+  on every event and every second (countdowns and the pacing move with the
+  clock). With `--json` it prints NDJSON events, `view` among them.
+- **The fallback.** As every surface: the local copy when the hub cannot be
+  read, marked on stderr and in `view`, with a distinct exit status (3), so
+  a script cannot mistake it for the hub's view. `--local` reads the local
+  copy on purpose (exit 0); `--no-fallback` never reads it (exit 4 when the
+  hub cannot be read).
+- **Refresh.** `--refresh` (AL34, from `ah credentials status`) stays an
+  action of this device's scheduler: it asks the **local daemon** (starting
+  it, as today), waits for `refresh_finished` and `refresh_pushed`, and
+  then reads the hub, as `ah credentials status --refresh` does
+  ("Transport from AL42" above). A plain read never starts the daemon: it
+  needs the daemon only as a source of the local copy, which it can also
+  read from the database.
 
 ### WebUI dashboard
 
@@ -3671,30 +4382,61 @@ The page shows:
   provider and by state (available, limited, signed out, stale).
 - **Dense table (AL28, AL-WEBUI-DENSE, operator requirement 2026-10-26).** One compact row per
   account, information first. The row's columns, most important first:
-  1. **Account**: the name, the agent as a badge, then the provider label and the plan when
-     known.
-  2. **5h limit**: a bar of the account-wide `rolling_5h` window's used share, the numeric
-     percentage, and the **ideal-burn marker**, a vertical line at `expected_pct = elapsed /
-length × 100`. The fill is green at or left of the marker (under ideal burn) and amber right
-     of it (over). A depleted window is drawn full and red.
+  1. **Account**: the provider's **icon** (AL44), then the name, and under it the agent as a
+     badge and the plan when known. The icon replaces the provider label to save width: a
+     rounded monogram badge in a per-provider hue (`Cl` Claude subscription, `CG` ChatGPT / Codex,
+     `GC` Gemini Code Assist, `Co` GitHub Copilot, …; the view model's `providerMark`), never a
+     provider's logo or other brand artwork. Its accessible name and hover text are the provider
+     label (`role="img"`, `aria-label`, `title`), and a provider without a mark gets a neutral
+     grey badge with the first letters of its id.
+  2. **5h limit**: a bar of the account-wide `rolling_5h` window's used share and the
+     **ideal-burn marker**, a vertical line at `expected_pct = elapsed / length × 100`. The fill is
+     green at or left of the marker (under ideal burn) and amber right of it (over). A depleted
+     window is drawn full and red. From AL44 no percentage is printed beside the bar (the bar
+     shows the consumption): the share stays in the meter's `aria-valuenow`, its value text and
+     hover text, and in the row detail. Under the bar, the window's **ETA to its limit**
+     ([The ETA to a limit](#pacing-and-the-underutilization-score)) in a compact phrase:
+     "limit in ~1h40m" (`exhausts_at`; amber), "ok until reset" (`not_before_reset`), "limited"
+     (`limited`; red), "idle" (`idle`), and nothing for `unknown`; the absolute time is on
+     hover ("At this rate the 5h limit is reached at Thu 15:00").
   3. **Weekly limit**: the same, for the account-wide `weekly` window.
   4. **Resets in**: the compact time to the 5-hour and the weekly reset (`2h14m`, `3d6h`), with
-     the clock time on hover.
-  5. **Bankable**: the card field `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`,
-     `1 available`, `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale
-     reading `stale`. With no reading the column tells two cases apart (the card field
+     the friendly absolute time on hover.
+  5. **Resets** (named "Bankable" before AL44; the operator's rename): the card field
+     `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`, `1 available`,
+     `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale reading
+     `stale`. With no reading the column tells two cases apart (the card field
      `bankableSupported`): a provider without the feature (any but Claude and Codex) shows a
-     greyed dash titled "This provider reports no bankable resets", and a Claude or Codex account
+     greyed dash titled "This provider reports no reset count", and a Claude or Codex account
      whose count was not observed yet shows a plain dash titled "No reset count observed yet"
-     (the feature is there; the reading is not yet).
-  6. **Data**: freshness, age and source of the newest reading (`fresh · 3m ago · proxy`), or
-     "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the stream).
+     (the feature is there; the reading is not yet). The test ids (`account-limits-bankable-…`)
+     and the card field names keep the AL27 word.
+  6. **Data**: freshness and age of the newest reading, then its source (`fresh · 3m ago ·
+proxy`), or "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the
+     stream). The dot is green for fresh, amber with the word "stale" for stale, red for held,
+     grey for "reset since". From AL44 a manual refresh's result for the row shows here too: an
+     account "Refresh all" skipped or could not refresh reads its short reason, and an accepted
+     account still waiting for its turn reads "queued" ([Refresh scheduler](#refresh-scheduler),
+     "Refresh all, per row").
+
+  **Times (AL44).** No raw timestamp appears on the page: a time is relative ("in 3h 10m",
+  "2d ago", the compact `2h14m` in the table), and its absolute form is a friendly local time,
+  in the browser's time zone, on hover and in the detail: "15:00" today, "Thu 15:00" within the
+  coming or past week, "Oct 31, 09:30" beyond it, and "Oct 21, 2025" with a year other than the
+  current one. A credential factor's enrolment date and an implausibly distant expiry read the
+  same way.
+
+  **Style (AL44).** The table uses the portal's design tokens only. Its header is small
+  uppercase muted text on the inset surface, rows have even padding and hover with the hover
+  surface, numbers are tabular, and the bars are 6 px rounded tracks of the same width with a
+  1 px marker, legible in both themes. The open row's detail sits on the inset surface with its
+  sections in two columns from `md` up.
 
   The row's colors always come with words: each bar is a `role="meter"` whose value text says
   "5h limit 42% used, ideal burn 50% by now (under ideal burn)". **Responsive collapse**, least
   important first: below `lg` the Data column drops its source, below `md` the Data column goes
-  and its dot moves into the Account cell, and below `sm` the provider and plan line goes. The
-  bars, the reset times and the bankable count stay. On the narrowest screens the table scrolls
+  and its dot moves into the Account cell, and below `sm` the agent and plan line goes. The
+  bars, the reset times and the Resets count stay. On the narrowest screens the table scrolls
   sideways inside its frame.
 
 - **Row detail (accordion; AL28).** The account's name is a button (`aria-expanded`,
@@ -3779,6 +4521,25 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
   The view model's `toSyncLine` words it, from the list's `sync_status` and
   the SSE `sync_status` event. `ah credentials status` prints the same line
   on stderr above the table (and in a `--watch` redraw), never into `--json`.
+- ☐ **The view line (AL41, [Hub as the source of truth](#hub-as-the-source-of-truth)).**
+  The page's data is the hub's view, read through the daemon's relay; the
+  page's requests do not change. The header line is then worded from `view`
+  (the view model's `toViewLine`, which replaces `toSyncLine` as the
+  header): "Fleet view from hub hub-a · live" for `hub`; for
+  `local_fallback` a warning banner, not a quiet line, "Hub hub-a
+  unreachable since 13:02; showing this device's local copy as of 12:58"
+  (or "… this device's own readings only (the fleet copy is older than
+  24 h)" for `scope: own_device`); "This device's data only (no hub
+  configured)" for `local_only`. The banner is a `role="status"` region, so
+  a switch is announced, and a `view` event replaces it in place. The AL16
+  `sync_status` stays as a second line only when this device's own
+  readings are not reaching the hub ("This device's readings have not
+  reached hub hub-a since 13:02"). `device_status_updated` updates the
+  "Refreshing…" marks and the refresh lines of every device's refreshes;
+  the detail names the device that refreshed ("Last refresh 2m ago on
+  dev-desk via provider API"). A Refresh press still posts to the daemon,
+  and its outcome line waits for `refresh_pushed` before it says the
+  reading is in ("Refreshed; the hub has it").
 - **Link from the Credentials page (AL7).** Each account row on the existing page
   links to its card here, and shows `limits_summary`.
 - **Sign-in notice.** A WebUI that has not signed in (`401
@@ -3886,6 +4647,76 @@ AL21 adds the entry points and the notifications:
 
   The notifications are an Electron feature, so they fire only while the
   app runs. Tier 1, which is always resident, does not read the stream.
+
+☐ **On the hub view (AL41).** The window shows the WebUI, so it shows the
+hub's view and the view line with no Electron code. The notifications read
+the daemon's stream, which relays the hub's from AL40, so a pinned account
+that reaches its limit on an executor or another workstation notifies on
+this desktop too. A `view` event that changes the origin (the hub lost, or
+back) is followed by a fresh `snapshot`, which is a baseline, like a
+reconnect: switching between the hub's view and the local copy never
+notifies. The token rule is unchanged: the main process holds only the
+daemon's GUI token; the hub's credential stays in the daemon.
+
+### TUI limits page
+
+☐ Planned (AL43, operator decision of 2026-10-30). Serves: AL-AREQ1,
+AL-AREQ4, AL-AREQ5.
+
+The `ah tui` dashboard ([TUI-PRD.md](TUI-PRD.md)) gets a native page for
+the account limits, with live data from the hub. It is a page of
+`ah tui dashboard`, not a separate command. AL35 started it: the view
+module `ah_tui::account_limits` (the `AccountLimitsApi` seam, the
+`AccountLimitRow` projection, `rows_of`, the key map and the pure render)
+exists, not yet reachable. AL43 makes it reachable, implements its
+`AccountLimitsApi` over the hub-view reader and adds what follows.
+
+- **Reaching it.** A header button "Limits", next to "Analytics" and
+  "Settings", and a new action `keys:open-account-limits`
+  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md); AL43 picks its
+  default binding among keys no draft text area consumes).
+  `keys:dismiss-overlay` returns to the task feed.
+- **Data.** The page reads the hub through the hub-view reader
+  ([Pull](#pull-every-display-surface-from-the-hub)), directly, with the
+  catalog entry's credential: the hub that
+  `credentials.account-limits.sync-server` names. It reads the list once
+  and then follows the hub's `GET /api/v1/account-limits/events`, applying `window_updated`,
+  `credentials_updated`, `device_status_updated` and `view` in place, as the
+  WebUI does. Reconnects use the reader's backoff. It never asks for a
+  refresh.
+- **Columns and order.** The WebUI dense table's columns, in its order, and
+  the same rules ([WebUI dashboard](#webui-dashboard), "Dense table"):
+  Account (with the agent and, when known, the plan), 5h limit, Weekly
+  limit, Resets in, Bankable, Data. The default order is the
+  [5-hour underutilization score](#pacing-and-the-underutilization-score)
+  through the same `ah_account_limits::pacing` code the REST server uses,
+  evaluated at each redraw; a sort key cycles through the WebUI's other
+  orders, and the choice is kept with the TUI's other per-user state.
+- **Bars in a terminal.** A 5h or Weekly cell is a bar of eighth-block
+  characters with the ideal-burn marker drawn as `│` at `expected_pct`, the
+  percentage after it, and a word when the colors are unavailable
+  (`under`, `over`, `full`). Like the WebUI, color always comes with a word
+  or a glyph.
+- **Narrow terminals.** The columns drop in the WebUI's collapse order,
+  least important first (the Data column's source, then the Data column,
+  then the provider and plan), and the bars, reset times and the bankable
+  count stay.
+- **Row detail.** Enter opens the selected row's detail below it (one open
+  at a time, as the accordion): every window with its status and absolute
+  reset, the raw numbers, the pace, the banked resets, the availability,
+  every device's collector state and last refresh, and the credential
+  badges.
+- **Clock.** A one-second tick redraws the countdowns and re-evaluates the
+  pacing; it does not re-read the hub.
+- **The fallback mark.** The page's header line is the view line of
+  [The local fallback copy](#the-local-fallback-copy): "Fleet view from hub
+  hub-a · live", or, in the warning style and with the words, "Hub hub-a
+  unreachable since 13:02; showing this device's local copy as of 12:58".
+  A `view` change redraws it at once. With no hub configured it reads
+  "This device's data only (no hub configured)".
+- **No secret.** The page renders the contract types through a view model
+  that has no field for a token, cookie or seed, and its rendered frames
+  are scanned for seeded secrets in its tests.
 
 ### Tests and fixtures
 
@@ -4221,9 +5052,97 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
     Storing it would need a column (it is no window value), and Codex shows it only for the
     signed-in account. Proposed: leave it unstored until a surface needs it.
 
+Items 16 to 22 came with the operator decision of 2026-10-30
+([Hub as the source of truth](#hub-as-the-source-of-truth)). The decision
+itself (push to the hub, display from the hub, a marked local fallback) is
+taken; these are the parts it left open.
+
+16. **Decision Needed: the hosted service as a hub.** The real-hosted branch
+    serves no account-limit table and its executor gateway stores no
+    executor report
+    ([issue](../issues/2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org)),
+    so an operator whose fleet is enrolled with the hosted service has no
+    hub for account limits and every surface shows `local_only` or the
+    fallback.
+    - Option A (proposed): the hub is a self-hosted `ah server start` for
+      now; a catalog entry of the hosted service is `unsupported`, said in
+      plain words on every surface.
+    - Option B: the hosted service serves the tables per organization,
+      under its posture rules for operator-private metadata (account names
+      and aliases are often email addresses). That is a platform decision
+      (`platform/specs`), not this spec's.
+17. **Decision Needed: the fallback's staleness bound.** Proposed:
+    `fallback-max-age` 24 h, beyond which the fallback shows only this
+    device's own rows. The operator may prefer a shorter bound (other
+    devices' 5-hour windows are meaningless after 5 h), a per-window-kind
+    bound (5 h for `rolling_5h`, 7 d for `weekly`), or keeping every row and
+    relying on each row's own `stale` mark.
+18. **Decision Needed: a refresh asked from a surface that reads the hub.**
+    The scheduler runs on devices, so the hub answers a refresh `503`, and
+    the WebUI served by the hub, a CLI on a machine with no daemon, and any
+    surface whose device does not hold the account's credential cannot
+    refresh it.
+    - Option A (proposed): a refresh stays an action of the device the
+      surface runs on; the hub's own WebUI hides the button and says which
+      devices last refreshed the account.
+    - Option B: the hub forwards a refresh to a device that holds the
+      account (the one whose `device_status` last served it), over the
+      device's existing connection. That needs a hub-to-daemon request
+      channel the daemon does not have, and it overlaps Open Question 4's
+      Option B (a per-account collection lease).
+19. **Decision Needed: an account removed on one device and kept on
+    another.** The hub lists the union of the devices' latest rosters, so
+    an account stays listed while any device still registers it, and a
+    device that is never seen again keeps its roster's accounts listed.
+    - Option A (proposed): the union, with a roster older than 30 days
+      ignored.
+    - Option B: the hub keeps a registry of its own (`account_id`, agent,
+      name), edited by `ah accounts add` and `remove` through it.
+20. **Decision Needed: other devices' facts in the fallback.** The AL16
+    pull brings windows only, so the fallback shows this device's
+    credential facts and no other device's (§ The local fallback copy).
+    - Option A (proposed): accept it; the fallback is a degraded view and
+      says so.
+    - Option B: extend `GET /account-limits/sync/windows` (or add a sibling
+      route) to pull facts and device status into the local copy too.
+21. **Decision Needed: the name of `sync-server`.** The key now names the
+    hub that every surface reads, not only the sync target. Proposed: keep
+    it, since renaming a key that chooses where the operator's account
+    names go churns every configuration; the alternative is `hub` with
+    `sync-server` read as an alias, as `credentials.usage-refresh.enabled`
+    is for `refresh-enabled`.
+22. **Decision Needed: `ah account-limits` and `ah credentials status`.**
+    AL34 built the verb as `ah credentials status` under another name, one
+    implementation with byte-identical output, and left open whether
+    `ah credentials status` keeps its limits table. AL42 gives the verb the
+    WebUI's dense table and its underutilization order. - Option A (proposed): the verb prints the dense table; `ah credentials
+status` keeps its table and badges as the credential-centric view;
+    both stay one reader and one `--json` shape. - Option B: the two stay byte-identical, and the dense table replaces
+    the table of both. - Option C: `ah credentials status` drops its limits table and keeps
+    the badges, `--refresh` and `--history`.
+
+23. **Open (AL44, the operator, 2026-10-30): an element of the dashboard the operator questioned.**
+    The operator named one element of the dense table as one they do not think should exist ("what
+    is this presumed thing? I do not think it should exist") and has not yet identified it on the
+    page. The likely one is the presumed 0 % of a rolled-over window
+    ([Staleness and presumed resets](#staleness-and-presumed-resets): the "0% (presumed)" label of
+    `percentLabel` in `account-limits-vm.ts`, the dashed empty bar and "reset 14:05 — not observed
+    since"). Nothing is removed until the operator identifies it. The options for the presumed 0:
+    - Option A: keep it, since it is what lets the page answer "available now?" for an account
+      nobody used since its reset, and rely on refresh (AL25's stale turn, AL44's "Refresh all" and
+      the idle merge instance) to replace it with a real reading quickly.
+    - Option B: show a rolled-over window as "reset at 14:05" with no share and no bar, and keep
+      the presumed 0 only for the availability and the pacing order.
+    - Option C: remove the presumption on every surface, so a rolled-over window reads unknown
+      until it is read again. That changes the availability rule and the AL28 order. AL44's
+      deliverable box "Remove or justify the element the operator questioned" stays open until
+      this is answered. AL44's refresh fix already makes the presumption rarer: a rolled-over row
+      that "Refresh all" re-reads stops being presumed, whether the provider answers with a new
+      window or with an idle one.
+
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL31 in
+All of this document is planned work. Milestones AL1-AL43 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -4265,6 +5184,14 @@ the collectors follow:
    `--history` (AL18), the passive agent limit messages (AL19b), the
    DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry
    and notifications (AL21).
+8. **The dashboard polish (AL44, AL-WEBUI-POLISH, operator request
+   2026-10-30).** Provider icons, the "Resets" column, the bars without
+   printed percentages, the ETA to each limit
+   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)),
+   friendly local times, a restyled table, and a "Refresh all" that
+   refreshes every account it accepts and says per row why it skipped the
+   others ([Refresh scheduler](#refresh-scheduler)); the element the
+   operator questioned waits for Open Question 23.
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,
@@ -4352,3 +5279,19 @@ Opt-in breakage telemetry (milestone AL22):
   it is wired"). On installations that have not opted in, parser drift is
   still recorded by hand as an issue with the response shape (values
   replaced).
+
+The hub as the source of truth (milestones AL39-AL43; operator decision of 2026-10-30, see
+[Hub as the source of truth](#hub-as-the-source-of-truth)):
+
+- ☐ **Hub view completeness (AL39).** Devices push credential facts, their registry roster and
+  their device status with their windows, executors push facts, a local write wakes the push, and
+  the hub lists the roster union with every device's state.
+- ☐ **Hub-view reader, relay and fallback (AL40).** One reader for every surface, the daemon's
+  read-through relay, the `view` object and the marked local fallback with its staleness bound.
+- ☐ **WebUI and Electron on the hub view (AL41).** The view line and fallback banner, every
+  device's refresh state, and notifications from the fleet stream.
+- ☐ **`ah account-limits` (AL42).** The dashboard on the command line, from the hub, and
+  `ah credentials status` on the same reader.
+- ☐ **The TUI limits page (AL43).** The dense table in `ah tui dashboard`, live from the hub.
+
+AL41, AL42 and AL43 depend on AL40, which depends on AL39, and can run in parallel.

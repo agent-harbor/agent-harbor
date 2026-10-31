@@ -1299,6 +1299,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-identity-provider",
  "ah-ipc",
+ "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
  "ah-local-db",
@@ -1338,6 +1339,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
+ "ah-screen-archive",
  "ah-semantic-index",
  "ah-server",
  "ah-snapshot-service",
@@ -3377,6 +3379,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-remote-holder"
+version = "0.6.16"
+dependencies = [
+ "ah-vault-crypto",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-remote-session"
 version = "0.6.16"
 dependencies = [
@@ -3622,6 +3638,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-parser",
  "ah-scheduled-tasks-runtime",
+ "ah-screen-archive",
  "ah-semantic-index",
  "ah-snapshot-service",
  "ah-starting-point",
@@ -3932,6 +3949,27 @@ dependencies = [
  "thiserror 1.0.69",
  "url",
  "which 7.0.3",
+ "zstd",
+]
+
+[[package]]
+name = "ah-screen-archive"
+version = "0.6.16"
+dependencies = [
+ "ah-core",
+ "ah-desktop-guiassert",
+ "ah-local-db",
+ "ah-screen-activity",
+ "ah-vault-crypto",
+ "blake3",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
  "zstd",
 ]
 

@@ -98,14 +98,17 @@ Agent Harbor runs Codex with a `CODEX_HOME` other than the one the user
 reviewed their hooks in, holding the same files, every trusted hook would
 have a new key and no state: Codex 0.165 then opens "Hooks need review" at
 the start of an interactive session (`codex-rs/tui/src/startup_hooks_review.rs`)
-and a non-interactive one skips the hooks. Two launches do this: an isolated
-session home, which copies the user's `config.toml` into its `.codex`, and a
+and a non-interactive one skips the hooks. Three launches do this: an isolated
+session home, which copies the user's `config.toml` into its `.codex`; a
 remote-mode launch on a held login, whose session-scoped `held-login-<id>/`
 links every entry of the prepared directory
 ([Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md), decision
-Q101).
+Q101); and a local host-home launch with a stored account, whose projection
+`.codex` links every entry of the caller's but `auth.json`
+([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home),
+decision Q109).
 
-Both carry the user's trust with them (`ah_agents::codex_hook_trust`): each
+All three carry the user's trust with them (`ah_agents::codex_hook_trust`): each
 `hooks.state` entry of the relocated `config.toml` whose source is
 `config.toml` or `hooks.json` directly in the directory the files came from
 (the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)

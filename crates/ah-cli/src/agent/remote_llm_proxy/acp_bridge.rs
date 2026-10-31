@@ -294,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn known_adapters_resolve_by_name_and_by_path() {
         for (command, expected) in [
             ("claude-code-acp", AgentSoftware::Claude),
@@ -320,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn package_runner_adapters_resolve_by_package_or_command() {
         for (command, expected) in [
             ("npx @zed-industries/claude-code-acp", AgentSoftware::Claude),
@@ -367,6 +369,7 @@ mod tests {
     /// Only the agent's own CLI is asked its version; an adapter or a
     /// package runner is not (the runner would fetch the package to answer).
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_agents_own_cli_is_its_version_source() {
         let bridge = resolve(Some("/opt/bin/opencode acp")).expect("opencode");
         assert_eq!(
@@ -393,6 +396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_and_empty_commands_are_refused_naming_the_served_set() {
         for command in [
             "mock-agent --scenario s.yaml",
@@ -438,6 +442,7 @@ mod tests {
     /// A bridge to `ah` would start another launch that decides remote mode
     /// for itself; it is refused rather than attributed to anything.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_nested_ah_launch_is_refused() {
         for command in [
             "ah agent start --agent claude",
@@ -457,6 +462,7 @@ mod tests {
     /// Known agents whose remote-mode launch needs their own adapter are
     /// refused, naming the agent and `ah <agent>`.
     #[test]
+    #[serial_test::parallel(env)]
     fn agents_not_served_behind_the_acp_client_are_refused() {
         for (command, refused) in [
             ("goose acp", AgentSoftware::Goose),

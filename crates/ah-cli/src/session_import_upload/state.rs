@@ -446,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_last_line_wins_and_a_torn_line_is_ignored() {
         let root = tempfile::tempdir().unwrap();
         {
@@ -475,6 +476,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_second_writer_is_refused_while_the_first_runs() {
         let root = tempfile::tempdir().unwrap();
         let _first = ImportState::open(root.path(), "http://hub").unwrap();
@@ -485,6 +487,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_completed_run_compacts_the_journal_and_keeps_every_entry() {
         let root = tempfile::tempdir().unwrap();
         let started = Utc::now();
@@ -507,6 +510,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_conversion_that_never_returned_is_remembered_until_its_file_changes() {
         let root = tempfile::tempdir().unwrap();
         let fingerprint = Some(Fingerprint(vec![(10, 1)]));
@@ -537,6 +541,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_read_only_state_writes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let mut state = ImportState::read_only(root.path(), "http://hub").unwrap();
@@ -545,6 +550,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fingerprints_track_length_and_time() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");

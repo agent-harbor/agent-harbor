@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use ah_credentials::onboarding::{CollectorProbe, onboard_key_with};
 use ah_credentials::registry::AccountRegistry;
 use ah_rest_api_contract::OnboardingMethodKind;
+use ah_rest_server::handlers::login::SubmissionPlan;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
@@ -84,7 +85,8 @@ struct AddArgs {
     /// The method, when not the provider's preferred one (`api-key`, …).
     #[arg(long)]
     method: Option<String>,
-    /// Read the API key from stdin (one line).
+    /// Read the API key (or, for `--method setup-token`, a token already
+    /// minted by `claude setup-token`) from stdin (one line).
     #[arg(long, conflicts_with = "key_file")]
     key_stdin: bool,
     /// Read the API key from a file.
@@ -114,6 +116,9 @@ struct AddArgs {
     /// Required with --only; there is no default.
     #[arg(long, requires = "only")]
     scope: Option<String>,
+    /// Claude Code binary for the setup-token method (`claude setup-token`).
+    #[arg(long, default_value = "claude")]
+    claude_bin: String,
     /// Print one JSON object and nothing else on stdout.
     #[arg(long)]
     json: bool,
@@ -156,11 +161,37 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
     if let Some(group_id) = &args.group_id {
         fields.insert("group_id".into(), group_id.clone());
     }
+    // The setup-token method has its own plan: a pasted token (`--key-stdin`,
+    // `--key-file`) is stored, anything else is minted here.
+    let wanted_method = caps.onboarding_method(args.method.as_deref());
+    if wanted_method.is_some_and(|method| method.kind == OnboardingMethodKind::SetupToken) {
+        if args.key_stdin || args.key_file.is_some() {
+            if let Some(method) = wanted_method {
+                for field in method.fields.iter().filter(|field| field.secret) {
+                    if fields.contains_key(&field.name) {
+                        bail!(
+                            "{} is a secret: pass it with --key-stdin, --key-file or the prompt",
+                            field.name
+                        );
+                    }
+                    let secret = read_secret(&args, &field.label, method.help_url.as_deref())?;
+                    fields.insert(field.name.clone(), secret);
+                }
+            }
+        }
+        let plan = ah_rest_server::handlers::login::submission_plan(
+            &caps,
+            args.method.as_deref(),
+            args.label.as_deref(),
+            fields,
+            !args.no_probe,
+            args.replace,
+        )?;
+        return add_setup_token(config, plan, &args).await;
+    }
     // The secret field of a key-shaped method: never from a flag, read only
     // once the method is known to want it.
-    if let Some(method) = caps
-        .onboarding_method(args.method.as_deref())
-        .filter(|method| method.kind == OnboardingMethodKind::ApiKey)
+    if let Some(method) = wanted_method.filter(|method| method.kind == OnboardingMethodKind::ApiKey)
     {
         for field in method.fields.iter().filter(|field| field.secret) {
             if fields.contains_key(&field.name) {
@@ -264,6 +295,106 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The `setup_token` method (`specs/Account-Onboarding.md` OB3): a pasted token
+/// (`--key-stdin`, `--key-file`) is stored as the REST endpoint stores it, and
+/// otherwise `claude setup-token` is run on this machine, through the same
+/// mint `ah credentials mint --provider claude` uses. The CLI drives the
+/// ceremony; the REST endpoint never does (`specs/Hard-Credential-Enrollment-and-
+/// Transfer.md` section 1.5.2). Either way the result is a shared
+/// `LongLivedIssuedToken`, and nothing is printed that could be the token.
+async fn add_setup_token(
+    config: &ConfigResult,
+    plan: SubmissionPlan,
+    args: &AddArgs,
+) -> Result<()> {
+    let SubmissionPlan::SetupToken {
+        label,
+        token,
+        replace,
+        ..
+    } = plan
+    else {
+        bail!("internal error: the setup-token method planned a key");
+    };
+    if args.scope.is_some() {
+        bail!(
+            "--only/--scope are not supported with the setup-token method yet; add the account, \
+             then restrict it with `ah policy`"
+        );
+    }
+    let credentials = credentials_config_for(config)?;
+    let outcome = match token {
+        Some(token) => {
+            ah_credentials::onboarding::onboard_setup_token(
+                &credentials,
+                &ah_credentials::onboarding::SetupTokenSubmission {
+                    label,
+                    token: token.expose().to_string(),
+                    replace,
+                },
+            )
+            .await?
+        }
+        None => mint_setup_token(&credentials, &label, replace, args).await?,
+    };
+    if args.json {
+        writeln!(std::io::stdout(), "{}", serde_json::to_value(&outcome)?)?;
+    } else if !outcome.changed {
+        writeln!(
+            std::io::stdout(),
+            "Claude account '{}' ({}): already stored; nothing changed",
+            outcome.label,
+            outcome.account_id
+        )?;
+    } else if args.key_stdin || args.key_file.is_some() {
+        writeln!(
+            std::io::stdout(),
+            "Claude account '{}' ({}): stored; it is checked on first use",
+            outcome.label,
+            outcome.account_id
+        )?;
+    }
+    // A minted token's own summary was printed by the mint.
+    Ok(())
+}
+
+/// Mint a setup token into `label` with `claude setup-token`. An occupied label
+/// is refused before a token is spent unless `replace` is set; a failed or
+/// cancelled mint stores nothing (the mint returns before any write).
+async fn mint_setup_token(
+    credentials: &ah_credentials::CredentialsConfig,
+    label: &str,
+    replace: bool,
+    args: &AddArgs,
+) -> Result<ah_credentials::onboarding::OnboardOutcome> {
+    let registry = AccountRegistry::new(credentials.clone());
+    registry.load().await?;
+    let occupied = registry
+        .find_account_by_name_and_agent(label, &ah_credentials::AgentSoftware::Claude)
+        .await
+        .is_some();
+    if occupied && !replace {
+        bail!(
+            "account '{label}' already exists; pass --replace to mint a new setup token into it \
+             (no token was minted)"
+        );
+    }
+    crate::credentials::mint::run_mint(
+        credentials,
+        crate::credentials::mint::MintArgs::claude_setup_token(label, &args.claude_bin, args.json),
+    )
+    .await?;
+    Ok(ah_credentials::onboarding::OnboardOutcome {
+        label: label.to_string(),
+        provider: "claude",
+        account_id: format!("claude:{label}"),
+        method: "setup_token",
+        credential_kind: ah_credentials::CredentialKind::LongLivedIssuedToken.as_str(),
+        probe: ah_credentials::onboarding::ProbeStatus::Unverified,
+        changed: true,
+    })
 }
 
 /// The secret field: `--key-file`, `--key-stdin`, or a no-echo prompt.

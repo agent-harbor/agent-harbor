@@ -46,6 +46,7 @@ pub mod remote_view;
 pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;
+pub mod screen_activity;
 pub mod secret_patterns;
 pub mod session;
 pub mod session_account;

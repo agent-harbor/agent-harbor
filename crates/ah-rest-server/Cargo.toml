@@ -172,6 +172,9 @@ ah-scheduled-tasks-parser = { workspace = true }
 # server's `bind()` spawns one instance and stashes its wake-up channel
 # on `AppState` so PATCH handlers can signal "the schedule changed".
 ah-scheduled-tasks-runtime = { workspace = true }
+# SDS17: the screen-activity archive index (`ScreenActivityIndex`) the history
+# delivery surface searches, and its trust modes.
+ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }

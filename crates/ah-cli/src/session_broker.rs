@@ -4,15 +4,20 @@
 //! Transparent CLI brokering of session commands (Federated-Remote-Daemon M3,
 //! `specs/Remote-Mode.md` §3.5).
 //!
-//! `ah session view`, `stop`, `prompt`, `diff` and `timeline` name a session
-//! and nothing else: where it runs is the daemon's business. Before its usual
-//! path, such a command asks the running local daemon's session routing table
-//! ([`ah_server::session_router`]) over the control socket:
+//! `ah session view`, `stop`, `prompt`, `diff`, `timeline` and (Self-Hosted-
+//! Fleet M13) `attach` name a session and nothing else: where it runs is the
+//! daemon's business. Before its usual path, such a command asks the running
+//! local daemon's session routing table ([`ah_server::session_router`]) over
+//! the control socket:
 //!
 //! - **Remote session.** The daemon proxies the operation over its pooled
 //!   connection to the session's server and the command prints the server's
 //!   answer exactly as it prints the local one. The CLI process opens no
 //!   connection to the server.
+//!   An attach ([`broker_terminal_attach`]) is the one exception to "the
+//!   daemon proxies a request": the daemon opens the server's terminal
+//!   WebSocket with its credential and hands this command the terminal as a
+//!   session-socket byte stream over the control connection.
 //! - **Server offline.** The command fails with the server's connection
 //!   status (what `ah servers status` shows); nothing is dialled for it.
 //! - **Local session, or nobody knows it.** The command runs its usual local
@@ -115,6 +120,63 @@ pub async fn broker_session_operation(
         ),
     };
     interpret(session_id, what, reply)
+}
+
+/// What `ah session attach` does after asking the daemon (Self-Hosted-Fleet
+/// M13).
+pub enum BrokeredAttach {
+    /// Attach the usual way; `unknown` as in [`Brokered::UsualPath`].
+    UsualPath { unknown: Option<String> },
+    /// The daemon attached the session's terminal on server `server`; the
+    /// stream carries the session-socket protocol, as a recorder's socket
+    /// does.
+    Attached {
+        server: String,
+        stream: ah_ipc::BoxedIpcStream,
+    },
+}
+
+/// Ask the running daemon to attach the terminal of `session_id` wherever it
+/// runs: the brokered form of `ah session attach` (Remote-Mode.md §3.5). The
+/// usual path is kept exactly when [`broker_session_operation`] keeps it (a
+/// named target, no daemon, a daemon that cannot broker), and for a session
+/// the daemon answers `local` or nobody knows. A session on an offline
+/// server, or one its server refused to attach, fails with that reason.
+pub async fn broker_terminal_attach(
+    config: &Config,
+    rest: &RestTargetArgs,
+    session_id: &str,
+    options: &ah_server::upstream::TerminalAttachOptions,
+) -> Result<BrokeredAttach> {
+    const USUAL: BrokeredAttach = BrokeredAttach::UsualPath { unknown: None };
+    if rest.has_configured_base_url(config) {
+        return Ok(USUAL);
+    }
+    let Some(stream) = running_daemon_control_stream().await else {
+        return Ok(USUAL);
+    };
+    let answer = tokio::time::timeout(
+        DAEMON_ANSWER_TIMEOUT,
+        ah_server::rpc::client::attach_session_terminal_on_stream(
+            stream, session_id, None, options,
+        ),
+    )
+    .await;
+    let (reply, stream) = match answer {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "the daemon does not broker attaches; using the usual path");
+            return Ok(USUAL);
+        }
+        Err(_) => bail!(
+            "the local daemon did not answer the attach of session {session_id} within {}s",
+            DAEMON_ANSWER_TIMEOUT.as_secs()
+        ),
+    };
+    Ok(match interpret(session_id, "attach", reply)? {
+        Brokered::Remote { server, .. } => BrokeredAttach::Attached { server, stream },
+        Brokered::UsualPath { unknown } => BrokeredAttach::UsualPath { unknown },
+    })
 }
 
 /// What a [`SessionRouteReply`] means for the command.
@@ -383,6 +445,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_terminal_pty_frames_carry_bytes() {
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"hello\r\n");
         assert_eq!(
@@ -420,6 +483,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn replies_map_to_the_usual_path_a_remote_answer_or_an_error() {
         assert_eq!(
             interpret("s-1", "stop", SessionRouteReply::Local).unwrap(),

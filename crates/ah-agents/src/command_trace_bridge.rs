@@ -86,8 +86,8 @@ use tracing::{debug, error, info};
 pub use live_anti_halting::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
-    ReportedAgent, agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in,
+    OpenStallIncident, OpenStallIncidents, ReportedAgent, agent_shim_incompatibility,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
 };
 #[cfg(unix)]
 pub use relay_takeover::{RelayTakeover, find_relay_binary};

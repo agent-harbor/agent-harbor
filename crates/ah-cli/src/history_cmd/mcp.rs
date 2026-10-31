@@ -6,8 +6,9 @@
 //!
 //! A Model Context Protocol server over stdio (JSON-RPC 2.0, one message per
 //! line; [https://modelcontextprotocol.io/specification/2024-11-05]) with
-//! four tools: `history_list_sources`, `history_search`,
-//! `history_get_conversation` and `history_get_thread`. Each calls the same
+//! five tools: `history_list_sources`, `history_search`,
+//! `history_get_conversation`, `history_get_thread` and (SDS17)
+//! `screen_activity_search`. Each calls the same
 //! daemon endpoint as the matching `ah history` subcommand, with the
 //! session's capability token, so an agent that speaks MCP gets exactly the
 //! CLI's view: the sources its grant lists, masked, budgeted and audited.
@@ -31,7 +32,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use super::client::{HistoryCallError, HistoryClient};
-use super::{HistoryFilterArgs, HistoryOps, render};
+use super::{HistoryFilterArgs, HistoryOps, ScreenActivityFilterArgs, render};
+use ah_domain_types::screen_activity::SCREEN_ACTIVITY_SOURCE;
 
 /// The MCP protocol revision this server speaks.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -48,7 +50,7 @@ pub struct McpArgs {
 pub enum McpCommands {
     /// Serve the history tools over stdio, with this session's token
     /// (history_list_sources, history_search, history_get_conversation,
-    /// history_get_thread).
+    /// history_get_thread, screen_activity_search).
     History(McpHistoryArgs),
 }
 
@@ -99,7 +101,7 @@ pub struct HistoryMcpServer {
     ops: HistoryOps,
 }
 
-/// The four tools, with their input schemas.
+/// The history tools, with their input schemas.
 pub fn tool_definitions() -> Vec<Value> {
     let filter_properties = json!({
         "sources": {
@@ -165,6 +167,26 @@ pub fn tool_definitions() -> Vec<Value> {
                     "after": {"type": "integer", "minimum": 0, "maximum": 50}
                 },
                 "required": ["conversation_id", "message_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "screen_activity_search",
+            "description": "Search the screen-activity archive (SDS17). Returns entries (time, application, window, matching text and, only when the grant allows it, a keyframe image), newest first. Needs a screen-activity grant.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words, \"quoted phrases\" and prefix* words; empty lists recent entries."},
+                    "mode": {"type": "string", "enum": ["personal", "agent-session", "org-monitored"], "description": "The trust mode to search (default personal)."},
+                    "app": {"type": "string", "description": "Only entries whose application contains this text."},
+                    "window": {"type": "string", "description": "Only entries whose window title contains this text."},
+                    "url": {"type": "string", "description": "Only entries whose URL contains this text."},
+                    "session": {"type": "string", "description": "Only entries of this agent session."},
+                    "after": {"type": "string", "description": "Only entries captured at or after this RFC 3339 instant."},
+                    "before": {"type": "string", "description": "Only entries captured at or before this RFC 3339 instant."},
+                    "images": {"type": "boolean", "description": "Ask for keyframe images; returned only when the grant allows them."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "At most this many entries (default 20)."}
+                },
                 "additionalProperties": false
             }
         }),
@@ -353,6 +375,32 @@ impl HistoryMcpServer {
                 let after = integer_arg(arguments, "after", 50)?.map(|n| n as u32);
                 match self.ops.thread(&conversation, &message, before, after, &[]).await {
                     Ok(thread) => tool_result(&thread, render::thread),
+                    Err(error) => call_error(&error),
+                }
+            }
+            "screen_activity_search" => {
+                let query = string_arg(arguments, "query")?.unwrap_or_default();
+                let filter = HistoryFilterArgs {
+                    sources: vec![SCREEN_ACTIVITY_SOURCE.to_string()],
+                    after: string_arg(arguments, "after")?,
+                    before: string_arg(arguments, "before")?,
+                    ..HistoryFilterArgs::default()
+                };
+                let screen = ScreenActivityFilterArgs {
+                    mode: string_arg(arguments, "mode")?,
+                    app: string_arg(arguments, "app")?,
+                    window: string_arg(arguments, "window")?,
+                    url: string_arg(arguments, "url")?,
+                    session: string_arg(arguments, "session")?,
+                    images: matches!(arguments.get("images"), Some(Value::Bool(true))),
+                };
+                let limit = integer_arg(arguments, "limit", 100)?.unwrap_or(20).max(1);
+                match self
+                    .ops
+                    .screen_activity_search(&query, &filter, &screen, limit as usize)
+                    .await
+                {
+                    Ok(results) => tool_result(&results, render::screen_activity),
                     Err(error) => call_error(&error),
                 }
             }

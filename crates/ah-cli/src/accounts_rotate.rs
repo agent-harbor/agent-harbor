@@ -84,7 +84,9 @@ pub struct RotateArgs {
 /// Where the rotation was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteTarget {
-    /// The macOS login Keychain item named in [`ClaudeLoginStore`].
+    /// The macOS login Keychain item named in [`ClaudeLoginStore`]. Only the
+    /// macOS store writes it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Keychain,
     /// The `.credentials.json` of the directory.
     File,
@@ -706,6 +708,7 @@ mod tests {
     /// The file is replaced at 0600 with the login set and every other member
     /// kept, and no staging file is left behind.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_credentials_file_is_replaced_privately_and_keeps_other_members() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(".credentials.json");
@@ -769,6 +772,7 @@ mod tests {
     /// `--account` names an account by its registry name, by an alias, or
     /// with the agent prefix every other account argument accepts.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_override_accepts_a_name_an_alias_or_the_agent_prefix() {
         let candidates = vec![
             claude("work", &["main"], Some(10)),
@@ -798,6 +802,7 @@ mod tests {
     /// An account that is not there is refused, and the error names what is:
     /// a rotation to a nonexistent account has nothing to write.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_override_refuses_an_account_that_is_not_in_the_registry() {
         let candidates = vec![claude("work", &[], Some(10))];
         let weights = ah_credentials::PolicyWeights::default();
@@ -813,6 +818,7 @@ mod tests {
     /// the explicit choice wins — with a warning that says why it would not
     /// have been chosen.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_override_warns_about_an_ineligible_account_and_proceeds() {
         let weights = ah_credentials::PolicyWeights::default();
         let limits = ah_credentials::StoreLimitSnapshots::default();
@@ -844,6 +850,7 @@ mod tests {
     /// the case the flag exists for: the operator knows something the store
     /// does not.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_override_warns_about_an_exhausted_account_and_proceeds() {
         let weights = ah_credentials::PolicyWeights::default();
         let candidates = vec![claude("work", &[], Some(100))];
@@ -923,6 +930,7 @@ mod tests {
     /// and so is a path that is not a directory: this command rewrites the
     /// login of whatever it is given, so it checks first.
     #[test]
+    #[serial_test::parallel(env)]
     fn home_must_be_an_existing_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = RotateArgs {

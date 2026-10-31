@@ -338,6 +338,33 @@ temporary acquisition HOME and stores the result in the credential registry. The
 profile remains AH-owned persistent state so future re-auth attempts can reuse cookies and only
 surface interactive login when the provider actually requires it.
 
+**The kind is preserved.** `reauth` chooses its acquirer by the credential kind the account holds
+([Credential-Automation.md](Credential-Automation.md), "Credential Kinds and Multi-Executor Sync
+Strategy"), not only by its agent, and the registry entry and the stored payload record the same
+kind after every outcome:
+
+- A Claude account holding a **setup token** (`LongLivedIssuedToken`, the narrow `user:inference`,
+  one-year `CLAUDE_CODE_OAUTH_TOKEN`) is **re-minted as a setup token** through the code path of
+  `ah credentials mint --provider claude` (`claude setup-token`, the same store step). The account
+  keeps its name, id, aliases, shared path and kind; the old token is replaced only after the new one
+  parsed. `--claude-bin` names the binary.
+- Replacing a setup token with a **regular Claude login** (a rotating, executor-scoped credential
+  that every other holder invalidates) is a kind change and is never silent. `--method web` on a
+  setup-token account, and any other route to the regular login, is refused before anything is
+  driven unless `--allow-kind-change` is given; the refusal names the kind and says how to re-mint
+  a setup token. With the flag, a warning naming both kinds is written to stderr first, and the
+  registry then records the kind of the login that was stored.
+- Every other account re-runs its agent's login; the registry records the kind of the login that
+  was stored (an executor-scoped login is `rotating-token`), never a stale label.
+- A mint or login that fails, is cancelled (Ctrl-C), or yields no token stores nothing: the
+  credential file and the registry entry are unchanged. Each of the missing binary, the failed
+  exit, the cancellation, a missing token and a refused kind change has its own error message.
+- No token appears in any output: the teed `claude setup-token` output shows the consent URL and
+  instructions with the minted token replaced.
+
+See [Account-Onboarding.md](Account-Onboarding.md) for `ah accounts add claude --method
+setup-token`, which mints the first token.
+
 ### `ah credentials import <agent> [name]`
 
 Import credentials from the user's system (home directory, keychain, environment variables) without re-authenticating:
@@ -622,26 +649,66 @@ cannot be attributed to a permitted account.
 
 **With `--account`, the account is projected without touching the HOME.**
 The credential travels in the agent's environment, or in an AH-owned config
-directory that holds only the auth file the agent reads:
+directory whose only own file is the auth file the agent reads:
 
 | Agent    | Account kind             | Carrier                                                                                                                                  |
 | -------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | claude   | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
 | claude   | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
-| codex    | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| codex    | ChatGPT login or API key | `CODEX_HOME`: the account's `auth.json`, the caller's other entries linked (Q109); an API key is also `OPENAI_API_KEY` / `CODEX_API_KEY` |
 | grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
 | opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
 | amp      | access token             | `AMP_API_KEY`                                                                                                                            |
 | agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
-Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
-the projected config directory, so for that launch they do not see the
-caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
-there is discarded with the directory (see below). A Codex launch routed to a
+Claude Code keeps the caller's HOME and configuration. Grok runs with the
+projected config directory, so for that launch it does not see the caller's
+`~/.grok` configuration and sessions; anything it writes there is discarded
+with the directory (see below). Codex keeps the caller's configuration too
+(decision Q109, below). A Codex launch routed to a
 custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
 proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
+
+**Codex keeps the caller's settings and hooks (decision Q109, 2026-10-31).**
+Codex reads its login and its configuration from one `CODEX_HOME`, so a
+directory holding only the account's `auth.json` ran Codex without the
+caller's `config.toml` (model, profiles, MCP servers, `[projects]` trust,
+`[hooks]`) and `hooks.json` (HL18 of the host-home launch milestones). The
+projected `.codex` therefore links every entry of the caller's Codex
+directory (an exported `CODEX_HOME`, else `~/.codex`) except `auth.json` and
+files named after it, which are the account's (0600, never a link; a link
+found there is removed before the login is written). This is the layout of a
+held-login session directory
+([Placeholder logins](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)),
+and it follows the same decisions:
+
+- The trust the caller recorded for its own hooks is keyed by the paths of
+  the caller's files, so it is carried onto the projection's paths, hashes
+  unchanged, in the session-flags layer
+  ([3rd-Party-Agents/Codex.md § Hook trust follows a relocated `CODEX_HOME`](3rd-Party-Agents/Codex.md#hook-trust-follows-a-relocated-codex_home),
+  decision Q101): no hooks review for a hook the caller trusted, and a new or
+  changed hook still needs one.
+- Agent Harbor writes nothing through the links. What Codex itself writes
+  through them lands in the caller's files, as it would in a host-home launch
+  without an account: its sessions and history, and an edit it makes to
+  `config.toml` (a project the user trusts, a model the user saves, Codex
+  0.165's own `[tui]` notice state; Codex follows a linked `config.toml` to
+  its target, `codex-rs/core/src/config/edit.rs`,
+  `resolve_symlink_write_paths`). Codex
+  never writes its login there: `auth.json` is the projection's own file,
+  re-imported into the account on a refresh. An entry Codex creates that
+  the caller's directory did not have is discarded with the projection.
+- Rejected: copying `config.toml` (an isolated home's choice), which would
+  discard the user's edits and keep a stale copy for every concurrent
+  launch of the account; and running Codex on the caller's `CODEX_HOME`
+  with the login elsewhere, which Codex cannot do.
+
+A caller whose `config.toml` sets `cli_auth_credentials_store = "keyring"`
+makes Codex read its login from the OS keyring under a key derived from the
+projection's path, which holds nothing, so such a launch is not signed in;
+the projection does not override the setting.
 
 agy reads its login only under `$HOME/.gemini` (its CLI stack's
 `<data root>/antigravity-oauth-token` and its login and language-server

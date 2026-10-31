@@ -37,6 +37,11 @@
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+// Its only user, the program-purity test, is Unix-only.
+#[cfg(unix)]
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -299,6 +304,7 @@ fn set_executable(path: &Path) {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_prompt_golden_per_combination() {
     let mut log = TestLog::new("e2e_practices_prompt_golden_per_combination");
     let ah_lib = AhLib::embedded();
@@ -407,7 +413,9 @@ fn e2e_practices_prompt_golden_per_combination() {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::serial(env)]
 fn e2e_practices_prompt_program_is_pure() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("e2e_practices_prompt_program_is_pure");
     let temp = tempfile::tempdir().expect("tempdir");
     let probe_dir = temp.path().join("purity-probe");
@@ -610,6 +618,7 @@ fn e2e_practices_prompt_program_is_pure() {
 /// @tag enabled-practices
 /// @tag integration
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_base_prompt_mandatory() {
     let mut log = TestLog::new("e2e_practices_base_prompt_mandatory");
     let ah_lib = AhLib::embedded();
@@ -751,6 +760,7 @@ fn e2e_practices_base_prompt_mandatory() {
 /// @tag ah-cli
 /// @tag integration
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch() {
     let mut log =
         TestLog::new("e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch");
@@ -809,6 +819,7 @@ fn e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch() {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_prompt_assembly_refuses_missing_assets() {
     let mut log = TestLog::new("e2e_practices_prompt_assembly_refuses_missing_assets");
     let enable = "[extensions.branch-rules]\nenabled = true\n\n\

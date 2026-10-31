@@ -256,6 +256,22 @@ pub trait CredentialsProvider: Send + Sync {
         ))
     }
 
+    /// `POST /api/v1/accounts` with the `setup_token` method: store a token
+    /// the operator minted elsewhere with `claude setup-token`
+    /// (`ah_credentials::onboarding::onboard_setup_token`). It never runs the
+    /// provider CLI (`specs/Hard-Credential-Enrollment-and-Transfer.md`
+    /// section 1.5.2). The default refuses.
+    async fn add_setup_token_account(
+        &self,
+        owner: &CredentialOwner,
+        submission: ah_credentials::onboarding::SetupTokenSubmission,
+    ) -> Result<ah_credentials::onboarding::OnboardOutcome, AddAccountError> {
+        let _ = (owner, submission);
+        Err(AddAccountError::Unsupported(
+            "this server's credential store does not add accounts".to_string(),
+        ))
+    }
+
     /// Health/metadata for one owned credential, or `None` when it is not
     /// visible to `owner`.
     async fn get(&self, owner: &CredentialOwner, id: &str) -> Option<CredentialHealthView>;

@@ -1081,6 +1081,7 @@ mod tests {
     /// organization's executor pool. Without a caller-chosen session the id
     /// is derived exactly as `/vm-sessions/launch` derives it.
     #[test]
+    #[serial_test::parallel(env)]
     fn stage_for_vm_mints_a_session_scoped_token() {
         let (outcome, claims) = stage_with(None, None);
         assert_eq!(claims.scope.as_deref(), Some("session"), "{claims:?}");

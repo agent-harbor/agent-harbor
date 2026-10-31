@@ -103,6 +103,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::ProxySilence(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

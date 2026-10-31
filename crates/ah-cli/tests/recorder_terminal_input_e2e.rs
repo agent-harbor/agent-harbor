@@ -28,6 +28,10 @@
 //!   after it (neither ends the session nor shows a prompt of the
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
 //!   multi-line paste; F10 ends the session and is not written to the agent.
+//! * `headless_mirror_leaves_no_alternate_screen_banner_in_the_pane`: with
+//!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
+//!   a stand-in's leave from the alternate screen redraws the main screen
+//!   there (HL19), so its sign-in interstitial is not left on the pane.
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -72,6 +76,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
+
+use private_tmux::{PrivateTmux, tmux_available};
+
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longer than the recorder's double-ESC confirmation window (1 s), so an
 /// Esc typed after another one is a single press again.
@@ -96,67 +105,28 @@ impl TestLog {
     }
 }
 
-/// A private tmux server: its own socket name and `TMUX_TMPDIR`, no
-/// configuration, killed on drop.
-struct TmuxServer {
-    socket: String,
-    tmpdir: PathBuf,
+/// The shared private tmux server (`common/private_tmux.rs`: its own socket
+/// and `TMUX_TMPDIR`, no configuration, killed on drop or when the test
+/// process dies), with the pasting and logged waits these tests use.
+struct TmuxServer(PrivateTmux);
+
+impl std::ops::Deref for TmuxServer {
+    type Target = PrivateTmux;
+
+    fn deref(&self) -> &PrivateTmux {
+        &self.0
+    }
 }
 
 impl TmuxServer {
-    fn command(&self) -> Command {
-        let mut command = Command::new("tmux");
-        command
-            .env("TMUX_TMPDIR", &self.tmpdir)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .args(["-L", &self.socket, "-f", "/dev/null"]);
-        command
-    }
-
     fn start(root: &Path, label: &str, shell_command: &str) -> Self {
-        let tmpdir = root.join("tmux");
-        std::fs::create_dir_all(&tmpdir).expect("tmux dir");
-        let server = Self {
-            socket: format!("ahux-{label}-{}", std::process::id()),
-            tmpdir,
-        };
-        let status = server
-            .command()
-            .args(["new-session", "-d", "-s", "t", "-x", "140", "-y", "40"])
-            .arg(shell_command)
-            .status()
-            .expect("run tmux new-session");
-        assert!(status.success(), "start the private tmux server");
-        server
-    }
-
-    fn screen(&self) -> String {
-        let output = self
-            .command()
-            .args(["capture-pane", "-p", "-t", "t"])
-            .output()
-            .expect("tmux capture-pane");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    fn keys(&self, keys: &[&str]) {
-        let status = self
-            .command()
-            .args(["send-keys", "-t", "t"])
-            .args(keys)
-            .status()
-            .expect("tmux send-keys");
-        assert!(status.success(), "tmux send-keys {keys:?}");
-    }
-
-    fn type_text(&self, text: &str) {
-        let status = self
-            .command()
-            .args(["send-keys", "-t", "t", "-l", text])
-            .status()
-            .expect("tmux send-keys -l");
-        assert!(status.success(), "tmux send-keys -l");
+        Self(PrivateTmux::start_running(
+            &root.join("tmux"),
+            label,
+            &[shell_command],
+            140,
+            40,
+        ))
     }
 
     /// Paste `text` as a terminal does: bracketed when the application in the
@@ -237,19 +207,6 @@ impl TmuxServer {
             log.path.display()
         );
     }
-}
-
-impl Drop for TmuxServer {
-    fn drop(&mut self) {
-        let _ = self.command().arg("kill-server").status();
-    }
-}
-
-fn tmux_available() -> bool {
-    Command::new("tmux")
-        .arg("-V")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 /// The agent binary under test: `binary_env`, else `name` on `PATH`.
@@ -525,6 +482,120 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         "F10 is the recorder's, never the agent's; log: {}",
         log.path.display()
     );
+}
+
+/// A stand-in agent with agy's alternate-screen shape (HL19,
+/// `specs/ah-agent-record.md` § 7.2): a line on the main screen, then the
+/// sign-in interstitial on the alternate screen, then the leave and the
+/// session drawn from the cursor the leave restores, clearing only from
+/// there down. It then runs until the file `$HL19_DONE` exists, so the pane
+/// can be read while it runs.
+const ALT_SCREEN_AGENT: &str = r#"#!/usr/bin/env bash
+printf 'HL19 MAIN LINE\r\n'
+printf '\033[?1049h\033[H\033[2J'
+printf 'Welcome to the Antigravity CLI. You are currently not signed in.\r\nSigning in...\r\n'
+sleep 1
+printf '\033[?1049l'
+printf 'HL19 SESSION READY >\033[J'
+while [ ! -e "$HL19_DONE" ]; do sleep 0.2; done
+"#;
+
+/// The headless mirror (`--no-viewer`) emulates an agent's alternate-screen
+/// leave on the pane, as the session viewer does (HL19): the pane shows the
+/// main screen's line and the session under it, never the interstitial,
+/// and tmux was never put on its alternate screen (`#{alternate_on}` stays
+/// 0, so the pane keeps its scrollback for copy-mode). The interstitial's
+/// last frame is in the pane's history (tmux's `scroll-on-clear`). Fails
+/// with the leave ignored, as before HL19.
+///
+/// Stand-in, and why: the exact byte shape (a leave, then a clear from the
+/// cursor down only) is what leaves the banner; the real agy, which needs a
+/// login, is checked by `held_login_remote_launch_e2e`.
+#[test]
+fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
+    let name = "headless_mirror_leaves_no_alternate_screen_banner";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("alt-screen-agent");
+    std::fs::write(&agent, ALT_SCREEN_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let done = world.root.path().join("hl19-done");
+    let script = world.launch_script(
+        "claude",
+        &["--home-isolation", "host", "--no-viewer"],
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("HL19_DONE", done.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "hl19", &script);
+    // A headless launch shows nothing until the agent draws, and on a busy
+    // host its startup took over a minute; wait longer than SCREEN_TIMEOUT.
+    let screen = tmux
+        .wait_until(
+            Duration::from_secs(240),
+            |_| {},
+            |screen| screen.contains("HL19 SESSION READY") || screen.contains("AH-EXITED"),
+        )
+        .unwrap_or_else(|screen| {
+            log.line(format!("== the stand-in's session: TIMEOUT\n{screen}"));
+            panic!(
+                "timed out waiting for the stand-in's session; screen:\n{screen}\nstderr: {}",
+                std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+            )
+        });
+    assert!(
+        !screen.contains("AH-EXITED"),
+        "ah ended before the session; screen:\n{screen}\nstderr: {}",
+        std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+    );
+    // Let any late output land before the pane is judged.
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = tmux.screen();
+    log.line(format!("== the pane\n{screen}"));
+    assert!(
+        !screen.contains("not signed in") && !screen.contains("Signing in"),
+        "the interstitial is not on the pane; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    let main = screen.lines().position(|line| line.contains("HL19 MAIN LINE"));
+    let session = screen.lines().position(|line| line.contains("HL19 SESSION READY"));
+    assert!(
+        matches!((main, session), (Some(main), Some(session)) if session == main + 1),
+        "the main screen's line is back, the session right under it; screen:\n{screen}"
+    );
+    let alternate_on = tmux
+        .command()
+        .args(["display-message", "-p", "-t", "t", "#{alternate_on}"])
+        .output()
+        .expect("tmux display-message");
+    assert_eq!(
+        String::from_utf8_lossy(&alternate_on.stdout).trim(),
+        "0",
+        "the pane stays on tmux's main screen"
+    );
+    let history = tmux
+        .command()
+        .args(["capture-pane", "-p", "-t", "t", "-S", "-", "-E", "-1"])
+        .output()
+        .expect("tmux capture-pane history");
+    let history = String::from_utf8_lossy(&history.stdout);
+    log.line(format!("== the pane's history\n{history}"));
+    assert!(
+        history.contains("not signed in"),
+        "the interstitial's last frame is in the pane's history; history:\n{history}"
+    );
+    // End the stand-in, so the recorder ends on its own.
+    std::fs::write(&done, "").expect("signal the stand-in");
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
+        screen.contains("AH-EXITED")
+    });
 }
 
 /// Claude Code's own record of a user who has run it before: onboarding done,

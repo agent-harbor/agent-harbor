@@ -1007,6 +1007,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn since_takes_a_time_or_a_date() {
         assert_eq!(
             parse_since("2026-10-01").unwrap().to_rfc3339(),
@@ -1020,6 +1021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn excludes_match_prefixes_and_globs() {
         let excludes = ExcludePatterns::new(&[
             "/srv/scratch".to_string(),
@@ -1034,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ledger_agent_names_are_the_imports() {
         for agent in SessionFileAgent::value_variants() {
             assert_eq!(

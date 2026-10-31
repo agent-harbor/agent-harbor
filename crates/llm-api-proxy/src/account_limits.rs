@@ -515,6 +515,11 @@ impl IngestBufferSink {
                     .collect(),
                 // These sinks keep no latest rows, so they refresh none (AL16).
                 refreshed: Vec::new(),
+                // A proxy reports windows only (milestone AL39): the hub refuses
+                // a proxy's batch carrying facts, a roster or a device status.
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
@@ -1793,6 +1798,7 @@ mod ingest_buffer_tests {
                             .last()
                             .map_or(0, |upload| upload.local_seq),
                         clock_skew_ms: 0,
+                        accepted: Vec::new(),
                     },
                 ))
             })

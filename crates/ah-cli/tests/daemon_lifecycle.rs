@@ -20,6 +20,9 @@
 //! - B6 — `stale_pid_file_is_replaced` and `live_pid_file_is_rejected`
 //! - B7 — `status_reports_running_then_not_running`
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -220,8 +223,9 @@ async fn wait_for_control_endpoint_gone(path: &Path, timeout: Duration) -> bool 
 
 /// B1 + B2: PID file is written atomically with the documented shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn pid_file_is_atomic_and_well_formed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -267,8 +271,9 @@ async fn pid_file_is_atomic_and_well_formed() {
 // pipe, which carries a security descriptor rather than a mode bit.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn control_socket_has_0600_permissions() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let args = env.serve_args(60);
@@ -295,8 +300,9 @@ async fn control_socket_has_0600_permissions() {
 
 /// B4: idle timeout exit removes PID file and socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn idle_timeout_exit_cleans_pid_and_socket() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(1);
 
@@ -365,8 +371,9 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
 // console control events) are covered by `ShutdownSignals` in the runtime.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn sigterm_triggers_graceful_shutdown() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -428,8 +435,9 @@ async fn sigterm_triggers_graceful_shutdown() {
 
 /// B6 (a): A pre-existing PID file pointing at a live PID makes startup fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn live_pid_file_is_rejected() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     // A PID that is definitely alive. This used to be hardcoded to 1 ("init —
     // guaranteed alive on every Unix box"), which on Windows is not a running
@@ -473,8 +481,9 @@ async fn live_pid_file_is_rejected() {
 /// B6 (b): A pre-existing PID file with a dead PID is unlinked, daemon
 /// starts, and writes its own PID file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn stale_pid_file_is_replaced() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     std::fs::create_dir_all(env.pid_file.parent().unwrap()).unwrap();
     // Use a PID that's almost certainly not alive. `kill(2)` rejects
@@ -509,8 +518,9 @@ async fn stale_pid_file_is_replaced() {
 
 /// B7: `compute_status` + `render_status` distinguish running vs. not running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn status_reports_running_then_not_running() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -551,7 +561,9 @@ async fn status_reports_running_then_not_running() {
 
 /// Sanity-check that `daemon::resolve_pid_file_path` honors the env var.
 #[test]
+#[serial_test::serial(env)]
 fn env_var_overrides_pid_file_path() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("custom.pid");
     let prev = std::env::var("AH_DAEMON_PID_FILE").ok();

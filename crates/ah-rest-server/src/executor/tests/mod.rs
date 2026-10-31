@@ -4409,6 +4409,7 @@ async fn the_agent_path_claims_exclusively_and_refuses_an_operations_execution_s
         stored_revision: None,
         execution_report: None,
         effect_nonce: None,
+        nesting: Vec::new(),
     };
     ah_local_db::TaskOperationStore::new(db.as_ref(), &tenant)
         .insert(&operation.to_row().map_err(anyhow::Error::msg)?, 16)
@@ -4644,6 +4645,381 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         "{args:?}"
     );
     assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+    Ok(())
+}
+
+/// A relaunch carries the task's LLM provider as the first launch does:
+/// `--llm-api` with the provider's endpoint, so the launcher does not
+/// look for a stored login, and the model the first launch ran with.
+/// Before, a session woken from `Dormant` started its agent with neither,
+/// and an agent with no stored login refused to start.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_carries_the_sessions_llm_provider() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let mut request = make_request();
+    let provider = test_llm_provider(Some("relaunch-model"));
+    request.llm_provider = Some(provider.clone());
+    let id = store.create_session(&request).await?.pop().expect("session");
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some("0199f1c2-0000-7000-8000-000000000004".to_string()),
+    );
+    let inputs = executor.resumed_launch_inputs(&id, &config).await?;
+    let args = &inputs.extra_cli_args;
+    let llm_api = args.windows(2).find(|pair| pair[0] == "--llm-api").map(|pair| pair[1].clone());
+    assert_eq!(
+        llm_api.as_deref(),
+        Some(provider.base_url.as_str()),
+        "the relaunch names the task's provider: {args:?}"
+    );
+    let session = store.get_session(&id).await?.expect("session").session;
+    assert_eq!(
+        inputs.model,
+        rest_launch_model(
+            &session.agent.agent.software,
+            &session.agent.model,
+            session.llm_provider.as_ref(),
+            session.agent.acp_stdio_launch_command.as_ref(),
+        ),
+        "the relaunch runs the first launch's model"
+    );
+    Ok(())
+}
+
+/// After a server restart the task's LLM credential is not there (only
+/// its endpoint is stored): the relaunch is refused with that reason
+/// rather than started without it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_without_its_llm_credential_is_refused() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("restart.sqlite").display());
+    let id = {
+        let db = Arc::new(Database::open(&url, &Default::default()).await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        request.llm_provider = Some(test_llm_provider(Some("relaunch-model")));
+        store.create_session(&request).await?.pop().expect("session")
+    };
+    // The restarted server.
+    let db = Arc::new(Database::open(&url, &Default::default()).await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some("0199f1c2-0000-7000-8000-000000000005".to_string()),
+    );
+    let refusal = match executor.resumed_launch_inputs(&id, &config).await {
+        Ok(inputs) => panic!(
+            "relaunched without its credential: {:?}",
+            inputs.extra_cli_args
+        ),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refusal.contains("this server keeps no vault to hold it"),
+        "{refusal}"
+    );
+    Ok(())
+}
+
+/// A vault in a fresh directory, created with `pass` and locked again, and
+/// the store a server builds over it (`VaultSessionCredentials`).
+fn session_vault(
+    pass: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::session_credentials::VaultSessionCredentials>,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = ah_vault::Vault::open(dir.path());
+    vault.create(pass).expect("create vault");
+    vault.lock();
+    let store = Arc::new(crate::session_credentials::VaultSessionCredentials::new(
+        dir.path().to_path_buf(),
+        Some(pass.to_string()),
+    ));
+    (dir, store)
+}
+
+/// Whether the vault in `dir` holds a session credential for `session_id`.
+fn vault_holds(dir: &std::path::Path, session_id: &str) -> bool {
+    dir.join("vault")
+        .join("objects")
+        .join(format!(
+            "{}.json",
+            ah_vault::session_credential_object_id(session_id)
+        ))
+        .is_file()
+}
+
+/// A session created through a store that keeps credentials in a vault, its
+/// task naming `test_llm_provider` with `key`.
+async fn session_with_vault_credential(
+    url: &str,
+    store_credentials: crate::session_credentials::SharedSessionCredentials,
+    key: &str,
+) -> anyhow::Result<String> {
+    let db = Arc::new(Database::open(url, &Default::default()).await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db))
+            .with_session_credentials(Some(store_credentials)),
+    );
+    let mut request = make_request();
+    let mut provider = test_llm_provider(Some("relaunch-model"));
+    provider.api_key = key.to_string();
+    request.llm_provider = Some(provider);
+    Ok(store.create_session(&request).await?.pop().expect("session"))
+}
+
+fn vault_relaunch_config(n: u32) -> ah_core::AgentLaunchConfig {
+    ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some(format!("0199f1c2-0000-7000-8000-00000000010{n}")),
+    )
+}
+
+/// After a server restart a relaunch takes the task's LLM credential from
+/// the vault (the record holds the endpoint only), and the agent gets that
+/// key; the database file holds it nowhere.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_after_a_restart_takes_its_llm_credential_from_the_vault() -> anyhow::Result<()>
+{
+    let (vault_dir, credentials) = session_vault("relaunch-vault-pass");
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("restart.sqlite");
+    let url = format!("sqlite:{}", db_path.display());
+    let key = "sk-vault-kept-9c41e";
+    let id = session_with_vault_credential(&url, credentials.clone(), key).await?;
+    assert!(
+        vault_holds(vault_dir.path(), &id),
+        "the key is sealed in the vault at creation"
+    );
+
+    // The restarted server.
+    let db = Arc::new(Database::open(&url, &Default::default()).await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db)).with_session_credentials(Some(credentials)),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let inputs = executor.resumed_launch_inputs(&id, &vault_relaunch_config(1)).await?;
+    let carried = inputs.env_vars.iter().any(|(_, value)| value == key)
+        || inputs.extra_cli_args.iter().any(|arg| arg == key);
+    assert!(carried, "the relaunched agent gets the vault's key");
+    for file in std::fs::read_dir(dir.path())? {
+        let path = file?.path();
+        let bytes = std::fs::read(&path)?;
+        assert!(
+            !bytes.windows(key.len()).any(|window| window == key.as_bytes()),
+            "{} holds the key",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// A relaunch whose credential the vault cannot give is refused with the
+/// reason: a vault that does not unlock, and a vault with no entry for the
+/// session. It never launches without the key or with another one.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_the_vault_cannot_serve_is_refused() -> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("right-pass");
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("restart.sqlite").display());
+    let id = session_with_vault_credential(&url, credentials.clone(), "sk-vault-refusal").await?;
+    async fn refusal(
+        url: &str,
+        id: &str,
+        credentials: crate::session_credentials::SharedSessionCredentials,
+    ) -> anyhow::Result<String> {
+        let db = Arc::new(Database::open(url, &Default::default()).await?);
+        let store = Arc::new(
+            DatabaseSessionStore::new(Arc::clone(&db)).with_session_credentials(Some(credentials)),
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        Ok(
+            match executor.resumed_launch_inputs(id, &vault_relaunch_config(2)).await {
+                Ok(inputs) => panic!("relaunched: {:?}", inputs.extra_cli_args),
+                Err(error) => format!("{error:#}"),
+            },
+        )
+    }
+    let wrong = Arc::new(crate::session_credentials::VaultSessionCredentials::new(
+        vault_dir.path().to_path_buf(),
+        Some("wrong-pass".to_string()),
+    ));
+    let locked = refusal(&url, &id, wrong).await?;
+    assert!(locked.contains("could not be unlocked"), "{locked}");
+    crate::session_credentials::SessionCredentials::remove(&*credentials, &id)
+        .map_err(anyhow::Error::msg)?;
+    let missing = refusal(&url, &id, credentials).await?;
+    assert!(missing.contains("holds no LLM credential"), "{missing}");
+    Ok(())
+}
+
+/// The kept credential goes when the session ends for good: completed,
+/// failed, cancelled (`cancel_task`), deleted, and failed before it started
+/// (`fail_task_start_after_workspace_error`, every launch refusal's path).
+/// A Dormant session (`stopped`, `paused`) keeps it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_kept_llm_credential_goes_when_the_session_ends_for_good() -> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("lifetime-pass");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db))
+            .with_session_credentials(Some(credentials.clone())),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let mut request = make_request();
+    request.llm_provider = Some(test_llm_provider(Some("lifetime-model")));
+    let new_session = || async {
+        store.create_session(&request).await.map(|mut ids| ids.pop().expect("session"))
+    };
+
+    for status in [SessionStatus::Stopped, SessionStatus::Paused] {
+        let id = new_session().await?;
+        executor.transition_session_status(&id, status.clone(), None).await?;
+        assert!(
+            vault_holds(vault_dir.path(), &id),
+            "a {status:?} session lost its credential"
+        );
+    }
+    for status in [SessionStatus::Completed, SessionStatus::Failed] {
+        let id = new_session().await?;
+        assert!(
+            vault_holds(vault_dir.path(), &id),
+            "vacuity guard: kept at creation"
+        );
+        executor.transition_session_status(&id, status.clone(), None).await?;
+        assert!(
+            !vault_holds(vault_dir.path(), &id),
+            "a {status:?} session kept its credential"
+        );
+    }
+    let id = new_session().await?;
+    executor.cancel_task(&id).await?;
+    assert!(
+        !vault_holds(vault_dir.path(), &id),
+        "a cancelled session kept its credential"
+    );
+
+    let id = new_session().await?;
+    store.delete_session(&id).await?;
+    assert!(
+        !vault_holds(vault_dir.path(), &id),
+        "a deleted session kept its credential"
+    );
+
+    let id = new_session().await?;
+    let mut internal = store.get_session(&id).await?.expect("session");
+    executor
+        .fail_task_start_after_workspace_error(
+            &id,
+            &mut internal,
+            "in_place",
+            false,
+            &anyhow::anyhow!("refused before it started"),
+        )
+        .await?;
+    assert!(
+        !vault_holds(vault_dir.path(), &id),
+        "a session refused before it started kept its credential"
+    );
+    Ok(())
+}
+
+/// The recorder's terminal publication (`handle_recorder_connection` ->
+/// `publish_terminal_recorder_status` -> `publish_recorder_terminal_status`),
+/// the path a REST session's normal end takes, forgets the kept credential
+/// too, Completed and Failed alike: the lifecycle journal is the one choke
+/// point every status write passes.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("recorder-pass");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db))
+            .with_session_credentials(Some(credentials.clone())),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let mut request = make_request();
+    request.llm_provider = Some(test_llm_provider(Some("recorder-model")));
+    for status in [SessionStatus::Completed, SessionStatus::Failed] {
+        let id = store.create_session(&request).await?.pop().expect("session");
+        executor.transition_session_status(&id, SessionStatus::Running, None).await?;
+        assert!(
+            vault_holds(vault_dir.path(), &id),
+            "vacuity guard: kept while running"
+        );
+        store.publish_recorder_terminal_status(&id, status.clone()).await?;
+        assert!(
+            !vault_holds(vault_dir.path(), &id),
+            "a session the recorder published {status:?} kept its credential"
+        );
+    }
+    Ok(())
+}
+
+/// At start the server forgets the kept credential of every session that
+/// ended (or is gone) while it was down, and keeps a Dormant session's.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_start_up_sweep_forgets_the_credentials_of_ended_sessions() -> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("sweep-pass");
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("sweep.sqlite").display());
+    let mut ids = Vec::new();
+    {
+        // The first server run, without credentials wired to its journal, so
+        // the endings below are written without forgetting anything.
+        let db = Arc::new(Database::open(&url, &Default::default()).await?);
+        let plain = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&plain), None);
+        let mut request = make_request();
+        request.llm_provider = Some(test_llm_provider(Some("sweep-model")));
+        for status in [SessionStatus::Completed, SessionStatus::Stopped] {
+            let id = plain.create_session(&request).await?.pop().expect("session");
+            crate::session_credentials::SessionCredentials::store(&*credentials, &id, "sk-sweep")
+                .map_err(anyhow::Error::msg)?;
+            executor.transition_session_status(&id, status, None).await?;
+            ids.push(id);
+        }
+        crate::session_credentials::SessionCredentials::store(
+            &*credentials,
+            "gone-session",
+            "sk-sweep",
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+    let db = Arc::new(Database::open(&url, &Default::default()).await?);
+    let store = DatabaseSessionStore::new(Arc::clone(&db))
+        .with_session_credentials(Some(credentials.clone()));
+    assert_eq!(store.sweep_session_credentials().await, 2);
+    assert!(
+        !vault_holds(vault_dir.path(), &ids[0]),
+        "the completed session's credential stayed"
+    );
+    assert!(
+        vault_holds(vault_dir.path(), &ids[1]),
+        "the Dormant session's credential went"
+    );
+    assert!(
+        !vault_holds(vault_dir.path(), "gone-session"),
+        "an orphan credential stayed"
+    );
     Ok(())
 }
 

@@ -17,6 +17,12 @@
 //!   synchronization progress: the server's per-device ingest progress
 //!   (AL15) and the device binding of a named client (AL16); a device's
 //!   cursor per server (AL16).
+//! * `account_limit_device_rosters` and `account_limit_device_status`
+//!   (migration `20261031000100_account_limit_hub_view`, milestone AL39): on a
+//!   hub, the latest roster and the latest collector state, in-flight
+//!   refreshes and refresh records each device pushed
+//!   ([`AccountLimitStore::record_batch_with`], [`AccountLimitStore::roster_union`],
+//!   [`AccountLimitStore::device_statuses`]).
 //! * **Device-side skew** (milestone AL16): on a device that synchronizes,
 //!   its own observations (`local_seq` `None`) are corrected by the skew its
 //!   server last acknowledged before they are merged, and
@@ -272,6 +278,76 @@ pub enum DeviceClientBinding {
     /// one device's identity (migration 20261025000400, AL16 review). The
     /// batch must be refused, and nothing was bound.
     ClientBoundToAnotherDevice(String),
+}
+
+/// How long a hub serves a device's in-flight refreshes after the device last
+/// stated them (milestone AL39: two minutes). A device restates its running
+/// refreshes while they run, so one that went away leaves no refresh "in
+/// flight" for ever.
+pub const REFRESHING_RESTATE_MS: i64 = 2 * 60_000;
+
+/// One registry account of a device's roster, as a hub stores it
+/// (`account_limit_device_rosters`, milestone AL39): names and agents only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct DeviceRosterAccount {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling.
+    pub agent: String,
+    /// The registry name.
+    pub name: String,
+    /// When the device's registry added it (Unix milliseconds), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+}
+
+/// One device's latest status on a hub (`account_limit_device_status`,
+/// milestone AL39): its collector rows, in-flight refreshes and refresh
+/// records, each a JSON list in the REST contract's shape, which this crate
+/// stores without interpreting (beyond that each is a list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceStatusRow {
+    /// The device (from its credential, never from a payload).
+    pub device_id: String,
+    /// The collector rows, a JSON list.
+    pub collectors_json: String,
+    /// The in-flight refreshes, a JSON list. As read back
+    /// ([`AccountLimitStore::device_statuses`]), `[]` once the status is
+    /// older than [`REFRESHING_RESTATE_MS`].
+    pub refreshing_json: String,
+    /// The refresh records, a JSON list.
+    pub last_refresh_json: String,
+    /// When this database stored the status.
+    pub received_at_ms: i64,
+}
+
+/// The optional members of an ingested batch (milestone AL39), stored with
+/// its observations in one transaction by [`AccountLimitStore::record_batch_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchMembers<'a> {
+    /// Credential facts, each already attributed to the sending device.
+    pub facts: &'a [CredentialFacts],
+    /// The sending device's roster, replacing its previous one whole.
+    pub roster: Option<&'a [DeviceRosterAccount]>,
+    /// The sending device's status, replacing its previous one whole. Its
+    /// `received_at_ms` is ignored: the batch's `now_ms` is stored.
+    pub device_status: Option<&'a DeviceStatusRow>,
+    /// The device the roster and status belong to.
+    pub device_id: &'a str,
+}
+
+/// A stored roster's accounts.
+fn roster_of(json: &str) -> Result<Vec<DeviceRosterAccount>> {
+    serde_json::from_str(json)
+        .map_err(|error| crate::Error::generic(format!("account limits roster row: {error}")))
+}
+
+/// Whether `text` is a JSON list, the one shape the status columns hold.
+fn is_json_list(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Array(_))
+    )
 }
 
 /// A device's synchronization progress against one server
@@ -660,6 +736,21 @@ fn is_retryable(error: &crate::Error) -> bool {
     is_unique_violation(error) || matches!(error, crate::Error::Conflict(_))
 }
 
+/// Whether `error` says a table does not exist (SQLite's "no such table",
+/// PostgreSQL's `undefined_table`, SQLSTATE 42P01). The hub-view tables of
+/// milestone AL39 are read by readers that never migrate (the CLI's offline
+/// reading of a daemon database an older daemon last opened); such a
+/// database has no roster and no device status.
+fn is_missing_table(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(database) => {
+            database.code().as_deref() == Some("42P01")
+                || database.message().contains("no such table")
+        }
+        _ => false,
+    }
+}
+
 impl<'a> AccountLimitStore<'a> {
     /// A store over `pool`.
     pub fn new(pool: &'a AnyPool) -> Self {
@@ -762,18 +853,93 @@ impl<'a> AccountLimitStore<'a> {
         device: Option<&DeviceIngestProgress>,
         now_ms: i64,
     ) -> Result<Vec<RecordOutcome>> {
+        self.record_batch_with(
+            org_id,
+            observations,
+            device,
+            BatchMembers::default(),
+            now_ms,
+        )
+        .await
+    }
+
+    /// [`AccountLimitStore::record_batch`], storing the batch's optional
+    /// members (milestone AL39) in the same transaction: each credential
+    /// facts row as its device's latest unless the stored facts win the
+    /// facts' merge key (a replay is a no-op), the device's roster and its
+    /// status, each replacing the device's previous one whole. Nothing of the
+    /// batch is stored unless all of it is.
+    pub async fn record_batch_with(
+        &self,
+        org_id: &str,
+        observations: &[(WindowObservation, Option<i64>)],
+        device: Option<&DeviceIngestProgress>,
+        members: BatchMembers<'_>,
+        now_ms: i64,
+    ) -> Result<Vec<RecordOutcome>> {
+        if let Some(status) = members.device_status {
+            for list in [
+                &status.collectors_json,
+                &status.refreshing_json,
+                &status.last_refresh_json,
+            ] {
+                if !is_json_list(list) {
+                    return Err(crate::Error::generic(
+                        "a device status column must be a JSON list".to_string(),
+                    ));
+                }
+            }
+        }
+        let roster_json = members
+            .roster
+            .map(|roster| {
+                serde_json::to_string(roster).map_err(|error| {
+                    crate::Error::generic(format!("account limits roster: {error}"))
+                })
+            })
+            .transpose()?;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.record_batch_once(org_id, observations, device, now_ms).await {
+            match self
+                .record_batch_once(
+                    org_id,
+                    observations,
+                    device,
+                    &members,
+                    roster_json.as_deref(),
+                    now_ms,
+                )
+                .await
+            {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "account limit batch lost a race; retrying");
                 }
-                Ok(outcomes) => {
+                Ok((outcomes, facts_stored)) => {
                     for ((observation, _), outcome) in observations.iter().zip(&outcomes) {
                         if *outcome != RecordOutcome::AlreadyRecorded {
                             self.announce(org_id, &observation.values.account_id);
                         }
+                    }
+                    for (facts, stored) in members.facts.iter().zip(&facts_stored) {
+                        if *stored {
+                            self.announce(org_id, &facts.account_id);
+                        }
+                    }
+                    // A roster or a status may change what is listed for any
+                    // of its accounts.
+                    let mut touched: std::collections::BTreeSet<&str> =
+                        std::collections::BTreeSet::new();
+                    for account in members.roster.unwrap_or_default() {
+                        touched.insert(&account.account_id);
+                    }
+                    for account in &touched {
+                        self.announce(org_id, account);
+                    }
+                    if members.device_status.is_some() {
+                        // The status names its accounts only in its JSON;
+                        // one notification asks every subscriber to re-read.
+                        self.announce(org_id, "");
                     }
                     return Ok(outcomes);
                 }
@@ -787,8 +953,10 @@ impl<'a> AccountLimitStore<'a> {
         org_id: &str,
         observations: &[(WindowObservation, Option<i64>)],
         device: Option<&DeviceIngestProgress>,
+        members: &BatchMembers<'_>,
+        roster_json: Option<&str>,
         now_ms: i64,
-    ) -> Result<Vec<RecordOutcome>> {
+    ) -> Result<(Vec<RecordOutcome>, Vec<bool>)> {
         let mut tx = self.pool.begin().await?;
         if let Some(device) = device {
             // Write first (the SQLite writer lock), as every write here does.
@@ -800,8 +968,168 @@ impl<'a> AccountLimitStore<'a> {
                 record_observation_on(tx.as_mut(), org_id, observation, *local_seq, now_ms).await?,
             );
         }
+        let mut facts_stored = Vec::with_capacity(members.facts.len());
+        for facts in members.facts {
+            let stored = merge_credential_facts_on(
+                tx.as_mut(),
+                org_id,
+                &facts.account_id,
+                &facts.device_id,
+                now_ms,
+                &mut |_| Some(facts.clone()),
+            )
+            .await?;
+            facts_stored.push(stored);
+        }
+        if let Some(accounts_json) = roster_json {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "INSERT INTO account_limit_device_rosters \
+                   (org_id, device_id, accounts_json, received_at_ms, updated_at_ms) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (org_id, device_id) DO UPDATE SET \
+                   accounts_json = excluded.accounts_json, \
+                   received_at_ms = excluded.received_at_ms, \
+                   updated_at_ms = excluded.updated_at_ms",
+            );
+            sqlx::query(&sql)
+                .bind(org_id)
+                .bind(members.device_id)
+                .bind(accounts_json)
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(tx.as_mut())
+                .await?;
+        }
+        if let Some(status) = members.device_status {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "INSERT INTO account_limit_device_status \
+                   (org_id, device_id, collectors_json, refreshing_json, last_refresh_json, \
+                    received_at_ms, updated_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (org_id, device_id) DO UPDATE SET \
+                   collectors_json = excluded.collectors_json, \
+                   refreshing_json = excluded.refreshing_json, \
+                   last_refresh_json = excluded.last_refresh_json, \
+                   received_at_ms = excluded.received_at_ms, \
+                   updated_at_ms = excluded.updated_at_ms",
+            );
+            sqlx::query(&sql)
+                .bind(org_id)
+                .bind(members.device_id)
+                .bind(status.collectors_json.as_str())
+                .bind(status.refreshing_json.as_str())
+                .bind(status.last_refresh_json.as_str())
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(tx.as_mut())
+                .await?;
+        }
         tx.commit().await?;
-        Ok(outcomes)
+        Ok((outcomes, facts_stored))
+    }
+
+    /// The latest roster of `device_id` in `org_id`
+    /// (`account_limit_device_rosters`, milestone AL39), or `None` when the
+    /// device never sent one.
+    pub async fn device_roster(
+        &self,
+        org_id: &str,
+        device_id: &str,
+    ) -> Result<Option<Vec<DeviceRosterAccount>>> {
+        let sql = portable(
+            self.pool,
+            "SELECT accounts_json FROM account_limit_device_rosters \
+             WHERE org_id = ? AND device_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(org_id).bind(device_id).fetch_optional(self.pool).await?;
+        row.map(|row| roster_of(&row.try_get::<String, _>("accounts_json")?))
+            .transpose()
+    }
+
+    /// The accounts a hub lists for `org_id` (milestone AL39; spec § "Which
+    /// accounts the hub lists"): the union of every device's latest roster,
+    /// ordered by account id, each with the earliest `created_at_ms` any
+    /// roster states and the agent and name of the first roster that names
+    /// it. `None` when no device has sent a roster (every device predates
+    /// AL39): the hub then lists every account it holds rows for.
+    /// A database migrated before AL39 has no roster table, and so no roster:
+    /// `None` (a reader that never migrates, such as the CLI's offline reading,
+    /// may open one).
+    pub async fn roster_union(&self, org_id: &str) -> Result<Option<Vec<DeviceRosterAccount>>> {
+        let sql = portable(
+            self.pool,
+            "SELECT accounts_json FROM account_limit_device_rosters \
+             WHERE org_id = ? ORDER BY device_id",
+        )
+        .await?;
+        let rows = match sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await {
+            Ok(rows) => rows,
+            Err(error) if is_missing_table(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut union: std::collections::BTreeMap<String, DeviceRosterAccount> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            for account in roster_of(&row.try_get::<String, _>("accounts_json")?)? {
+                match union.get_mut(&account.account_id) {
+                    Some(listed) => {
+                        listed.created_at_ms = match (listed.created_at_ms, account.created_at_ms) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                    None => {
+                        union.insert(account.account_id.clone(), account);
+                    }
+                }
+            }
+        }
+        Ok(Some(union.into_values().collect()))
+    }
+
+    /// Every device's latest status in `org_id` (`account_limit_device_status`,
+    /// milestone AL39), ordered by device, as served at `now_ms`: a status
+    /// stored more than [`REFRESHING_RESTATE_MS`] before `now_ms` has its
+    /// in-flight refreshes left out (`[]`), since the device stopped
+    /// restating them; its collector rows and refresh records stay.
+    /// A database migrated before AL39 has no status table: none.
+    pub async fn device_statuses(&self, org_id: &str, now_ms: i64) -> Result<Vec<DeviceStatusRow>> {
+        let sql = portable(
+            self.pool,
+            "SELECT device_id, collectors_json, refreshing_json, last_refresh_json, \
+               received_at_ms \
+             FROM account_limit_device_status WHERE org_id = ? ORDER BY device_id",
+        )
+        .await?;
+        let rows = match sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await {
+            Ok(rows) => rows,
+            Err(error) if is_missing_table(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        rows.iter()
+            .map(|row| {
+                let received_at_ms: i64 = row.try_get("received_at_ms")?;
+                let refreshing_json: String =
+                    if now_ms.saturating_sub(received_at_ms) > REFRESHING_RESTATE_MS {
+                        "[]".to_string()
+                    } else {
+                        row.try_get("refreshing_json")?
+                    };
+                Ok(DeviceStatusRow {
+                    device_id: row.try_get("device_id")?,
+                    collectors_json: row.try_get("collectors_json")?,
+                    refreshing_json,
+                    last_refresh_json: row.try_get("last_refresh_json")?,
+                    received_at_ms,
+                })
+            })
+            .collect()
     }
 
     /// The ingest progress of `device_id` in `org_id`
@@ -1800,106 +2128,11 @@ impl<'a> AccountLimitStore<'a> {
         F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
     {
         let mut tx = self.pool.begin().await?;
-        let lock = portable_conn(
-            tx.as_mut(),
-            "UPDATE account_credential_facts SET updated_at_ms = updated_at_ms \
-             WHERE org_id = ? AND account_id = ? AND device_id = ?",
-        );
-        sqlx::query(&lock)
-            .bind(org_id)
-            .bind(account_id)
-            .bind(device_id)
-            .execute(tx.as_mut())
-            .await?;
-        let current_sql = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "SELECT {FACTS_COLUMNS} FROM account_credential_facts \
-                 WHERE org_id = ? AND account_id = ? AND device_id = ?"
-            ),
-        );
-        let current = sqlx::query(&current_sql)
-            .bind(org_id)
-            .bind(account_id)
-            .bind(device_id)
-            .fetch_optional(tx.as_mut())
-            .await?
-            .as_ref()
-            .map(facts_row)
-            .transpose()?;
-        let Some(facts) = merge(current.as_ref()) else {
-            tx.commit().await?;
-            return Ok(false);
-        };
-        if facts.account_id != account_id || facts.device_id != device_id {
-            return Err(crate::Error::Generic(
-                "merged credential facts name another account or device".to_string(),
-            ));
-        }
-        let facts = &facts;
-        if let Some(current) = &current {
-            if !facts_replace(current, facts) {
-                tx.commit().await?;
-                return Ok(false);
-            }
-        }
-        // One statement for both cases: the row is locked (or absent, in
-        // which case a concurrent first insert makes ours a no-op that is
-        // retried as a lost race).
-        let upsert = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "INSERT INTO account_credential_facts (org_id, {FACTS_COLUMNS}, updated_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (org_id, account_id, device_id) DO {}",
-                if current.is_some() {
-                    "UPDATE SET signed_in = excluded.signed_in, \
-                       credential_kind = excluded.credential_kind, \
-                       access_expires_at_ms = excluded.access_expires_at_ms, \
-                       refresh_expires_at_ms = excluded.refresh_expires_at_ms, \
-                       issued_token_expires_at_ms = excluded.issued_token_expires_at_ms, \
-                       session_expires_at_ms = excluded.session_expires_at_ms, \
-                       plan_tier = excluded.plan_tier, \
-                       last_verified_at_ms = excluded.last_verified_at_ms, \
-                       last_verify_result = excluded.last_verify_result, \
-                       refresh_urgency = excluded.refresh_urgency, \
-                       factors_json = excluded.factors_json, \
-                       observed_at_ms = excluded.observed_at_ms, source = excluded.source, \
-                       observation_id = excluded.observation_id, \
-                       updated_at_ms = excluded.updated_at_ms"
-                } else {
-                    "NOTHING"
-                }
-            ),
-        );
-        let factors_json = facts.factors_json();
-        let written = sqlx::query(&upsert)
-            .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
-            .bind(facts.signed_in.as_str())
-            .bind(facts.credential_kind.map(|kind| kind.as_str()))
-            .bind(facts.access_expires_at_ms)
-            .bind(facts.refresh_expires_at_ms)
-            .bind(facts.issued_token_expires_at_ms)
-            .bind(facts.session_expires_at_ms)
-            .bind(facts.plan_tier.as_deref())
-            .bind(facts.last_verified_at_ms)
-            .bind(facts.last_verify_result.map(|result| result.as_str()))
-            .bind(facts.refresh_urgency.map(|urgency| urgency.as_str()))
-            .bind(factors_json.as_str())
-            .bind(facts.observed_at_ms)
-            .bind(facts.source.as_str())
-            .bind(facts.observation_id.as_str())
-            .bind(now_ms)
-            .execute(tx.as_mut())
-            .await?
-            .rows_affected();
-        if written != 1 {
-            return Err(lost_race("credential facts"));
-        }
+        let stored =
+            merge_credential_facts_on(tx.as_mut(), org_id, account_id, device_id, now_ms, merge)
+                .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(stored)
     }
 
     /// The credential facts of `org_id`, of one account or of all, ordered
@@ -2024,6 +2257,124 @@ impl<'a> AccountLimitStore<'a> {
         self.announce(org_id, &state.account_id);
         Ok(())
     }
+}
+
+/// Store what `merge` makes of the stored facts of `account_id` on
+/// `device_id`, inside the caller's transaction on `conn`
+/// ([`AccountLimitStore::merge_credential_facts`], and the facts of an
+/// ingested batch, milestone AL39). Its first statement is a write on the
+/// facts' row, so on SQLite the transaction holds the writer lock before it
+/// reads, and on PostgreSQL the row is locked when it exists. Returns whether
+/// facts were stored; a lost first-insert race is an error the caller
+/// retries.
+async fn merge_credential_facts_on<F>(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    account_id: &str,
+    device_id: &str,
+    now_ms: i64,
+    merge: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+{
+    let lock = portable_conn(
+        &mut *conn,
+        "UPDATE account_credential_facts SET updated_at_ms = updated_at_ms \
+         WHERE org_id = ? AND account_id = ? AND device_id = ?",
+    );
+    sqlx::query(&lock)
+        .bind(org_id)
+        .bind(account_id)
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+    let current_sql = portable_conn(
+        &mut *conn,
+        &format!(
+            "SELECT {FACTS_COLUMNS} FROM account_credential_facts \
+             WHERE org_id = ? AND account_id = ? AND device_id = ?"
+        ),
+    );
+    let current = sqlx::query(&current_sql)
+        .bind(org_id)
+        .bind(account_id)
+        .bind(device_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(facts_row)
+        .transpose()?;
+    let Some(facts) = merge(current.as_ref()) else {
+        return Ok(false);
+    };
+    if facts.account_id != account_id || facts.device_id != device_id {
+        return Err(crate::Error::Generic(
+            "merged credential facts name another account or device".to_string(),
+        ));
+    }
+    let facts = &facts;
+    if let Some(current) = &current {
+        if !facts_replace(current, facts) {
+            return Ok(false);
+        }
+    }
+    // One statement for both cases: the row is locked (or absent, in
+    // which case a concurrent first insert makes ours a no-op that is
+    // retried as a lost race).
+    let upsert = portable_conn(
+        &mut *conn,
+        &format!(
+            "INSERT INTO account_credential_facts (org_id, {FACTS_COLUMNS}, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, account_id, device_id) DO {}",
+            if current.is_some() {
+                "UPDATE SET signed_in = excluded.signed_in, \
+                   credential_kind = excluded.credential_kind, \
+                   access_expires_at_ms = excluded.access_expires_at_ms, \
+                   refresh_expires_at_ms = excluded.refresh_expires_at_ms, \
+                   issued_token_expires_at_ms = excluded.issued_token_expires_at_ms, \
+                   session_expires_at_ms = excluded.session_expires_at_ms, \
+                   plan_tier = excluded.plan_tier, \
+                   last_verified_at_ms = excluded.last_verified_at_ms, \
+                   last_verify_result = excluded.last_verify_result, \
+                   refresh_urgency = excluded.refresh_urgency, \
+                   factors_json = excluded.factors_json, \
+                   observed_at_ms = excluded.observed_at_ms, source = excluded.source, \
+                   observation_id = excluded.observation_id, \
+                   updated_at_ms = excluded.updated_at_ms"
+            } else {
+                "NOTHING"
+            }
+        ),
+    );
+    let factors_json = facts.factors_json();
+    let written = sqlx::query(&upsert)
+        .bind(org_id)
+        .bind(facts.account_id.as_str())
+        .bind(facts.device_id.as_str())
+        .bind(facts.signed_in.as_str())
+        .bind(facts.credential_kind.map(|kind| kind.as_str()))
+        .bind(facts.access_expires_at_ms)
+        .bind(facts.refresh_expires_at_ms)
+        .bind(facts.issued_token_expires_at_ms)
+        .bind(facts.session_expires_at_ms)
+        .bind(facts.plan_tier.as_deref())
+        .bind(facts.last_verified_at_ms)
+        .bind(facts.last_verify_result.map(|result| result.as_str()))
+        .bind(facts.refresh_urgency.map(|urgency| urgency.as_str()))
+        .bind(factors_json.as_str())
+        .bind(facts.observed_at_ms)
+        .bind(facts.source.as_str())
+        .bind(facts.observation_id.as_str())
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    if written != 1 {
+        return Err(lost_race("credential facts"));
+    }
+    Ok(true)
 }
 
 /// Record one window observation on `conn`, inside the caller's transaction

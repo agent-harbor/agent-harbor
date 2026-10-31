@@ -2010,7 +2010,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "at"}`. `session_completed` covers every terminal status; `status` says which.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session runs on when the frame is sent (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -5688,6 +5688,20 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
+Milestones AL39 (✓) and AL40 (☐), operator decision of 2026-10-30
+([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
+the open server a device's `credentials.account-limits.sync-server` names is
+the **hub**, and every display surface reads the fleet view from it. ☐ AL40:
+the reads below gain an optional `view` object (`origin` `hub`,
+`local_fallback`, `local` or `local_only`, the hub's catalog name, the
+copy's time and a reason), and the stream a `view` event; a device daemon
+with a hub answers the four reads from the hub as a read-through relay and
+accepts `view=local` for its local copy. ✓ AL39: the batch route takes the
+optional `facts`, `roster` and `device_status` members (below), the hub's list
+then names every device's credential facts, collector state and refreshes
+(with `device_id`) and lists the union of the devices' rosters, and its stream
+adds `device_status_updated` (`{device_id, accounts, now_ms}`).
+
 - `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
   → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
   daemon's credential registry (only names and agents are read) joined with
@@ -5713,7 +5727,16 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   Both are optional on the wire (a server before AL28 omits them) and are in
   the list, the one-account route and the SSE `snapshot`
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). Freshness (`held`,
+  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). From milestone
+  AL44 every account also carries `limit_eta {rolling_5h?: {state, at_ms},
+weekly?: {state, at_ms}}`: when each account-wide window runs out at the
+  current burn rate (`state` is `exhausts_at`, `not_before_reset`, `limited`,
+  `idle` or `unknown`; `at_ms` is the projected exhaustion of `exhausts_at`
+  and the reset of `limited`, else `null`; a window the account does not
+  report is left out), computed beside `pacing` from the same inputs and
+  optional on the wire in the same way
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  "The ETA to a limit"). Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the
@@ -5759,6 +5782,22 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   is `403` `device_identity_required` until a REST credential names an
   enrolled device (AL16); a write for an account outside the ledger is `403`
   and stores nothing of the batch.
+
+  From milestone AL39 the body may also carry `facts` (at most 500
+  `AccountCredentialFactsUpload` rows: the credential facts fields without
+  `device_id`, with `account_id` and `observation_id`), `roster`
+  (`{accounts: [{account_id, agent, name, created_at_ms?}]}`, at most 2000)
+  and `device_status` (`{collectors, refreshing, last_refresh}`, each entry
+  naming its `account_id`), and the answer gains `accepted`, the members
+  stored (omitted for a batch that carried none). They are stored under the
+  credential's device in the batch's transaction: facts by the facts' merge
+  key (a replay is a no-op), the roster and the status each replacing the
+  device's previous one. Only a credential bound to a device (a named key with
+  its `X-AH-Device-Id`) pushes them; a proxy service token's or a session
+  token's batch carrying any is `403` and stores nothing, its windows
+  neither. An enrolled executor's QUIC report may carry `facts` (stored under
+  `executor:<executor id>`) but neither a roster nor a status (`bad_request`).
+
 - `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
   manual refresh of one account on the daemon's account limits refresh
   scheduler, whether or not `credentials.account-limits.refresh-enabled` is
@@ -5786,7 +5825,12 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   (Account-Limits-Dashboard.md § "The fallback chain of an active refresh").
 - `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
   account, under the same pacing: always `202` `{ "refresh_id", "accounts",
-"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+"skipped": [{account_id, reason, until_ms?, detail?}] }`. From AL44 an
+  accepted account that the per-host cap defers at run time waits for a slot
+  (up to two waits of at most a minute each) instead of ending `host_cap` at
+  once, so every account the `202` lists is refreshed unless its own
+  refresh fails
+  ([Account-Limits-Dashboard.md § Refresh scheduler](../Account-Limits-Dashboard.md#refresh-scheduler)).
 
   Both refresh routes are data endpoints of the `account-limits` source. The
   WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`
@@ -6244,9 +6288,12 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
-- `executorId` (optional) names the enrolled executor the server routes the
-  session to, by the same routing decision the terminal attach makes; it is
-  absent for a server-resident session. `ah session attach --running
+- `executorId` (optional) names the enrolled executor the session runs on: the
+  executor the server routes it to, by the same routing decision the terminal
+  attach makes, else the executor its placement assigned it to (placement on a
+  hub's enrolled executors records one before the session runs). It is absent
+  for a server-resident or not yet placed session. The session lifecycle feed
+  reports the same value as `executor`. `ah session attach --running
 --executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers

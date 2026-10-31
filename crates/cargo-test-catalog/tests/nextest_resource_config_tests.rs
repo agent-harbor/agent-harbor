@@ -313,6 +313,15 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
     },
+    PgcryptoMutationTarget {
+        // Support module for the hosted `workflow_runs` /
+        // `workflow_node_instances` request-login fixture (Graph-Workflows
+        // GW4): included only by hosted_rls_boot.
+        source: "crates/ah-rest-server/tests/support/workflow_runs_signed_request.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PgcryptoMutationTarget {
@@ -892,10 +901,17 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
-        // The private tmux server the real-TUI tests type into; the only
-        // binary that uses it whole is `codex_hook_trust_e2e`.
+        // The private tmux server the real-TUI tests type into. The other
+        // binaries that include it are covered by their own entries, except
+        // `private_tmux_watchdog`, whose one server runs `sleep`.
         path: "crates/ah-cli/tests/common/private_tmux.rs",
         filter_fragments: &["package(ah-cli) & binary(codex_hook_trust_e2e)"],
+    },
+    CoveredPtySource {
+        // HL18: the real Codex TUI on a host-home launch with a stored
+        // account, in a private tmux server.
+        path: "crates/ah-cli/tests/codex_host_home_account_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(codex_host_home_account_e2e)"],
     },
     CoveredPtySource {
         // Three real-TUI tests (Codex on a held login, agy and Claude on
@@ -4837,6 +4853,19 @@ const PARENT_BOUND_FAKE_AH_SOURCE: &str = r#"
 static int signal_readiness(void) {
     const char *path = getenv("AH_TEST_PARENT_DEATH_READY_FILE");
     if (path == NULL) {
+        // The Rust spawner reads one byte from a pipe on stdout instead of
+        // polling for a file: the byte, or EOF if this process died first.
+        if (getenv("AH_TEST_PARENT_DEATH_READY_STDOUT") == NULL) {
+            return 0;
+        }
+        const char marker = '1';
+        ssize_t written;
+        do {
+            written = write(STDOUT_FILENO, &marker, sizeof(marker));
+        } while (written == -1 && errno == EINTR);
+        if (written != sizeof(marker)) {
+            return 77;
+        }
         return 0;
     }
 
@@ -4889,10 +4918,62 @@ int main(void) {
 #[cfg(target_os = "linux")]
 static FIXTURE_READINESS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// The fixture as an executable named `ah` in `temp`, compiled once per
+/// fixture source rather than once per check.
+///
+/// `cc` took 9-10s per call on hms at load ~250 (2026-10-29), against the 60s
+/// budget of each of the five checks that compile it. The compiled binary is
+/// kept under the target directory, keyed by a hash of the source, and each
+/// check gets its own link (or copy) of it named `ah`, so ownership by path is
+/// unchanged: the process still runs from the check's private temp dir.
 #[cfg(target_os = "linux")]
 fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
-    let fixture_source = temp.join("argv-fixture.c");
+    let cached = cached_parent_bound_fake_ah(log);
     let fake_ah = temp.join("ah");
+    if fs::hard_link(&cached, &fake_ah).is_err() {
+        fs::copy(&cached, &fake_ah).unwrap_or_else(|error| {
+            panic_with_log(
+                &format!(
+                    "failed to copy the parent-bound fixture {} to {}: {error}",
+                    cached.display(),
+                    fake_ah.display()
+                ),
+                log,
+            )
+        });
+    }
+    append_resource_config_log(
+        log,
+        format!("fixture: {} -> {}\n", cached.display(), fake_ah.display()),
+    );
+    fake_ah
+}
+
+#[cfg(target_os = "linux")]
+fn cached_parent_bound_fake_ah(log: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    PARENT_BOUND_FAKE_AH_SOURCE.hash(&mut hasher);
+    let dir = target_dir(&workspace_root())
+        .join("test-runtime")
+        .join("parent-bound-fake-ah")
+        .join(format!("{:016x}", hasher.finish()));
+    let cached = dir.join("ah");
+    if cached.is_file() {
+        return cached;
+    }
+    fs::create_dir_all(&dir).unwrap_or_else(|error| {
+        panic_with_log(&format!("failed to create {}: {error}", dir.display()), log)
+    });
+    // Concurrent checks may all miss the cache: each compiles to its own name
+    // and renames it into place, so none ever executes a half-written file.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        FIXTURE_READINESS_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let fixture_source = dir.join(format!("argv-fixture-{unique}.c"));
+    let compiled = dir.join(format!("ah-{unique}"));
     fs::write(&fixture_source, PARENT_BOUND_FAKE_AH_SOURCE).unwrap_or_else(|error| {
         panic_with_log(
             &format!(
@@ -4906,7 +4987,7 @@ fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
         .arg(&fixture_source)
         .arg("-o")
-        .arg(&fake_ah)
+        .arg(&compiled)
         .output()
         .unwrap_or_else(|error| {
             panic_with_log(
@@ -4914,12 +4995,13 @@ fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
                 log,
             )
         });
+    let _ = fs::remove_file(&fixture_source);
     append_resource_config_log(
         log,
         format!(
             "command: cc -std=c11 -Wall -Wextra -Werror {} -o {}\nstatus: {}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
             fixture_source.display(),
-            fake_ah.display(),
+            compiled.display(),
             compile_output.status,
             String::from_utf8_lossy(&compile_output.stdout),
             String::from_utf8_lossy(&compile_output.stderr)
@@ -4934,7 +5016,16 @@ fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
             log,
         );
     }
-    fake_ah
+    fs::rename(&compiled, &cached).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!(
+                "failed to install the parent-bound fixture at {}: {error}",
+                cached.display()
+            ),
+            log,
+        )
+    });
+    cached
 }
 
 #[cfg(target_os = "linux")]
@@ -5044,16 +5135,22 @@ fn spawn_parent_bound_fake_ah_for_suite(
     label: &str,
     log: &Path,
 ) -> ScopedTestChild {
-    let readiness_path = fake_ah.parent().unwrap_or_else(|| Path::new(".")).join(format!(
-        ".fixture-ready-{}-{}",
-        std::process::id(),
-        FIXTURE_READINESS_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-    ));
+    // Readiness is an event, not a deadline: the fixture writes one byte to
+    // the pipe on its stdout once it has armed PR_SET_PDEATHSIG, and the read
+    // returns EOF instead if it exits first. Polling a file with a 5s bound
+    // failed the check whenever the fixture was not scheduled in time.
+    let (mut ready_reader, ready_writer) = io::pipe().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create the {label} readiness pipe: {error}"),
+            log,
+        )
+    });
     let mut command = Command::new(fake_ah);
     command
         .args(args)
-        .env("AH_TEST_PARENT_DEATH_READY_FILE", &readiness_path)
-        .stdout(std::process::Stdio::null())
+        .env_remove("AH_TEST_PARENT_DEATH_READY_FILE")
+        .env("AH_TEST_PARENT_DEATH_READY_STDOUT", "1")
+        .stdout(ready_writer)
         .stderr(std::process::Stdio::null());
     if let Some(ownership_root) = ownership_root {
         command.env("AH_TEST_WORKTREE_ROOT", ownership_root);
@@ -5077,19 +5174,22 @@ fn spawn_parent_bound_fake_ah_for_suite(
             log,
         )
     });
+    // Drop the parent's write end, or EOF never arrives.
+    drop(command);
     let mut child = ScopedTestChild::new(label, child, log);
-    let readiness_deadline = Instant::now() + Duration::from_secs(5);
-    while !readiness_path.is_file() && Instant::now() < readiness_deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            break;
+    let mut marker = [0u8; 1];
+    let ready = loop {
+        match io::Read::read(&mut ready_reader, &mut marker) {
+            Ok(1) => break marker[0] == b'1',
+            Ok(_) => break false,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
         }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let ready = readiness_path.is_file();
-    let _ = fs::remove_file(&readiness_path);
+    };
     if !ready {
+        let status = child.try_wait();
         panic_with_log(
-            &format!("{label} did not complete its readiness handshake"),
+            &format!("{label} did not complete its readiness handshake (exit: {status:?})"),
             log,
         );
     }
@@ -6608,7 +6708,7 @@ fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
     assert!(git_init.status.success(), "git init failed: {git_init:?}");
 
     let run = |label: &str, home: &Path, script: &str| {
-        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+        let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
             .args(["bash", "-c", script])
             .current_dir(&fake_repo)
             .env("HOME", home)
@@ -6720,7 +6820,7 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
     }
 
     let run = |label: &str, home: &Path, script: &str| {
-        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+        let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
             .args(["bash", "-c", script])
             .current_dir(&fake_repo)
             .env("HOME", home)
@@ -6824,6 +6924,162 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
     }
 }
 
+/// `scripts/run-test-suite.sh` stops a test tmux server whose test is gone
+/// and fails the run that left it (`scripts/check-test-tmux-servers.sh`). A
+/// tmux server daemonizes out of its test's process group, so a test that
+/// nextest killed on a timeout ran no `Drop` and its server, with a real
+/// agent in its pane, stayed for a day (HL16 of
+/// milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org).
+///
+/// The servers are real tmux servers on private sockets under a scratch
+/// `TMUX_TMPDIR`, never the developer's. Their names use the prefix `ahtx-`
+/// (`AH_TEST_TMUX_SOCKET_PREFIX`) instead of the helper's `ahtt-`, so the
+/// guard of a concurrent real run on this host never sees this test's
+/// stand-in leftover.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
+    let tmux_ok = Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success());
+    if !tmux_ok {
+        eprintln!("skipping: tmux is not installed");
+        return;
+    }
+    let root = workspace_root();
+    // Short, under /tmp: a tmux socket path must fit `sun_path`.
+    let temp = tempfile::Builder::new().prefix("ahtx").tempdir_in("/tmp").expect("temp root");
+    let fake_repo = temp.path().join("repo");
+    let temp_base = temp.path().join("tb");
+    let tmux_tmpdir = temp.path().join("t");
+    for dir in [&fake_repo, &temp_base, &tmux_tmpdir] {
+        fs::create_dir_all(dir).expect("create scratch directory");
+    }
+    let output = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("git init");
+    assert!(output.status.success(), "git init failed: {output:?}");
+
+    // A process that is alive for the whole test, and one that is gone: the
+    // owners the socket names claim.
+    let live_owner = Command::new("sleep").arg("300").spawn().expect("start a live owner");
+    let mut dead = Command::new("true").spawn().expect("start a short-lived owner");
+    let dead_owner = dead.id();
+    dead.wait().expect("reap the short-lived owner");
+    let live_socket = format!("ahtx-{}-0-live", live_owner.id());
+    let dead_socket = format!("ahtx-{dead_owner}-0-dead");
+
+    fn tmux(tmpdir: &Path, socket: &str) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .env("TMUX_TMPDIR", tmpdir)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", socket, "-f", "/dev/null"]);
+        command
+    }
+    let answers = |socket: &str| {
+        tmux(&tmux_tmpdir, socket)
+            .arg("list-sessions")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    /// Stops both servers and the live owner on every exit, a failed
+    /// assertion included.
+    struct Cleanup(PathBuf, [String; 2], std::process::Child);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for socket in &self.1 {
+                let _ = tmux(&self.0, socket).arg("kill-server").output();
+            }
+            let _ = self.2.kill();
+            let _ = self.2.wait();
+        }
+    }
+    let _cleanup = Cleanup(
+        tmux_tmpdir.clone(),
+        [live_socket.clone(), dead_socket.clone()],
+        live_owner,
+    );
+
+    let run = |label: &str, script: &str| {
+        let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("TMUX_TMPDIR", &tmux_tmpdir)
+            .env("AH_TEST_TMUX_SOCKET_PREFIX", "ahtx-")
+            .env("AH_TEST_TMUX_GRACE_SECONDS", "1")
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-test-tmux-servers-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let start =
+        |socket: &str| format!("tmux -L {socket} -f /dev/null new-session -d -s t 'sleep 300'");
+
+    // A server whose test is still alive is neither reported nor stopped.
+    let (output, log) = run("live", &start(&live_socket));
+    assert!(
+        output.status.success(),
+        "a run whose test tmux server has a live owner must pass; log={}",
+        log.display()
+    );
+    assert!(
+        answers(&live_socket),
+        "the server of a live test must keep running; log={}",
+        log.display()
+    );
+
+    // A server whose test is gone fails the run, named, and is stopped,
+    // although the command itself succeeded; the live one stays.
+    let (output, log) = run("leaked", &start(&dead_socket));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a run that left a test tmux server must fail; log={}",
+        log.display()
+    );
+    assert!(
+        stderr.contains("ERROR: test tmux servers outlived the tests that started them")
+            && stderr.contains(&dead_socket)
+            && !stderr.contains(&live_socket),
+        "the failure must name the leftover server and only it; log={}",
+        log.display()
+    );
+    let mut stopped = false;
+    for _ in 0..50 {
+        if !answers(&dead_socket) {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        stopped,
+        "the leftover server must be stopped; log={}",
+        log.display()
+    );
+    assert!(
+        answers(&live_socket),
+        "the server of a live test must keep running; log={}",
+        log.display()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {
@@ -6848,7 +7104,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         String::from_utf8_lossy(&git_init.stderr)
     );
 
-    let output = Command::new(root.join("scripts/run-test-suite.sh"))
+    let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
         .arg("env")
         .current_dir(&fake_repo)
         .env("CARGO_TARGET_DIR", fake_repo.join("target"))
@@ -6935,6 +7191,23 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
 ///
 /// Returns the command plus the tempdir, whose lifetime the caller must keep:
 /// dropping it removes the fake worktree the wrapper is standing in.
+/// A `scripts/run-test-suite.sh` invocation for a check that exercises the
+/// wrapper itself.
+///
+/// It marks the agent-binary probes done. None of these checks is about them,
+/// and a wrapper started outside a `run-test-suite.sh` run (a plain
+/// `cargo nextest run -p cargo-test-catalog`) would otherwise run
+/// `opencode-local --version` and `grok --version` on every start: 5.5s of a
+/// bare wrapper run on hms at load ~260 (2026-10-29), where the opencode probe
+/// hit its 5s bound. Inside a run the variable is inherited anyway, so this
+/// makes the checks cost the same both ways.
+#[cfg(unix)]
+fn run_test_suite_command(wrapper: &Path) -> Command {
+    let mut command = Command::new(wrapper);
+    command.env("AH_TEST_AGENT_BINARY_PROBES_DONE", "1");
+    command
+}
+
 #[cfg(unix)]
 fn run_test_suite_env_probe(root: &Path) -> (Command, tempfile::TempDir) {
     let temp = tempfile::tempdir().expect("create disk pre-flight fixture root");
@@ -6956,7 +7229,7 @@ fn run_test_suite_env_probe(root: &Path) -> (Command, tempfile::TempDir) {
         String::from_utf8_lossy(&git_init.stderr)
     );
 
-    let mut command = Command::new(root.join("scripts/run-test-suite.sh"));
+    let mut command = run_test_suite_command(&root.join("scripts/run-test-suite.sh"));
     command
         .arg("env")
         .current_dir(&fake_repo)
@@ -7602,7 +7875,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
 
     let inherited_owner_pid = std::process::id();
     let inherited_owner_start = process_start_identity(inherited_owner_pid);
-    let output = Command::new(root.join("scripts/run-test-suite.sh"))
+    let output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
         .arg("env")
         .current_dir(&fake_repo)
         .env("CARGO_TARGET_DIR", fake_repo.join("target"))
@@ -7634,7 +7907,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     let custom_webui = temp.path().join("explicit webui.pid");
     let custom_sockets = temp.path().join("explicit sockets");
     let custom_chroot = temp.path().join("explicit chroot staging");
-    let custom_output = Command::new(root.join("scripts/run-test-suite.sh"))
+    let custom_output = run_test_suite_command(&root.join("scripts/run-test-suite.sh"))
         .arg("env")
         .current_dir(&fake_repo)
         .env("CARGO_TARGET_DIR", fake_repo.join("target"))
@@ -7913,7 +8186,7 @@ done
         barrier_secs = SIMULTANEOUS_EXIT_BARRIER_BOUND.as_secs(),
     );
     let spawn_wrapper = |label: &str, ready: &Path| {
-        let mut command = Command::new(&wrapper);
+        let mut command = run_test_suite_command(&wrapper);
         command
             .arg("bash")
             .arg("-c")
@@ -8124,7 +8397,7 @@ cleanup_fixture
 trap - EXIT
 "#;
 
-    let output = Command::new(&wrapper)
+    let output = run_test_suite_command(&wrapper)
         .arg("bash")
         .arg("-c")
         .arg(shell)
@@ -9771,8 +10044,13 @@ fn run_nextest_test_group_semantics_check(
     // ~1 s, which is well within budget regardless of contention.  The
     // assertions below still validate the live nextest config because
     // show-config reads `.config/nextest.toml` independent of build state.
+    //
+    // No `CARGO_INCREMENTAL` override, for the reason given at
+    // `pgcrypto_resolution_metadata`: a value other than the ambient one is a
+    // different profile, so this call kept a private, non-incremental copy of
+    // every crate it builds and rebuilt it from scratch after any change below
+    // `ah-command-trace-e2e-tests`.
     nested_cargo(root)
-        .env("CARGO_INCREMENTAL", "0")
         .args([
             "nextest",
             "show-config",

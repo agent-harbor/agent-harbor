@@ -4448,104 +4448,42 @@ async fn e2e_macos_real_claude_code_runs_on_a_proxy_setup_token_account() {
 // The real Claude Code TUI on a static account, with the caller's HOME
 // ---------------------------------------------------------------------------
 
-/// A private tmux server for one real-TUI run: its own socket name
-/// (`tmux -L <unique>`), its own `TMUX_TMPDIR`, no configuration, killed on
-/// drop. Never the default socket.
-struct PrivateTmux {
-    socket: String,
-    tmpdir: PathBuf,
+/// Start the private tmux server for one real-TUI run (`common/private_tmux.rs`:
+/// its own socket and `TMUX_TMPDIR`, no configuration, killed on drop or
+/// when the test process dies), its 160 x 45 pane running `bash script`.
+/// `short_dir` holds the server's socket, whose path must stay within the
+/// `sun_path` limit (a short directory under `/tmp`).
+fn start_tui_tmux(short_dir: &Path, script: &Path) -> private_tmux::PrivateTmux {
+    private_tmux::PrivateTmux::start_running(
+        &short_dir.join("tmux"),
+        "tui",
+        &[std::ffi::OsStr::new("bash"), script.as_os_str()],
+        160,
+        45,
+    )
 }
 
-impl PrivateTmux {
-    fn command(&self) -> Command {
-        let mut command = Command::new("tmux");
-        command
-            .env("TMUX_TMPDIR", &self.tmpdir)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .args(["-L", &self.socket, "-f", "/dev/null"]);
-        command
-    }
-
-    /// `short_dir` holds the server's socket, whose path must stay within
-    /// the `sun_path` limit (a short directory under `/tmp`).
-    fn start(short_dir: &Path, script: &Path) -> Self {
-        let tmpdir = short_dir.join("tmux");
-        std::fs::create_dir_all(&tmpdir).expect("tmux dir");
-        let unique = uuid::Uuid::new_v4().simple().to_string();
-        let tmux = Self {
-            socket: format!("ahq98-{}", &unique[..12]),
-            tmpdir,
-        };
-        let output = tmux
-            .command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                "t",
-                "-x",
-                "160",
-                "-y",
-                "45",
-                "bash",
-            ])
-            .arg(script)
-            .output()
-            .expect("run tmux new-session");
-        assert!(
-            output.status.success(),
-            "start the private tmux server: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        tmux
-    }
-
-    fn screen(&self) -> String {
-        let output = self
-            .command()
-            .args(["capture-pane", "-p", "-t", "t"])
-            .output()
-            .expect("tmux capture-pane");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    fn keys(&self, keys: &[&str]) {
-        let status = self
-            .command()
-            .args(["send-keys", "-t", "t"])
-            .args(keys)
-            .status()
-            .expect("tmux send-keys");
-        assert!(status.success(), "tmux send-keys {keys:?}");
-    }
-
-    /// The screen once `done` holds for it, within `limit`; `None` after it.
-    /// Every screen seen goes to `seen`.
-    async fn wait_for(
-        &self,
-        seen: &mut String,
-        limit: Duration,
-        done: impl Fn(&str) -> bool,
-    ) -> Option<String> {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            let screen = self.screen();
-            seen.push_str(&screen);
-            if done(&screen) {
-                return Some(screen);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return None;
-            }
-            sleep(Duration::from_millis(250)).await;
+/// The screen of `tmux` once `done` holds for it, within `limit`; `None`
+/// after it. Every screen seen goes to `seen`. Async (unlike
+/// `PrivateTmux::wait_until`), so the servers of this test keep running on
+/// the runtime meanwhile.
+async fn wait_for_screen(
+    tmux: &private_tmux::PrivateTmux,
+    seen: &mut String,
+    limit: Duration,
+    done: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let screen = tmux.screen();
+        seen.push_str(&screen);
+        if done(&screen) {
+            return Some(screen);
         }
-    }
-}
-
-impl Drop for PrivateTmux {
-    fn drop(&mut self) {
-        let _ = self.command().arg("kill-server").status();
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -4725,11 +4663,11 @@ async fn run_real_claude_tui(
     let (claude, env_report) = claude_env_reporter(&root, real);
     let runtime = tempfile::Builder::new().prefix("ahq98").tempdir_in("/tmp").expect("runtime");
     let script = host_home_tui_script(&device, &root, &claude, account, runtime.path(), claude_env);
-    let tmux = PrivateTmux::start(runtime.path(), &script);
+    let tmux = start_tui_tmux(runtime.path(), &script);
     let mut seen = String::new();
     let composer =
         |screen: &str| screen.contains("bypass permissions") || screen.contains("AH-EXITED");
-    let Some(banner) = tmux.wait_for(&mut seen, STEP_TIMEOUT, composer).await else {
+    let Some(banner) = wait_for_screen(&tmux, &mut seen, STEP_TIMEOUT, composer).await else {
         log.fail(format!(
             "{account}: Claude Code's composer never appeared; screen:\n{}\nah stderr:\n{}",
             tmux.screen(),
@@ -4746,16 +4684,15 @@ async fn run_real_claude_tui(
     );
     // Startup notices (the connectors one among them) arrive after the first
     // screen; watch for a while.
-    let _ = tmux.wait_for(&mut seen, Duration::from_secs(8), |_| false).await;
+    let _ = wait_for_screen(&tmux, &mut seen, Duration::from_secs(8), |_| false).await;
     if let Some(prompt) = prompt {
         tmux.keys(&["-l", prompt]);
         sleep(Duration::from_millis(500)).await;
         tmux.keys(&["Enter"]);
-        let answered = tmux
-            .wait_for(&mut seen, STEP_TIMEOUT, |screen| {
-                screen.contains(CLAUDE_ANSWER_TEXT)
-            })
-            .await;
+        let answered = wait_for_screen(&tmux, &mut seen, STEP_TIMEOUT, |screen| {
+            screen.contains(CLAUDE_ANSWER_TEXT)
+        })
+        .await;
         log.line(format!("== {account}: after the prompt\n{}", tmux.screen()));
         log.check(
             answered.is_some(),
@@ -7317,10 +7254,11 @@ fn seed_device_agy_state(device: &Device) {
 
 /// A shell command running `ah agy` interactively on `device` as `ai
 /// --ah-lite agy` does (`--no-sandbox --working-copy in-place --fs-snapshots
-/// disable --home-isolation host`, recorded, so in the session viewer), on
-/// the proxy's Google login, with only the device's environment; it then
-/// prints `AH-EXITED <status>` and keeps the pane open.
-fn interactive_agy_script(device: &Device, agy: &Path) -> String {
+/// disable --home-isolation host`, recorded, so in the session viewer, or
+/// with `no_viewer` in the headless mirror that writes agy's output to the
+/// pane), on the proxy's Google login, with only the device's environment;
+/// it then prints `AH-EXITED <status>` and keeps the pane open.
+fn interactive_agy_script(device: &Device, agy: &Path, no_viewer: bool) -> String {
     let quote = private_tmux::shell_quote;
     let mut vars: Vec<(&str, String)> = vec![
         ("PATH", std::env::var("PATH").unwrap_or_default()),
@@ -7365,8 +7303,9 @@ fn interactive_agy_script(device: &Device, agy: &Path) -> String {
         vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
     format!(
         "cd {work} && env -i {env} {ah} agy --no-sandbox --working-copy in-place \
-         --fs-snapshots disable --home-isolation host --account {account} \
+         --fs-snapshots disable --home-isolation host{viewer} --account {account} \
          --model agent-harbor-test 2>{stderr}; echo AH-EXITED $?; sleep 600",
+        viewer = if no_viewer { " --no-viewer" } else { "" },
         work = quote(&device.work.display().to_string()),
         env = env.join(" "),
         ah = quote(env!("CARGO_BIN_EXE_ah")),
@@ -7447,6 +7386,24 @@ fn drive_interactive_agy(script: &str, tmux_dir: &Path) -> Result<AgyTuiRun, Str
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    real_agy_tui_on_a_proxy_google_login_leaves_no_banner(false).await;
+}
+
+/// As [`e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner`],
+/// with `--no-viewer`: the recorder's headless mirror writes agy's output to
+/// the pane and emulates its leave from the alternate screen there
+/// (`specs/ah-agent-record.md` § 7.2), so the pane never keeps the
+/// interstitial above agy's session either (HL19).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_tui_with_no_viewer_on_a_proxy_google_login_leaves_no_not_signed_in_banner() {
+    real_agy_tui_on_a_proxy_google_login_leaves_no_banner(true).await;
+}
+
+/// The body of the two real-agy banner tests: the session viewer, or with
+/// `no_viewer` the headless mirror.
+#[cfg(target_os = "linux")]
+async fn real_agy_tui_on_a_proxy_google_login_leaves_no_banner(no_viewer: bool) {
     if !private_tmux::tmux_available() {
         missing_agent("tmux is not installed");
         return;
@@ -7458,8 +7415,15 @@ async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
             return;
         }
     };
-    let mut log = TestLog::new("e2e_real_agy_tui_on_a_proxy_google_login");
-    log.line(format!("agy: {} ({version})", agy.display()));
+    let mut log = TestLog::new(if no_viewer {
+        "e2e_real_agy_tui_with_no_viewer_on_a_proxy_google_login"
+    } else {
+        "e2e_real_agy_tui_on_a_proxy_google_login"
+    });
+    log.line(format!(
+        "agy: {} ({version}), no_viewer: {no_viewer}",
+        agy.display()
+    ));
     let work = tempfile::tempdir().expect("work");
     let server = Server::start().await;
     // The stored access token stays valid: the proxy presents it as it is.
@@ -7478,7 +7442,7 @@ async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
     // A short directory for the tmux socket.
     let tmux_dir = tempfile::Builder::new().prefix("ahux7").tempdir_in("/tmp").expect("tmux dir");
 
-    let script = interactive_agy_script(&device, &agy);
+    let script = interactive_agy_script(&device, &agy, no_viewer);
     let tmux_path = tmux_dir.path().join("agy");
     let driven = tokio::task::spawn_blocking(move || drive_interactive_agy(&script, &tmux_path))
         .await

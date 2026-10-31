@@ -1952,19 +1952,23 @@ impl AgentExecutor for CodexAgent {
         // `-c hooks=` would replace the first.
         //
         // An isolated session home runs Codex with a copy of the user's
-        // `config.toml`, so every hook the user trusted has a new trust key
-        // there and Codex would ask to review it at start. The user's own
-        // trust travels in the same override, re-keyed onto the session home
-        // with its hash unchanged (`crate::codex_hook_trust`).
+        // `config.toml`, and a host-home launch with a stored account with a
+        // projection `CODEX_HOME` linking the caller's (decision Q109 of
+        // `specs/Credentials-Management.md`), so every hook the user trusted
+        // has a new trust key there and Codex would ask to review it at
+        // start. The user's own trust travels in the same override, re-keyed
+        // onto the home Codex runs with, its hash unchanged
+        // (`crate::codex_hook_trust`). A host-home launch on the caller's own
+        // `CODEX_HOME` carries nothing: an entry already keyed by the home
+        // Codex runs with is never re-keyed.
         let notification_hooks = codex_notification_hook_entries(&config);
-        let carried_trust = if using_custom_home {
-            let origins: Vec<PathBuf> = explicit_codex_home()
-                .into_iter()
-                .chain(ah_core::resolve_real_user_home().map(|home| home.join(".codex")))
-                .collect();
+        let carried_trust = {
+            let mut origins: Vec<PathBuf> = explicit_codex_home().into_iter().collect();
+            if !using_custom_home {
+                origins.push(config.home_dir.join(".codex"));
+            }
+            origins.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
             crate::codex_hook_trust::relocated_hook_states(&codex_home, &origins)
-        } else {
-            toml::Table::new()
         };
         let hook_overrides = crate::agent_compaction::launch::codex_launch_overrides(
             config.compaction.as_ref(),

@@ -29,6 +29,7 @@ use ah_domain_types::conversation::{
     ConversationTranscript, HistoryConversations, HistorySearchResults, HistorySources,
     HistoryThread, LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE,
 };
+use ah_domain_types::screen_activity::{SCREEN_ACTIVITY_SOURCE, ScreenActivitySearchResults};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -217,7 +218,42 @@ pub struct HistorySearchArgs {
     #[arg(long, default_value_t = 20, value_name = "N")]
     pub limit: usize,
     #[command(flatten)]
+    pub screen: ScreenActivityFilterArgs,
+    #[command(flatten)]
     pub output: HistoryOutputArgs,
+}
+
+/// Filters that apply only to a `--source screen-activity` search (SDS17):
+/// the archive records screen states, so they narrow by application, window,
+/// URL, session and trust mode rather than by participant or platform.
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenActivityFilterArgs {
+    /// (screen-activity) The trust mode to search: `personal` (default),
+    /// `agent-session` or `org-monitored`.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+    /// (screen-activity) Only entries whose application contains this text.
+    #[arg(long, value_name = "APP")]
+    pub app: Option<String>,
+    /// (screen-activity) Only entries whose window title contains this text.
+    #[arg(long, value_name = "WINDOW")]
+    pub window: Option<String>,
+    /// (screen-activity) Only entries whose URL contains this text.
+    #[arg(long = "entry-url", value_name = "URL")]
+    pub url: Option<String>,
+    /// (screen-activity) Only entries of this agent session.
+    #[arg(long, value_name = "SESSION")]
+    pub session: Option<String>,
+    /// (screen-activity) Ask for keyframe images; they are returned only when
+    /// the grant allows them.
+    #[arg(long)]
+    pub images: bool,
+}
+
+/// Whether `sources` names the screen-activity source and nothing else.
+pub fn is_screen_activity(sources: &[String]) -> bool {
+    let named: Vec<&str> = sources.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    named == [SCREEN_ACTIVITY_SOURCE]
 }
 
 /// `ah history show`.
@@ -320,6 +356,40 @@ impl HistoryOps {
         decode(
             self.client.get(&format!("api/v1/history/search?{query}")).await?,
             "search",
+        )
+    }
+
+    /// Search the screen-activity archive (SDS17): entries filtered by text,
+    /// application, window, URL, session, trust mode and time. Masking,
+    /// budgets and audit apply exactly as for a history search, and images are
+    /// returned only when the grant allows them.
+    pub async fn screen_activity_search(
+        &self,
+        query: &str,
+        filter: &HistoryFilterArgs,
+        screen: &ScreenActivityFilterArgs,
+        limit: usize,
+    ) -> Result<ScreenActivitySearchResults> {
+        let pairs: Vec<(&str, Option<String>)> = vec![
+            ("q", Some(query.to_string())),
+            ("mode", screen.mode.clone()),
+            ("app", screen.app.clone()),
+            ("window", screen.window.clone()),
+            ("url", screen.url.clone()),
+            ("session", screen.session.clone()),
+            ("after", filter.after.clone()),
+            ("before", filter.before.clone()),
+            ("images", screen.images.then(|| "true".to_string())),
+            ("limit", Some(limit.to_string())),
+        ];
+        let query_string = query_string(&pairs);
+        decode(
+            self.client
+                .get(&format!(
+                    "api/v1/history/screen-activity/search?{query_string}"
+                ))
+                .await?,
+            "screen-activity search",
         )
     }
 
@@ -452,13 +522,27 @@ impl HistoryArgs {
                 )
             }
             HistoryCommands::Search(args) => {
-                let results = ops.search(&args.query, &args.filter, args.limit).await?;
-                emit(
-                    out,
-                    args.output.format(global_json),
-                    &results,
-                    render::search,
-                )
+                // A screen-activity search returns entries, not conversations,
+                // so it has its own endpoint and renderer (SDS17).
+                if is_screen_activity(&args.filter.sources) {
+                    let results = ops
+                        .screen_activity_search(&args.query, &args.filter, &args.screen, args.limit)
+                        .await?;
+                    emit(
+                        out,
+                        args.output.format(global_json),
+                        &results,
+                        render::screen_activity,
+                    )
+                } else {
+                    let results = ops.search(&args.query, &args.filter, args.limit).await?;
+                    emit(
+                        out,
+                        args.output.format(global_json),
+                        &results,
+                        render::search,
+                    )
+                }
             }
             HistoryCommands::Show(args) => {
                 let transcript = ops.show(&args.conversation, &args.sources).await?;
@@ -591,6 +675,7 @@ impl ChatHistoryView {
                 query,
                 filter: chat_history_filter(&kind, service.as_deref(), browser_profile.as_deref()),
                 limit,
+                screen: ScreenActivityFilterArgs::default(),
                 output,
             }),
             Self::Show { session_id } => HistoryCommands::Show(HistoryShowArgs {

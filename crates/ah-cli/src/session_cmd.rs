@@ -2119,7 +2119,7 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 #[allow(clippy::disallowed_methods)]
 async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
-    use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
+    use crate::session_attach_terminal::run_attached_terminal;
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -2168,6 +2168,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         args.connect_timeout
             .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
     );
+    // Self-Hosted-Fleet M13: with no server named, a session this machine's
+    // daemon does not hold may run on one of its connected servers; the
+    // daemon then attaches it there and hands this command the terminal.
+    let mut brokered: Option<(String, ah_ipc::BoxedIpcStream)> = None;
+    let mut unknown_note: Option<String> = None;
     let (server, fleet_has_it) = if local_socket.is_some() {
         (
             server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
@@ -2189,10 +2194,60 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     via_local_daemon = true;
                     (Some(origin), true)
                 }
-                None => (None, false),
+                None => {
+                    let (cols, rows) = crate::session_attach_terminal::current_viewport();
+                    let options = ah_server::upstream::TerminalAttachOptions {
+                        read_only: args.read_only,
+                        backlog: args.backlog.clone(),
+                        cols,
+                        rows,
+                    };
+                    match Box::pin(crate::session_broker::broker_terminal_attach(
+                        config,
+                        &args.rest,
+                        &session_id,
+                        &options,
+                    ))
+                    .await?
+                    {
+                        crate::session_broker::BrokeredAttach::Attached { server, stream } => {
+                            brokered = Some((server, stream));
+                        }
+                        crate::session_broker::BrokeredAttach::UsualPath { unknown } => {
+                            unknown_note = unknown;
+                        }
+                    }
+                    (None, false)
+                }
             },
         }
     };
+
+    // Prediction is left on its default policy rather than exposed as a flag:
+    // the spec's flag set is deliberately small, and `auto` already does the
+    // right thing on both sides of the split (off locally, on across a
+    // network, decided by a measured round trip rather than a guess).
+    let prediction_mode = crate::show_execution::PredictionMode::Auto;
+    let prediction_threshold = std::time::Duration::from_millis(15);
+
+    if let Some((server, stream)) = brokered {
+        tracing::info!(
+            session_id = %session_id,
+            server = %server,
+            "attached through the local daemon to a session on a connected server"
+        );
+        let exit = run_attached_terminal(
+            stream,
+            args.read_only,
+            prediction_mode,
+            prediction_threshold,
+            // The terminal crosses the network behind the daemon.
+            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+        )
+        .await?;
+        report_attach_exit(&session_id, exit);
+        return Ok(());
+    }
 
     let inputs = ResolutionInputs {
         local_session_ids: local_socket
@@ -2204,15 +2259,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         base_url: None,
     };
 
-    let route = resolve_attach(&session_id, &inputs, |_| fleet_has_it)
-        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-
-    // Prediction is left on its default policy rather than exposed as a flag:
-    // the spec's flag set is deliberately small, and `auto` already does the
-    // right thing on both sides of the split (off locally, on across a
-    // network, decided by a measured round trip rather than a guess).
-    let prediction_mode = crate::show_execution::PredictionMode::Auto;
-    let prediction_threshold = std::time::Duration::from_millis(15);
+    let route = crate::session_broker::with_unknown_note(
+        resolve_attach(&session_id, &inputs, |_| fleet_has_it)
+            .map_err(|e| anyhow::anyhow!("{}", e.message())),
+        unknown_note,
+    )?;
 
     let exit = match route {
         AttachRoute::Local { .. } => {
@@ -2281,9 +2332,17 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
-    // Say which of the two things happened. "Detached" and "the session
-    // ended" leave the user in completely different situations, and a silent
-    // exit makes them look identical.
+    report_attach_exit(&session_id, exit);
+    Ok(())
+}
+
+/// Say which of the two things happened. "Detached" and "the session ended"
+/// leave the user in completely different situations, and a silent exit makes
+/// them look identical. The outcome is the command's output, which
+/// `specs/Logging-Guidelines.md` reserves stdout for.
+#[allow(clippy::disallowed_methods)]
+fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::AttachExit) {
+    use crate::session_attach_terminal::AttachExit;
     match exit {
         AttachExit::Detached => {
             println!(
@@ -2295,7 +2354,6 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             println!("Session {session_id} ended.");
         }
     }
-    Ok(())
 }
 
 /// Ask the configured server whether it knows this session.

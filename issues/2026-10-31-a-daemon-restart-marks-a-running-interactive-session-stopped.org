@@ -1,0 +1,46 @@
+#+TITLE: A daemon restart marks a running interactive session stopped, and its files and diff then fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor d64b90934f (debug =ah= built from origin/agents)
+  :area: crates/ah-cli/src/daemon/ (startup step "marking stale persisted sessions stopped"), crates/ah-rest-server/src/session_git.rs
+  :END:
+
+* Observed
+
+  Found while confirming
+  2026-10-31-ah-session-files-through-the-hub-reports-a-direct-session-has-no-git-launch-baseline.org.
+  An interactive =ah claude --no-sandbox --working-copy in-place= session was
+  running (its agent alive, its screen live in tmux) when its machine's
+  daemon was terminated with SIGTERM. The next =ah= command auto-spawned a
+  new daemon, which ran its startup step "marking stale persisted sessions
+  stopped". After that:
+
+  #+begin_example
+  $ ah session list
+  0329f3b4	stopped
+  $ ah session files <id>
+  Error: ... 500 ... "Session inspection incomplete" ... "terminal session has no
+  captured ending snapshot (manifest not finalized)"
+  #+end_example
+
+  =ah session diff <id>= gave the same 500, on the host and through the hub.
+
+* Expected
+
+  specs/CLI/session.md § "ah session files/file/diff": a terminal session
+  without a finalized manifest returns an explicit inspection error, which
+  it did, but the session was not terminal. A session whose agent and
+  recorder survive a daemon restart is still running.
+
+* Evidence
+
+  The topology of crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs. The
+  daemon had been auto-spawned from a process tree that was later torn down,
+  so it received SIGTERM while the session ran.
+
+* Note
+
+  Not fixed in the change that recorded it; recorded so that it is not lost.

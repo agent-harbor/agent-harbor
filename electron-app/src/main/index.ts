@@ -459,6 +459,17 @@ function createMainWindow(): void {
     show: false, // Don't show until ready-to-show
   });
 
+  // SDS27 (Display is disclosure): the main window shows history transcripts,
+  // which can contain revealed secrets once a step-up lifts masking, so mark it
+  // as protected from screen capture. In Electron this maps to
+  // SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on Windows and
+  // NSWindowSharingNone on macOS, so one call-site covers both platforms named
+  // in the milestone. It is cheap friction against casual screen scrapers, not
+  // protection against a camera or a process reading the window's memory
+  // (`specs/Sensitive-Data-Sources.md` § "Display is disclosure"). It is a
+  // no-op on Linux/X11, where no such gate exists.
+  mainWindow.setContentProtection(true);
+
   // Links the WebUI opens in a new window (transcript citations, "Open in
   // provider") go to the system browser. This replaces the deny-all handler
   // the `web-contents-created` hook installed, for this window only.

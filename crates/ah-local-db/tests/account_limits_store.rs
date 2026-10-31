@@ -3370,3 +3370,372 @@ async fn test_al32_kimi_code_migration_widens_the_provider_check_on_both_backend
     exercise_kimi_code_migration(&mut log, &postgres.pool, Backend::Postgres).await;
     postgres.drop_database().await;
 }
+
+// ---------------------------------------------------------------------------
+// Hub view (milestone AL39)
+// ---------------------------------------------------------------------------
+
+/// A roster account with invented names.
+fn roster_account(
+    account_id: &str,
+    created_at_ms: Option<i64>,
+) -> ah_local_db::DeviceRosterAccount {
+    let (agent, name) = account_id.split_once(':').expect("<agent>:<name>");
+    ah_local_db::DeviceRosterAccount {
+        account_id: account_id.to_string(),
+        agent: agent.to_string(),
+        name: name.to_string(),
+        created_at_ms,
+    }
+}
+
+/// Credential facts of `account_id` on `device`, observed at `observed_at_ms`.
+fn pushed_facts(
+    account_id: &str,
+    device: &str,
+    observed_at_ms: i64,
+    expiry: i64,
+    seed: &str,
+) -> CredentialFacts {
+    CredentialFacts {
+        account_id: account_id.to_string(),
+        device_id: device.to_string(),
+        signed_in: SignedInState::SignedIn,
+        credential_kind: Some(ah_account_limits::CredentialKindFact::LongLivedIssuedToken),
+        access_expires_at_ms: None,
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: Some(expiry),
+        session_expires_at_ms: None,
+        plan_tier: Some("max".to_string()),
+        last_verified_at_ms: None,
+        last_verify_result: None,
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms,
+        source: LimitSource::CredentialMetadata,
+        observation_id: ObservationId::derived(observed_at_ms, seed.as_bytes()),
+    }
+}
+
+/// A device status whose lists are `collectors` and `refreshing` (JSON).
+fn pushed_status(device: &str, collectors: &str, refreshing: &str) -> ah_local_db::DeviceStatusRow {
+    ah_local_db::DeviceStatusRow {
+        device_id: device.to_string(),
+        collectors_json: collectors.to_string(),
+        refreshing_json: refreshing.to_string(),
+        last_refresh_json: "[]".to_string(),
+        received_at_ms: 0,
+    }
+}
+
+/// Store `members` of `device` alone (no window), at `now`.
+async fn push_members(
+    store: &AccountLimitStore<'_>,
+    org: &str,
+    device: &str,
+    facts: &[CredentialFacts],
+    roster: Option<&[ah_local_db::DeviceRosterAccount]>,
+    status: Option<&ah_local_db::DeviceStatusRow>,
+    now: i64,
+) -> ah_local_db::Result<Vec<RecordOutcome>> {
+    store
+        .record_batch_with(
+            org,
+            &[],
+            None,
+            ah_local_db::BatchMembers {
+                facts,
+                roster,
+                device_status: status,
+                device_id: device,
+            },
+            now,
+        )
+        .await
+}
+
+async fn exercise_hub_view_members(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al39");
+    let (device_a, device_b) = (fresh("dev-a"), fresh("dev-b"));
+
+    // No roster yet: the hub lists every account it holds rows for.
+    assert_eq!(store.roster_union(&org).await.expect("rosters"), None);
+    let mut row = observation(
+        "claude:rows-only",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(5.0),
+        Some(NOW + HOUR_MS),
+        NOW,
+    );
+    row.values.device_id = device_a.clone();
+    store.record_observation(&org, &row, Some(1), NOW).await.expect("a row");
+    assert_eq!(store.roster_union(&org).await.expect("rosters"), None);
+
+    // Two rosters: the union, each account once, with the earliest creation.
+    let roster_a = [
+        roster_account("claude:work-a", Some(NOW - 10 * HOUR_MS)),
+        roster_account("claude:fresh-b", Some(NOW - HOUR_MS)),
+    ];
+    let roster_b = [
+        roster_account("claude:work-a", Some(NOW - 20 * HOUR_MS)),
+        roster_account("codex:only-b", None),
+    ];
+    push_members(&store, &org, &device_a, &[], Some(&roster_a), None, NOW)
+        .await
+        .expect("A");
+    push_members(&store, &org, &device_b, &[], Some(&roster_b), None, NOW)
+        .await
+        .expect("B");
+    let union = store.roster_union(&org).await.expect("rosters").expect("a union");
+    log.record(format!("union: {union:?}"));
+    assert_eq!(
+        union,
+        vec![
+            roster_account("claude:fresh-b", Some(NOW - HOUR_MS)),
+            roster_account("claude:work-a", Some(NOW - 20 * HOUR_MS)),
+            roster_account("codex:only-b", None),
+        ],
+        "the union of the rosters, ordered, the earliest creation time"
+    );
+
+    // A new roster replaces the device's previous one whole.
+    let roster_a2 = [roster_account("claude:solo-c", Some(NOW))];
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        Some(&roster_a2),
+        None,
+        NOW + 1,
+    )
+    .await
+    .expect("A2");
+    assert_eq!(
+        store.device_roster(&org, &device_a).await.expect("A's roster"),
+        Some(roster_a2.to_vec())
+    );
+    let union = store.roster_union(&org).await.expect("rosters").expect("a union");
+    assert_eq!(
+        union.iter().map(|account| account.account_id.as_str()).collect::<Vec<_>>(),
+        ["claude:solo-c", "claude:work-a", "codex:only-b"],
+        "fresh-b left with A's previous roster"
+    );
+    assert_eq!(
+        union[1].created_at_ms,
+        Some(NOW - 20 * HOUR_MS),
+        "work-a keeps B's creation time"
+    );
+    // An empty roster is a device with no accounts, still a roster.
+    push_members(&store, &org, &device_a, &[], Some(&[]), None, NOW + 2)
+        .await
+        .expect("empty");
+    assert_eq!(
+        store.device_roster(&org, &device_a).await.expect("A"),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        store.roster_union(&org).await.expect("rosters").expect("a union").len(),
+        2
+    );
+    // Another organization sees none of it.
+    assert_eq!(
+        store.roster_union(&fresh("org-other")).await.expect("other"),
+        None
+    );
+
+    // Facts: stored under their device; a replay is stored once, and older
+    // facts never replace newer ones.
+    let expiry = NOW + 355 * 24 * HOUR_MS;
+    let newer = pushed_facts("claude:work-a", &device_a, NOW + 10, expiry, "facts-newer");
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newer),
+        None,
+        None,
+        NOW,
+    )
+    .await
+    .expect("facts");
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newer),
+        None,
+        None,
+        NOW + 5,
+    )
+    .await
+    .expect("a replay");
+    let older = pushed_facts(
+        "claude:work-a",
+        &device_a,
+        NOW,
+        expiry - HOUR_MS,
+        "facts-older",
+    );
+    push_members(&store, &org, &device_a, &[older], None, None, NOW + 6)
+        .await
+        .expect("older");
+    let stored = store.credential_facts(&org, Some("claude:work-a")).await.expect("facts");
+    log.record(format!("facts: {stored:?}"));
+    assert_eq!(stored, vec![newer.clone()], "one row, the newer facts");
+    let newest = pushed_facts(
+        "claude:work-a",
+        &device_a,
+        NOW + 20,
+        expiry + HOUR_MS,
+        "facts-newest",
+    );
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newest),
+        None,
+        None,
+        NOW + 7,
+    )
+    .await
+    .expect("newest");
+    // Each device's facts are its own.
+    let b_facts = pushed_facts("claude:work-a", &device_b, NOW + 1, expiry, "facts-b");
+    push_members(
+        &store,
+        &org,
+        &device_b,
+        std::slice::from_ref(&b_facts),
+        None,
+        None,
+        NOW + 7,
+    )
+    .await
+    .expect("B's facts");
+    let mut stored = store.credential_facts(&org, Some("claude:work-a")).await.expect("facts");
+    stored.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut expected = vec![newest, b_facts];
+    expected.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    assert_eq!(stored, expected);
+
+    // Device status: replaced whole; an in-flight refresh older than two
+    // minutes is not served, the rest is.
+    let collectors_1 = r#"[{"account_id":"claude:work-a","collector":"anthropic.oauth_usage"}]"#;
+    let refreshing = r#"[{"account_id":"claude:work-a","started_at_ms":1,"trigger":"stale"}]"#;
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        None,
+        Some(&pushed_status(&device_a, collectors_1, refreshing)),
+        NOW,
+    )
+    .await
+    .expect("status 1");
+    let collectors_2 = r#"[{"account_id":"claude:work-a","collector":"browser_page"}]"#;
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        None,
+        Some(&pushed_status(&device_a, collectors_2, refreshing)),
+        NOW + 1_000,
+    )
+    .await
+    .expect("status 2");
+    let statuses = store.device_statuses(&org, NOW + 2_000).await.expect("statuses");
+    log.record(format!("statuses: {statuses:?}"));
+    assert_eq!(statuses.len(), 1, "the latest status of the device only");
+    assert_eq!(statuses[0].device_id, device_a);
+    assert_eq!(statuses[0].collectors_json, collectors_2, "replaced whole");
+    assert_eq!(statuses[0].refreshing_json, refreshing, "restated just now");
+    assert_eq!(statuses[0].received_at_ms, NOW + 1_000);
+    let at_the_bound = store
+        .device_statuses(&org, NOW + 1_000 + ah_local_db::REFRESHING_RESTATE_MS)
+        .await
+        .expect("statuses");
+    assert_eq!(
+        at_the_bound[0].refreshing_json, refreshing,
+        "two minutes is still served"
+    );
+    let later = store
+        .device_statuses(&org, NOW + 1_000 + ah_local_db::REFRESHING_RESTATE_MS + 1)
+        .await
+        .expect("statuses");
+    assert_eq!(
+        later[0].refreshing_json, "[]",
+        "not restated for two minutes"
+    );
+    assert_eq!(
+        later[0].collectors_json, collectors_2,
+        "the collectors stay"
+    );
+
+    // A status whose column is not a list is refused, and nothing of its
+    // batch is stored (the roster beside it neither).
+    let refused = push_members(
+        &store,
+        &org,
+        &device_b,
+        &[],
+        Some(&[roster_account("claude:never", None)]),
+        Some(&pushed_status(&device_b, "{}", "[]")),
+        NOW + 3_000,
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        store.device_roster(&org, &device_b).await.expect("B"),
+        Some(roster_b.to_vec()),
+        "B's roster is unchanged"
+    );
+    assert_eq!(
+        store.device_statuses(&org, NOW).await.expect("statuses").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_al39_rosters_device_status_and_pushed_facts_on_both_backends() {
+    let mut log = TestLog::new("account-limits-al39-hub-view");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_hub_view_members(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_hub_view_members(&mut log, &postgres).await;
+}
+
+/// AL39: a reader that never migrates (the CLI's offline reading of a daemon
+/// database) may open a database an older daemon last migrated, which has no
+/// hub-view tables. It reads no roster and no device status there, rather
+/// than failing the whole list on a missing table.
+#[tokio::test]
+async fn test_al39_a_database_before_the_hub_view_tables_has_no_roster_or_status() {
+    sqlx::any::install_default_drivers();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = fresh_sqlite_pool(&dir.path().join("older.sqlite")).await;
+    apply_below(
+        &pool,
+        &ah_local_db::migrations::SQLITE_MIGRATOR,
+        20261031000100,
+    )
+    .await;
+    let store = AccountLimitStore::new(&pool);
+    assert_eq!(
+        store.roster_union("org-al39-older").await.expect("no table, no roster"),
+        None
+    );
+    assert!(
+        store
+            .device_statuses("org-al39-older", NOW)
+            .await
+            .expect("no table, no status")
+            .is_empty()
+    );
+}

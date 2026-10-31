@@ -103,6 +103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn endpoint_urls_are_rewritten_to_the_uplink_and_their_ports_named() {
         let access = sandbox_endpoint_access(
             env(&[
@@ -132,6 +133,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_secret_free_loopback_broker_urls_cross() {
         let access = sandbox_endpoint_access(
             env(&[

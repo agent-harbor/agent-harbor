@@ -286,6 +286,7 @@ mod tests {
     /// tier; session intents and retained snapshots (which the ledger files
     /// as hold-only persistent intents) only from the unattributed tier.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_persistent_workspace_intents_are_protected_from_every_tier() {
         let ledger = ledger_names_of(&[
             intent(

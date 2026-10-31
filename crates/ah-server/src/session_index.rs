@@ -37,6 +37,13 @@ pub struct RemoteSessionEntry {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The enrolled executor of `server` the session runs on, when it runs on
+    /// one: with `server`, the session's origin (Self-Hosted-Fleet.md §3.8).
+    /// From the lifecycle feed's `executor`; a resync's session list does not
+    /// carry it, so the sync asks `GET /api/v1/sessions/{id}/info` for the
+    /// sessions it does not know yet. Kept when a later change leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
 }
 
 impl RemoteSessionEntry {
@@ -51,6 +58,7 @@ impl RemoteSessionEntry {
             created_at: event.created_at,
             updated_at: event.updated_at,
             ended_at: event.ended_at,
+            executor: event.executor.clone(),
         }
     }
 
@@ -69,6 +77,7 @@ impl RemoteSessionEntry {
             created_at: Some(session.created_at),
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
+            executor: None,
         }
     }
 }
@@ -232,6 +241,9 @@ impl RemoteSessionIndex {
                     entry.agent = entry.agent.or_else(|| existing.agent.clone());
                     entry.repo = entry.repo.or_else(|| existing.repo.clone());
                     entry.created_at = entry.created_at.or(existing.created_at);
+                    // A session does not lose its executor because a frame
+                    // (a removal's last state, an older server) omits it.
+                    entry.executor = entry.executor.or_else(|| existing.executor.clone());
                 }
                 state.entries.insert(key, entry.clone());
                 Some(IndexChange::Upserted {
@@ -266,8 +278,13 @@ impl RemoteSessionIndex {
                 });
             }
             let count = entries.len();
-            for entry in entries {
+            for mut entry in entries {
                 let key = (server.to_string(), entry.session_id.clone());
+                // The session list does not carry the executor: keep the one
+                // the feed (or an earlier lookup) already named.
+                if entry.executor.is_none() {
+                    entry.executor = state.entries.get(&key).and_then(|e| e.executor.clone());
+                }
                 if state.entries.get(&key) != Some(&entry) {
                     state.entries.insert(key, entry.clone());
                     changes.push(IndexChange::Upserted { entry, kind: None });
@@ -347,6 +364,7 @@ mod tests {
             created_at: None,
             updated_at: None,
             ended_at: None,
+            executor: None,
             at: Utc::now(),
         }
     }
@@ -361,7 +379,45 @@ mod tests {
             created_at: None,
             updated_at: None,
             ended_at: None,
+            executor: None,
         }
+    }
+
+    #[test]
+    fn the_executor_origin_survives_changes_and_resyncs_that_omit_it() {
+        let index = RemoteSessionIndex::new();
+        let mut created = event(
+            SessionLifecycleKind::SessionCreated,
+            "s-1",
+            SessionStatus::Queued,
+        );
+        index.apply("hub", &created);
+        assert_eq!(index.get("s-1").and_then(|e| e.executor), None);
+        created.kind = SessionLifecycleKind::SessionStatusChanged;
+        created.status = SessionStatus::Running;
+        created.executor = Some("exec-a".to_string());
+        index.apply("hub", &created);
+        assert_eq!(
+            index.get("s-1").and_then(|e| e.executor).as_deref(),
+            Some("exec-a")
+        );
+        // A change without it keeps it.
+        created.status = SessionStatus::Completed;
+        created.kind = SessionLifecycleKind::SessionCompleted;
+        created.executor = None;
+        index.apply("hub", &created);
+        let entry = index.get("s-1").expect("listed");
+        assert_eq!(entry.status, SessionStatus::Completed);
+        assert_eq!(entry.executor.as_deref(), Some("exec-a"));
+        // So does a resync from the session list, which never carries it.
+        index.replace_server(
+            "hub",
+            vec![self::entry("hub", "s-1", SessionStatus::Completed)],
+        );
+        assert_eq!(
+            index.get("s-1").and_then(|e| e.executor).as_deref(),
+            Some("exec-a")
+        );
     }
 
     #[test]

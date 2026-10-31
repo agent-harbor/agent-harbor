@@ -284,7 +284,7 @@ pub struct TerminalState {
     /// therefore redraws this saved main screen, so what was drawn on the
     /// alternate screen does not stay visible under the program's next output
     /// (`specs/ah-agent-record.md` § 7.2).
-    main_screen_before_alternate: Option<Vec<u8>>,
+    main_screen_before_alternate: Option<SavedMainScreen>,
 }
 
 impl TerminalState {
@@ -353,13 +353,7 @@ impl TerminalState {
         if self.main_screen_before_alternate.is_some() {
             return;
         }
-        let screen = self.parser.screen();
-        let mut redraw = screen.contents_formatted();
-        redraw.extend_from_slice(&screen.cursor_state_formatted());
-        // `cursor_state_formatted` may change the drawing attributes it uses
-        // to reach the cursor; end on the saved screen's own.
-        redraw.extend_from_slice(&screen.attributes_formatted());
-        self.main_screen_before_alternate = Some(redraw);
+        self.main_screen_before_alternate = Some(SavedMainScreen::save(self.parser.screen()));
     }
 
     /// The program left the alternate screen: capture its last frame into the
@@ -369,19 +363,14 @@ impl TerminalState {
     /// terminal does not restore on the leave. A leave without a switch (a
     /// terminal ignores it) changes nothing.
     fn leave_alternate_screen(&mut self) {
-        let Some(redraw) = self.main_screen_before_alternate.take() else {
+        let Some(saved) = self.main_screen_before_alternate.take() else {
             return;
         };
         if self.parser.screen().used_scrollback_lines() == 0 && !self.is_screen_blank() {
             self.capture_frame_to_scrollback();
         }
-        let hide_cursor = self.parser.screen().hide_cursor();
+        let redraw = saved.redraw(self.parser.screen());
         self.parser.process(&redraw);
-        self.parser.process(if hide_cursor {
-            b"\x1b[?25l"
-        } else {
-            b"\x1b[?25h"
-        });
         self.indicator_lines_computed = false;
         for snapshot in &mut self.snapshots {
             snapshot.indicator_line = None;
@@ -2495,6 +2484,46 @@ fn find_frame_boundary_positions(data: &[u8]) -> Vec<usize> {
 /// on the content portion only.
 fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
     prev.iter().rev().zip(curr.iter().rev()).take_while(|(a, b)| a == b).count()
+}
+
+/// A main screen saved when a program switched to the alternate screen, as
+/// the bytes that redraw it on a terminal: its visible contents, its cursor
+/// position and its drawing attributes.
+///
+/// Both renderings of an agent's output whose terminal has one screen use it
+/// to emulate the switch (`specs/ah-agent-record.md` § 7.2, "Alternate
+/// screen"): [`TerminalState`], for the session viewer, and the headless
+/// mirror that writes the agent's output to the pane (`--no-viewer`), which
+/// keeps its own model of the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMainScreen(Vec<u8>);
+
+impl SavedMainScreen {
+    /// Save `screen`, the main screen at the switch to the alternate screen.
+    pub fn save(screen: &vt100::Screen) -> Self {
+        let mut redraw = screen.contents_formatted();
+        redraw.extend_from_slice(&screen.cursor_state_formatted());
+        // `cursor_state_formatted` may change the drawing attributes it uses
+        // to reach the cursor; end on the saved screen's own.
+        redraw.extend_from_slice(&screen.attributes_formatted());
+        Self(redraw)
+    }
+
+    /// The bytes that redraw the saved screen over `current`, the screen as
+    /// the program leaves the alternate screen. They start by homing the
+    /// cursor and erasing the whole screen (`CSI H CSI J`), which tmux, with
+    /// its default `scroll-on-clear`, scrolls into the pane's history first.
+    /// The cursor's visibility stays `current`'s: a terminal does not restore
+    /// it on the leave.
+    pub fn redraw(self, current: &vt100::Screen) -> Vec<u8> {
+        let mut redraw = self.0;
+        redraw.extend_from_slice(if current.hide_cursor() {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+        redraw
+    }
 }
 
 /// A piece of PTY data as [`split_alternate_screen_sequences`] divides it.

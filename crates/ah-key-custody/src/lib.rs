@@ -29,11 +29,18 @@
 //! binary, which the tests run as separate processes from different files;
 //! that is what makes them "different applications" to the custodian.
 
+pub mod budget;
 pub mod key;
+pub mod mask;
 pub mod protocol;
+pub mod service;
+pub mod stepup;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub use budget::{BudgetLimits, ProtectionTier, ReadBudget};
 pub use key::ReadKey;
 pub use protocol::{Refusal, RefusalCode, Request, Response};
+pub use service::{ContentStore, CustodyService};
+pub use stepup::{EvidenceStrength, HardwareToken, StepUpGrant, step_up};

@@ -160,7 +160,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -178,6 +178,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
     "cache_gap_samples",
     "session_prompt_snapshots",
     "direct_sessions",
@@ -858,7 +860,8 @@ struct WorkerPolicy<'a> {
 /// The exact hosted posture of a relation that request traffic owns in signed
 /// tenant transactions and whose cross-organization background reads, if
 /// any, go through SELECT-only policies scoped to the product background
-/// login: `task_operations` and `task_wait_events` (Graph-Workflows).
+/// login: `task_operations`, `task_wait_events`, `workflow_runs` and
+/// `workflow_node_instances` (Graph-Workflows).
 struct WorkerReachedRelation<'a> {
     table: &'a str,
     /// The request role's exact effective table privileges, sorted.
@@ -886,6 +889,14 @@ const TASK_OPERATIONS_WORKER_POLICIES: [WorkerPolicy<'static>; 2] = [
         using: "status = ANY (ARRAY['pending'::text, 'running'::text])",
     },
 ];
+
+/// `workflow_runs` (Graph-Workflows GW4): the progress driver's run scan
+/// lists runs that are running or blocked, and only reads; every write the
+/// driver makes runs on the request login, signed for the run's organization.
+const WORKFLOW_RUNS_WORKER_POLICIES: [WorkerPolicy<'static>; 1] = [WorkerPolicy {
+    name: ah_local_db::HOSTED_RUN_PROGRESS_POLICY,
+    using: "status = ANY (ARRAY['running'::text, 'blocked'::text])",
+}];
 
 /// Every table privilege `has_table_privilege` knows, in sorted order.
 const TABLE_PRIVILEGES: &str = "'DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', \
@@ -928,6 +939,53 @@ async fn validate_real_hosted_task_wait_events_posture(
         &WorkerReachedRelation {
             table: "task_wait_events",
             request_privileges: "DELETE,INSERT,SELECT,UPDATE",
+            worker_policies: &[],
+            worker_columns: &[],
+        },
+    )
+    .await
+}
+
+/// Assert `workflow_runs` (Graph-Workflows GW4) carries exactly the posture
+/// `ah-migrate` converges: request SELECT/INSERT/UPDATE, and on the background
+/// login only the run scan's SELECT policy and its column grant
+/// ([`WORKFLOW_RUNS_WORKER_POLICIES`],
+/// [`ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS`]).
+async fn validate_real_hosted_workflow_runs_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    validate_real_hosted_worker_reached_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        &WorkerReachedRelation {
+            table: "workflow_runs",
+            request_privileges: "INSERT,SELECT,UPDATE",
+            worker_policies: &WORKFLOW_RUNS_WORKER_POLICIES,
+            worker_columns: &ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS,
+        },
+    )
+    .await
+}
+
+/// Assert `workflow_node_instances` (Graph-Workflows GW4) carries exactly the
+/// posture `ah-migrate` converges: request SELECT/INSERT/UPDATE — the
+/// progress driver's run steps included, which run signed for the run's
+/// organization — and nothing for any worker.
+async fn validate_real_hosted_workflow_node_instances_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    validate_real_hosted_worker_reached_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        &WorkerReachedRelation {
+            table: "workflow_node_instances",
+            request_privileges: "INSERT,SELECT,UPDATE",
             worker_policies: &[],
             worker_columns: &[],
         },
@@ -4019,6 +4077,14 @@ impl DefaultServerDependencies {
             .await?;
             validate_real_hosted_task_wait_events_posture(db.pool(), &names, &delivery_worker_role)
                 .await?;
+            validate_real_hosted_workflow_runs_posture(db.pool(), &names, &delivery_worker_role)
+                .await?;
+            validate_real_hosted_workflow_node_instances_posture(
+                db.pool(),
+                &names,
+                &delivery_worker_role,
+            )
+            .await?;
         }
         let background_db = if real_hosted {
             let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -4221,6 +4287,16 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        // Each session's configured LLM credential, at rest in the vault of
+        // the daemon's credential registry (`crate::session_credentials`).
+        let session_credentials = config.session_credentials.clone().or_else(|| {
+            let dir = config.credential_registry.as_ref()?.storage_dir().ok()?;
+            Some(Arc::new(
+                crate::session_credentials::VaultSessionCredentials::from_environment(dir),
+            )
+                as crate::session_credentials::SharedSessionCredentials)
+        });
+        let session_store = session_store.with_session_credentials(session_credentials);
         #[cfg(feature = "test-support")]
         let session_store = match options.insert_probe.clone() {
             Some(probe) => session_store.with_insert_probe(probe),
@@ -4237,6 +4313,22 @@ impl DefaultServerDependencies {
             ),
             None => session_store,
         });
+        // Session LLM credentials whose session ended while the server was
+        // down, or was ended by another process, are forgotten now
+        // (`crate::session_credentials`); while it runs, the lifecycle
+        // journal forgets each as its session ends.
+        {
+            let sweeping = Arc::clone(&session_store);
+            tokio::spawn(async move {
+                let removed = sweeping.sweep_session_credentials().await;
+                if removed > 0 {
+                    tracing::info!(
+                        removed,
+                        "forgot the LLM credentials of sessions that had ended"
+                    );
+                }
+            });
+        }
 
         // Both the maintenance builder and the executor's launch-time Layer-4
         // service can spawn `ah vm starting-point`. Never propagate the
@@ -4424,6 +4516,17 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Graph-Workflows GW4: a registered command's execution reaches
+            // the SDK with a token bound to its own operation, at this
+            // server's own address — so a run it starts is nested under the
+            // run whose node it executes. A server bound to an ephemeral port
+            // has no address to give it, and its executions get none.
+            let task_executor = match crate::sdk_auth::sdk_base_url_for_config(&config) {
+                Some(base_url) => {
+                    task_executor.with_execution_sdk(Arc::clone(&sdk_tokens), base_url)
+                }
+                None => task_executor,
+            };
             #[cfg(feature = "test-support")]
             let task_executor = match options.launch_probe {
                 Some(probe) => task_executor.with_launch_probe(probe),

@@ -121,11 +121,13 @@ pub mod sandbox_defaults;
 pub mod sandbox_jobs;
 pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
+pub mod screen_archive;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod service_activator;
 pub mod services;
+pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_index;
@@ -136,6 +138,7 @@ pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
+pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
@@ -180,6 +183,7 @@ pub mod whatsapp_inbound;
 /// definitions: the contract crate's validator with this server's JSON Schema
 /// compiler, contract and limits.
 pub mod workflow_graph;
+pub mod workflow_run;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

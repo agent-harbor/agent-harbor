@@ -3061,6 +3061,7 @@ mod tests {
             last_fallback: None,
             reset_credits: None,
             pacing: None,
+            limit_eta: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
         }
@@ -3250,6 +3251,7 @@ mod tests {
             started_at_ms: NOW - 12_000,
             collector: Some("anthropic.oauth_usage".into()),
             trigger: "stale".into(),
+            device_id: None,
         };
         let mut stale = account(vec![window("rolling_5h", "", "stale")]);
         let plain = age_cell(&stale, NOW);
@@ -4094,6 +4096,7 @@ amp:main                       -     -           -          no limit source  unk
                 last_exercise_outcome: None,
                 last_exercise_at_ms: None,
                 disagrees_with: None,
+                device_id: None,
             }
         };
         let mut one = account(Vec::new());

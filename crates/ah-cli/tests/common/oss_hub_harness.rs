@@ -83,6 +83,11 @@ impl TestLog {
         let _ = writeln!(self.file, "{}", line.as_ref());
     }
 
+    /// The log's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The log's path and size, for a failure message.
     pub fn context(&self) -> String {
         let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);

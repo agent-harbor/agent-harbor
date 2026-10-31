@@ -195,7 +195,12 @@ test.describe('Account limits dashboard', () => {
       'data-pace',
       'under',
     );
-    await expect(page.getByTestId('account-limits-5h-claude-work-a-percent')).toHaveText('40%');
+    // AL44: no percentage beside the bar; the meter carries the share.
+    await expect(page.getByTestId('account-limits-5h-claude-work-a-percent')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-5h-claude-work-a-meter')).toHaveAttribute(
+      'aria-valuenow',
+      '40',
+    );
     await expect(page.getByTestId('account-limits-5h-claude-work-a-marker')).toHaveCount(1);
     await expect(page.getByTestId('account-limits-weekly-claude-work-b')).toHaveAttribute(
       'data-pace',
@@ -204,10 +209,37 @@ test.describe('Account limits dashboard', () => {
     await expect(page.getByTestId('account-limits-reset-claude-work-a-rolling_5h')).toContainText(
       /5h \d+m/,
     );
-    await expect(page.getByTestId('account-limits-bankable-claude-work-a')).toHaveAttribute(
-      'data-supported',
-      'false',
+    // R13 (2026-10-28): a Claude account whose count was not observed yet is
+    // "not observed", not "unsupported" (this assertion predated R13).
+    const resets = page.getByTestId('account-limits-bankable-claude-work-a');
+    await expect(resets).toHaveAttribute('data-supported', 'true');
+    await expect(resets).toHaveAttribute('data-observed', 'false');
+
+    // AL44: provider icons named by the provider, the "Resets" column, no
+    // percentage in any row, and the ETA under each bar.
+    await expect(page.getByTestId('account-limits-provider-icon-claude-work-a')).toHaveAttribute(
+      'aria-label',
+      'Claude subscription',
     );
+    await expect(page.getByRole('img', { name: 'ChatGPT / Codex' })).toHaveText('CG');
+    await expect(page.getByTestId('account-limits-resets-header')).toHaveText('Resets');
+    await expect(page.locator('thead')).not.toContainText('Bankable');
+    for (const id of ['claude-work-a', 'codex-work-a', 'opencode-work-a', 'claude-work-b']) {
+      const rowText = (await page.getByTestId(`account-limits-row-${id}`).textContent()) ?? '';
+      expect(rowText, id).not.toMatch(/\d+%/);
+    }
+    // 40 % with ten minutes left: the window resets first. 62 % four days
+    // into a week: the weekly limit comes in about two and a half days.
+    await expect(page.getByTestId('account-limits-5h-claude-work-a-eta')).toHaveText(
+      'ok until reset',
+    );
+    const weeklyEta = page.getByTestId('account-limits-weekly-claude-work-a-eta');
+    await expect(weeklyEta).toHaveText(/^limit in ~2d\d+h$/);
+    await expect(weeklyEta).toHaveAttribute(
+      'title',
+      /^At this rate the weekly limit is reached at /,
+    );
+    await expect(page.getByTestId('account-limits-weekly-claude-work-b-eta')).toHaveText('limited');
 
     // Grouped by limit provider.
     await sort.selectOption('provider');
@@ -234,6 +266,11 @@ test.describe('Account limits dashboard', () => {
     await expect(weekly.getByRole('meter')).toHaveAttribute('aria-valuenow', '62');
     await expect(weekly.getByTestId('limit-window-claude-work-a-weekly--reset')).toContainText(
       /resets in [23]d \d\dh/,
+    );
+    // AL44: no raw timestamp anywhere on the page, the open detail's
+    // expiries and enrolled factor included.
+    expect((await page.getByTestId('account-limits-page').textContent()) ?? '').not.toMatch(
+      /\d{4}-\d{2}-\d{2}/,
     );
     const countdown = fiveHour.getByTestId('limit-window-claude-work-a-rolling_5h--reset');
     await expect(countdown).toContainText(/resets in \d+m \d\ds/);
@@ -597,14 +634,61 @@ test.describe('Account limits dashboard', () => {
     // others are skipped with their reasons.
     await page.getByTestId('account-limits-refresh-all').click();
     await expect(page.getByTestId('account-limits-refresh-all-status')).toHaveText(
-      'Refreshed 1 account; 2 accounts not refreshed (each card says why)',
+      'Refreshed 1 account; 2 accounts not refreshed (each row says why)',
       { timeout: 15_000 },
     );
     await expect(status).toHaveText('Refreshed from the provider API (2 windows)');
     await expect(workBStatus).toHaveText(`Backing off until ${clock}`);
     expect(extraPosts).toBe(0);
+    // AL44: the refreshed account is fresh with no word in its row; each
+    // skipped account says why in its own row, without opening it.
+    await expect(page.getByTestId('account-limits-liveness-claude-work-a')).toHaveAttribute(
+      'data-freshness',
+      'fresh',
+    );
+    await expect(page.getByTestId('account-limits-row-refresh-claude-work-a')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-row-refresh-claude-work-b')).toHaveText(
+      `Not refreshed: backing off until ${clock}`,
+    );
+    await expect(page.getByTestId('account-limits-row-refresh-codex-work-a')).toHaveText(
+      'Not refreshed: credential unavailable',
+    );
 
     const text = (await page.textContent('body')) ?? '';
     expect(text).not.toMatch(/sk-ant-|Bearer |ah_ui_session|mock-access/);
+  });
+
+  test('e2e_webui_account_limits_dashboard_collapses_least_important_first', async ({
+    page,
+    baseURL,
+  }) => {
+    // AL44 (the AL28 collapse order, kept): below `md` the Data column goes,
+    // below `sm` the agent and plan line; the provider icon, the bars, the
+    // reset times and the Resets count stay.
+    await seedFixture();
+    await signInWebUi(page.context(), baseURL!);
+    await page.setViewportSize({ width: 700, height: 900 });
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    const stays = [
+      'account-limits-provider-icon-claude-work-a',
+      'account-limits-5h-claude-work-a',
+      'account-limits-weekly-claude-work-a',
+      'account-limits-reset-claude-work-a-rolling_5h',
+      'account-limits-bankable-claude-work-a',
+    ];
+    await expect(page.getByTestId('account-limits-liveness-claude-work-a')).toBeHidden();
+    await expect(page.getByTestId('account-limits-provider-claude-work-a')).toBeVisible();
+    for (const testId of stays) await expect(page.getByTestId(testId), testId).toBeVisible();
+
+    await page.setViewportSize({ width: 375, height: 900 });
+    await expect(page.getByTestId('account-limits-provider-claude-work-a')).toBeHidden();
+    await expect(page.getByTestId('account-limits-liveness-claude-work-a')).toBeHidden();
+    for (const testId of stays) {
+      await page.getByTestId(testId).scrollIntoViewIfNeeded();
+      await expect(page.getByTestId(testId), testId).toBeVisible();
+    }
   });
 });

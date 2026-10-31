@@ -230,7 +230,10 @@ export default function PortalAccountLimitsPage() {
       if (current !== null) setData(applySyncStatus(current, event.data));
       return;
     }
-    if (current === null) {
+    // A device's collector state or refreshes changed on the hub (AL39):
+    // the event names the accounts only, so the list is re-read. The page
+    // does not subscribe to it yet (AL41 applies it in place).
+    if (event.type === 'device_status_updated' || current === null) {
       void reload();
       return;
     }

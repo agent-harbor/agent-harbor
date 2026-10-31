@@ -6480,11 +6480,11 @@ export interface LoginProvidersResponse {
 export interface CreateAccountRequest {
   /** The provider (`kimi`, `kimi-platform`, `zai`, `minimax`). */
   provider: string;
-  /** The method (`api_key`); the provider's preferred one when absent. */
+  /** The method (`api_key`, or `setup_token` for Claude); the provider's preferred one when absent. `setup_token` stores a pasted `token` and never starts the provider CLI. */
   method?: string;
   /** The account label; the provider key when absent. */
   label?: string;
-  /** The method's fields by name (`api_key`, `group_id`). */
+  /** The method's fields by name (`api_key`, `group_id`, `token`). */
   fields: Record<string, string>;
   /** Check the key with the provider first (default true). */
   probe?: boolean;
@@ -8241,6 +8241,11 @@ export interface AccountLimitCollector {
    * more exercises in a row; absent otherwise (milestone AL23).
    */
   disagrees_with?: string | null;
+  /**
+   * The device whose collector this row is (AL39): a daemon fills its own,
+   * a hub serves every device's rows. Absent from an older server.
+   */
+  device_id?: string;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */
@@ -8314,6 +8319,13 @@ export interface AccountLimits {
    */
   pacing?: AccountPacing;
   /**
+   * When the account-wide 5-hour and weekly windows run out at the current
+   * burn rate, as of the list's `now_ms` (AL44; spec § "Pacing and the
+   * underutilization score", "The ETA to a limit"). Absent from a server that
+   * predates it; the view model evaluates the same rule over `windows`.
+   */
+  limit_eta?: AccountLimitEtas;
+  /**
    * When the account was added to the credential registry (Unix ms; AL28,
    * the "account age" order). Absent for an account known only from stored
    * observations, and from a server that predates it.
@@ -8345,6 +8357,24 @@ export interface AccountPacing {
   depleted_window: string | null;
   /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
   nearest_reset_at_ms: number | null;
+}
+
+/**
+ * One window's ETA to its limit (AL44; `ah_account_limits::limit_eta`): the
+ * burn since the window opened (`reset_at - length`) reaches the limit at
+ * `start + max(now - start, 1 min) / u`.
+ */
+export interface AccountLimitEta {
+  /** A state a later server adds reads as `unknown`. */
+  state: 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown' | (string & {});
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known. Unix ms. */
+  at_ms: number | null;
+}
+
+/** The ETAs of the account-wide `rolling_5h` and `weekly` windows (AL44); absent without one. */
+export interface AccountLimitEtas {
+  rolling_5h?: AccountLimitEta;
+  weekly?: AccountLimitEta;
 }
 
 /**
@@ -8406,6 +8436,8 @@ export interface AccountRefreshing {
   collector?: string;
   /** `scheduled`, `stale` or `manual`. */
   trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The device that runs it (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
@@ -8439,6 +8471,8 @@ export interface AccountLastRefresh {
   fell_back: boolean;
   /** The paths passed over, then the paths called, in order. */
   attempts: AccountRefreshAttempt[];
+  /** The device whose refresh this was (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /**
@@ -8671,7 +8705,8 @@ export type AccountLimitsEvent =
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
   | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
   | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
-  | { type: 'sync_status'; data: AccountLimitsSyncStatus };
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus }
+  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8709,12 +8744,93 @@ export interface AccountLimitObservationsBatch {
    * refreshed without a history row, on the server's clock (AL16 review).
    */
   refreshed?: AccountLimitObservationUpload[];
+  /** The sender's own credential facts the hub has not acknowledged (AL39). */
+  facts?: AccountCredentialFactsUpload[];
+  /** A device daemon's registry accounts (AL39). */
+  roster?: AccountLimitsRoster;
+  /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+  device_status?: AccountLimitsDeviceStatus;
+}
+
+/**
+ * One credential-facts row of a batch (AL39): the facts without `device_id`,
+ * which the hub takes from the credential. Never a token, cookie or seed.
+ */
+export interface AccountCredentialFactsUpload {
+  account_id: string;
+  observation_id: string;
+  signed_in: string;
+  credential_kind?: string;
+  access_expires_at_ms?: number;
+  refresh_expires_at_ms?: number;
+  issued_token_expires_at_ms?: number;
+  session_expires_at_ms?: number;
+  plan_tier?: string;
+  last_verified_at_ms?: number;
+  last_verify_result?: string;
+  refresh_urgency?: string;
+  factors?: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** A device daemon's registry accounts (AL39): names and agents only. */
+export interface AccountLimitsRoster {
+  accounts: AccountLimitsRosterAccount[];
+}
+
+/** One account of a roster (AL39). */
+export interface AccountLimitsRosterAccount {
+  account_id: string;
+  agent: string;
+  name: string;
+  created_at_ms?: number;
+}
+
+/** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+export interface AccountLimitsDeviceStatus {
+  collectors: AccountLimitsDeviceCollector[];
+  refreshing: AccountLimitsDeviceRefreshing[];
+  last_refresh: AccountLimitsDeviceRefreshRecord[];
+}
+
+/** One collector row of a device status (AL39). */
+export interface AccountLimitsDeviceCollector extends AccountLimitCollector {
+  account_id: string;
+}
+
+/** One in-flight refresh of a device status (AL39). */
+export interface AccountLimitsDeviceRefreshing extends AccountRefreshing {
+  account_id: string;
+}
+
+/** One account's refresh records in a device status (AL39). */
+export interface AccountLimitsDeviceRefreshRecord {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+}
+
+/**
+ * SSE `device_status_updated` (AL39): a device's collector state, in-flight
+ * refreshes or refresh records changed on the hub; re-read those accounts.
+ */
+export interface AccountLimitsDeviceStatusUpdated {
+  device_id: string;
+  accounts: string[];
+  now_ms: number;
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+  /**
+   * The optional members the hub stored (`facts`, `roster`,
+   * `device_status`; AL39). Absent for a batch that carried none, and from a
+   * hub older than AL39.
+   */
+  accepted?: string[];
 }
 
 /**

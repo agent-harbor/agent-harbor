@@ -46,7 +46,9 @@ mod surface_process;
 
 /// The `onboardingMethods` catalog (specs/Account-Onboarding.md).
 mod onboarding;
-pub use onboarding::{SubmissionError, key_submission};
+pub use onboarding::{
+    RedactedToken, SubmissionError, SubmissionPlan, key_submission, submission_plan,
+};
 
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db

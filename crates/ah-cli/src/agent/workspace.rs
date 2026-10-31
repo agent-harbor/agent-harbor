@@ -2816,6 +2816,7 @@ mod tests {
     /// (`issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org`).
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_owner_heartbeat_worker_runs_in_a_session_of_its_own() {
         let me = std::process::id();
         let mut child = owner_heartbeat_command(
@@ -2845,6 +2846,7 @@ mod tests {
     /// argument vector, followed by the executable and its own arguments.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_owner_heartbeat_worker_runs_behind_the_scope_escape_prefix() {
         let dir = tempfile::tempdir().expect("tempdir");
         let out = dir.path().join("argv");
@@ -2869,6 +2871,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_ah_sandbox_scope_counts_as_a_delegated_scope() {
         use crate::sandbox::cgroup_path_is_in_delegated_scope as in_scope;
         assert!(in_scope(

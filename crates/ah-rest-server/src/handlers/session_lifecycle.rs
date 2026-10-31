@@ -10,6 +10,14 @@
 //! caller sees the changes of its organization's sessions (plus unscoped
 //! ones in single-user mode), and a caller acting in a team sees org-level
 //! sessions and its own team's, never another team's.
+//!
+//! Each `lifecycle` frame names the enrolled executor the session runs on
+//! (`executor`), looked up when the frame is sent exactly as `GET
+//! /api/v1/sessions/{id}/info` looks up its `executorId`, so a
+//! federated daemon learns a session's origin from the coarse feed alone
+//! (Self-Hosted-Fleet.md §3.8). The journal itself does not record it: a
+//! session is usually placed after it is created, and a replayed change
+//! should say where the session runs now.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -19,8 +27,8 @@ use std::time::Duration;
 use ah_local_db::{TeamContext, TenantContext};
 use ah_rest_api_contract::{
     SESSION_LIFECYCLE_CAUGHT_UP_SSE_EVENT, SESSION_LIFECYCLE_RESYNC_SSE_EVENT,
-    SESSION_LIFECYCLE_SSE_EVENT, SessionLifecycleCaughtUp, SessionLifecycleResync,
-    SessionLifecycleResyncReason,
+    SESSION_LIFECYCLE_SSE_EVENT, SessionLifecycleCaughtUp, SessionLifecycleKind,
+    SessionLifecycleResync, SessionLifecycleResyncReason,
 };
 use axum::{
     Extension,
@@ -62,6 +70,7 @@ pub async fn stream_session_lifecycle(
             .map(str::to_string)
     });
     let scope = FeedScope {
+        tenant: tenant_ctx.clone(),
         state: state.clone(),
         org_id: tenant_ctx.org_id().as_ref().to_string(),
         team: team_ctx.team().map(|team| team.as_str().to_string()),
@@ -78,6 +87,8 @@ pub async fn stream_session_lifecycle(
 
 /// Who is reading, and what they may see.
 struct FeedScope {
+    /// The caller's tenant, under which a session's executor route is read.
+    tenant: TenantContext,
     state: AppState,
     org_id: String,
     team: Option<String>,
@@ -87,6 +98,11 @@ struct FeedScope {
 }
 
 impl FeedScope {
+    /// The enrolled executor `session_id` runs on, if any.
+    async fn executor_of(&self, session_id: &str) -> Option<String> {
+        crate::handlers::sessions::session_executor_id(&self.state, &self.tenant, session_id).await
+    }
+
     async fn may_see(&mut self, record: &LifecycleRecord) -> bool {
         if !org_matches_tenant(record.org_id.as_deref(), &self.org_id, self.allow_unscoped) {
             return false;
@@ -174,7 +190,13 @@ impl Feed {
                     if let Some(replayed) = self.replay.as_mut() {
                         *replayed += 1;
                     }
-                    return Some(lifecycle_frame(&self.journal, &record));
+                    // A removed session has no route left to report.
+                    let executor = if record.event.kind == SessionLifecycleKind::SessionRemoved {
+                        None
+                    } else {
+                        self.scope.executor_of(&record.event.session_id).await
+                    };
+                    return Some(lifecycle_frame(&self.journal, &record, executor));
                 }
                 continue;
             }
@@ -218,8 +240,14 @@ impl Feed {
     }
 }
 
-fn lifecycle_frame(journal: &SessionLifecycleJournal, record: &LifecycleRecord) -> Event {
-    json_frame(SESSION_LIFECYCLE_SSE_EVENT, &record.event).id(journal.cursor(record.seq))
+fn lifecycle_frame(
+    journal: &SessionLifecycleJournal,
+    record: &LifecycleRecord,
+    executor: Option<String>,
+) -> Event {
+    let mut event = record.event.clone();
+    event.executor = executor;
+    json_frame(SESSION_LIFECYCLE_SSE_EVENT, &event).id(journal.cursor(record.seq))
 }
 
 fn resync_frame(cursor: String, reason: SessionLifecycleResyncReason) -> Event {

@@ -5,6 +5,83 @@ use super::*;
 use clap::Parser;
 use std::collections::HashMap;
 
+/// An isolated working-copy request must never silently run in place in the
+/// operator's source tree: when no isolated (or handed-over) workspace was
+/// prepared and the launch is not one of the legitimate run-here cases, the
+/// launch is refused (`isolated_launch_lacks_its_workspace` returns true).
+#[test]
+fn isolated_launch_without_a_prepared_workspace_is_refused() {
+    // Isolated request (worktree / cow-overlay / auto=Isolated), nothing
+    // prepared, not remote, cwd neither isolated nor an entered branch view:
+    // running here would fall back to in-place in the source tree -> refuse.
+    for mode in [
+        WorkingCopyMode::Worktree,
+        WorkingCopyMode::CowOverlay,
+        WorkingCopyMode::Isolated,
+    ] {
+        assert!(
+            isolated_launch_lacks_its_workspace(false, false, mode, false, false, false),
+            "an isolated {mode:?} launch with no prepared workspace must be refused"
+        );
+    }
+
+    // Every legitimate run-here case must NOT be refused:
+    // explicit in-place is the operator's choice,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::InPlace,
+        false,
+        false,
+        false
+    ));
+    // an isolated workspace was prepared,
+    assert!(!isolated_launch_lacks_its_workspace(
+        true,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        false
+    ));
+    // a handed-over workspace drives a re-run inside a view,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        true,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        false
+    ));
+    // a remote sandbox prepares its own workspace,
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        true,
+        false,
+        false
+    ));
+    // the cwd is itself an isolated workspace (nested launch),
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        true,
+        false
+    ));
+    // or the cwd is inside an entered branch view.
+    assert!(!isolated_launch_lacks_its_workspace(
+        false,
+        false,
+        WorkingCopyMode::Worktree,
+        false,
+        false,
+        true
+    ));
+}
+
 /// The agent-home credential-ownership check must not log the credential
 /// registry's *source* when the registry fails to load.
 ///
@@ -15820,15 +15897,36 @@ async fn host_home_account_projection_never_writes_real_home() {
                 "{context}: {name} is the projection home's agent directory"
             );
             if case.agent == AgentSoftware::Codex {
-                let entries: Vec<_> = std::fs::read_dir(&dir)
-                    .expect("read CODEX_HOME")
-                    .flatten()
-                    .map(|entry| entry.file_name())
-                    .collect();
+                // Decision Q109: the account's `auth.json` is the projection's
+                // own file, and every other entry links the caller's entry of
+                // the same name (`config.toml` here, and whatever else an
+                // earlier launch left in the caller's `~/.codex`). Off Unix
+                // nothing is linked (`link_host_codex_config`).
+                assert!(
+                    !std::fs::symlink_metadata(dir.join("auth.json"))
+                        .expect("projected auth.json")
+                        .is_symlink(),
+                    "{context}: the projected login is never a link"
+                );
+                let caller_codex = fixture.home.path().join(".codex");
+                let mut linked = Vec::new();
+                for entry in std::fs::read_dir(&dir).expect("read CODEX_HOME").flatten() {
+                    let name = entry.file_name();
+                    if name == "auth.json" {
+                        continue;
+                    }
+                    assert_eq!(
+                        std::fs::read_link(entry.path()).ok(),
+                        Some(caller_codex.join(&name)),
+                        "{context}: {} links the caller's",
+                        entry.path().display()
+                    );
+                    linked.push(name);
+                }
                 assert_eq!(
-                    entries,
-                    vec![std::ffi::OsString::from("auth.json")],
-                    "{context}: the projected CODEX_HOME holds only auth.json"
+                    linked.contains(&std::ffi::OsString::from("config.toml")),
+                    cfg!(unix),
+                    "{context}: the caller's config.toml is linked: {linked:?}"
                 );
             }
         }
@@ -16905,6 +17003,7 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
 /// `--allowed-tools` takes one JSON array; anything else is a usage error and
 /// never "no list" (which would launch the agent with every tool).
 #[test]
+#[serial_test::parallel(env)]
 fn allowed_tools_parse_as_one_json_array_or_are_refused() {
     assert_eq!(
         parse_allowed_tools(r#"["Read","Edit(./report/**)"]"#).expect("a list").0,
@@ -16936,6 +17035,7 @@ fn allowed_tools_parse_as_one_json_array_or_are_refused() {
 /// host address; any other endpoint is unchanged.
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
     let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
     assert_eq!(

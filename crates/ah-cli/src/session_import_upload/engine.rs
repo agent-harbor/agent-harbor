@@ -425,6 +425,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn batches_respect_both_limits_and_keep_a_large_frame_alone() {
         let frames: Vec<ImportFrame> = (1..=600).map(|seq| frame(seq, 10)).collect();
         let refs: Vec<&ImportFrame> = frames.iter().collect();
@@ -439,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn conflicts_are_told_apart_by_their_bodies() {
         let conflict = |detail: &str| UploadError::Refused {
             what: "registration",

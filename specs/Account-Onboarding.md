@@ -1,7 +1,7 @@
 ---
 title: Account Onboarding — One Capability Descriptor, CLI and WebUI Renderers
 status: Draft
-last_updated: 2026-10-29
+last_updated: 2026-10-30
 ---
 
 # Account Onboarding — One Capability Descriptor, CLI and WebUI Renderers
@@ -189,8 +189,37 @@ ah accounts remove <label> [--json]
   `remove`. They print the provider, the method, the probe status and the policy, never a secret.
 - **`--only`** writes an initial account policy in the same command (see "Initial policy").
 
-Non-key methods (`setup_token`, `cli_login`, `browser_session`) dispatch to the existing
-`ah credentials` acquisition flows. `ah accounts` adds no second implementation of them.
+The `setup_token` method (Claude) is driven by `ah accounts add` itself (milestone OB8):
+
+```text
+ah accounts add claude --method setup-token [--label <L>] [--replace] [--claude-bin <PATH>]
+                       [--key-stdin | --key-file <FILE>] [--json]
+```
+
+Without `--key-stdin`/`--key-file` it **mints** a setup token on this machine. The CLI runs
+`claude setup-token` (the operator's terminal and browser) through the library function behind
+`ah credentials mint --provider claude` (`mint_claude_setup_token` and `store_minted_account` in
+`crates/ah-cli/src/credentials/mint.rs`), so there is one mint implementation. The result is a shared
+`LongLivedIssuedToken` account named `<L>` (the provider key by default), sealed in the vault when
+the device has one. With `--key-stdin`/`--key-file` it stores a token that was minted elsewhere,
+exactly as `POST /api/v1/accounts` does. Rules:
+
+- **Not probed.** A probe spends model quota; `ah credentials verify` or the first use checks the
+  token. The `--json` object reports `"probe": {"status": "unverified"}`, `"method": "setup_token"`
+  and `"credentialKind": "long-lived-issued-token"`, never the token.
+- **Idempotent and `--replace`-aware.** A pasted token already stored under the label changes
+  nothing. A minted token is always new, so an occupied label is refused **before a token is
+  spent** unless `--replace` is given.
+- **Nothing is lost on failure.** A missing `claude`, a failed exit, a Ctrl-C cancellation and a run
+  that prints no token each exit non-zero with their own message and store nothing.
+- **No token is shown.** The teed `claude setup-token` output keeps the consent URL and replaces the
+  token. With `--json` the teed output and the mint's summary go to stderr, so stdout is one object.
+- `--only`/`--scope` are refused with this method for now (the policy step is the key path's
+  pre-seal step); restrict the account afterwards with `ah policy`.
+
+`cli_login` and `browser_session` methods still point to `ah credentials add` / `import` with the
+"do not drive yet" message; `ah accounts` adds no second implementation of them when they are driven.
+The same function (`submission_plan`) decides the plan for the CLI and the REST endpoint.
 
 ### `ah accounts rotate` (milestone AL38)
 
@@ -317,6 +346,20 @@ which today have no endpoint. A secret field is accepted only in the request bod
 in the response, an error or a log line. The handler and the CLI call one library function, so the
 probe-then-seal table above has one implementation.
 
+For the `setup_token` method the request carries the token in the `token` field
+(`{ provider: "claude", method: "setup_token", fields: { token } }`), and the endpoint stores it as a
+shared `LongLivedIssuedToken` (`ah_credentials::onboarding::onboard_setup_token`), unverified, with
+the same `CreateAccountResponse` shape (`method: "setup_token"`, `credentialKind:
+"long-lived-issued-token"`, `accountId: "claude:<label>"`; 201 when stored, 200 when the same token
+is already there, 409 for a label holding another token without `replace`, 422 for a value that is
+not shaped like a setup token). **The endpoint never starts `claude setup-token`**
+([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md) §1.5.2:
+a page shows the command and does not start ceremonies). A `setup_token` request without a token
+answers **400** with a message of its own: the method mints a token with the provider's own CLI on
+the operator's machine, which this endpoint never starts; run `ah accounts add claude --method
+setup-token` there, or send a token already minted. That message is distinct from the "do not drive
+yet" 400 that `cli_login` and `browser_session` still answer.
+
 ## WebUI
 
 `webui/app/src/routes/portal/credentials.tsx` and `CredentialsManager.tsx`:
@@ -339,16 +382,17 @@ probe-then-seal table above has one implementation.
 
 ## Milestones
 
-| ID  | Deliverable                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| --- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| OB0 | This spec                                                                                                                     | Spec committed                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| OB1 | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                                                                                                                                                                                                                                   |
-| OB2 | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29 | That milestone's tests                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| OB3 | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret                                                                                                                                                                                                                |
-| OB4 | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                                                                                                                                                                                                                                            |
-| OB5 | `POST /api/v1/accounts`                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                                                                                                                                                                                                                                    |
-| OB6 | WebUI api-key control, de-hardcoded provider list                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                                                                                                                                                                                                                                              |
-| OB7 | Moonshot's two Kimi products as two providers, with the Anthropic-compatible key check                                        | Recipe tests (the two products share no origin or console; every recipe can check a key); key-check verdict and request-shape tests; onboarding tests on a loopback provider: a membership key is checked on its own Messages API and never reaches the platform's balance endpoint, a 401 there names the Kimi Code console, a 400 still proves the key, a platform key still reads the balance; the descriptor's two providers point at their own consoles |
+| ID  | Deliverable                                                                                                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OB0 | This spec                                                                                                                                                                                                     | Spec committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| OB1 | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                                                                                                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                                                                                                                                                                                                                                                              |
+| OB2 | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29                                                                                 | That milestone's tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| OB3 | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                                                                                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret                                                                                                                                                                                                                                           |
+| OB4 | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                                                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                                                                                                                                                                                                                                                                       |
+| OB5 | `POST /api/v1/accounts`                                                                                                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                                                                                                                                                                                                                                                               |
+| OB6 | WebUI api-key control, de-hardcoded provider list                                                                                                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| OB7 | Moonshot's two Kimi products as two providers, with the Anthropic-compatible key check                                                                                                                        | Recipe tests (the two products share no origin or console; every recipe can check a key); key-check verdict and request-shape tests; onboarding tests on a loopback provider: a membership key is checked on its own Messages API and never reaches the platform's balance endpoint, a 401 there names the Kimi Code console, a 400 still proves the key, a platform key still reads the balance; the descriptor's two providers point at their own consoles                            |
+| OB8 | `ah accounts add claude --method setup-token` mints through the `mint.rs` seam; `POST /api/v1/accounts` stores a pasted setup token and never spawns the ceremony; `ah credentials reauth` preserves the kind | `ah-cli` tests with a fake `claude` binary: the mint stores a shared `LongLivedIssuedToken` (registry kind equals the payload's classification), an occupied label is refused before a mint, a failed/cancelled/token-less mint stores nothing, reauth re-mints a setup token and needs `--allow-kind-change` (with a warning) for a regular login, no token in any output; REST: the status table, a pasted token round-trip, and a fake `claude` on `PATH` that records no invocation |
 
 ### Status
 
@@ -361,9 +405,9 @@ probe-then-seal table above has one implementation.
   unreachable versus `--no-probe`, drift sealed with unknown limits, no key in any output; the
   refused-key test fails under a mutation that seals on 401). `ah accounts add|list|show|remove`
   is the thin CLI over it, type-checked; no CLI-level test has run yet (an `ah-cli` test build
-  does not fit this host's disk). Login-shaped methods (`setup_token`, `cli_login`,
+  does not fit this host's disk). Login-shaped methods (`cli_login`,
   `browser_session`) point to `ah credentials add` / `import` until `ah accounts add` drives
-  them. `--only` is OB4.
+  them (`setup_token` is driven since OB8, below). `--only` is OB4.
 - **OB5** implemented (2026-10-31): `POST /api/v1/accounts` (`CreateAccountRequest` /
   `CreateAccountResponse`, OpenAPI and the TS client's `createAccount` updated), mounted with the
   credentials routes' tenant middleware and owner scoping. The descriptor-to-submission rule is one
@@ -419,6 +463,14 @@ probe-then-seal table above has one implementation.
   headers are the only usage the plan states. A membership account therefore names Kimi Code on the
   dashboard instead of falling into "other providers", and the platform's balance collector can
   never be handed its key.
+- **OB8** implemented (2026-10-30; `issues/2026-10-30-ah-cannot-mint-or-refresh-a-claude-setup-token-and-credentials-reauth-replaces-a-setup-token-with-a-regular-login.org`).
+  The OB3 note above that login-shaped methods point to `ah credentials add` / `import` now holds
+  only for `cli_login` and `browser_session`: `ah accounts add claude --method setup-token` mints (or
+  stores a pasted token), as described under "CLI: `ah accounts`". REST stores a pasted token and
+  refuses to mint (section 1.5.2). `ah credentials reauth` chooses its acquirer by the stored kind
+  ([Credentials-Management.md](Credentials-Management.md), `ah credentials reauth`). The reauth
+  work also fixed a defect found on the way: reauth of any existing account stored its new login
+  through the add path and failed with "Account already exists".
 - **Later milestone.** Presenting either Kimi key through the proxy at agent launch needs a provider
   of its own in the proxy's injection rules and in RAR's `allowed-providers` vocabulary, both owned
   by the credential-acquisition campaign; it is recorded here as a proposal to that campaign.

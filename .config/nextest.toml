@@ -665,6 +665,35 @@ filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) &
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# `a_crafted_lmdb_file_never_panics_the_reader`, which is a fuzzer wearing a
+# unit test's clothes. It flips EVERY byte of the fixture store one at a time,
+# and for each one writes the crafted file to disk and reads it back, then does
+# the same for a cut at every 61st byte and at every page boundary. The
+# assertions are trivial; the cost is one write-plus-read per iteration, so its
+# wall time is set by how contended the disk is and not by anything in the
+# code under test.
+#
+# Which is why it has been three different tests depending on where it ran. On
+# run 41006370744 it was TERMINATED at 60.109s on x86_64-linux by the default
+# budget (30s x 2) and did not even register as slow on aarch64-darwin in the
+# same run; on 40975859051 darwin reported it `SLOW [> 30.000s]` and passed it.
+# So the observed range is under 30s to over 60s on the same commit.
+#
+# 60s x 3 is about three times the highest reading, which is the honest shape
+# of a budget for something this variable -- and deliberately not derived as
+# "the failure was 60s, so make it 120s". What would actually settle it is
+# making the loop stop paying for the disk (a tmpfs, or crafting in memory),
+# and that is a change to the test rather than to its budget. Until someone
+# does that, this keeps a genuinely wedged reader terminating while not
+# failing the gate over I/O contention.
+#
+# Per the caution on the entry above: this is one run's evidence, so if it
+# times out again at 180s do not simply raise this -- the per-iteration disk
+# write is the thing to remove.
+filter = 'package(=ah-agents) & test(=zed_session::tests::a_crafted_lmdb_file_never_panics_the_reader)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
 #
 # These read as pure hashing/carrier-contract unit tests, but each cache-key or
@@ -820,6 +849,17 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 # while clients read and wait on the recovering operations. Every wait inside
 # each carries its own bounded deadline, so a genuine hang still fails.
 filter = 'package(=ah-rest-server) & binary(=gw_script_action_wait) & (test(=e2e_gw_script_action_and_wait_recovery) | test(=e2e_gw_operation_progress_without_polling) | test(=e2e_gw_progress_driver_races_reads_during_recovery))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Graph-Workflows GW4's verification and its two supporting scenarios run real
+# server and executor replicas over one database, real scripts and registered
+# commands, and real restarts: replicas are started fresh after each stop, and
+# the nested-path test creates graphDepth + 1 tasks with runs. About 15 s on an
+# idle host; under the full `just test-rust` load the replica start-ups stretch
+# it past the 60 s default wall. Every wait inside carries its own bounded
+# deadline, so a genuine hang still fails.
+filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -1384,6 +1424,7 @@ slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 # tmux servers too, so they share the pool and the budget.
 filter = '''
 package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(codex_host_home_account_e2e)
 | package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)
 '''
 test-group = 'host-interactive-e2e'
@@ -2121,7 +2162,7 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|direct_session_activity)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|account_limits_hub_view|direct_session_activity)$/)
 '''
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
@@ -2133,6 +2174,16 @@ slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_reads_the_local_daemons_session_search_with_a_ui_token)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
+# hub — one a real `ah server start` process with a daemon-enrolled executor
+# (migrations, enrollment, QUIC lease, a placed session) — so it shares the
+# daemon-spawn cap; its own deadlines (240 s for a placed session) fit within
+# the 600 s below.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=workstation_daemon_fleet_m13)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
