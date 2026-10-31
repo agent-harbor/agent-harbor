@@ -8631,7 +8631,7 @@
 
 ** AL42: The ah account-limits CLI verb, and ah credentials status on the hub view
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL34
    :prior_milestones: AL4 AL4b AL11 AL18
    :complexity: medium
@@ -8649,66 +8649,208 @@
     table's divergence from =ah credentials status= is Open Question 22.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every verification test passes under =cargo nextest=
+    (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=); each
+    falsifying mutation below was applied, turned its test red, and was
+    reverted. Outstanding: the just-recipe leg (snapshot daemon restart
+    pending operator sudo) and the NEEDS-LIVE steps.
+
+    Runs (2026-10-31): the five e2e tests of =account_limits_cli_hub.rs=
+    5/5, and the binary 5 more times, 25/25 (after the credentials test
+    waits for both devices' readings in the hub's history before it asks
+    the CLI: without the wait it failed 3 of 5 runs of the binary under
+    parallel load, A's write-triggered push not yet at the hub; alone it
+    passed 5 of 5). The regression set of the touched areas, 90/90: ah-cli's
+    lib tests of =account_limits=, =credentials::{status, dense_table,
+    hub_view}=, =completions=, =server_access= and =account_limits_sync=
+    (51), the AL42 binary (5), and the AL16, AL39/AL40 and AL4-AL44 binaries
+    =account_limits_sync=, =account_limits_hub_view= and =credentials_status=
+    (34). =cargo clippy --all-targets -D warnings= clean for ah-cli
+    (=account-limits-test-support=) and ah-rest-server (=--all-features=);
+    =cargo fmt --check= clean on both. ah-rest-server's own test binaries
+    were not run: its change is one additive type (=StoreLocalCopy=), which
+    the AL42 fallback test exercises (the copy read with the daemon
+    stopped). =cli_doc_flag_parity=: the =ah credentials status= row (now
+    with the hub options) passes; two of its tests fail on rows this
+    milestone does not touch (=ah inbox list=/=watch=, =ah session
+    status=/=transcript= documented but not accepted; =ah review milestone=
+    =--diff-base=, =--shared-context-fork=).
+
+    *Design decisions* (recorded in spec § CLI, "As implemented (AL42)"):
+    - *No hub configured keeps the AL34 path*: the local daemon is found or
+      started and is the whole view (=local_only=), the database read-only
+      with the offline note when none can be reached. A hub-less device's
+      staleness refresh (AL25) runs in that daemon, and the AL4-AL44
+      =credentials_status= tests (34 of the regression set) depend on it.
+      =--no-fallback= there exits 4.
+    - *The local copy never starts a daemon*: a running daemon's
+      =?view=local= routes (control socket within 2 s, GUI token as
+      before), else the database read-only through
+      =ah_rest_server::account_limits::relay::StoreLocalCopy= (the readers of
+      =DaemonLocalCopy=); =own_device= is always read from the database.
+    - *The column names*: the milestone and the spec said "RESETS,
+      BANKABLE"; AL44 renamed the WebUI's bankable column "Resets" at the
+      operator's request, beside "Resets in". The CLI follows: RESETS IN
+      (the times) and RESETS (the count). Spec, CLI page and this milestone
+      changed together.
+    - *Exit statuses*: a =LimitsExit= error that =main= turns into the
+      status (2, 3, 4) after the command said why on stderr; a =--hub= URL
+      is refused by the argument parser (2), an unknown catalog name by the
+      command (2). A =--refresh= no daemon could make prints the hub's view
+      and exits 1.
+    - *Lines*: the view line on stderr for every origin but the hub's; the
+      hub's own view is the dense table's title on stdout ("Fleet view from
+      hub hub-a · 6 accounts"), and =ah credentials status= prints "Fleet
+      view from hub hub-a" on stderr where the AL16 line was.
+
+    *Review (2026-10-31 to 11-01).* Two defects fixed, each red before its
+    fix and green after:
+    - With no hub configured, no daemon reachable and no readable database
+      (none, or one without the account limits store) the command exited 1;
+      the exit status table makes "no local copy exists" 4. Fixed
+      (=status::no_local_copy=, the list and =--history=);
+      =e2e_credentials_status_offline_reads_stored_state= now asserts 4 and
+      an empty stdout for the old-schema database (red without the fix:
+      exit 1).
+    - =--local= with no copy said "Hub … could not be read", though
+      =--local= never asks the hub. Fixed (=hub_view::unavailable_line=,
+      unit test =the_nothing_printed_line_blames_only_what_was_read=, red
+      with the =--local= branch disabled).
+    The no-secret test gained the forms it lacked: =--watch --json= and the
+    redrawn =--watch= table (until its snapshot and two redraws, then
+    SIGINT, exit 0), the exit-2 forms (an unknown =--hub= name for both
+    verbs, a =--hub= URL) and, with the hub stopped, the exit-4 forms
+    (=--no-fallback=, with =--json=, and =ah credentials status
+    --no-fallback=), each asserted to exit as specified, to say why on
+    stderr, and to print no seeded secret; red when a watch, or the exit-4
+    path, prints the user configuration.
+
+    Review runs (2026-11-01, after the fixes): the AL42 binary with the help
+    test 5 times, 30/30; the credentials test alone 10 times, 10/10; the
+    regression set of the touched areas, 92/92 (the 90 above, the new unit
+    test, and a =completions= test the filter now matches).
+    Every falsifying mutation below re-applied and red: sorted by id; the
+    fallback's exit 0; the watch dropping =view=; the =--hub-timeout= value
+    name; the hub path not asking the daemon to refresh; no wait for
+    =refresh_pushed= (3 of 3). ah-rest-server's lib and =account_limits*=
+    binaries 1588/1591 on SQLite, the 3 others the =_on_postgres= tests,
+    which refuse to run without =DATABASE_URL=; with
+    =scripts/with-ephemeral-postgres.sh= the Postgres legs 5/5. Clippy
+    =-D warnings= and =fmt --check= clean on ah-cli and ah-rest-server.
+    =cli_doc_flag_parity='s two failures are identical on =origin/agents=
+    =d22cfc4aa6= (a scratch worktree), so they predate AL42; they are
+    recorded already in
+    =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=.
+
+    Changes to earlier tests, each for the spec'd behaviour change, none
+    weakened: the fleet harness's =Node::list= reads the daemon's own list
+    with =ah credentials status --local --json= (a plain read is the hub's
+    view from AL42; the AL16 and AL39 tests check the daemon's own copy and
+    sync status); the AL16 outage test's CLI step expects exit 3 and the
+    fallback line instead of the AL16 "Server hub unreachable" note.
 
 *** Deliverables
-    - [ ] AL34's =DaemonConnection= seam implemented over =HubViewReader=,
+    - [X] AL34's =DaemonConnection= seam implemented over =HubViewReader=,
       so =ah account-limits= (the table, =ACCOUNT=, =ACCOUNT --history=) and
       =ah credentials status= read the hub; its =LocalCopy= the daemon's
       routes with =view=local=, else the daemon database read-only through
       the REST server's own list and history readers.
-    - [ ] The table (ACCOUNT, 5H, WEEKLY, RESETS, BANKABLE, DATA), the
-      =under= / =over= / =full= words from =ah_account_limits::pacing='s
-      =expected_fraction=, =--sort= with the WebUI's orders (default
-      =underutilization=, the pacing order at the command's clock), the
-      width fitting in the WebUI's collapse order.
-    - [ ] =--hub= (a catalog name; a URL exits 2), =--local=,
+      As built: =ah_cli::credentials::hub_view= (=HubArgs=, =HubPlan=,
+      =CliHub=, =CliLocalCopy=, =view_lines=); =run_status= reads through
+      it whenever a hub is configured or named; =DaemonConnection::
+      connect_running= (no start); =StoreLocalCopy= in
+      =ah_rest_server::account_limits::relay=.
+    - [X] The table (ACCOUNT, 5H, WEEKLY, RESETS IN, RESETS, DATA; RESETS is
+      the bankable count, AL44's "Resets"), the =under= / =over= / =full=
+      words from =ah_account_limits::pacing='s =expected_fraction=, =--sort=
+      with the WebUI's orders (default =underutilization=, the pacing order
+      at the command's clock), the width fitting in the WebUI's collapse
+      order.
+      As built: =ah_cli::credentials::dense_table= (=sort_accounts=, the
+      cells, =render= with four layouts), the presumed reset applied at the
+      command's clock; the row detail adds "5h pace".
+    - [X] =--hub= (a catalog name; a URL exits 2), =--local=,
       =--no-fallback=, =--hub-timeout=; the fallback line on stderr; exit
       statuses 0, 1, 2, 3, 4; =--watch= over the hub's stream (NDJSON with
       =--json=), redrawn every second.
-    - [ ] =ah credentials status= on the reader: the hub first, the
+    - [X] =ah credentials status= on the reader: the hub first, the
       existing daemon-or-database path as the marked fallback (exit 3), the
       new flags, =--refresh= waiting for =refresh_pushed= before it reads
       the hub, =--history= from the hub. (Since the AL40 review the daemon
       path already does the wait, and refreshes the daemon's own accounts,
       =?view=local=; keep both when the read moves to the reader.)
-    - [ ] Clap help text matching =specs/CLI/account-limits.md=; shell
-      completion.
+      As built: both kept: =--refresh= asks the daemon (starting it) for its
+      =?view=local= accounts and waits for each =refresh_pushed=, then the
+      reader reads the hub.
+    - [X] Clap help text matching =specs/CLI/account-limits.md=; shell
+      completion (clap_complete over the same command tree; the help test
+      reads the real tree, whose usage line is the spec's synopsis).
+    - [ ] Run =just test-rust-package ah-cli account_limits_cli_hub= once
+      this worktree's ah-fs-snapshots daemon runs.
+    - [ ] The NEEDS-LIVE step below.
 
 *** Verification
     - test_name: e2e_al42_account_limits_lists_the_fleet_from_the_hub
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: A real hub and two real daemons with invented accounts. =ah account-limits --json= on device B equals the hub's list plus =view.origin= =hub=; the table lists A's and B's accounts in the underutilization order of the shared pacing vectors, with =under=, =over= and =full= where the vectors put them, and exits 0. B's daemon is stopped first, to show the command needs no daemon.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs of the binary; six vectors of =vectors.json= recorded as invented accounts, alternately on A and B, times moved to now; the order asserted against the vectors' expected states and scores; the 5H and WEEKLY cells of each row asserted; the list compared by accounts, windows with their devices, and fact devices; B's daemon asserted not alive after both commands)
       allowed_mocks: none (real processes and databases; readings recorded through the store)
-      falsifying_mutation: the table sorted by account id: the order assertion fails
+      falsifying_mutation: the table sorted by account id: the order assertion fails (verified 2026-10-31: red, printed v0..v5 against v2, v0, v1, v5, v3, v4)
     - test_name: e2e_al42_the_cli_falls_back_marked_and_exits_3
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: With the hub stopped, =ah account-limits= prints the local copy, the fallback line on stderr naming the hub and the copy's time, and exits 3; =--json= has =view.origin= =local_fallback=; =--no-fallback= prints nothing and exits 4; =--local= prints the copy and exits 0; =--hub https://example.com= exits 2; with no hub configured, exit 0 and the no-hub line.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; also: an unknown =--hub= name exits 2, and with B's daemon stopped the copy is read from the database, still =local_fallback=, exit 3, no daemon started)
+      falsifying_mutation: added: the fallback's exit status 0: red at the first exit status (verified 2026-10-31)
     - test_name: e2e_al42_watch_follows_the_hub_and_its_outage
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: =ah account-limits --watch --json= prints =snapshot= with =view= =hub=, a =window_updated= for a reading recorded on daemon A, then =view= =local_fallback= and a =snapshot= when the hub is stopped; Ctrl-C (SIGINT) exits 0.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the =window_updated= carries A's device and share)
+      falsifying_mutation: added: the watch drops =view= frames: red, "no view event after the hub stopped" (verified 2026-10-31)
     - test_name: e2e_al42_credentials_status_reads_the_hub_and_refreshes_through_the_daemon
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: =ah credentials status --json= on B lists A's facts (from the hub); =--refresh claude:work-a= against the fixture provider waits for =refresh_pushed= and prints the refreshed reading as the hub holds it; =--history 5h= lists A's and B's readings from the hub.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, 5 of 5 alone and 5 of 5 repeated runs of the binary after the history wait; A holds =work-a= as an invented setup token, B as an invented OAuth login)
       allowed_mocks: the fixture provider of =ah-cred-test-server= for the refresh (spec § Tests and fixtures)
+      falsifying_mutation: added: the hub path not asking the daemon to refresh: red; no wait for =refresh_pushed= (the relayed view never taken for the hub's): red in 3 of 3 runs, the printed view without the refreshed reading (verified 2026-10-31)
     - test_name: e2e_al42_cli_output_carries_no_secret
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: Seeded secrets, the hub's API key among them, appear in no stdout, stderr or =--json= output of any form (the table, ACCOUNT, --history), in either origin.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; six forms in each origin, exit 0 with the hub and 3 without it, and =ah credentials status --json= in both; vacuity guard: B's catalog entry holds the hub's key and B's store the OAuth tokens, both read back, and both origins asserted among the exit statuses; review 2026-11-01: also =--watch --json= and the redrawn =--watch= table in both origins, the exit-2 forms and the exit-4 =--no-fallback= forms, exit statuses 0, 2, 3 and 4 all asserted reached; 5 of 5 runs of the binary)
+      falsifying_mutation: added: a diagnostic quoting the user configuration (the catalog entry): red (verified 2026-10-31); added 2026-11-01: a watch printing the user configuration, and the exit-4 path printing it: each red
     - test_name: the_account_limits_help_matches_the_cli_spec
       file: crates/ah-cli/src/account_limits.rs
       description: The clap help's synopsis and options equal the blocks in =specs/CLI/account-limits.md=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; read from the real =ah= command tree: the usage line equals the synopsis, the flags and value names equal the two blocks' option entries, the sort orders and the defaults of =--sort=, =--timeout-seconds= and =--limit= equal the spec's)
+      falsifying_mutation: added: =--hub-timeout='s value name =SECONDS=: red (verified 2026-10-31)
+    - test_name: account_limits, dense_table and hub_view unit tests
+      file: crates/ah-cli/src/account_limits.rs, crates/ah-cli/src/credentials/dense_table.rs, crates/ah-cli/src/credentials/hub_view.rs
+      description: Added. The verb's options mapping (the bare verb, every option including the hub options, history, the guards with exit status 2); the default order over every shared pacing vector; the under/over/full words and the no-data and absent cells; RESETS IN and the collapse order; the other orders; each origin's line (no fallback worded like the hub's view); the =--hub= and =--hub-timeout= parsers.
+      status: passing (2026-10-31, 10/10; 2026-11-01, 11/11 with the review's =the_nothing_printed_line_blames_only_what_was_read=)
+    - test_name: just test-rust-package ah-cli account_limits_cli_hub
+      description: The recipe leg of the AL42 tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
 
 *** Manual steps required
-    NEEDS-LIVE: on the workstation, =ah account-limits= and =ah account-limits
-    --watch= with the hub up, then with it stopped (the line and =echo $?=
-    printing 3), and =ah account-limits --json | grep -ciE
-    'bearer|sk-|ya29|eyJ|gho_'= printing =0=.
+    NEEDS-LIVE (the operator, hub and workstation on the new build; reported
+    by origin, exit status and wording only, never an account name, id or
+    token):
+
+    1. =ah account-limits= with the hub up: the first line "Fleet view from
+       hub <name> · N accounts", the columns ACCOUNT, 5H, WEEKLY, RESETS IN,
+       RESETS, DATA, the accounts in the WebUI dashboard's default order
+       (compare it side by side), and =echo $?= printing 0.
+    2. =ah account-limits --watch= with the hub up: the table redraws every
+       second; stop the hub (=systemctl stop ah-fleet-hub= or its
+       equivalent): within a few seconds the screen's first line becomes
+       "Hub <name> unreachable since …; showing this device's local copy as
+       of …"; start it again: the hub's line comes back within about 30 s;
+       Ctrl-C, =echo $?= printing 0.
+    3. With the hub stopped, =ah account-limits=: the fallback line on
+       stderr and =echo $?= printing 3; =ah account-limits --no-fallback=
+       printing nothing and 4; =ah account-limits --local= printing 0.
+    4. =ah account-limits --json | grep -ciE 'bearer|sk-|ya29|eyJ|gho_'=
+       printing =0=, with the hub up and with it stopped.
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/credentials/= (=status=, its offline reader and watch loop)

@@ -113,7 +113,7 @@ wait-out, which today read the merged snapshot.
 | Hub view completeness (facts, roster, device status)    | ⚠     | AL39 implemented (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status` and the acknowledgement's `accepted` (`hub_partial` against an older hub), executor facts, push on every local write (debounced 250 ms), the hub's tables (migration `20261031000100_account_limit_hub_view`), its roster-union listing and `device_id` on device-local fields, `device_status_updated`. The `just` recipe leg and the live steps have not run yet. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Hub-view reader, daemon relay and the local fallback    | ⚠     | AL40 implemented: `crates/ah-account-limits-hub` (`HubViewReader` with `list`, `account`, `history` and `events`, the `LocalCopy` trait, answers that are `Viewed` values and so always carry their `view`, the per-hub outage state with a background re-probe 1 s doubling to 30 s, `hub-timeout` per request, 45 s of stream silence as a timeout, the 8 MiB answer bound, `own_device` past `fallback-max-age`); the device daemon's relay of the four read routes (`ah_rest_server::account_limits::relay`: its own catalog credential, the typed query re-encoded, `?view=local` kept local, one upstream stream per distinct query fanned out, its own refresh and sync events merged in); the `view` object on the list, the one-account and history answers and the `snapshot`, and the `view` and `refresh_pushed` events; a hub marks its own answers `{origin: hub, as_of_ms}`; `credentials.account-limits.hub-timeout` and `fallback-max-age`. The just-recipe leg and the NEEDS-LIVE steps are pending. See [As implemented (AL40)](#as-implemented-al40)                                             |
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| CLI `ah account-limits` on the hub view                 | ☐      | AL42: [CLI/account-limits.md](CLI/account-limits.md) (the verb itself exists since AL34, reading the local daemon); `ah credentials status` reads through the same reader and gains `--hub`, `--local`, `--no-fallback`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream; AL35 started its view module                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## Goals `[status:proposed]`
@@ -4173,8 +4173,8 @@ keeps its one seam — the daemon connection — which milestone AL33 switches t
 the fleet hub, so both verbs move to the merged fleet view together. Whether
 this command keeps its limits table afterwards is open (AL34).
 
-☐ The operator decision of 2026-10-30 makes `ah account-limits` the
-dashboard's own read verb, pulled from the hub (AL42; see
+✓ The operator decision of 2026-10-30 makes `ah account-limits` the
+dashboard's own read verb (implemented by AL42), pulled from the hub (AL42; see
 [`ah account-limits`](#ah-account-limits) below). The reasoning above still
 holds for credential management: `ah account-limits` manages nothing. It
 is named as its REST path (`/api/v1/account-limits`) and its WebUI route
@@ -4377,7 +4377,7 @@ leaves a live token behind. A credits window prints its balance
 percentage. With no daemon, a database that has no account limits store yet
 is an error that says so; the reader never migrates it.
 
-☐ **Transport from AL42.** `ah credentials status` is a display surface,
+✓ **Transport from AL42** (implemented; [As implemented (AL42)](#as-implemented-al42)). `ah credentials status` is a display surface,
 so it reads the hub through the hub-view reader
 ([Pull](#pull-every-display-surface-from-the-hub)): directly, with the
 catalog entry's credential, not through the daemon. The daemon is no
@@ -4407,7 +4407,8 @@ store.
 #### `ah account-limits`
 
 ⚠ Built by AL34 as the same view as `ah credentials status`, reading the
-local daemon (above). ☐ AL42 (operator decision of 2026-10-30) makes it the
+local daemon (above). AL42 (operator decision of 2026-10-30; implemented,
+see [As implemented (AL42)](#as-implemented-al42)) makes it the
 dashboard on the command line: the fleet view, pulled from the hub. Its
 syntax, options and exit codes are in
 [CLI/account-limits.md](CLI/account-limits.md); this section states its
@@ -4423,7 +4424,8 @@ design.
   moves to the hub with it.
 - **The same table as the WebUI.** The table prints the
   [dense table](#webui-dashboard)'s columns in its order (ACCOUNT, 5H,
-  WEEKLY, RESETS, BANKABLE, DATA), sorted by default by the
+  WEEKLY, RESETS IN, RESETS, DATA: the WebUI's "Resets in" and, since
+  AL44's rename, "Resets" for the bankable resets), sorted by default by the
   [5-hour underutilization score](#pacing-and-the-underutilization-score),
   evaluated at the command's clock as the WebUI evaluates it at its render
   time. `--sort` offers the WebUI's other orders besides AL34's
@@ -4453,6 +4455,56 @@ design.
   ("Transport from AL42" above). A plain read never starts the daemon: it
   needs the daemon only as a source of the local copy, which it can also
   read from the database.
+
+#### As implemented (AL42)
+
+Both verbs call one entry point (`ah_cli::credentials::status::run_status`), which reads through
+`ah_cli::credentials::hub_view`: the hub implementation of the seam AL34 kept, over
+`HubViewReader` with the process's own catalog credential. `ah account-limits` renders the dense
+table (`ah_cli::credentials::dense_table`); `ah credentials status` keeps its own table (Open
+Question 22 stays open). Where the text above left a choice open, it was made so:
+
+- **No hub configured.** Without a `sync-server` and without `--hub`, the local daemon is the
+  whole view, as before AL42: it is found or started, and with none reachable the database is read
+  read-only with the offline note. The answers are marked `local_only` (the daemon marks its own;
+  the database read is marked by the command), and the line is "This device's data only (no hub
+  configured)". This keeps a hub-less device's staleness refresh (AL25), which runs in the daemon
+  the command starts. `--no-fallback` there prints nothing and exits 4: the local copy is all
+  there is. For the same reason, with no daemon reachable and no database the command can read
+  (none, or one without the account limits store), nothing is printed but the reason on stderr,
+  and the status is 4 ("no local copy exists"), not 1.
+- **The local copy without starting a daemon.** With a hub, the copy is a running daemon's routes
+  with `?view=local` (its control socket answering within 2 s; a GUI token minted on it, as
+  before), else the daemon database opened read-only and rendered by the REST server's own local
+  readers (`ah_rest_server::account_limits::relay::StoreLocalCopy`, which the daemon's
+  `DaemonLocalCopy` shares). The `own_device` scope is always read from the database, which the
+  daemon's routes do not filter. The copy's time is the daemon's `?view=local` `as_of_ms`, else
+  the database's sync cursor for the hub. A watch serving the copy re-reads it every 2 s and
+  sends a snapshot only when it changed.
+- **Where the line goes.** The view line goes to stderr for every origin but the hub's, with
+  `--json` too. For the hub's own view, `ah account-limits` prints "Fleet view from hub hub-a · 6
+  accounts" as the table's title on stdout, and `ah credentials status` prints "Fleet view from
+  hub hub-a" on stderr, where the AL16 sync line was. A watch puts every line at the top of its
+  redraw. The own-device line names `fallback-max-age` ("older than 24 h"), which the CLI reads;
+  a history's fallback says "local history".
+- **Exit statuses.** `main` exits with the status a `LimitsExit` error carries, after the command
+  said why on stderr: 2 for a `--hub` URL (refused by the argument parser) or a name the catalog
+  does not have, 3 after printing the copy in the hub's place, 4 when neither the hub nor a copy
+  could be read. A `--refresh` no daemon could make prints the view and exits 1. A configured
+  `sync-server` that names no usable entry is the fallback with `reason: refused`, as on the
+  daemon, not a usage error.
+- **The order at the command's clock.** `underutilization`, `nearest-reset`, `alphabetical` and
+  `age` are evaluated by the command at its own clock, with the presumed reset of a rolled-over
+  window applied there too; `availability` and `provider` are the server's orders. The `--json`
+  list is in the chosen order.
+- **The table.** The columns are ACCOUNT, 5H, WEEKLY, RESETS IN, RESETS, DATA: the WebUI's
+  "Resets in" and "Resets" (AL44 renamed the bankable column, at the operator's request). The
+  ideal-burn word compares the used share with the elapsed share of the window, without the score's floor (the
+  marker of § Pacing); a window without a reset or a length shows its share alone. The row detail
+  (ACCOUNT) is `ah credentials status`'s single-account view with the 5-hour pace added ("5h
+  pace: 0.40× ideal pace").
+- **`--hub-timeout`** takes the configuration's duration syntax within `hub-timeout`'s bounds
+  (1 s to 60 s); out of range is a usage error.
 
 ### WebUI dashboard
 
