@@ -2953,6 +2953,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         crate::daemon::account_limits_sync::start(
             &ah_server::recorder::default_daemon_db_path(),
             account_limits_sync.clone(),
+            account_limits_manual_refresh.clone(),
         )
         .await
     } else {

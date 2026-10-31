@@ -1099,3 +1099,264 @@ async fn the_retention_timer_stops_on_a_login_without_account_limit_grants_on_po
     );
     drop_restricted_login(&owner, restricted, &role).await;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone AL39: an executor reports its credential facts
+// ---------------------------------------------------------------------------
+
+/// Invented secrets of the executor's credentials; the facts derived from
+/// them, which the executor reports, must carry none.
+const AL39_SECRET_MARKERS: [&str; 2] = [
+    "sk-ant-oat01-AL39EXECMARKER-access-31f0",
+    "sk-ant-ort01-AL39EXECMARKER-refresh-8d2c",
+];
+
+#[test]
+fn e2e_al39_an_executor_reports_its_credential_facts() {
+    let _journal = isolate_executor_journal();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(an_executor_reports_its_credential_facts());
+}
+
+/// AL39 (spec § "Push: every collection point to the hub"): the facts of the
+/// credentials an enrolled executor holds, derived on the executor as a
+/// daemon derives its own (AL6), reach the server over its SVID-authenticated
+/// QUIC connection and are stored under `executor:<executor id>`; the
+/// server's list shows them for the account, and nothing secret. A report
+/// carrying a roster is refused `bad_request` and stores nothing of its
+/// batch.
+async fn an_executor_reports_its_credential_facts() {
+    let mut log = TestLog::new("e2e_al39_an_executor_reports_its_credential_facts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let server_db = Arc::new(
+        Database::open_sqlite_path(&work.path().join("server.sqlite"), &PoolConfig::default())
+            .await
+            .expect("the server's database"),
+    );
+    let pki = Pki::new();
+    let gateway = Gateway::start(&pki, Some(server_db.clone())).await;
+    let executor_id = format!("exec-al39-{}", uuid::Uuid::new_v4().simple());
+    let executor_device = executor_device_id(&executor_id);
+
+    // The executor holds work-a's OAuth credential; its facts are derived
+    // and stored in its database under the executor host's device, as the
+    // executor's daemon does.
+    let credentials = ah_credentials::CredentialsConfig {
+        storage_path: Some(work.path().join("executor-credentials")),
+        ..Default::default()
+    };
+    let account =
+        ah_credentials::Account::new("work-a".to_string(), ah_credentials::AgentSoftware::Claude);
+    let mut registry = ah_credentials::types::AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("registry");
+    let expires_at = now_ms() + 6 * 3_600_000;
+    ah_credentials::storage::write_account_credentials(
+        &credentials,
+        &account,
+        &serde_json::json!({"claudeAiOauth": {
+            "accessToken": AL39_SECRET_MARKERS[0],
+            "refreshToken": AL39_SECRET_MARKERS[1],
+            "expiresAt": expires_at,
+            "subscriptionType": "max"
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("the credential fixture");
+    let derived = ah_credentials::account_limits::derive_registry_credential_facts(
+        &credentials,
+        EXECUTOR_HOST_DEVICE,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("derive the executor's facts");
+    assert_eq!(derived.len(), 1, "{derived:?}");
+    let executor_db = Arc::new(
+        Database::open_sqlite_path(&work.path().join("executor.sqlite"), &PoolConfig::default())
+            .await
+            .expect("the executor's database"),
+    );
+    let executor_store = AccountLimitStore::new(executor_db.pool());
+    for facts in &derived {
+        assert!(
+            executor_store
+                .upsert_credential_facts(DEFAULT_TENANT_ID, facts, now_ms())
+                .await
+                .expect("store the executor's facts")
+        );
+    }
+
+    let pool = start_executor(
+        &pki,
+        &gateway,
+        &executor_id,
+        work.path(),
+        executor_db.clone(),
+    )
+    .await;
+    let server_store = AccountLimitStore::new(server_db.pool());
+    wait_for(
+        &mut log,
+        "until the server holds the executor's facts",
+        || {
+            let server_db = server_db.clone();
+            let executor_device = executor_device.clone();
+            async move {
+                AccountLimitStore::new(server_db.pool())
+                    .credential_facts(DEFAULT_TENANT_ID, Some(ACCOUNT))
+                    .await
+                    .expect("facts")
+                    .iter()
+                    .any(|facts| facts.device_id == executor_device)
+            }
+        },
+    )
+    .await;
+    pool.shutdown().await;
+    let stored = server_store
+        .credential_facts(DEFAULT_TENANT_ID, Some(ACCOUNT))
+        .await
+        .expect("facts");
+    log.line(format!("stored facts: {stored:?}"));
+    assert_eq!(stored.len(), 1, "the executor's facts only: {stored:?}");
+    let mut expected = derived[0].clone();
+    expected.device_id = executor_device.clone();
+    assert_eq!(
+        stored[0], expected,
+        "stored as derived, under the SVID's executor"
+    );
+
+    // The server's list shows them for the account.
+    let list = ah_rest_server::handlers::account_limits::read_account_limits_list(
+        server_db.pool(),
+        None,
+        DEFAULT_TENANT_ID,
+        &Default::default(),
+        now_ms(),
+    )
+    .await
+    .expect("the server's list");
+    let listed = list
+        .accounts
+        .iter()
+        .find(|listed| listed.account_id == ACCOUNT)
+        .expect("work-a is listed");
+    let facts = listed
+        .credentials
+        .iter()
+        .find(|facts| facts.device_id == executor_device)
+        .expect("the executor's facts are listed");
+    assert_eq!(facts.credential_kind.as_deref(), Some("rotating-token"));
+    assert_eq!(facts.access_expires_at_ms, Some(expires_at));
+    let encoded = serde_json::to_string(&list).expect("encode the list");
+    for marker in AL39_SECRET_MARKERS {
+        assert!(!encoded.contains(marker), "the list holds secret material");
+    }
+    for facts in &stored {
+        let encoded = format!("{facts:?}");
+        for marker in AL39_SECRET_MARKERS {
+            assert!(
+                !encoded.contains(marker),
+                "a stored facts row holds secret material"
+            );
+        }
+    }
+
+    // A report carrying a roster is malformed and stores nothing of its
+    // batch: neither its window nor its facts.
+    let at = now_ms();
+    let mut batch = AccountLimitObservationsBatch {
+        sent_at_ms: at,
+        observations: vec![upload(1, at - 1_000, 77.0)],
+        refreshed: Vec::new(),
+        facts: vec![ah_rest_server::account_limits::sync::facts_upload_of(
+            &ah_account_limits::CredentialFacts {
+                observed_at_ms: at,
+                observation_id: ObservationId::generate(at),
+                ..derived[0].clone()
+            },
+        )],
+        roster: Some(ah_rest_api_contract::AccountLimitsRoster {
+            accounts: vec![ah_rest_api_contract::AccountLimitsRosterAccount {
+                account_id: ACCOUNT.to_string(),
+                agent: "claude".to_string(),
+                name: "work-a".to_string(),
+                created_at_ms: None,
+            }],
+        }),
+        device_status: None,
+    };
+    let report = |batch: &AccountLimitObservationsBatch| ReportAccountLimitObservations {
+        executor_id: executor_id.clone(),
+        batch: serde_json::to_value(batch).expect("encode the batch"),
+    };
+    let refused = report_executor_observations(
+        Some(&server_db),
+        &executor_id,
+        DEFAULT_TENANT_ID,
+        &report(&batch),
+    )
+    .await
+    .expect_err("a report with a roster is refused");
+    assert_eq!(refused.code, BAD_REQUEST_CODE);
+    // A device status is refused alike.
+    batch.roster = None;
+    batch.device_status = Some(ah_rest_api_contract::AccountLimitsDeviceStatus::default());
+    let refused = report_executor_observations(
+        Some(&server_db),
+        &executor_id,
+        DEFAULT_TENANT_ID,
+        &report(&batch),
+    )
+    .await
+    .expect_err("a report with a device status is refused");
+    assert_eq!(refused.code, BAD_REQUEST_CODE);
+    assert_eq!(
+        server_store
+            .credential_facts(DEFAULT_TENANT_ID, Some(ACCOUNT))
+            .await
+            .expect("facts"),
+        stored,
+        "the refused reports' facts were not stored"
+    );
+    assert!(
+        history(&server_db, WindowKind::Rolling5h).await.iter().all(|row| row
+            .observation
+            .values
+            .used_percent
+            != Some(77.0)),
+        "nor their windows"
+    );
+    assert_eq!(
+        server_store.roster_union(DEFAULT_TENANT_ID).await.expect("rosters"),
+        None
+    );
+    assert!(
+        server_store
+            .device_statuses(DEFAULT_TENANT_ID, now_ms())
+            .await
+            .expect("statuses")
+            .is_empty()
+    );
+    // The same report without the roster or status is stored, and names
+    // `facts` as accepted.
+    batch.device_status = None;
+    let reported = report_executor_observations(
+        Some(&server_db),
+        &executor_id,
+        DEFAULT_TENANT_ID,
+        &report(&batch),
+    )
+    .await
+    .expect("a report with facts is stored");
+    assert_eq!(reported.accepted, ["facts"]);
+    drop(gateway);
+}

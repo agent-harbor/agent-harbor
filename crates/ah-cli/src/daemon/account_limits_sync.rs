@@ -37,8 +37,8 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::account_limits::sync::{
-    SyncError, SyncStatusHandle, SyncTarget, SyncTransport, SyncWorker, SyncWorkerDeps,
-    SyncWorkerHandle, TargetResolution, spawn_sync_worker,
+    DaemonMembers, SyncError, SyncStatusHandle, SyncTarget, SyncTransport, SyncWorker,
+    SyncWorkerDeps, SyncWorkerHandle, TargetResolution, spawn_sync_worker,
 };
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -57,8 +57,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Start the worker against the daemon database at `database_path`,
 /// publishing into `status`. `None` (logged) when it cannot be set up; the
 /// daemon serves on.
-pub async fn start(database_path: &Path, status: SyncStatusHandle) -> Option<SyncWorkerHandle> {
-    match build(database_path, status).await {
+pub async fn start(
+    database_path: &Path,
+    status: SyncStatusHandle,
+    refresh: ah_rest_server::account_limits::manual::ManualRefresh,
+) -> Option<SyncWorkerHandle> {
+    match build(database_path, status, refresh).await {
         Ok(worker) => Some(spawn_sync_worker(worker)),
         Err(error) => {
             warn!(
@@ -70,7 +74,11 @@ pub async fn start(database_path: &Path, status: SyncStatusHandle) -> Option<Syn
     }
 }
 
-async fn build(database_path: &Path, status: SyncStatusHandle) -> Result<SyncWorker> {
+async fn build(
+    database_path: &Path,
+    status: SyncStatusHandle,
+    refresh: ah_rest_server::account_limits::manual::ManualRefresh,
+) -> Result<SyncWorker> {
     let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -94,6 +102,19 @@ async fn build(database_path: &Path, status: SyncStatusHandle) -> Result<SyncWor
                 .saturating_add(ah_account_limits::sync_test_support::clock_offset_ms())
         }),
         status,
+        // Milestone AL39: the registry's accounts (names and agents only)
+        // and the scheduler's refreshes, pushed beside the windows.
+        members: Some(Arc::new(DaemonMembers {
+            registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    warn!(
+                        error = %format!("{err:#}"),
+                        "account limits sync: no credential registry; no roster is pushed"
+                    );
+                })
+                .ok(),
+            refresh,
+        })),
     }))
 }
 

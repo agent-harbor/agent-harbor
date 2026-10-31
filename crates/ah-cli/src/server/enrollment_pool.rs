@@ -2493,6 +2493,10 @@ impl AccountLimitsReporting {
             clock: Arc::new(|| chrono::Utc::now().timestamp_millis()),
             // Nobody reads an executor's state: it shows no dashboard.
             status: SyncStatusHandle::default(),
+            // Milestone AL39: an executor holds no registry and runs no
+            // scheduler, so it pushes its windows and its credential facts
+            // only.
+            members: None,
         }))
     }
 }
