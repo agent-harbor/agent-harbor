@@ -61,6 +61,13 @@ use crate::state::AppState;
 /// before it is sent a fresh snapshot instead.
 const FAN_OUT_CAPACITY: usize = 256;
 
+/// The most distinct upstream streams a relay keeps open at once. Each
+/// distinct query (its filters and order) is one connection to the hub, and
+/// the queries come from the daemon's callers: a subscriber with a new query
+/// beyond this is refused `429` rather than opening yet another connection.
+/// The WebUI, the Electron app and the CLI each use one or two.
+pub(crate) const MAX_SHARED_STREAMS: usize = 32;
+
 /// What the daemon runtime gives the REST server to relay its reads
 /// (`ServerConfig::account_limits_hub`). The relay itself is built on first
 /// use, over the server's own database.
@@ -167,6 +174,11 @@ impl HubRelay {
             streams.retain(|_, stream| stream.strong_count() > 0);
             match streams.get(&key).and_then(Weak::upgrade) {
                 Some(shared) => shared,
+                None if streams.len() >= MAX_SHARED_STREAMS => {
+                    return Err(ServerError::TooManyRequests(
+                        "too many distinct account limits streams are open".to_string(),
+                    ));
+                }
                 None => {
                     let (frames, _) = broadcast::channel(FAN_OUT_CAPACITY);
                     let sender = frames.clone();
@@ -320,5 +332,101 @@ impl LocalCopy for DaemonLocalCopy {
                 },
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The relay's upstream streams are bounded by the distinct queries open.
+    //!
+    //! # Mocks
+    //!
+    //! `EmptyCopy` stands in for the daemon's store and the reader has no hub
+    //! (`local_only`): the property is how many upstream streams the relay
+    //! keeps for its subscribers' queries, which needs no data and no hub.
+    //! The relay against a real hub is `tests/account_limits_hub_relay.rs`.
+
+    use super::*;
+    use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
+
+    struct EmptyCopy;
+
+    #[async_trait]
+    impl LocalCopy for EmptyCopy {
+        async fn list(
+            &self,
+            _: &AccountLimitsQuery,
+            _: CopyScope,
+        ) -> Result<AccountLimitsList, LocalError> {
+            Ok(AccountLimitsList {
+                now_ms: 1,
+                accounts: Vec::new(),
+                sync_status: None,
+                view: None,
+            })
+        }
+        async fn account(&self, _: &str, _: CopyScope) -> Result<AccountLimits, LocalError> {
+            Err(LocalError::NotFound)
+        }
+        async fn history(
+            &self,
+            _: &str,
+            _: &AccountLimitHistoryQuery,
+            _: CopyScope,
+        ) -> Result<AccountLimitHistory, LocalError> {
+            Err(LocalError::NotFound)
+        }
+        async fn last_merged_at_ms(&self) -> Option<i64> {
+            None
+        }
+        fn changes(&self) -> Option<BoxStream<'static, ()>> {
+            None
+        }
+    }
+
+    fn relay() -> HubRelay {
+        HubRelay {
+            reader: HubViewReader::new(
+                Arc::new(|| HubResolution {
+                    choice: HubChoice::NotConfigured,
+                    settings: ReaderSettings::default(),
+                }),
+                Arc::new(EmptyCopy),
+                Arc::new(|| 1),
+            ),
+            streams: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn query(n: usize) -> AccountLimitsQuery {
+        AccountLimitsQuery {
+            agent: Some(format!("al40-agent-{n}")),
+            ..AccountLimitsQuery::default()
+        }
+    }
+
+    /// Milestone AL40: subscribers' queries come from the daemon's callers,
+    /// so the distinct upstream streams are capped (a new query beyond the
+    /// cap is `429`), a query already open is shared whatever the count, and
+    /// a stream whose last subscriber left frees its place.
+    #[tokio::test]
+    async fn distinct_upstream_streams_are_capped_and_freed() {
+        let relay = relay();
+        let mut held = Vec::new();
+        for n in 0..MAX_SHARED_STREAMS {
+            held.push(relay.subscribe(&query(n)).await.map(|(shared, ..)| shared).expect("open"));
+        }
+        assert!(matches!(
+            relay.subscribe(&query(MAX_SHARED_STREAMS)).await.map(|_| ()),
+            Err(ServerError::TooManyRequests(_))
+        ));
+        let shared = relay.subscribe(&query(0)).await.expect("an open query is shared");
+        assert!(Arc::ptr_eq(&shared.0, &held[0]));
+        drop(shared);
+        held.pop();
+        relay
+            .subscribe(&query(MAX_SHARED_STREAMS))
+            .await
+            .expect("a closed stream frees its place");
     }
 }

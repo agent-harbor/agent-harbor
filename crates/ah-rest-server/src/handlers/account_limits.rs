@@ -1226,6 +1226,7 @@ pub async fn get_account_limits(
         (status = 400, description = "`view` other than `local`"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 429, description = "A device daemon relaying its hub (AL40) keeps as many distinct streams open as it allows, and the query is another"),
         (status = 503, description = "Neither the hub nor the local copy can be read")
     ),
     tag = "account-limits"
