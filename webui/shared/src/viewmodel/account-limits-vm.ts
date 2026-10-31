@@ -719,6 +719,53 @@ export function comparePacing(a: PacingModel, b: PacingModel): number {
 }
 
 // =============================================================================
+// The ETA to a limit (AL44; spec § "Pacing and the underutilization score",
+// "The ETA to a limit")
+// =============================================================================
+//
+// The arithmetic of `ah_account_limits::limit_eta`, evaluated at the render
+// time for the reason the pacing is: the projection moves with the clock and
+// `window_updated` carries windows only. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json`) are
+// checked against both implementations.
+
+/** When a window runs out at the current burn rate, in classes (the served `AccountLimitEta.state`). */
+export type LimitEtaState = 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown';
+
+/** One window's ETA to its limit. */
+export interface LimitEta {
+  state: LimitEtaState;
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known; else `null`. Unix ms. */
+  atMs: number | null;
+}
+
+/**
+ * The ETA to the limit of `window` at `nowMs`: the burn since the window
+ * opened (`reset_at - length`) reaches 100 % at `start + max(now - start,
+ * 1 min) / u`; `exhausts_at` before the reset, else `not_before_reset`. A
+ * depleted window is `limited` until its reset, `u = 0` (a presumed reset
+ * included) is `idle`, and a window with no share, or a share without a reset
+ * time or a known length, is `unknown`.
+ */
+export function limitEtaOf(window: AccountLimitWindow, nowMs: number): LimitEta {
+  if (isWindowDepletedAt(window, nowMs)) return { state: 'limited', atMs: window.reset_at_ms };
+  const used = windowUsedPercentAt(window, nowMs);
+  if (used === null || !Number.isFinite(used)) return { state: 'unknown', atMs: null };
+  const usedFraction = Math.max(0, used) / 100;
+  if (usedFraction === 0) return { state: 'idle', atMs: null };
+  const lengthMs = windowLengthMs(window.window_kind, window.window_seconds);
+  if (window.reset_at_ms === null || lengthMs === null) return { state: 'unknown', atMs: null };
+  const startMs = window.reset_at_ms - lengthMs;
+  const elapsedMs = Math.max(nowMs - startMs, MIN_PACING_ELAPSED_MS);
+  // Rounded to the millisecond as the server rounds, so a projection that
+  // lands on the reset within floating-point error reads as the reset.
+  const exhaustedAtMs = startMs + Math.round(elapsedMs / usedFraction);
+  return exhaustedAtMs >= window.reset_at_ms
+    ? { state: 'not_before_reset', atMs: null }
+    : { state: 'exhausts_at', atMs: exhaustedAtMs };
+}
+
+// =============================================================================
 // Sorting, filtering and grouping
 // =============================================================================
 
@@ -957,6 +1004,58 @@ export function providerLabel(provider: string): string {
   return PROVIDER_LABELS[provider] ?? provider;
 }
 
+/**
+ * The dense table's provider icon (AL44): a monogram badge in a hue of its
+ * own, named by {@link providerLabel}. Neutral glyphs only, never a
+ * provider's logo or brand artwork; the hue only tells providers apart at a
+ * glance and is never the sole carrier of meaning (the badge's accessible
+ * name is the label).
+ */
+export interface ProviderMarkModel {
+  /** One to two characters: `Cl`, `CG`, `GC`, … */
+  monogram: string;
+  /** An HSL hue, 0-359; `null` for the neutral grey of a provider without a mark. */
+  hue: number | null;
+  /** The accessible name and hover text: the provider's label. */
+  label: string;
+}
+
+const PROVIDER_MARKS: Record<string, { monogram: string; hue: number | null }> = {
+  anthropic: { monogram: 'Cl', hue: 22 },
+  'anthropic-api': { monogram: 'An', hue: 22 },
+  'openai-chatgpt': { monogram: 'CG', hue: 160 },
+  'openai-api': { monogram: 'OA', hue: 160 },
+  'google-code-assist': { monogram: 'GC', hue: 217 },
+  'google-api': { monogram: 'G', hue: 217 },
+  'github-copilot': { monogram: 'Co', hue: 270 },
+  cursor: { monogram: 'Cu', hue: 200 },
+  xai: { monogram: 'xA', hue: 0 },
+  openrouter: { monogram: 'OR', hue: 245 },
+  deepseek: { monogram: 'DS', hue: 230 },
+  moonshot: { monogram: 'Ki', hue: 285 },
+  'kimi-code': { monogram: 'KC', hue: 300 },
+  zai: { monogram: 'Z', hue: 190 },
+  minimax: { monogram: 'MM', hue: 340 },
+  qwen: { monogram: 'Qw', hue: 255 },
+  unknown: { monogram: '?', hue: null },
+};
+
+/**
+ * The icon of a limit provider: its mark, or for a provider without one a
+ * neutral badge with the first two letters or digits of its id (`?` when it
+ * has none).
+ */
+export function providerMark(provider: string): ProviderMarkModel {
+  const known = PROVIDER_MARKS[provider];
+  if (known) return { ...known, label: providerLabel(provider) };
+  const letters = provider.replace(/[^A-Za-z0-9]/g, '').slice(0, 2);
+  return {
+    monogram: letters === '' ? '?' : letters.charAt(0).toUpperCase() + letters.slice(1),
+    hue: null,
+    label: providerLabel(provider),
+  };
+}
+
 // =============================================================================
 // Formatting
 // =============================================================================
@@ -1009,26 +1108,63 @@ export interface ClockFormat {
   locale?: string;
 }
 
-/**
- * `atMs` as a wall-clock time: `14:05` on the day of `nowMs`, otherwise with
- * the date (`Oct 19, 14:05`).
- */
-export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
-  const dayKey = new Intl.DateTimeFormat('en-CA', {
-    timeZone: format.timeZone,
+/** The local calendar day of `atMs` in `timeZone`, as a sortable number of days. */
+function localDayNumber(atMs: number, timeZone: string | undefined): number {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  });
-  const sameDay = dayKey.format(atMs) === dayKey.format(nowMs);
+  }).formatToParts(atMs);
+  const part = (type: string) => Number(parts.find(entry => entry.type === type)?.value ?? 0);
+  return Math.round(Date.UTC(part('year'), part('month') - 1, part('day')) / DAY_MS);
+}
+
+/** The local calendar year of `atMs` in `timeZone`. */
+function localYear(atMs: number, timeZone: string | undefined): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric' }).format(atMs);
+}
+
+/**
+ * `atMs` as a friendly local time (AL44; the page shows no raw timestamp):
+ * `14:05` on the day of `nowMs`; the weekday within six days either way
+ * (`Thu 14:05`); otherwise the date (`Oct 19, 14:05`), with the year when it
+ * is not the current one (`Oct 19, 2025, 14:05`). In the browser's time zone
+ * and locale unless `format` names others.
+ */
+export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const days = Math.abs(
+    localDayNumber(atMs, format.timeZone) - localDayNumber(nowMs, format.timeZone),
+  );
+  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
+  let date: Intl.DateTimeFormatOptions = {};
+  if (days >= 1 && days <= 6) date = { weekday: 'short' };
+  else if (days > 6) {
+    date = { month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) };
+  }
   const options: Intl.DateTimeFormatOptions = {
     timeZone: format.timeZone,
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
-    ...(sameDay ? {} : { month: 'short', day: 'numeric' }),
+    ...date,
   };
   return new Intl.DateTimeFormat(format.locale, options).format(atMs);
+}
+
+/**
+ * A calendar date as a friendly local date (AL44): `Oct 21`, with the year
+ * when it is not the current one (`Oct 21, 2025`). For dates without a time
+ * of day (a factor's enrolment, an implausibly distant expiry).
+ */
+export function formatFriendlyDate(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
+  return new Intl.DateTimeFormat(format.locale, {
+    timeZone: format.timeZone,
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  }).format(atMs);
 }
 
 const WINDOW_KIND_LABELS: Record<string, string> = {
@@ -1141,6 +1277,8 @@ export interface ExpiryRowModel {
   /** `in 3d`, `Expired`, `not stated`. */
   value: string;
   severity: UrgencySeverity;
+  /** The expiry as a friendly local time (`Thu 15:00`), for the hover text; `null` when not stated. */
+  at: string | null;
 }
 
 /** One device's credential facts, ready to draw. */
@@ -1167,6 +1305,8 @@ export interface ProvenanceModel {
   freshness: WindowFreshness;
   /** The badge text: `fresh`, `stale`, `held`, `reset since`. */
   freshnessLabel: string;
+  /** When the newest observation was made, as a friendly local time (`Thu 15:00`), for the hover text. */
+  observedAt: string;
   deviceId: string;
 }
 
@@ -1186,6 +1326,8 @@ export interface AccountCardModel {
   agent: string;
   provider: string;
   providerLabel: string;
+  /** The dense table's provider icon (AL44), named by `providerLabel`. */
+  providerMark: ProviderMarkModel;
   planTier: string | null;
   /** The plan as the subscription model reads it (AL31), or `null`. */
   subscription: SubscriptionModel | null;
@@ -1262,6 +1404,13 @@ export interface AccountCardModel {
    * limit source, which no refresh can read.
    */
   refresh: RefreshButtonModel | null;
+  /**
+   * The row's word on a manual refresh (AL44, "Refresh all, per row"):
+   * `queued` while an accepted account waits for its turn, or the short
+   * reason it was not refreshed (`no refresh path`); `null` otherwise, and
+   * once a newer reading arrived.
+   */
+  rowRefreshNote: RowRefreshNoteModel | null;
 }
 
 /** One provider group of cards. */
@@ -1403,7 +1552,10 @@ export interface LimitBarModel {
   label: string;
   /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share. */
   percent: number | null;
-  /** `42%`, `0% (presumed)`, `—`. */
+  /**
+   * `42%`, `0% (presumed)`, `—`: the share in words for the meter's value
+   * and hover text. AL44: the table prints no percentage beside the bar.
+   */
   percentLabel: string;
   /** The ideal-burn marker's position, 0-100: `elapsed / length × 100`; `null` when unknown. */
   expectedPercent: number | null;
@@ -1416,6 +1568,71 @@ export interface LimitBarModel {
   resetAt: string | null;
   /** The bar in words, for assistive technology and the hover text. */
   description: string;
+  /** The window's ETA to its limit (AL44), shown under the bar. */
+  eta: LimitEtaModel;
+}
+
+/**
+ * A window's ETA to its limit, ready to draw (AL44): the compact phrase
+ * under the bar and its hover text.
+ */
+export interface LimitEtaModel {
+  state: LimitEtaState;
+  /** `limit in ~1h40m`, `ok until reset`, `limited`, `idle`; `null` for `unknown`. */
+  label: string | null;
+  /** The sentence with the friendly absolute time; `null` for `unknown`. */
+  title: string | null;
+}
+
+/**
+ * The ETA of `window` (labelled `label`, `5h` or `Weekly`) at `nowMs`, in
+ * the table's words: `limit in ~1h40m` with the time on hover, `ok until
+ * reset`, `limited`, `idle`, or nothing when unknown.
+ */
+export function toLimitEtaModel(
+  window: AccountLimitWindow,
+  label: string,
+  nowMs: number,
+  clock: ClockFormat = {},
+): LimitEtaModel {
+  const eta = limitEtaOf(window, nowMs);
+  const resetAt =
+    window.reset_at_ms === null ? null : formatClockTime(window.reset_at_ms, nowMs, clock);
+  switch (eta.state) {
+    case 'exhausts_at': {
+      const at = eta.atMs ?? nowMs;
+      return {
+        state: eta.state,
+        label: `limit in ~${formatCompactDuration(at - nowMs)}`,
+        title:
+          `At this rate the ${label} limit is reached at ${formatClockTime(at, nowMs, clock)}` +
+          (resetAt === null ? '' : `, before it resets at ${resetAt}`),
+      };
+    }
+    case 'not_before_reset':
+      return {
+        state: eta.state,
+        label: 'ok until reset',
+        title: `At this rate the ${label} window resets${resetAt === null ? '' : ` at ${resetAt}`} before its limit is reached`,
+      };
+    case 'limited':
+      return {
+        state: eta.state,
+        label: 'limited',
+        title:
+          eta.atMs === null
+            ? `The ${label} limit is reached; the reset time is not known`
+            : `The ${label} limit is reached until ${formatClockTime(eta.atMs, nowMs, clock)}`,
+      };
+    case 'idle':
+      return {
+        state: eta.state,
+        label: 'idle',
+        title: `Nothing used in this ${label} window yet`,
+      };
+    default:
+      return { state: eta.state, label: null, title: null };
+  }
 }
 
 const PACE_WORDS: Record<PaceTone, string> = {
@@ -1466,6 +1683,7 @@ export function toLimitBarModel(
     resetIn: resetAhead ? formatCompactDuration(reset - nowMs) : null,
     resetAt,
     description: `${label} limit ${percentLabel} used${ideal} (${PACE_WORDS[pace]})`,
+    eta: toLimitEtaModel(window, label.toLowerCase(), nowMs, options.clock),
   };
 }
 
@@ -1633,20 +1851,25 @@ function expiryRow(
   label: string,
   atMs: number,
   nowMs: number,
+  clock: ClockFormat,
 ): ExpiryRowModel {
+  // The friendly local time of the expiry, for the hover text (AL44: no raw
+  // timestamp on the page).
+  const at = formatClockTime(atMs, nowMs, clock);
   // Past the countdown horizon the time left is not counted in days, and an
   // access token that far ahead is implausible (`COUNTDOWN_HORIZON_MS`).
   if (atMs - nowMs > COUNTDOWN_HORIZON_MS) {
-    const date = new Date(atMs).toISOString().slice(0, 10);
+    const date = formatFriendlyDate(atMs, nowMs, clock);
     return kind === 'access'
-      ? { kind, label, value: `Implausible (${date})`, severity: 'warn' }
-      : { kind, label, value: 'in >1y', severity: 'ok' };
+      ? { kind, label, value: `Implausible (${date})`, severity: 'warn', at }
+      : { kind, label, value: 'in >1y', severity: 'ok', at };
   }
   // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
   // dashboard reuses its formatting and severity rather than a second rule.
+  // The ISO string is that function's input only, never shown.
   const iso = new Date(atMs).toISOString();
   const now = new Date(nowMs);
-  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now) };
+  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now), at };
 }
 
 /**
@@ -1658,24 +1881,33 @@ export function toCredentialDeviceModel(
   facts: AccountCredentialFacts,
   nowMs: number,
   summaryLabel: string | null = null,
+  clock: ClockFormat = {},
 ): CredentialDeviceModel {
   const expiries: ExpiryRowModel[] = [];
   if (facts.access_expires_at_ms !== null) {
-    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs));
+    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs, clock));
   }
   if (facts.refresh_expires_at_ms !== null) {
-    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs));
+    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs, clock));
   } else if (facts.credential_kind === 'rotating-token') {
     // Spec: NULL refresh expiry "is shown as 'not stated'".
-    expiries.push({ kind: 'refresh', label: 'Refresh token', value: 'not stated', severity: 'ok' });
+    expiries.push({
+      kind: 'refresh',
+      label: 'Refresh token',
+      value: 'not stated',
+      severity: 'ok',
+      at: null,
+    });
   }
   if (facts.issued_token_expires_at_ms !== null) {
     expiries.push(
-      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs),
+      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs, clock),
     );
   }
   if (facts.session_expires_at_ms !== null) {
-    expiries.push(expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs));
+    expiries.push(
+      expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs, clock),
+    );
   }
   return {
     deviceId: facts.device_id,
@@ -1698,7 +1930,7 @@ export function toCredentialDeviceModel(
     factors: facts.factors.map(factor => ({
       kindLabel: factorKindLabel(factor.kind),
       label: factor.label,
-      enrolledLabel: new Date(factor.enrolled_at).toISOString().slice(0, 10),
+      enrolledLabel: formatFriendlyDate(factor.enrolled_at, nowMs, clock),
     })),
   };
 }
@@ -2014,6 +2246,7 @@ export function toAccountCardModel(
         summary && summary.agent_credential.device_id === facts.device_id
           ? summary.agent_credential.label
           : null,
+        options.clock,
       ),
     );
   const collectorNotes = account.collectors
@@ -2026,6 +2259,7 @@ export function toAccountCardModel(
     agent: account.agent,
     provider: account.limit_provider,
     providerLabel: providerLabel(account.limit_provider),
+    providerMark: providerMark(account.limit_provider),
     planTier: account.plan_tier,
     subscription: toSubscriptionModel(account.subscription),
     availability: toAvailabilityModel(account, nowMs),
@@ -2047,6 +2281,7 @@ export function toAccountCardModel(
             age: formatAge(Math.max(0, nowMs - newest.observed_at_ms)),
             freshness: windowFreshnessAt(newest, nowMs),
             freshnessLabel: FRESHNESS_LABELS[windowFreshnessAt(newest, nowMs)],
+            observedAt: formatClockTime(newest.observed_at_ms, nowMs, options.clock),
             deviceId: newest.device_id,
           },
     credential: devices[0] ?? null,
@@ -2074,6 +2309,15 @@ export function toAccountCardModel(
       : toRefreshButtonModel(
           account,
           options.refreshStates?.[account.account_id],
+          nowMs,
+          options.clock,
+        ),
+    rowRefreshNote: account.no_limit_source
+      ? null
+      : toRowRefreshNote(
+          account,
+          options.refreshStates?.[account.account_id],
+          newest?.observed_at_ms ?? null,
           nowMs,
           options.clock,
         ),
@@ -2146,8 +2390,15 @@ type RefreshCode = string;
 export type AccountRefreshState =
   /** The page's `POST` is on its way. */
   | { phase: 'requesting'; sinceMs: number }
-  /** Accepted or started; `refreshId` is `null` when another refresh holds the account. */
-  | { phase: 'running'; refreshId: string | null; sinceMs: number }
+  /**
+   * Accepted or started; `refreshId` is `null` when another refresh holds
+   * the account. `started` once the account's own `refresh_started`
+   * arrived; until then an account of a refresh of several waits for its
+   * turn ("queued", AL44). `sinceMs` is when the result timeout runs from:
+   * the request, then the account's own start, and while it is queued the
+   * last progress of its refresh (any of its accounts starting or finishing).
+   */
+  | { phase: 'running'; refreshId: string | null; sinceMs: number; started?: boolean }
   /** `refresh_finished`: how it went. */
   | {
       phase: 'finished';
@@ -2282,6 +2533,31 @@ export function refreshFailed(
   return withState(states, accountId, { phase: 'failed', message, atMs: nowMs });
 }
 
+/**
+ * The accounts of refresh `refreshId` still queued behind its other
+ * accounts: their result timeout restarts at `nowMs`, the refresh's latest
+ * progress (AL44), so the last accounts of a long "Refresh all" are not
+ * given up on while the accounts before them run.
+ */
+function withQueuedProgress(
+  states: RefreshStates,
+  refreshId: string,
+  nowMs: number,
+): RefreshStates {
+  let next = states;
+  for (const [accountId, state] of Object.entries(states)) {
+    if (
+      state.phase === 'running' &&
+      !state.started &&
+      state.refreshId === refreshId &&
+      state.sinceMs < nowMs
+    ) {
+      next = withState(next, accountId, { ...state, sinceMs: nowMs });
+    }
+  }
+  return next;
+}
+
 /** The stream's `refresh_started`, from this page's refresh or anyone else's. */
 export function applyRefreshStarted(
   states: RefreshStates,
@@ -2296,7 +2572,19 @@ export function applyRefreshStarted(
   ) {
     return states;
   }
-  return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
+  const next = runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
+  const running = next[event.account_id];
+  if (running?.phase !== 'running' || running.refreshId !== event.refresh_id) return next;
+  // The account's own turn began (AL44): no longer queued, and its result
+  // timeout runs from now.
+  const started = withState(next, event.account_id, {
+    ...running,
+    started: true,
+    sinceMs: event.now_ms,
+  });
+  return event.trigger === undefined
+    ? withQueuedProgress(started, event.refresh_id, event.now_ms)
+    : started;
 }
 
 /** The stream's `refresh_finished`. The windows it read arrive as `window_updated`. */
@@ -2314,7 +2602,7 @@ export function applyRefreshFinished(
     }
     return states;
   }
-  return withState(states, event.account_id, {
+  return withState(withQueuedProgress(states, event.refresh_id, event.now_ms), event.account_id, {
     phase: 'finished',
     refreshId: event.refresh_id,
     outcome: event.outcome,
@@ -2570,6 +2858,109 @@ export function toRefreshButtonModel(
   }
 }
 
+/** The row's word on a manual refresh (AL44, "Refresh all, per row"). */
+export interface RowRefreshNoteModel {
+  /** `queued`, or a short reason: `no refresh path`, `backing off until 14:32`. */
+  text: string;
+  tone: RefreshTone;
+  /** The full sentence, for the hover text and assistive technology. */
+  title: string;
+}
+
+/**
+ * A refresh code in a few words for the dense row (AL44), the short form of
+ * {@link refreshPhrase}; `null` for a code that is no reason not to refresh.
+ */
+function shortRefreshReason(
+  code: RefreshCode,
+  untilMs: number | null,
+  detail: string | null,
+  nowMs: number,
+  clock: ClockFormat,
+): string | null {
+  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  switch (code) {
+    case 'ok':
+    case REFRESH_IN_PROGRESS:
+      return null;
+    case 'no_collector':
+      return detail === 'probe_excluded' ? 'probe turned off' : 'no refresh path';
+    case 'unsupported':
+      return 'no usage access';
+    case 'awaiting_agent_refresh':
+      return 'token expired';
+    case 'credential_unavailable':
+      return 'credential unavailable';
+    case 'backoff':
+      return detail === 'probe_min_interval' ? `probed recently${until}` : `backing off${until}`;
+    case 'host_cap':
+      return `rate-capped${until}`;
+    case 'throttled':
+      return `throttled${until}`;
+    case 'signed_out':
+      return 'signed out';
+    case 'invalid':
+      return 'credential refused';
+    case 'drift':
+      return 'collector outdated';
+    case 'error':
+      return 'refresh failed';
+    case 'settings_invalid':
+      return 'settings unreadable';
+    default:
+      return `not refreshed (${code})`;
+  }
+}
+
+/**
+ * The dense row's word on the account's manual refresh at `nowMs` (AL44):
+ * `queued` while an accepted account of a refresh of several waits for its
+ * turn, or the short reason the account was not refreshed (skipped, refused,
+ * or ended without a reading), with the outcome line's sentence as its
+ * title. `null` when there is nothing to say: no refresh, one that read the
+ * account, one that runs (the row shows "Refreshing…"), a wait that is over,
+ * and once a reading newer than the outcome arrived (`newestObservedAtMs`):
+ * the row's own age then speaks for it.
+ */
+export function toRowRefreshNote(
+  account: AccountLimits,
+  state: AccountRefreshState | undefined,
+  newestObservedAtMs: number | null,
+  nowMs: number,
+  clock: ClockFormat = {},
+): RowRefreshNoteModel | null {
+  if (state === undefined) return null;
+  if (state.phase === 'requesting') return null;
+  if (state.phase === 'running') {
+    if (state.started || account.refreshing !== undefined) return null;
+    if (state.refreshId === null) return null;
+    if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) return null;
+    return {
+      text: 'queued',
+      tone: 'progress',
+      title: 'Waiting for its turn in this refresh (the provider allows six calls a minute)',
+    };
+  }
+  if (newestObservedAtMs !== null && newestObservedAtMs >= state.atMs) return null;
+  if (state.phase === 'failed') {
+    return { text: 'refresh failed', tone: 'error', title: `Not refreshed: ${state.message}` };
+  }
+  const code = state.phase === 'finished' ? state.outcome : state.reason;
+  if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) return null;
+  const text = shortRefreshReason(code, state.untilMs, state.detail, nowMs, clock);
+  if (text === null) return null;
+  const phrase = refreshPhrase(
+    account,
+    code,
+    state.untilMs,
+    state.detail,
+    state.phase === 'finished' ? state.windows : 0,
+    nowMs,
+    clock,
+  );
+  return { text, tone: phrase.tone, title: `Not refreshed: ${phrase.text}` };
+}
+
 /** What the page's "Refresh all" request is doing. */
 export type RefreshAllState =
   | { phase: 'idle' }
@@ -2616,7 +3007,7 @@ export function toRefreshAllModel(
     status =
       state.skipped === 0
         ? started
-        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each card says why)`;
+        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each row says why)`;
   }
   return {
     label: busy ? 'Refreshing…' : 'Refresh all',

@@ -43,6 +43,7 @@ import { DATA_AUTH_REQUIRED_PROBLEM } from '../lib/chat-history-access';
 import PortalAccountLimitsPage from '../routes/portal/account-limits';
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const POLL_MS = 60_000;
 
 function window(overrides: Partial<AccountLimitWindow> = {}): AccountLimitWindow {
@@ -478,11 +479,13 @@ describe('the account limits page', () => {
     stream.emit('snapshot', staleList());
     await settle();
     const liveness = screen.getByTestId('account-limits-liveness-claude-work-a');
+    // AL44: the bar prints no percentage; its meter carries the share.
     const percent = () =>
-      screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent ?? '';
+      screen.getByTestId('account-limits-5h-claude-work-a-meter').getAttribute('aria-valuenow') ??
+      '';
     expect(liveness.getAttribute('data-refreshing')).toBeNull();
     expect(liveness.getAttribute('data-freshness')).toBe('stale');
-    expect(percent()).toBe('40%');
+    expect(percent()).toBe('40');
 
     // The daemon's staleness trigger starts a refresh no POST of this page
     // asked for (spec § "In-flight refreshes"): the row says so at once.
@@ -542,7 +545,7 @@ describe('the account limits page', () => {
     expect(liveness.getAttribute('data-refreshing')).toBeNull();
     expect(liveness.getAttribute('data-freshness')).toBe('fresh');
     expect(liveness.textContent).not.toContain('Refreshing');
-    expect(percent()).toBe('65%');
+    expect(percent()).toBe('65');
     screen.getByTestId('account-limits-toggle-claude-work-a').click();
     await settle();
     const record = screen.getByTestId('account-limits-last-refresh-claude-work-a');
@@ -568,10 +571,86 @@ describe('the account limits page', () => {
       { path: '/api/v1/account-limits/refresh', requestedWith: 'webui' },
     ]);
     expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
-      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+      'No account could be refreshed now; 1 account not refreshed (each row says why)',
     );
     expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
       'No refresh source yet for this account',
+    );
+  });
+
+  it('Refresh all: queued rows, a skipped row says why in its row, and a read row turns fresh (AL44)', async () => {
+    const stale = Date.now() - 3 * HOUR;
+    const staleAccount = (name: string): AccountLimits => ({
+      ...account(),
+      account_id: `claude:${name}`,
+      name,
+      windows: [window({ observed_at_ms: stale, freshness: 'stale' })],
+    });
+    const staleList = (): AccountLimitsList => ({
+      now_ms: Date.now(),
+      accounts: [staleAccount('work-a'), staleAccount('work-b')],
+    });
+    answer = () => json(200, staleList());
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', staleList());
+    await settle();
+    refreshAnswer = () =>
+      json(202, {
+        refresh_id: 'all-1',
+        accounts: ['claude:work-a'],
+        skipped: [{ account_id: 'claude:work-b', reason: 'no_collector' }],
+      });
+    screen.getByTestId('account-limits-refresh-all').click();
+    await settle();
+    // Without opening any row: the accepted account waits its turn, and the
+    // skipped one says why, in its own row.
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-a').textContent).toBe(
+      'queued',
+    );
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-b').textContent).toBe(
+      'Not refreshed: no refresh path',
+    );
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'Refreshing 1 account; 1 account not refreshed (each row says why)',
+    );
+
+    // Its turn, the reading it took, and its end: the row is fresh and the
+    // note is gone; the skipped row stays stale and keeps its reason.
+    const startedAt = Date.now();
+    stream.emit('refresh_started', {
+      refresh_id: 'all-1',
+      account_id: 'claude:work-a',
+      now_ms: startedAt,
+    });
+    await settle();
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-a')).toBeNull();
+    stream.emit('window_updated', {
+      account_id: 'claude:work-a',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      window: window({ used_percent: 12, observed_at_ms: startedAt, source: 'provider_api' }),
+      now_ms: startedAt,
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'all-1',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 1,
+      now_ms: startedAt,
+    });
+    await settle();
+    const liveness = (name: string) =>
+      screen.getByTestId(`account-limits-liveness-claude-${name}`).getAttribute('data-freshness');
+    expect(liveness('work-a')).toBe('fresh');
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-a')).toBeNull();
+    expect(liveness('work-b')).toBe('stale');
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-b').textContent).toBe(
+      'Not refreshed: no refresh path',
+    );
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'Refreshed 1 account; 1 account not refreshed (each row says why)',
     );
   });
 
@@ -678,23 +757,25 @@ describe('the account limits page', () => {
     renderPage();
     await settle();
 
-    // Every account has a row, and each names its own provider.
+    // Every account has a row, and each names its own provider (AL44: by the
+    // provider icon's accessible name).
     for (const [id, label] of [
       ['opencode-glm', 'Z.ai'],
       ['opencode-mm', 'MiniMax'],
       ['opencode-kimi-platform', 'Kimi API Platform'],
       ['opencode-kimi', 'Kimi Code'],
     ] as const) {
-      const row = screen.getByTestId(`account-limits-row-${id}`);
-      expect(row.textContent).toContain(label);
+      expect(screen.getByTestId(`account-limits-row-${id}`)).not.toBeNull();
+      expect(
+        screen.getByTestId(`account-limits-provider-icon-${id}`).getAttribute('aria-label'),
+      ).toBe(label);
     }
 
     // Z.ai's two windows are meters; MiniMax's row renders although its
     // share is unknown; the platform's balance is a credits reading.
-    expect(screen.getByTestId('account-limits-5h-opencode-glm-percent').textContent).toBe('12%');
-    expect(screen.getByTestId('account-limits-weekly-opencode-glm-percent').textContent).toBe(
-      '48%',
-    );
+    const share = (testId: string) => screen.getByTestId(testId).getAttribute('aria-valuenow');
+    expect(share('account-limits-5h-opencode-glm-meter')).toBe('12');
+    expect(share('account-limits-weekly-opencode-glm-meter')).toBe('48');
     expect(screen.queryByTestId('account-limits-no-windows-opencode-mm')).toBeNull();
     expect(screen.queryByTestId('account-limits-no-source-opencode-mm')).toBeNull();
 
@@ -705,9 +786,9 @@ describe('the account limits page', () => {
     expect(screen.queryByTestId('account-limits-no-source-opencode-kimi')).toBeNull();
     expect(screen.queryByTestId('account-limits-guidance-opencode-kimi')).toBeNull();
     for (const id of ['opencode-glm', 'opencode-mm', 'opencode-kimi-platform', 'opencode-kimi']) {
-      expect(screen.getByTestId(`account-limits-row-${id}`).textContent).not.toContain(
-        'Other providers',
-      );
+      expect(
+        screen.getByTestId(`account-limits-provider-icon-${id}`).getAttribute('aria-label'),
+      ).not.toBe('Other providers');
     }
   });
 });
