@@ -1228,6 +1228,16 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
             .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
             .collect();
         extra.sort_unstable();
+        // AL31 adds the plan read by the subscription model, for an account
+        // whose limit provider has a modelled subscription family
+        // (`ah_subscriptions::account_plan`; here only the Grok account's
+        // `xai`) and for no other.
+        assert_eq!(
+            object.contains_key("subscription"),
+            account["limit_provider"] == "xai",
+            "subscription in {account}"
+        );
+        extra.retain(|key| key.as_str() != "subscription");
         // AL28 adds the pacing (the dashboard's default order) and the
         // registry account's creation time.
         assert_eq!(
