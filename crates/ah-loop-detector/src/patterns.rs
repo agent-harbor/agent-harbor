@@ -31,6 +31,7 @@
 
 use crate::history::TestResult;
 use crate::intervention::InterventionMessage;
+use crate::shorten_for_display;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -136,11 +137,7 @@ impl LoopPattern {
     pub fn brief_description(&self) -> String {
         match self {
             Self::CommandLoop { command, count } => {
-                let truncated = if command.len() > 30 {
-                    format!("{}...", &command[..27])
-                } else {
-                    command.clone()
-                };
+                let truncated = shorten_for_display(command, 30);
                 format!("Command '{}' repeated {} times", truncated, count)
             }
             Self::ReadLoop { path, count } => {
@@ -166,11 +163,7 @@ impl LoopPattern {
             }
             Self::Oscillation { pattern, cycles } => {
                 let pattern_str = pattern.join(" -> ");
-                let truncated = if pattern_str.len() > 40 {
-                    format!("{}...", &pattern_str[..37])
-                } else {
-                    pattern_str
-                };
+                let truncated = shorten_for_display(&pattern_str, 40);
                 format!("Oscillating [{}] for {} cycles", truncated, cycles)
             }
         }

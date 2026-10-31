@@ -35,6 +35,7 @@
 
 use crate::history::TestResult;
 use crate::patterns::LoopPattern;
+use crate::shorten_for_display;
 use serde::{Deserialize, Serialize};
 
 /// A human-readable intervention message for a detected loop.
@@ -81,11 +82,7 @@ impl InterventionMessage {
 
     /// Creates a message for a command loop.
     fn for_command_loop(command: &str, count: usize) -> Self {
-        let truncated_cmd = if command.len() > 50 {
-            format!("{}...", &command[..47])
-        } else {
-            command.to_string()
-        };
+        let truncated_cmd = shorten_for_display(command, 50);
 
         let severity = if count >= 10 {
             3
@@ -193,11 +190,7 @@ impl InterventionMessage {
             ]);
 
             if let Some(msg) = last_result.failure_message() {
-                let truncated_msg = if msg.len() > 100 {
-                    format!("{}...", &msg[..97])
-                } else {
-                    msg.to_string()
-                };
+                let truncated_msg = shorten_for_display(msg, 100);
                 suggestions.push(format!("Last failure: {}", truncated_msg));
             }
         } else {
@@ -225,11 +218,7 @@ impl InterventionMessage {
     /// Creates a message for an oscillation pattern.
     fn for_oscillation(pattern: &[String], cycles: usize) -> Self {
         let pattern_str = pattern.join(" -> ");
-        let truncated_pattern = if pattern_str.len() > 60 {
-            format!("{}...", &pattern_str[..57])
-        } else {
-            pattern_str.clone()
-        };
+        let truncated_pattern = shorten_for_display(&pattern_str, 60);
 
         let severity = if cycles >= 5 {
             3
