@@ -1,0 +1,323 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The device daemon's **read-through relay** to the hub
+//! (`specs/Account-Limits-Dashboard.md` § "Pull: every display surface from
+//! the hub", "The daemon's relay", and § "Real-time updates"; milestone AL40).
+//!
+//! While its user configuration names a `sync-server`, the device daemon
+//! answers `GET /api/v1/account-limits`, `/{account_id}`,
+//! `/{account_id}/history` and `/events` through an
+//! [`ah_account_limits_hub::HubViewReader`], so its REST consumers, the WebUI
+//! and the Electron app read the hub's fleet view with no client change, and
+//! the device's own store when the hub cannot be read (marked
+//! `local_fallback`). Its rules, each kept by construction here:
+//!
+//! * **Its own credential.** The reader's transport carries the credential
+//!   the daemon resolved for the catalog entry ([`HubRelaySetup`]'s
+//!   resolver, built by `ah-cli`). The caller's GUI token, cookie or key
+//!   authenticates it to the daemon only: no request the relay makes is
+//!   built from the caller's headers.
+//! * **Only the configured hub.** The resolver names the hub; nothing in the
+//!   caller's request can (the routes' typed query structs have no target
+//!   field, and an unknown parameter such as `?hub=` or `?url=` is dropped
+//!   by their decoding).
+//! * **Typed values.** The route's query is validated by its typed extractor
+//!   and re-encoded; the hub's answer is decoded into the contract types and
+//!   re-encoded, never passed through, and refused above 8 MiB.
+//! * **One upstream stream** per distinct query, however many local
+//!   subscribers share it ([`HubRelay::subscribe`]); it closes with its last
+//!   subscriber. Each subscriber gets the daemon's own refresh and sync
+//!   events merged in by the route.
+//!
+//! The local copy ([`DaemonLocalCopy`]) is the daemon's own store: this
+//! device's rows merged with the rows the AL16 pull brought, rendered by the
+//! same code as the daemon's local routes, and this device's rows only when
+//! the reader asks for `own_device`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use ah_account_limits_hub::{
+    CopyScope, HubResolver, HubViewReader, LocalCopy, LocalError, ReadMode, ReaderClock,
+    StreamFrame,
+};
+use ah_rest_api_contract::{
+    AccountLimitHistory, AccountLimitHistoryQuery, AccountLimits, AccountLimitsList,
+    AccountLimitsQuery,
+};
+use async_trait::async_trait;
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
+use tokio::sync::broadcast;
+
+use crate::account_limits::manual::ManualRefresh;
+use crate::account_limits::sync::SyncStatusHandle;
+use crate::error::ServerError;
+use crate::handlers::account_limits::{LocalReadSources, local_account, local_history, local_list};
+use crate::state::AppState;
+
+/// How many frames a slow subscriber of a shared stream may fall behind
+/// before it is sent a fresh snapshot instead.
+const FAN_OUT_CAPACITY: usize = 256;
+
+/// What the daemon runtime gives the REST server to relay its reads
+/// (`ServerConfig::account_limits_hub`). The relay itself is built on first
+/// use, over the server's own database.
+#[derive(Clone)]
+pub struct HubRelaySetup {
+    resolver: HubResolver,
+    clock: ReaderClock,
+    built: Arc<OnceLock<Arc<HubRelay>>>,
+}
+
+impl std::fmt::Debug for HubRelaySetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubRelaySetup")
+            .field("built", &self.built.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HubRelaySetup {
+    /// A relay of the hub `resolver` names (re-read on every request), on
+    /// `clock` (the sync worker's).
+    pub fn new(resolver: HubResolver, clock: ReaderClock) -> Self {
+        Self {
+            resolver,
+            clock,
+            built: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// The relay of the server `state`.
+    pub(crate) fn relay(&self, state: &AppState) -> Arc<HubRelay> {
+        self.built
+            .get_or_init(|| {
+                let local = DaemonLocalCopy::new(
+                    Arc::clone(&state.db),
+                    state.config.credential_registry.clone(),
+                    state.config.account_limits_device_id.clone(),
+                    state.config.account_limits_manual_refresh.clone(),
+                    state.config.account_limits_sync.clone(),
+                );
+                Arc::new(HubRelay {
+                    reader: HubViewReader::new(
+                        Arc::clone(&self.resolver),
+                        Arc::new(local),
+                        Arc::clone(&self.clock),
+                    ),
+                    streams: Mutex::new(HashMap::new()),
+                })
+            })
+            .clone()
+    }
+}
+
+/// One upstream stream and its subscribers.
+pub(crate) struct SharedStream {
+    frames: broadcast::Sender<StreamFrame>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SharedStream {
+    fn drop(&mut self) {
+        // The last subscriber is gone: close the upstream subscription.
+        self.task.abort();
+    }
+}
+
+/// The daemon's relay (module docs).
+pub(crate) struct HubRelay {
+    reader: HubViewReader,
+    /// The shared upstream streams by their encoded query; a stream lives
+    /// while a subscriber holds it.
+    streams: Mutex<HashMap<String, Weak<SharedStream>>>,
+}
+
+impl HubRelay {
+    /// The reader.
+    pub(crate) fn reader(&self) -> &HubViewReader {
+        &self.reader
+    }
+
+    /// Join (or open) the upstream stream of `query`: the shared stream to
+    /// hold for as long as the subscriber reads, its frames from now on, and
+    /// a snapshot to send first (with its view; during an outage the local
+    /// copy's, at once).
+    pub(crate) async fn subscribe(
+        &self,
+        query: &AccountLimitsQuery,
+    ) -> Result<
+        (
+            Arc<SharedStream>,
+            broadcast::Receiver<StreamFrame>,
+            ah_account_limits_hub::Viewed<AccountLimitsList>,
+        ),
+        ServerError,
+    > {
+        let query = AccountLimitsQuery {
+            changed_since: None,
+            ..query.clone()
+        };
+        let key = serde_json::to_string(&query).unwrap_or_default();
+        let shared = {
+            let mut streams = self.streams.lock().unwrap_or_else(|poison| poison.into_inner());
+            streams.retain(|_, stream| stream.strong_count() > 0);
+            match streams.get(&key).and_then(Weak::upgrade) {
+                Some(shared) => shared,
+                None => {
+                    let (frames, _) = broadcast::channel(FAN_OUT_CAPACITY);
+                    let sender = frames.clone();
+                    let mut upstream = self.reader.events(query.clone(), ReadMode::Hub);
+                    let task = tokio::spawn(async move {
+                        while let Some(frame) = upstream.next().await {
+                            // No subscriber between two frames is no error:
+                            // the stream closes with the last one.
+                            let _ = sender.send(frame);
+                        }
+                    });
+                    let shared = Arc::new(SharedStream { frames, task });
+                    streams.insert(key, Arc::downgrade(&shared));
+                    shared
+                }
+            }
+        };
+        // Subscribed before the snapshot is read, so nothing between the two
+        // is lost (a frame repeated after it is harmless).
+        let frames = shared.frames.subscribe();
+        let snapshot = self.reader.list(&query, ReadMode::Hub).await.map_err(read_error)?;
+        Ok((shared, frames, snapshot))
+    }
+}
+
+/// A reader error as the route answers it.
+pub(crate) fn read_error(error: ah_account_limits_hub::ReadError) -> ServerError {
+    match error {
+        ah_account_limits_hub::ReadError::NotFound => {
+            ServerError::NotFound(ah_rest_api_contract::ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string())
+        }
+        ah_account_limits_hub::ReadError::BadRequest(message) => ServerError::BadRequest(message),
+        ah_account_limits_hub::ReadError::Unavailable => ServerError::ServiceUnavailable(
+            "neither the hub nor the local copy can be read".to_string(),
+        ),
+    }
+}
+
+/// The device daemon's local copy: its own store, rendered as its local
+/// routes render it (module docs).
+pub struct DaemonLocalCopy {
+    db: Arc<ah_local_db::Database>,
+    registry: Option<ah_credentials::CredentialsConfig>,
+    device_id: Option<String>,
+    manual: ManualRefresh,
+    sync: SyncStatusHandle,
+}
+
+impl DaemonLocalCopy {
+    /// The local copy of the daemon database `db`, listing `registry`'s
+    /// accounts (every account with rows without one), its own rows those of
+    /// `device_id`, its in-flight refreshes `manual`'s, and its last merge
+    /// with the hub `sync`'s last exchange.
+    pub fn new(
+        db: Arc<ah_local_db::Database>,
+        registry: Option<ah_credentials::CredentialsConfig>,
+        device_id: Option<String>,
+        manual: ManualRefresh,
+        sync: SyncStatusHandle,
+    ) -> Self {
+        Self {
+            db,
+            registry,
+            device_id,
+            manual,
+            sync,
+        }
+    }
+
+    fn sources(&self) -> LocalReadSources<'_> {
+        LocalReadSources {
+            pool: self.db.pool(),
+            registry: self.registry.as_ref(),
+            device_id: self.device_id.as_deref(),
+            manual: &self.manual,
+        }
+    }
+}
+
+/// A local read's error in the reader's vocabulary.
+fn local_error(error: ServerError) -> LocalError {
+    match error {
+        ServerError::NotFound(_) => LocalError::NotFound,
+        ServerError::BadRequest(message) => LocalError::BadRequest(message),
+        _ => LocalError::Unavailable,
+    }
+}
+
+#[async_trait]
+impl LocalCopy for DaemonLocalCopy {
+    async fn list(
+        &self,
+        query: &AccountLimitsQuery,
+        scope: CopyScope,
+    ) -> Result<AccountLimitsList, LocalError> {
+        local_list(&self.sources(), query, scope).await.map_err(local_error)
+    }
+
+    async fn account(
+        &self,
+        account_id: &str,
+        scope: CopyScope,
+    ) -> Result<AccountLimits, LocalError> {
+        local_account(&self.sources(), account_id, scope).await.map_err(local_error)
+    }
+
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &AccountLimitHistoryQuery,
+        scope: CopyScope,
+    ) -> Result<AccountLimitHistory, LocalError> {
+        local_history(&self.sources(), account_id, query, scope)
+            .await
+            .map_err(local_error)
+    }
+
+    /// The sync worker's last successful exchange with the hub; after a
+    /// restart, before its first one, the sync cursor's last contact.
+    async fn last_merged_at_ms(&self) -> Option<i64> {
+        let status = self.sync.status()?;
+        if let Some(last) = status.last_sync_at_ms {
+            return Some(last);
+        }
+        let server = status.server?;
+        ah_local_db::AccountLimitStore::for_database(&self.db)
+            .sync_cursor(ah_local_db::DEFAULT_TENANT_ID, &server)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|cursor| cursor.last_contact_at_ms)
+    }
+
+    fn changes(&self) -> Option<BoxStream<'static, ()>> {
+        let receiver = self.db.watch_account_limit_changes();
+        Some(Box::pin(
+            tokio_stream::wrappers::BroadcastStream::new(receiver).filter_map(
+                |change| async move {
+                    match change {
+                        Ok(change)
+                            if change
+                                .org_id
+                                .as_deref()
+                                .is_some_and(|org| org != ah_local_db::DEFAULT_TENANT_ID) =>
+                        {
+                            None
+                        }
+                        // A lagged notification asks for the same re-read.
+                        _ => Some(()),
+                    }
+                },
+            ),
+        ))
+    }
+}

@@ -64,6 +64,10 @@ pub enum RefreshEvent {
     /// `refresh_recorded` (milestone AL26): an account's refresh record
     /// changed.
     Recorded(AccountLimitsRefreshRecorded),
+    /// `refresh_pushed` (milestone AL40): a manual refresh's rows reached the
+    /// hub, or the push failed (`crate::account_limits::sync`'s refresh
+    /// hand-over).
+    Pushed(ah_rest_api_contract::AccountLimitsRefreshPushed),
 }
 
 /// Why a refresh POST started nothing.
@@ -153,6 +157,12 @@ impl ManualRefresh {
             // No subscriber is not an error: the refresh still happened.
             let _ = events.send(event);
         }
+    }
+
+    /// Send `refresh_pushed` on the stream (milestone AL40; the sync worker's
+    /// refresh hand-over, which knows when the hub acknowledged the push).
+    pub fn emit_pushed(&self, pushed: ah_rest_api_contract::AccountLimitsRefreshPushed) {
+        self.emit(RefreshEvent::Pushed(pushed));
     }
 
     fn running(&self, account_id: &str) -> Option<String> {

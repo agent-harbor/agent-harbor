@@ -1345,6 +1345,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
             account_limits_sync: account_limits_sync.clone(),
+            // Account limits (AL40): a device daemon answers the account limits
+            // reads through its hub (the `sync-server`), with its own store as
+            // the marked fallback; a server (the hub itself) serves its store.
+            account_limits_hub: account_limits_scheduler
+                .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
             ..ah_rest_server::ServerConfig::default()
         }

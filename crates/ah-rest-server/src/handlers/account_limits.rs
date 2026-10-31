@@ -51,6 +51,16 @@
 //! window and every account's credential facts that differ from what it
 //! last sent (see `ah_local_db::account_limit_changes` for why it compares
 //! rows rather than reading "rows updated since the last scan").
+//!
+//! **The hub view (milestone AL40).** Every list, one-account answer, history
+//! answer and stream snapshot carries `view`. A device daemon (one given
+//! [`crate::ServerConfig::account_limits_hub`]) answers its default
+//! organization's four reads through its relay to the hub
+//! ([`crate::account_limits::relay`]): the hub's view, or its own store marked
+//! `local_fallback` when the hub cannot be read, `local` for `?view=local`,
+//! and `local_only` without a hub; its stream is the relayed one, with its
+//! own refresh (and `refresh_pushed`) and sync events merged in. A server
+//! without a relay is the hub: it serves its own store, marked `hub`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
@@ -63,6 +73,7 @@ use ah_account_limits::{
     WindowStatus, WindowValues, availability, availability_order, limit_provider_for,
     peak_used_percent, signed_in_given_evidence, view_window,
 };
+use ah_account_limits_hub::{CopyScope, ReadMode, StreamFrame};
 use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
 };
@@ -74,7 +85,11 @@ use ah_rest_api_contract::{
     AccountCredentialFactor, AccountCredentialFacts, AccountCredentialSummary,
     AccountCredentialsUpdated, AccountLimitCollector, AccountLimitEta, AccountLimitEtas,
     AccountLimitRefusedRequest, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
-    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort, AccountPacing, AccountResetCredits,
+    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort, AccountLimitsView,
+    AccountLimitsViewQuery, AccountPacing, AccountResetCredits,
+};
+use ah_rest_api_contract::{
+    ACCOUNT_LIMITS_NO_SUCH_ACCOUNT, ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_VIEW_LOCAL,
 };
 use axum::{
     Extension, Json,
@@ -753,10 +768,25 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
 /// fallback (milestone AL26). Only the default organization's accounts:
 /// the scheduler refreshes the device's registry, which belongs to it.
 fn mark_refreshing(state: &AppState, org_id: &str, accounts: &mut [AccountLimits]) {
+    mark_refreshing_with(
+        &state.config.account_limits_manual_refresh,
+        state.config.account_limits_device_id.as_deref(),
+        org_id,
+        accounts,
+    );
+}
+
+/// [`mark_refreshing`] over the daemon's refresh handle and device id (the
+/// relay's local copy holds them without the server state, milestone AL40).
+fn mark_refreshing_with(
+    manual: &crate::account_limits::manual::ManualRefresh,
+    own_device_id: Option<&str>,
+    org_id: &str,
+    accounts: &mut [AccountLimits],
+) {
     if org_id != ah_local_db::DEFAULT_TENANT_ID {
         return;
     }
-    let manual = &state.config.account_limits_manual_refresh;
     let refreshing = manual.refreshing();
     // Milestone AL26: each account's last refresh and last fallback, kept by
     // the same scheduler.
@@ -767,7 +797,7 @@ fn mark_refreshing(state: &AppState, org_id: &str, accounts: &mut [AccountLimits
     // Milestone AL39: this daemon's own entries carry its device, and an
     // entry another device pushed (a hub that also refreshes) stays when it
     // is the newer one.
-    let own = state.config.account_limits_device_id.clone();
+    let own = own_device_id.map(str::to_string);
     let mine = |mut refreshing: ah_rest_api_contract::AccountRefreshing| {
         refreshing.device_id = own.clone();
         refreshing
@@ -931,18 +961,184 @@ pub(crate) async fn read_account_limits_by_id(
 }
 
 // ---------------------------------------------------------------------------
+// The relay's local copy (milestone AL40)
+// ---------------------------------------------------------------------------
+
+/// What the device daemon's local copy is read from
+/// (`crate::account_limits::relay::DaemonLocalCopy`): the daemon database, its
+/// registry, its device id and its refresh handle, without the server state.
+pub(crate) struct LocalReadSources<'a> {
+    pub(crate) pool: &'a AnyPool,
+    pub(crate) registry: Option<&'a ah_credentials::CredentialsConfig>,
+    pub(crate) device_id: Option<&'a str>,
+    pub(crate) manual: &'a crate::account_limits::manual::ManualRefresh,
+}
+
+/// Keep only what `device_id` observed (`scope: own_device`; spec § "The
+/// local fallback copy", "Its staleness bound"): its windows and credential
+/// facts, and the collector rows of this database (which are its own); the
+/// entries other devices pushed go. Without a device id nothing observed
+/// can be shown as this device's.
+fn keep_own_device(accounts: &mut BTreeMap<String, AccountRows>, device_id: Option<&str>) {
+    for rows in accounts.values_mut() {
+        rows.windows.retain(|row| Some(row.values.device_id.as_str()) == device_id);
+        rows.facts.retain(|facts| Some(facts.device_id.as_str()) == device_id);
+        if device_id.is_none() {
+            rows.collectors.clear();
+        }
+        rows.device_collectors.clear();
+        rows.device_refreshing.clear();
+        rows.device_records.clear();
+    }
+}
+
+/// The daemon's accounts as its local copy holds them, for `scope`.
+async fn local_accounts(
+    sources: &LocalReadSources<'_>,
+    scope: CopyScope,
+) -> ServerResult<BTreeMap<String, AccountRows>> {
+    let mut accounts = read_accounts_from(
+        sources.pool,
+        sources.registry,
+        ah_local_db::DEFAULT_TENANT_ID,
+        sources.device_id,
+    )
+    .await?;
+    if scope == CopyScope::OwnDevice {
+        keep_own_device(&mut accounts, sources.device_id);
+    }
+    Ok(accounts)
+}
+
+/// The local copy's list, rendered as the daemon's own list route renders it
+/// (without `sync_status`, which the route adds, and without `view`, which
+/// the reader sets).
+pub(crate) async fn local_list(
+    sources: &LocalReadSources<'_>,
+    query: &AccountLimitsQuery,
+    scope: CopyScope,
+) -> ServerResult<AccountLimitsList> {
+    let accounts = local_accounts(sources, scope).await?;
+    let mut list = list_view(&accounts, query, now_ms());
+    mark_refreshing_with(
+        sources.manual,
+        sources.device_id,
+        ah_local_db::DEFAULT_TENANT_ID,
+        &mut list.accounts,
+    );
+    Ok(list)
+}
+
+/// The local copy's answer for one account.
+pub(crate) async fn local_account(
+    sources: &LocalReadSources<'_>,
+    account_id: &str,
+    scope: CopyScope,
+) -> ServerResult<AccountLimits> {
+    let accounts = local_accounts(sources, scope).await?;
+    let rows = accounts
+        .get(account_id)
+        .ok_or_else(|| ServerError::NotFound(ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string()))?;
+    let mut view = [account_view(account_id, rows, now_ms())];
+    mark_refreshing_with(
+        sources.manual,
+        sources.device_id,
+        ah_local_db::DEFAULT_TENANT_ID,
+        &mut view,
+    );
+    let [view] = view;
+    Ok(view)
+}
+
+/// The local copy's history of one window.
+pub(crate) async fn local_history(
+    sources: &LocalReadSources<'_>,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    scope: CopyScope,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    let own_device = match scope {
+        CopyScope::Fleet => None,
+        CopyScope::OwnDevice => Some(sources.device_id.unwrap_or_default()),
+    };
+    read_history_of(
+        sources.pool,
+        sources.registry,
+        ah_local_db::DEFAULT_TENANT_ID,
+        account_id,
+        query,
+        now_ms(),
+        own_device,
+    )
+    .await
+}
+
+/// How a read route answers on this server (milestone AL40): through the
+/// device daemon's relay to its hub, or from this server's own store.
+enum Answering {
+    /// A device daemon: the relay, for the default organization.
+    Relay(std::sync::Arc<crate::account_limits::relay::HubRelay>),
+    /// A device daemon's other organizations: its own store, which no hub
+    /// view covers (`local_only`).
+    DaemonStore,
+    /// A server that relays to no hub: it is the hub, its own store is the
+    /// fleet view (`hub`).
+    Hub,
+}
+
+fn answering(state: &AppState, org_id: &str) -> Answering {
+    match &state.config.account_limits_hub {
+        Some(setup) if org_id == ah_local_db::DEFAULT_TENANT_ID => {
+            Answering::Relay(setup.relay(state))
+        }
+        Some(_) => Answering::DaemonStore,
+        None => Answering::Hub,
+    }
+}
+
+impl Answering {
+    /// The view of an answer this server renders from its own store.
+    fn own_store_view(&self, now_ms: i64) -> AccountLimitsView {
+        match self {
+            Answering::Hub => AccountLimitsView::hub(now_ms),
+            _ => AccountLimitsView {
+                origin: ah_rest_api_contract::view_origin::LOCAL_ONLY.to_string(),
+                hub: None,
+                as_of_ms: None,
+                hub_unreachable_since_ms: None,
+                reason: Some(ah_rest_api_contract::view_reason::NOT_CONFIGURED.to_string()),
+                scope: None,
+            },
+        }
+    }
+}
+
+/// `?view=`: `local` asks for the local copy; anything else is refused, its
+/// spelling not echoed.
+fn read_mode(query: &AccountLimitsViewQuery) -> ServerResult<ReadMode> {
+    match query.view.as_deref() {
+        None => Ok(ReadMode::Hub),
+        Some(ACCOUNT_LIMITS_VIEW_LOCAL) => Ok(ReadMode::Local),
+        Some(_) => Err(ServerError::BadRequest(format!(
+            "view must be {ACCOUNT_LIMITS_VIEW_LOCAL}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 #[utoipa::path(
     get,
     path = "/api/v1/account-limits",
-    params(AccountLimitsQuery),
+    params(AccountLimitsQuery, AccountLimitsViewQuery),
     responses(
-        (status = 200, description = "Every account's limits, windows, credential facts and availability; never a secret", body = AccountLimitsList),
+        (status = 200, description = "Every account's limits, windows, credential facts and availability, with `view` (AL40: on a device daemon with a hub, the hub's fleet view or the marked local copy); never a secret", body = AccountLimitsList),
+        (status = 400, description = "`view` other than `local`"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`"),
-        (status = 503, description = "The credential registry could not be read")
+        (status = 503, description = "The credential registry could not be read, or neither the hub nor the local copy")
     ),
     tag = "account-limits"
 )]
@@ -951,24 +1147,44 @@ pub async fn list_account_limits(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<AccountLimitsQuery>,
+    Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Json<AccountLimitsList>> {
+    let mode = read_mode(&view)?;
     let org_id = tenant.org_id().as_str();
+    let answering = answering(&state, org_id);
+    if let Answering::Relay(relay) = &answering {
+        let list = relay
+            .reader()
+            .list(&query, mode)
+            .await
+            .map_err(crate::account_limits::relay::read_error)?
+            // This device's own synchronization, whatever the origin.
+            .map_value(|list| list.sync_status = sync_status_of(&state, org_id));
+        return Ok(Json(list.into_inner()));
+    }
     let accounts = read_accounts(&state, org_id).await?;
-    let mut list = list_view(&accounts, &query, now_ms());
+    let now = now_ms();
+    let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, org_id, &mut list.accounts);
     list.sync_status = sync_status_of(&state, org_id);
+    list.view = Some(answering.own_store_view(now));
     Ok(Json(list))
 }
 
 #[utoipa::path(
     get,
     path = "/api/v1/account-limits/{account_id}",
-    params(("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)")),
+    params(
+        ("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)"),
+        AccountLimitsViewQuery
+    ),
     responses(
-        (status = 200, description = "The account's limits", body = AccountLimits),
+        (status = 200, description = "The account's limits, with `view` (AL40)", body = AccountLimits),
+        (status = 400, description = "`view` other than `local`"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`"),
-        (status = 404, description = "Neither the registry nor the store knows the account")
+        (status = 404, description = "Neither the registry nor the store knows the account (on a relaying daemon: the hub's answer, passed on)"),
+        (status = 503, description = "Neither the hub nor the local copy can be read")
     ),
     tag = "account-limits"
 )]
@@ -977,25 +1193,40 @@ pub async fn get_account_limits(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
+    Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Json<AccountLimits>> {
+    let mode = read_mode(&view)?;
+    let answering = answering(&state, tenant.org_id().as_str());
+    if let Answering::Relay(relay) = &answering {
+        let account = relay
+            .reader()
+            .account(&account_id, mode)
+            .await
+            .map_err(crate::account_limits::relay::read_error)?;
+        return Ok(Json(account.into_inner()));
+    }
     let accounts = read_accounts(&state, tenant.org_id().as_str()).await?;
     let rows = accounts
         .get(&account_id)
-        .ok_or_else(|| ServerError::NotFound("no such account".to_string()))?;
-    let mut view = [account_view(&account_id, rows, now_ms())];
+        .ok_or_else(|| ServerError::NotFound(ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string()))?;
+    let now = now_ms();
+    let mut view = [account_view(&account_id, rows, now)];
     mark_refreshing(&state, tenant.org_id().as_str(), &mut view);
-    let [view] = view;
+    let [mut view] = view;
+    view.view = Some(answering.own_store_view(now));
     Ok(Json(view))
 }
 
 #[utoipa::path(
     get,
     path = "/api/v1/account-limits/events",
-    params(AccountLimitsQuery),
+    params(AccountLimitsQuery, AccountLimitsViewQuery),
     responses(
-        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted), `refresh_finished` (AccountLimitsRefreshFinished), `refresh_recorded` (AccountLimitsRefreshRecorded, AL26) and, on a hub, `device_status_updated` (AccountLimitsDeviceStatusUpdated, AL39); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 200, description = "SSE: `snapshot` (AccountLimitsList, with `view`), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted), `refresh_finished` (AccountLimitsRefreshFinished), `refresh_recorded` (AccountLimitsRefreshRecorded, AL26), on a hub `device_status_updated` (AccountLimitsDeviceStatusUpdated, AL39), and on a device daemon with a hub (AL40) `view` (AccountLimitsView, followed by a fresh `snapshot`) and `refresh_pushed` (AccountLimitsRefreshPushed); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 400, description = "`view` other than `local`"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
-        (status = 403, description = "A session token not granted `account-limits`")
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 503, description = "Neither the hub nor the local copy can be read")
     ),
     tag = "account-limits"
 )]
@@ -1004,11 +1235,11 @@ pub async fn account_limits_events(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<AccountLimitsQuery>,
+    Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Sse<AccountLimitsEventStream>> {
+    let mode = read_mode(&view)?;
     let org_id = tenant.org_id().as_str().to_string();
-    // Subscribe before the snapshot is read, so that a write committed while
-    // it is read is announced afterwards rather than lost.
-    let receiver = state.db.watch_account_limit_changes();
+    let answering = answering(&state, &org_id);
     // Manual refreshes (AL11) run on this device's registry, which belongs to
     // the daemon's default organization only.
     let refresh_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
@@ -1018,11 +1249,45 @@ pub async fn account_limits_events(
     // organization's.
     let sync_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
         .then(|| state.config.account_limits_sync.subscribe());
+    // Milestone AL40: a device daemon with a hub relays the hub's stream (or
+    // its marked fallback), with its own refresh and sync events merged in.
+    let own_store_view = match &answering {
+        Answering::Relay(relay) => {
+            let local_view = match mode {
+                ReadMode::Local => Some(relay.reader().local_copy_view(mode).await),
+                ReadMode::Hub => match relay.reader().resolve().choice {
+                    ah_account_limits_hub::HubChoice::NotConfigured => {
+                        Some(relay.reader().local_copy_view(mode).await)
+                    }
+                    _ => None,
+                },
+            };
+            match local_view {
+                Some(view) => view,
+                None => {
+                    return relay_events(
+                        state,
+                        org_id,
+                        relay.clone(),
+                        query,
+                        refresh_events,
+                        sync_events,
+                    )
+                    .await;
+                }
+            }
+        }
+        own => own.own_store_view(now_ms()),
+    };
+    // Subscribe before the snapshot is read, so that a write committed while
+    // it is read is announced afterwards rather than lost.
+    let receiver = state.db.watch_account_limit_changes();
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
     let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
     list.sync_status = sync_status_of(&state, &org_id);
+    list.view = Some(own_store_view);
     let snapshot = Event::default()
         .event(ACCOUNT_LIMITS_SNAPSHOT_EVENT)
         .json_data(list)
@@ -1049,6 +1314,148 @@ pub async fn account_limits_events(
         Box::pin(futures::stream::once(async move { Ok(snapshot) }).chain(updates));
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(KEEP_ALIVE_INTERVAL).text("keep-alive")))
+}
+
+/// The relayed stream of a device daemon with a hub (milestone AL40): the
+/// shared upstream's frames (the hub's events, or the marked fallback's
+/// `view` and snapshots), each snapshot with this device's `sync_status`,
+/// merged with this device's own refresh and sync events.
+async fn relay_events(
+    state: AppState,
+    org_id: String,
+    relay: std::sync::Arc<crate::account_limits::relay::HubRelay>,
+    query: AccountLimitsQuery,
+    refresh_events: Option<Receiver<RefreshEvent>>,
+    sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
+) -> ServerResult<Sse<AccountLimitsEventStream>> {
+    let (shared, frames, snapshot) = relay.subscribe(&query).await?;
+    let feed = RelayFeed {
+        state,
+        org_id,
+        relay,
+        query,
+        _shared: shared,
+        frames,
+        refresh_events,
+        sync_events,
+    };
+    let first = feed
+        .encode(StreamFrame::Snapshot(snapshot))
+        .ok_or_else(|| ServerError::Internal("encode the snapshot".to_string()))?;
+    let updates = futures::stream::unfold(feed, |mut feed| async move {
+        let event = feed.next_event().await?;
+        Some((Ok(event), feed))
+    });
+    let stream: AccountLimitsEventStream =
+        Box::pin(futures::stream::once(async move { Ok(first) }).chain(updates));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE_INTERVAL).text("keep-alive")))
+}
+
+/// One subscriber of the relayed stream ([`relay_events`]).
+struct RelayFeed {
+    state: AppState,
+    org_id: String,
+    relay: std::sync::Arc<crate::account_limits::relay::HubRelay>,
+    query: AccountLimitsQuery,
+    /// Held so the shared upstream lives while this subscriber reads.
+    _shared: std::sync::Arc<crate::account_limits::relay::SharedStream>,
+    frames: Receiver<StreamFrame>,
+    refresh_events: Option<Receiver<RefreshEvent>>,
+    sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
+}
+
+impl RelayFeed {
+    /// The next event; `None` ends the stream (the upstream task ended).
+    async fn next_event(&mut self) -> Option<Event> {
+        loop {
+            tokio::select! {
+                frame = self.frames.recv() => match frame {
+                    Ok(frame) => {
+                        if let Some(event) = self.encode(frame) {
+                            return Some(event);
+                        }
+                    }
+                    // A subscriber that fell behind is sent the whole view
+                    // again instead of the frames it missed.
+                    Err(RecvError::Lagged(_)) => {
+                        if let Ok(snapshot) =
+                            self.relay.reader().list(&self.query, ReadMode::Hub).await
+                        {
+                            if let Some(event) = self.encode(StreamFrame::Snapshot(snapshot)) {
+                                return Some(event);
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => return None,
+                },
+                Some(event) = optional_recv(self.refresh_events.as_mut()) => match event {
+                    Ok(event) => {
+                        if let Some(event) = refresh_event(&event) {
+                            return Some(event);
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => self.refresh_events = None,
+                },
+                Some(status) = optional_recv(self.sync_events.as_mut()) => match status {
+                    Ok(status) => {
+                        if let Ok(event) =
+                            Event::default().event(ACCOUNT_LIMITS_SYNC_STATUS_EVENT).json_data(&status)
+                        {
+                            return Some(event);
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => self.sync_events = None,
+                },
+            }
+        }
+    }
+
+    /// `frame` as an SSE event, re-encoded from its contract type; a
+    /// snapshot carries this device's own `sync_status`.
+    fn encode(&self, frame: StreamFrame) -> Option<Event> {
+        let frame = match frame {
+            StreamFrame::Snapshot(snapshot) => StreamFrame::Snapshot(
+                snapshot
+                    .map_value(|list| list.sync_status = sync_status_of(&self.state, &self.org_id)),
+            ),
+            frame => frame,
+        };
+        match frame.to_json() {
+            Ok(data) => Some(Event::default().event(frame.event_name()).data(data)),
+            Err(error) => {
+                tracing::warn!(%error, event = frame.event_name(), "account limits SSE: encode failed");
+                None
+            }
+        }
+    }
+}
+
+/// A refresh event (AL11, AL26, AL40) as its SSE event.
+fn refresh_event(event: &RefreshEvent) -> Option<Event> {
+    let encoded = match event {
+        RefreshEvent::Started(started) => {
+            Event::default().event(ACCOUNT_LIMITS_REFRESH_STARTED_EVENT).json_data(started)
+        }
+        RefreshEvent::Finished(finished) => Event::default()
+            .event(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT)
+            .json_data(finished),
+        RefreshEvent::Recorded(recorded) => Event::default()
+            .event(ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT)
+            .json_data(recorded),
+        RefreshEvent::Pushed(pushed) => {
+            Event::default().event(ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT).json_data(pushed)
+        }
+    };
+    match encoded {
+        Ok(event) => Some(event),
+        Err(error) => {
+            tracing::warn!(%error, "account limits SSE: encode failed");
+            None
+        }
+    }
 }
 
 #[utoipa::path(
@@ -1142,18 +1549,32 @@ pub async fn account_limit_history(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     Query(query): Query<ah_rest_api_contract::AccountLimitHistoryQuery>,
+    Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Json<ah_rest_api_contract::AccountLimitHistory>> {
-    Ok(Json(
-        read_account_limit_history(
-            state.db.pool(),
-            state.config.credential_registry.as_ref(),
-            tenant.org_id().as_str(),
-            &account_id,
-            &query,
-            now_ms(),
-        )
-        .await?,
-    ))
+    let mode = read_mode(&view)?;
+    let answering = answering(&state, tenant.org_id().as_str());
+    if let Answering::Relay(relay) = &answering {
+        // Milestone AL40: validated here, then forwarded in its typed form.
+        validated_history_query(&query)?;
+        let history = relay
+            .reader()
+            .history(&account_id, &query, mode)
+            .await
+            .map_err(crate::account_limits::relay::read_error)?;
+        return Ok(Json(history.into_inner()));
+    }
+    let now = now_ms();
+    let mut history = read_account_limit_history(
+        state.db.pool(),
+        state.config.credential_registry.as_ref(),
+        tenant.org_id().as_str(),
+        &account_id,
+        &query,
+        now,
+    )
+    .await?;
+    history.view = Some(answering.own_store_view(now));
+    Ok(Json(history))
 }
 
 /// The history route's answer over any pool and registry: the route's, and
@@ -1167,12 +1588,26 @@ pub async fn read_account_limit_history(
     query: &ah_rest_api_contract::AccountLimitHistoryQuery,
     now_ms: i64,
 ) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    read_history_of(pool, registry, org_id, account_id, query, now_ms, None).await
+}
+
+/// A history query's checked values: the window kind, the limit and the
+/// upper bound.
+struct HistoryRequest<'a> {
+    window_kind: ah_account_limits::WindowKind,
+    limit: i64,
+    until: Option<ah_local_db::HistoryUntil<'a>>,
+}
+
+/// Validate a history query (before the store is touched, or before a relay
+/// forwards it, milestone AL40); the spelling of an unknown kind is not
+/// echoed back.
+fn validated_history_query(
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+) -> ServerResult<HistoryRequest<'_>> {
     use ah_rest_api_contract::{
-        ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT, ACCOUNT_LIMIT_HISTORY_MAX_LIMIT, AccountLimitHistory,
-        AccountLimitHistoryRow,
+        ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT, ACCOUNT_LIMIT_HISTORY_MAX_LIMIT,
     };
-    // Validate before touching the store, so a malformed request costs
-    // nothing; the spelling of an unknown kind is not echoed back.
     let window_kind = query
         .window_kind
         .as_deref()
@@ -1217,10 +1652,36 @@ pub async fn read_account_limit_history(
         }),
         (None, None) => None,
     };
+    Ok(HistoryRequest {
+        window_kind,
+        limit,
+        until,
+    })
+}
+
+/// [`read_account_limit_history`], with only `own_device`'s rows when it is
+/// set (the relay's local copy with `scope: own_device`, milestone AL40).
+async fn read_history_of(
+    pool: &AnyPool,
+    registry: Option<&ah_credentials::CredentialsConfig>,
+    org_id: &str,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    now_ms: i64,
+    own_device: Option<&str>,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    use ah_rest_api_contract::{AccountLimitHistory, AccountLimitHistoryRow};
+    let HistoryRequest {
+        window_kind,
+        limit,
+        until,
+    } = validated_history_query(query)?;
     let scope = query.scope.clone().unwrap_or_default();
     let accounts = read_accounts_from(pool, registry, org_id, None).await?;
     if !accounts.contains_key(account_id) {
-        return Err(ServerError::NotFound("no such account".to_string()));
+        return Err(ServerError::NotFound(
+            ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
+        ));
     }
     let page = AccountLimitStore::new(pool)
         .history_page(
@@ -1238,6 +1699,7 @@ pub async fn read_account_limit_history(
     let rows = page
         .rows
         .into_iter()
+        .filter(|row| own_device.is_none_or(|device| row.observation.values.device_id == device))
         .map(|row| {
             let values = row.observation.values;
             AccountLimitHistoryRow {
@@ -1564,16 +2026,8 @@ impl Feed {
     }
 
     fn queue_refresh_event(&mut self, event: &RefreshEvent) {
-        match event {
-            RefreshEvent::Started(started) => {
-                self.queue(ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, started)
-            }
-            RefreshEvent::Finished(finished) => {
-                self.queue(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT, finished)
-            }
-            RefreshEvent::Recorded(recorded) => {
-                self.queue(ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT, recorded)
-            }
+        if let Some(event) = refresh_event(event) {
+            self.pending.push_back(event);
         }
     }
 
@@ -1787,9 +2241,9 @@ fn refresh_response(
         Err(RefreshError::Refused(refused)) => {
             Ok((axum::http::StatusCode::CONFLICT, Json(refused)).into_response())
         }
-        Err(RefreshError::UnknownAccount) => {
-            Err(ServerError::NotFound("no such account".to_string()))
-        }
+        Err(RefreshError::UnknownAccount) => Err(ServerError::NotFound(
+            ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
+        )),
         Err(RefreshError::NoScheduler) => Err(ServerError::ServiceUnavailable(
             "manual refresh runs in a device daemon's account limits scheduler, and this \
              server runs none"
@@ -1830,7 +2284,9 @@ pub async fn refresh_account_limits(
     // The registry the scheduler refreshes is the daemon's default
     // organization's (spec § REST API, "Which accounts are listed").
     if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
-        return Err(ServerError::NotFound("no such account".to_string()));
+        return Err(ServerError::NotFound(
+            ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
+        ));
     }
     refresh_response(
         state

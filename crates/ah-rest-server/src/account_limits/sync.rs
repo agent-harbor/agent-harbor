@@ -96,7 +96,9 @@ use ah_rest_api_contract::{
     AccountLimitsSyncWindows,
 };
 use async_trait::async_trait;
-use tokio::sync::{broadcast, watch};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 
 /// The pause between two rounds while the server answers. A pull every few
 /// seconds keeps another device's reading on this dashboard within a round,
@@ -289,6 +291,25 @@ struct StatusInner {
     /// When `connected` was last announced (see [`STATUS_ANNOUNCE_PERIOD_MS`]).
     announced_at_ms: RwLock<Option<i64>>,
     events: broadcast::Sender<AccountLimitsSyncStatus>,
+    /// Milestone AL40: the pushes asked for ([`SyncStatusHandle::push_now`])
+    /// that the worker has not started yet, and its wake-up.
+    push_requests: std::sync::Mutex<Vec<oneshot::Sender<PushOutcome>>>,
+    push_wake: Notify,
+    /// Whether a worker runs ([`spawn_sync_worker`]); without one a push
+    /// request is answered [`PushOutcome::NoHub`] at once.
+    worker_running: AtomicBool,
+}
+
+/// What a push asked for with [`SyncStatusHandle::push_now`] came to
+/// (milestone AL40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The hub acknowledged everything this device had to push.
+    Acked,
+    /// The push failed.
+    Failed,
+    /// No hub is configured, or no worker runs.
+    NoHub,
 }
 
 /// The daemon's synchronization state, shared by the worker and the REST
@@ -308,6 +329,9 @@ impl Default for SyncStatusHandle {
                 status: RwLock::new(None),
                 announced_at_ms: RwLock::new(None),
                 events,
+                push_requests: std::sync::Mutex::new(Vec::new()),
+                push_wake: Notify::new(),
+                worker_running: AtomicBool::new(false),
             }),
         }
     }
@@ -362,6 +386,43 @@ impl SyncStatusHandle {
     /// Forget the state (the daemon runtime, when it stops the worker).
     pub fn clear(&self) {
         *self.inner.status.write().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    /// Ask the worker to push everything pending now, and wait for the push
+    /// (milestone AL40: a manual refresh's rows, before `refresh_pushed`).
+    /// Everything recorded before the call is in that push: a push that
+    /// finds nothing pending is [`PushOutcome::Acked`], because what it
+    /// would have sent is acknowledged already. Without a running worker,
+    /// or with no hub configured, [`PushOutcome::NoHub`]. The caller bounds
+    /// the wait.
+    pub async fn push_now(&self) -> PushOutcome {
+        if !self.inner.worker_running.load(Ordering::SeqCst) {
+            return PushOutcome::NoHub;
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .push_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(sender);
+        self.inner.push_wake.notify_one();
+        // A worker stopped meanwhile drops the request.
+        receiver.await.unwrap_or(PushOutcome::NoHub)
+    }
+
+    /// The push requests waiting now (the worker, before it pushes).
+    fn take_push_requests(&self) -> Vec<oneshot::Sender<PushOutcome>> {
+        std::mem::take(
+            &mut *self.inner.push_requests.lock().unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    fn set_worker_running(&self, running: bool) {
+        self.inner.worker_running.store(running, Ordering::SeqCst);
+        if !running {
+            // Dropping the senders answers every waiting request `NoHub`.
+            drop(self.take_push_requests());
+        }
     }
 }
 
@@ -1135,6 +1196,8 @@ pub fn values_of(window: &AccountLimitSyncWindow) -> Option<WindowValues> {
 pub struct SyncWorkerHandle {
     cancel: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Milestone AL40: the refresh hand-over ([`Self::with_refresh_hand_over`]).
+    hand_over: Option<tokio::task::JoinHandle<()>>,
     status: SyncStatusHandle,
 }
 
@@ -1143,19 +1206,95 @@ impl SyncWorkerHandle {
     /// the last acknowledgement put them), and clear the published state.
     pub async fn shutdown(mut self) {
         let _ = self.cancel.send(true);
+        if let Some(hand_over) = self.hand_over.take() {
+            hand_over.abort();
+        }
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        self.status.set_worker_running(false);
         self.status.clear();
+    }
+
+    /// Hand each manual refresh of `refresh` over to the hub (milestone
+    /// AL40; spec § "Real-time updates", "A refresh's result"): when a manual
+    /// refresh of an account ends and a hub is configured, wake this worker
+    /// to push, and send `refresh_pushed` on the account limits stream once
+    /// the hub acknowledged the push (`acked: true`) or it failed, or after
+    /// [`REFRESH_HAND_OVER_TIMEOUT`] (`false`). `clock` stamps the event.
+    #[must_use]
+    pub fn with_refresh_hand_over(
+        mut self,
+        refresh: super::manual::ManualRefresh,
+        clock: SyncClock,
+    ) -> Self {
+        if let Some(previous) = self.hand_over.take() {
+            previous.abort();
+        }
+        self.hand_over = spawn_refresh_hand_over(refresh, self.status.clone(), clock);
+        self
     }
 }
 
 impl Drop for SyncWorkerHandle {
     fn drop(&mut self) {
+        if let Some(hand_over) = self.hand_over.take() {
+            hand_over.abort();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
+            self.status.set_worker_running(false);
         }
     }
+}
+
+/// The longest a manual refresh waits for its push before `refresh_pushed`
+/// says `acked: false` (milestone AL40): two of the transport's request
+/// timeouts.
+pub const REFRESH_HAND_OVER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The refresh hand-over task ([`SyncWorkerHandle::with_refresh_hand_over`]);
+/// `None` when `refresh` has no event channel.
+fn spawn_refresh_hand_over(
+    refresh: super::manual::ManualRefresh,
+    sync: SyncStatusHandle,
+    clock: SyncClock,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use super::manual::RefreshEvent;
+    let mut events = refresh.subscribe()?;
+    Some(tokio::spawn(async move {
+        loop {
+            let finished = match events.recv().await {
+                // A manual refresh's own event (an unattended one names its
+                // trigger): its rows are in the store now.
+                Ok(RefreshEvent::Finished(finished)) if finished.trigger.is_none() => finished,
+                Ok(_) => continue,
+                // A lagged hand-over missed refreshes; their rows still reach
+                // the hub with the next push.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            // Only a daemon with a hub tells the stream about the push.
+            if sync.status().is_none_or(|status| status.server.is_none()) {
+                continue;
+            }
+            let (refresh, sync, clock) = (refresh.clone(), sync.clone(), clock.clone());
+            tokio::spawn(async move {
+                let acked =
+                    match tokio::time::timeout(REFRESH_HAND_OVER_TIMEOUT, sync.push_now()).await {
+                        Ok(PushOutcome::Acked) => true,
+                        Ok(PushOutcome::NoHub) => return,
+                        Ok(PushOutcome::Failed) | Err(_) => false,
+                    };
+                refresh.emit_pushed(ah_rest_api_contract::AccountLimitsRefreshPushed {
+                    refresh_id: finished.refresh_id,
+                    account_id: finished.account_id,
+                    acked,
+                    now_ms: clock(),
+                });
+            });
+        }
+    }))
 }
 
 /// The wait after a round: [`ROUND_PERIOD`] after a success or with no
@@ -1169,22 +1308,40 @@ pub fn wait_after(failures: u32) -> Duration {
     INITIAL_BACKOFF.saturating_mul(factor).min(MAX_BACKOFF)
 }
 
+/// What woke the worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The round is due: push and pull.
+    Round,
+    /// A local write (milestone AL39): push.
+    Write,
+    /// A push was asked for (milestone AL40): push, and answer the requests.
+    Requested,
+}
+
 /// Run `worker` until the handle is shut down or dropped: a round after each
 /// [`wait_after`], and a push (no pull) [`WRITE_DEBOUNCE`] after a write to
 /// the account-limit tables of its database wakes it (milestone AL39). A
-/// wake-up while the server is failing waits for the backoff instead.
+/// wake-up while the server is failing waits for the backoff instead. A push
+/// asked for with [`SyncStatusHandle::push_now`] (milestone AL40) runs at
+/// once, during a backoff too, and its requests are answered with its
+/// outcome.
 pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
     let (cancel, mut cancelled) = watch::channel(false);
     let status = worker.status().clone();
+    status.set_worker_running(true);
     // Subscribed before the first round, so a write during it is seen.
     let mut writes = worker.deps.database.watch_account_limit_changes();
+    let task_status = status.clone();
     let task = tokio::spawn(async move {
+        let status = task_status;
         let mut failures: u32 = 0;
         let mut next_round = tokio::time::Instant::now();
         let mut writes_open = true;
         loop {
-            let full_round = tokio::select! {
-                _ = tokio::time::sleep_until(next_round) => true,
+            let wake = tokio::select! {
+                _ = tokio::time::sleep_until(next_round) => Wake::Round,
+                _ = status.inner.push_wake.notified() => Wake::Requested,
                 change = writes.recv(), if failures == 0 && writes_open => {
                     if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         // The database is gone; only the rounds remain, and
@@ -1198,18 +1355,30 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
                     }
                     // Coalesce the burst into this one push.
                     while writes.try_recv().is_ok() {}
-                    false
+                    Wake::Write
                 }
                 _ = cancelled.changed() => return,
             };
-            let outcome = if full_round {
+            // Every request made before this push started is answered by it:
+            // what it pushes was recorded before the request.
+            let requests = status.take_push_requests();
+            let outcome = if wake == Wake::Round {
                 worker.run_once().await
             } else {
                 worker.push_now().await
             };
+            let answer = match &outcome {
+                Ok(Some(_)) => PushOutcome::Acked,
+                Ok(None) => PushOutcome::NoHub,
+                Err(_) => PushOutcome::Failed,
+            };
+            for request in requests {
+                // A requester that gave up is no error.
+                let _ = request.send(answer);
+            }
             match outcome {
                 Ok(_) => {
-                    if full_round || failures != 0 {
+                    if wake == Wake::Round || failures != 0 {
                         failures = 0;
                         next_round = tokio::time::Instant::now() + wait_after(0);
                     }
@@ -1230,6 +1399,7 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
     SyncWorkerHandle {
         cancel,
         task: Some(task),
+        hand_over: None,
         status,
     }
 }

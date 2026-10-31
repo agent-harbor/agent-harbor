@@ -585,6 +585,14 @@ pub struct ServerConfig {
     /// synchronizes with no one and serves no `sync_status`.
     pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
 
+    /// The device daemon's read-through relay of the account limits reads to
+    /// its hub (milestone AL40, [`crate::account_limits::relay`]): with it,
+    /// `GET /api/v1/account-limits*` answer the hub's view, or the marked
+    /// local copy, `local_only` while no `sync-server` is configured. `None`
+    /// by default: a server (the hub itself) serves its own store, marked
+    /// `hub`.
+    pub account_limits_hub: Option<crate::account_limits::relay::HubRelaySetup>,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1202,6 +1210,7 @@ impl Default for ServerConfig {
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
             account_limits_sync: Default::default(),
+            account_limits_hub: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
