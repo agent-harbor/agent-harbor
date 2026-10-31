@@ -4315,28 +4315,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
-    // M14: start the background credential-sync driver for an enrolled,
-    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
-    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
-    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
-    // `ah login` stored for the daemon's configured platform server. It is
-    // gated on session+vault presence: a host with no platform session or no
-    // initialized vault simply does not start the driver (no error). The
-    // returned handle is shut down cleanly below alongside the other tasks.
-    let vault_sync_handle = match remote_server.as_deref() {
-        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
-            match ah_credentials::CredentialsConfig::default().storage_dir() {
-                Ok(credentials_dir) => {
-                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
-                    None
-                }
+    // M14: start the background credential-sync driver on a vault device. The
+    // driver runs `ah-vault-sync-client`'s `run_interval` on a config-driven
+    // interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon knob, default 5 min)
+    // against the server `ah credentials pull` would use, with the credential
+    // it would present: the catalog entry's API key (a self-hosted single-user
+    // `ah server`, which issues no `ah login` session) or the session `ah login`
+    // stored (Self-Hosted-Fleet.md § 3.6.2, decision of 2026-10-31). That is
+    // why the target is resolved from the configuration when the daemon has
+    // no `remote_server`: `resolve_daemon_remote_server` requires a login
+    // session. A host that does not qualify does not start the driver (no
+    // error) and the log says why. The returned handle is shut down cleanly
+    // below alongside the other tasks.
+    let vault_sync_handle = match crate::daemon::vault_sync_startup::resolve_daemon_sync_target(
+        remote_server.as_deref(),
+        loaded_config.as_ref(),
+    ) {
+        Ok(target) => match ah_credentials::CredentialsConfig::default().storage_dir() {
+            Ok(credentials_dir) => {
+                crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &target)
             }
-        }
-        _ => {
-            debug!("no http(s) platform server configured; background credential sync disabled");
+            Err(err) => {
+                warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                None
+            }
+        },
+        Err(skip) => {
+            crate::daemon::vault_sync_startup::log_skip(&skip);
             None
         }
     };

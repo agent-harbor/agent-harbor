@@ -1328,9 +1328,9 @@
 
 *** Verification
     - test_name: e2e_pulled_account_launches_with_host_home
-      description: Through a real =ah server start= process as the relay, device A pushes a plaintext setup-token account and one encrypted at rest; device B joins with =ah credentials device enroll= (which pulls both), and a third account reaches B only through =sync::run_background_pass= (called directly; see the note of 2026-10-30). With =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= and with =--home-isolation isolated=, a stand-in Claude (=AH_CLAUDE_BINARY=) records what it received: the pulled and the background-synced accounts launch with their tokens with the vault locked, the encrypted account launches with its token with =AH_VAULT_PASSPHRASE= set and, without it, fails before the agent starts with the remedy (=ah credentials unlock=, =AH_VAULT_PASSPHRASE=) named. An ambient =ANTHROPIC_API_KEY= is blanked; only host mode keeps the caller's HOME, and the host-home launches write no token under =~/.claude= or =~/.claude*=.
+      description: Through a real =ah server start= process as the relay, device A pushes a plaintext setup-token account and one encrypted at rest; device B joins with =ah credentials device enroll= (which pulls both), and a third account reaches B only through the background pass of B's own =ah daemon serve=, whose only credential for the relay is the catalog entry's API key (see the note of 2026-10-31). With =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= and with =--home-isolation isolated=, a stand-in Claude (=AH_CLAUDE_BINARY=) records what it received: the pulled and the background-synced accounts launch with their tokens with the vault locked, the encrypted account launches with its token with =AH_VAULT_PASSPHRASE= set and, without it, fails before the agent starts with the remedy (=ah credentials unlock=, =AH_VAULT_PASSPHRASE=) named. An ambient =ANTHROPIC_API_KEY= is blanked; only host mode keeps the caller's HOME, and the host-home launches write no token under =~/.claude= or =~/.claude*=.
       file: crates/ah-cli/tests/fleet_credentials_m7.rs
-      status: passing 2026-10-30 on the first run; no product change was needed
+      status: passing 2026-10-30 on the first run; no product change was needed. Since 2026-10-31 (SYNCFIX) B's own daemon does the background pass; passing 2026-11-25 on agents cee715691c
 
 *** Implementation Details
     Survey finding:
@@ -1399,6 +1399,38 @@
     recorded as an issue
     (=issues/2026-10-30-daemon-background-sync-never-starts-for-a-self-hosted-api-key-server.org=);
     it does not affect the launch path HL10 covers.
+
+    NOTE (2026-10-31, SYNCFIX): the issue is fixed and its file deleted. The
+    daemon resolved its background-sync binding from its remote server, which
+    it activates only with an =ah login= session, and the gate then required
+    that session; a self-hosted single-user =ah server= registered with
+    =ah servers add … --api-key-file= never issues one. The daemon now syncs
+    with the server and the credential =ah credentials pull= would use: the
+    configured server (resolved from the configuration when the daemon has no
+    remote server), authenticated by the catalog entry's API key, else by the
+    stored session (=vault_sync_startup::resolve_daemon_sync_target=,
+    =vault_sync_gate=, =SyncCredential=). A daemon that does not start sync
+    logs why once (=SyncSkip=: no server, no vault, or no credential with the
+    =ah servers add=/=ah login= remedies, the last as a warning). Decision
+    recorded in specs/Self-Hosted-Fleet.md § 3.6.2 "Which server and
+    credential": LLM-proxy device tokens and executor SVIDs are not vault
+    credentials. =e2e_pulled_account_launches_with_host_home= now starts B's
+    =ah daemon serve= (one-second interval, passphrase in its environment, no
+    session in B's store) and waits for the account to appear in B's
+    registry, with no direct call of the pass; the daemon log shows sync
+    started with the =api-key= credential and never the key.
+
+    NOTE (2026-11-25, SYNCFIX on agents): the daemon resolves the target
+    read-only, as the rest of the daemon reads the catalog
+    (=CatalogRead::ReadOnly=: =login::resolve_server_read_only=,
+    =credentials::sync::resolve_sync_target_with=), so an inline catalog key
+    is used as it is and the user configuration is never rewritten
+    (=target_resolution_never_migrates_an_inline_catalog_key=). The HL10
+    harness pins =AH_MANAGED_CONFIG= to a missing file. On a NixOS host the
+    default managed layer (=/etc/agent-harbor/users/<account>.toml=) adds the
+    host's real server as a second catalog entry, which made B's single
+    server ambiguous, and B's daemon tried to enroll with that real server
+    (=issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org=).
 
 ** HL11: Fail-fast non-interactive launches and no test credentials in production (from the first fleet matrix)
    :PROPERTIES:
