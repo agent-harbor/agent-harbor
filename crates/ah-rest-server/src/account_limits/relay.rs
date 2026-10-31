@@ -383,6 +383,99 @@ impl LocalCopy for DaemonLocalCopy {
     }
 }
 
+/// The local copy read from a daemon database opened **read-only**, without
+/// the daemon (milestone AL42; spec § "The local fallback copy" and
+/// "Failure modes", "The daemon is not running (CLI, TUI)"): the same
+/// readers as [`DaemonLocalCopy`], with no in-flight refresh (no daemon runs
+/// one) and no write notifications. `ah account-limits` and
+/// `ah credentials status` read it when the hub cannot be read and no daemon
+/// answers. It never writes, and the caller opens the database read-only.
+pub struct StoreLocalCopy {
+    pool: ah_local_db::AnyPool,
+    registry: Option<ah_credentials::CredentialsConfig>,
+    device_id: Option<String>,
+    /// The hub's catalog name, whose sync cursor says when the copy last
+    /// merged the hub's rows.
+    server: Option<String>,
+    /// No daemon runs here, so no refresh is in flight: an empty handle.
+    manual: ManualRefresh,
+}
+
+impl StoreLocalCopy {
+    /// The copy in the database `pool` (opened read-only), listing
+    /// `registry`'s accounts, its own rows those of `device_id`, and its last
+    /// merge the sync cursor of `server`.
+    pub fn new(
+        pool: ah_local_db::AnyPool,
+        registry: Option<ah_credentials::CredentialsConfig>,
+        device_id: Option<String>,
+        server: Option<String>,
+    ) -> Self {
+        Self {
+            pool,
+            registry,
+            device_id,
+            server,
+            manual: ManualRefresh::default(),
+        }
+    }
+
+    fn sources(&self) -> LocalReadSources<'_> {
+        LocalReadSources {
+            pool: &self.pool,
+            registry: self.registry.as_ref(),
+            device_id: self.device_id.as_deref(),
+            manual: &self.manual,
+        }
+    }
+}
+
+#[async_trait]
+impl LocalCopy for StoreLocalCopy {
+    async fn list(
+        &self,
+        query: &AccountLimitsQuery,
+        scope: CopyScope,
+    ) -> Result<AccountLimitsList, LocalError> {
+        local_list(&self.sources(), query, scope).await.map_err(local_error)
+    }
+
+    async fn account(
+        &self,
+        account_id: &str,
+        scope: CopyScope,
+    ) -> Result<AccountLimits, LocalError> {
+        local_account(&self.sources(), account_id, scope).await.map_err(local_error)
+    }
+
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &AccountLimitHistoryQuery,
+        scope: CopyScope,
+    ) -> Result<AccountLimitHistory, LocalError> {
+        local_history(&self.sources(), account_id, query, scope)
+            .await
+            .map_err(local_error)
+    }
+
+    /// The sync cursor's last contact with the hub: with no daemon running,
+    /// the last exchange its sync worker recorded.
+    async fn last_merged_at_ms(&self) -> Option<i64> {
+        let server = self.server.as_deref()?;
+        ah_local_db::AccountLimitStore::new(&self.pool)
+            .sync_cursor(ah_local_db::DEFAULT_TENANT_ID, server)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|cursor| cursor.last_contact_at_ms)
+    }
+
+    fn changes(&self) -> Option<BoxStream<'static, ()>> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The relay's upstream streams are bounded by the distinct queries open.
