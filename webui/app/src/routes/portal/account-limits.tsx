@@ -43,12 +43,27 @@
  * - Order (AL28): the page opens in the saved sort, or the 5h
  *   underutilization order when none is saved, and saves a new choice in
  *   `localStorage` (`SORT_STORAGE_KEY`), as the theme is kept.
+ * - The hub's view (AL41; spec § WebUI dashboard, "The view line"): from
+ *   AL40 the daemon's answers are the hub's fleet view, relayed, or its
+ *   local copy, and say which in `view`. The page's requests do not change.
+ *   The view line follows the list's and the snapshot's `view` and the
+ *   stream's `view` event (a fresh `snapshot` follows it).
+ *   `device_status_updated` (another device's collector state or refreshes
+ *   changed) re-reads the accounts it names and applies their refresh marks
+ *   and records in place; it re-reads the list when it names an account the
+ *   page does not hold, or many. While the page shows the hub's view, a
+ *   manual refresh's outcome line waits for the daemon's `refresh_pushed`
+ *   before it says the hub has the reading.
  */
 
 import { Title } from '@solidjs/meta';
 import { useLocation } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
-import type { AccountLimitsEvent } from '@agent-harbor/rest-client';
+import type {
+  AccountLimits,
+  AccountLimitsDeviceStatusUpdated,
+  AccountLimitsEvent,
+} from '@agent-harbor/rest-client';
 
 import { AccountLimitsDashboard, type LiveMode } from '~/components/portal';
 import { apiClient } from '~/lib/api';
@@ -60,12 +75,15 @@ import {
   SORT_STORAGE_KEY,
   accountIdFromHash,
   applyCredentialsUpdated,
+  applyDeviceStatus,
   applyRefreshActivityFinished,
   applyRefreshActivityStarted,
   applyRefreshFinished,
+  applyRefreshPushed,
   applyRefreshRecorded,
   applyRefreshStarted,
   applySyncStatus,
+  applyView,
   parseSortPreference,
   applyWindowUpdated,
   refreshAccepted,
@@ -85,6 +103,12 @@ import {
 } from '~/viewmodel/account-limits-vm';
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
+
+/**
+ * The most accounts one `device_status_updated` re-reads one by one (AL41);
+ * an event naming more re-reads the list in one request instead.
+ */
+const DEVICE_STATUS_REREAD_LIMIT = 8;
 
 /** The saved sort, or the default when none is saved or storage cannot be read. */
 function readSortPreference(): AccountLimitsSortMode {
@@ -210,7 +234,10 @@ export default function PortalAccountLimitsPage() {
       return;
     }
     if (event.type === 'refresh_finished') {
-      setRefreshStates(states => applyRefreshFinished(states, event.data));
+      // AL41: under the hub's view the reading is in once the hub has it
+      // (`refresh_pushed`), not when the refresh ends on this device.
+      const awaitPush = current?.view?.origin === 'hub';
+      setRefreshStates(states => applyRefreshFinished(states, event.data, { awaitPush }));
       if (current !== null) {
         const result = applyRefreshActivityFinished(current, event.data);
         if (result.applied) setData(result.state);
@@ -230,16 +257,25 @@ export default function PortalAccountLimitsPage() {
       if (current !== null) setData(applySyncStatus(current, event.data));
       return;
     }
-    // A device's collector state or refreshes changed on the hub (AL39):
-    // the event names the accounts only, so the list is re-read. The page
-    // does not subscribe to it yet (AL41 applies it in place).
-    // AL40: the relayed stream's `view` (a fresh `snapshot` follows it) and
-    // `refresh_pushed`; the page does not subscribe to them yet (AL41 shows
-    // the view line and waits for the push).
-    if (event.type === 'view' || event.type === 'refresh_pushed') {
+    // AL40/AL41: the data now comes from another origin (the hub was lost,
+    // or is back). The view line changes at once; the fresh `snapshot` that
+    // follows replaces the accounts.
+    if (event.type === 'view') {
+      if (current !== null) setData(applyView(current, event.data));
       return;
     }
-    if (event.type === 'device_status_updated' || current === null) {
+    // AL41: the hub acknowledged a manual refresh's rows, or not.
+    if (event.type === 'refresh_pushed') {
+      setRefreshStates(states => applyRefreshPushed(states, event.data));
+      return;
+    }
+    // AL39/AL41: a device's collector state or refreshes changed on the hub;
+    // the event names the accounts only, so they are re-read.
+    if (event.type === 'device_status_updated') {
+      void applyDeviceStatusEvent(event.data, receivedAt);
+      return;
+    }
+    if (current === null) {
       void reload();
       return;
     }
@@ -249,6 +285,38 @@ export default function PortalAccountLimitsPage() {
         : applyCredentialsUpdated(current, event.data, receivedAt);
     if (result.applied) setData(result.state);
     else void reload();
+  };
+
+  /**
+   * `device_status_updated`: re-read the accounts it names (the hub's view,
+   * through the daemon) and apply their refresh marks and records. The list
+   * is re-read instead when the event names many accounts, when a re-read
+   * fails, or when an account is not on the page.
+   */
+  const applyDeviceStatusEvent = async (
+    event: AccountLimitsDeviceStatusUpdated,
+    receivedAt: number,
+  ): Promise<void> => {
+    if (data() === null || event.accounts.length > DEVICE_STATUS_REREAD_LIMIT) {
+      await reload();
+      return;
+    }
+    let reread: AccountLimits[];
+    try {
+      reread = await Promise.all(
+        event.accounts.map(accountId => apiClient.getAccountLimits(accountId)),
+      );
+    } catch {
+      if (!disposed) await reload();
+      return;
+    }
+    if (disposed) return;
+    // The state as it is now: other events may have arrived meanwhile.
+    const latest = data();
+    if (latest === null) return;
+    const result = applyDeviceStatus(latest, event, reread, receivedAt);
+    if (result.applied) setData(result.state);
+    else await reload();
   };
 
   const subscribe = () => {
@@ -342,6 +410,8 @@ export default function PortalAccountLimitsPage() {
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
       ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
+      ...(state.view ? { view: state.view } : {}),
+      live: live(),
     });
   });
 

@@ -13,6 +13,17 @@
  * provenance and collector notes, and (AL11b) each account's manual refresh:
  * its Refresh button and the outcome in plain words.
  *
+ * **Where the data comes from (AL41).** From AL40 the daemon's answers are
+ * the hub's fleet view, relayed, or its local copy when the hub cannot be
+ * read, and every answer carries `view` (spec § "The `view` object").
+ * {@link toViewLine} words it for the page's header: a quiet line for the
+ * hub's view and for a device without a hub, a warning banner for a local
+ * copy, which never reads like the hub's view (spec § "The local fallback
+ * copy"). {@link applyView} follows the stream's `view` event,
+ * {@link applyDeviceStatus} another device's refreshes
+ * (`device_status_updated`), and {@link applyRefreshPushed} the hub's
+ * acknowledgement of a manual refresh (`refresh_pushed`).
+ *
  * **Clock.** The server computes freshness and availability at the list's
  * `now_ms`. The page ticks every second, so every function here takes the
  * time to render at explicitly. {@link serverNowMs} re-bases the local clock
@@ -50,8 +61,11 @@ import type {
   AccountLimitsRefreshFinished,
   AccountLimitsRefreshRecorded,
   AccountLimitsRefreshRefused,
+  AccountLimitsRefreshPushed,
   AccountLimitsRefreshStarted,
+  AccountLimitsDeviceStatusUpdated,
   AccountLimitsSyncStatus,
+  AccountLimitsView,
   AccountSubscriptionView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
@@ -93,6 +107,12 @@ export interface AccountLimitsState {
   /** The device daemon's server synchronization (AL16), when it reports one. */
   syncStatus?: AccountLimitsSyncStatus;
   /**
+   * Where the accounts come from (AL40, AL41): the hub's view or a marked
+   * local copy. Absent from a daemon older than AL40, whose answer reads as
+   * `local` ({@link toViewLine}).
+   */
+  view?: AccountLimitsView;
+  /**
    * The refreshes this page saw start and not yet finish, by account, then by
    * `refresh_id`, with their start (server ms; AL26). Two runs of one account
    * can overlap (an operator's refresh and the daemon's stale turn), so the
@@ -108,6 +128,7 @@ export function stateFromList(list: AccountLimitsList, receivedAtMs: number): Ac
     accounts: list.accounts,
     clockOffsetMs: list.now_ms - receivedAtMs,
     ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+    ...(list.view ? { view: list.view } : {}),
   };
 }
 
@@ -174,6 +195,231 @@ export function toSyncLine(
     default:
       return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
   }
+}
+
+// =============================================================================
+// Where the data comes from: the hub's view or a local copy (AL41; spec
+// § WebUI dashboard, "The view line", and § "The local fallback copy")
+// =============================================================================
+
+/** How the page receives updates: the stream, polling every 60 s, or neither yet. */
+export type AccountLimitsLiveMode = 'connecting' | 'live' | 'polling';
+
+/**
+ * Apply an SSE `view` (AL40): the data now comes from another origin (the
+ * hub was lost, or is back). The daemon sends a fresh `snapshot` after it,
+ * which replaces the accounts; until then the page already says where they
+ * will come from. Returns a new state; the input is not modified.
+ */
+export function applyView(state: AccountLimitsState, view: AccountLimitsView): AccountLimitsState {
+  return { ...state, view };
+}
+
+/** How the view line reads: `info` for the hub's view and a device without a hub, `warning` for a local copy. */
+export type ViewTone = 'info' | 'warning';
+
+/** The header's line saying where the accounts come from (AL41). */
+export interface ViewLineModel {
+  /** The view's origin; `local` for an answer without one (a daemon older than AL40). */
+  origin: string;
+  tone: ViewTone;
+  /**
+   * A warning banner above the table, not the header's quiet line: every
+   * origin but `hub` and `local_only`, so a local copy is never mistaken for
+   * the hub's view.
+   */
+  banner: boolean;
+  text: string;
+}
+
+const LIVE_WORDS: Record<AccountLimitsLiveMode, string> = {
+  connecting: 'connecting',
+  live: 'live',
+  polling: 'updating every 60 s',
+};
+
+/**
+ * What the hub did, in words, from the view's `reason`: the fixed vocabulary
+ * only, never the hub's response text (spec § Failure modes). An unknown
+ * reason (a later daemon may add one) reads as "could not be read".
+ */
+function hubFailurePhrase(hub: string, reason: string | undefined): string {
+  switch (reason) {
+    case 'unreachable':
+      return `${hub} unreachable`;
+    case 'timeout':
+      return `${hub} not answering`;
+    case 'refused':
+      return `${hub} refused this device's credential`;
+    case 'unavailable':
+      return `${hub} unavailable (server error)`;
+    case 'unsupported':
+      return `${hub} does not serve account limits`;
+    default:
+      return `${hub} could not be read`;
+  }
+}
+
+/**
+ * Which copy the page shows in the hub's place: the merged fleet copy as of
+ * its last merge with the hub, or (`scope: own_device`) this device's own
+ * readings only, because the fleet copy is older than
+ * `credentials.account-limits.fallback-max-age` or there is none. The view
+ * does not carry the bound itself, so the line names the copy's time.
+ */
+function copyPhrase(view: AccountLimitsView, nowMs: number, clock: ClockFormat): string {
+  const asOf = typeof view.as_of_ms === 'number' ? view.as_of_ms : null;
+  if (view.scope === 'own_device') {
+    const fleet =
+      asOf === null
+        ? 'this device has no fleet copy'
+        : `the fleet copy, as of ${formatClockTime(asOf, nowMs, clock)}, is too old to show`;
+    return `showing this device's own readings only (${fleet})`;
+  }
+  return asOf === null
+    ? "showing this device's local copy"
+    : `showing this device's local copy as of ${formatClockTime(asOf, nowMs, clock)}`;
+}
+
+/** Options of {@link toViewLine}. */
+export interface ViewLineOptions {
+  clock?: ClockFormat;
+  /** How the page receives updates; the hub's line says it (`· live`). */
+  live?: AccountLimitsLiveMode;
+}
+
+/**
+ * The page's view line (spec § WebUI dashboard, "The view line"):
+ *
+ * - `hub`: "Fleet view from hub hub-a · live" (info);
+ * - `local_only`: "This device's data only (no hub configured)" (info);
+ * - `local_fallback`: a warning banner naming the hub, what went wrong and
+ *   the copy's time, "Hub hub-a unreachable since 13:02; showing this
+ *   device's local copy as of 12:58", or "… this device's own readings only
+ *   (…)" for `scope: own_device`; a refused credential adds the command that
+ *   fixes it;
+ * - `local` (the copy was asked for, or a daemon older than AL40 sent no
+ *   `view`): a warning banner saying it is this device's copy, not the hub's.
+ *
+ * No line but the hub's says "Fleet view from hub": the fallback is never
+ * presented as the hub's view. Times are friendly local times
+ * ({@link formatClockTime}).
+ */
+export function toViewLine(
+  view: AccountLimitsView | undefined,
+  nowMs: number,
+  options: ViewLineOptions = {},
+): ViewLineModel {
+  const clock = options.clock ?? {};
+  if (view === undefined) {
+    return {
+      origin: 'local',
+      tone: 'warning',
+      banner: true,
+      text: "Showing this device's local copy; this daemon does not report a hub view",
+    };
+  }
+  const hubName = typeof view.hub === 'string' && view.hub !== '' ? view.hub : null;
+  switch (view.origin) {
+    case 'hub': {
+      const live = options.live === undefined ? '' : ` · ${LIVE_WORDS[options.live]}`;
+      return {
+        origin: 'hub',
+        tone: 'info',
+        banner: false,
+        text: `${hubName === null ? 'Fleet view from this hub' : `Fleet view from hub ${hubName}`}${live}`,
+      };
+    }
+    case 'local_only':
+      return {
+        origin: 'local_only',
+        tone: 'info',
+        banner: false,
+        text: "This device's data only (no hub configured)",
+      };
+    case 'local_fallback': {
+      const hub = hubName === null ? 'The hub' : `Hub ${hubName}`;
+      const since =
+        typeof view.hub_unreachable_since_ms === 'number'
+          ? ` since ${formatClockTime(view.hub_unreachable_since_ms, nowMs, clock)}`
+          : '';
+      // A refused credential is the one failure the operator fixes on this
+      // device: name the catalog entry and the command (spec § Failure modes).
+      const fix =
+        view.reason === 'refused'
+          ? `. Check its [servers${hubName === null ? '' : `.${hubName}`}] entry, or run ah login${hubName === null ? '' : ` --server ${hubName}`}`
+          : '';
+      return {
+        origin: 'local_fallback',
+        tone: 'warning',
+        banner: true,
+        text: `${hubFailurePhrase(hub, view.reason)}${since}; ${copyPhrase(view, nowMs, clock)}${fix}`,
+      };
+    }
+    case 'local': {
+      const hub = hubName === null ? 'the hub' : `hub ${hubName}`;
+      return {
+        origin: 'local',
+        tone: 'warning',
+        banner: true,
+        text: `${sentenceStart(copyPhrase(view, nowMs, clock))}, as asked; not ${hub}'s fleet view`,
+      };
+    }
+    default:
+      // An origin this page does not know (a later daemon): say only what is
+      // certain, that it is not the hub's view.
+      return {
+        origin: view.origin,
+        tone: 'warning',
+        banner: true,
+        text: "Showing data that is not the hub's fleet view",
+      };
+  }
+}
+
+/** `text` with its first letter capitalized. */
+function sentenceStart(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * The second header line under the hub's view (spec § WebUI dashboard, "The
+ * view line"; § Failure modes): the AL16 `sync_status` stays only when this
+ * device's own readings are not reaching the hub, which the hub's view cannot
+ * show ("This device's readings have not reached hub hub-a since 13:02"), or
+ * when the hub predates AL39 and drops part of what this device pushes.
+ * `null` otherwise.
+ */
+export function toPushLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const named = typeof status.server === 'string' && status.server !== '';
+  if (status.state === 'unreachable') {
+    const since =
+      status.unreachable_since_ms === undefined
+        ? ''
+        : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+    const why =
+      status.reason === 'device_identity_required' || status.reason === 'refused'
+        ? " (it refused this device's credential)"
+        : status.reason === 'not_configured'
+          ? ' (not in the [servers] catalog)'
+          : '';
+    return {
+      tone: 'warning',
+      text: `This device's readings have not reached ${named ? `hub ${status.server}` : 'the hub'}${since}${why}`,
+    };
+  }
+  if (status.state === 'connected' && status.reason === 'hub_partial') {
+    return {
+      tone: 'warning',
+      text: `${named ? `Hub ${status.server}` : 'The hub'} does not store credential expiry or refresh state; update it`,
+    };
+  }
+  return null;
 }
 
 /** What applying an SSE update did. */
@@ -362,6 +608,55 @@ export function applyRefreshRecorded(
         applied: true,
       }
     : result;
+}
+
+/**
+ * The stream's `device_status_updated` (AL39, applied from AL41): a device's
+ * collector state, in-flight refreshes or refresh records changed on the hub.
+ * The event names the accounts only, so the page re-reads them
+ * (`GET /account-limits/{account_id}`, the hub's view through the daemon)
+ * and hands the answers here: each named account takes the re-read
+ * collectors, "Refreshing…" mark, last refresh and last fallback, every
+ * device's, and keeps its windows and facts, which their own events update.
+ *
+ * A refresh this page saw start on this daemon and not yet finish keeps its
+ * mark even when the re-read lacks it: the hub hears of it on this device's
+ * next push, the page heard of it already. `applied` is false when an
+ * account the event names is not in the state, or was not re-read (a new
+ * registry account, or one removed): the caller then re-reads the list.
+ */
+export function applyDeviceStatus(
+  state: AccountLimitsState,
+  event: AccountLimitsDeviceStatusUpdated,
+  reread: readonly AccountLimits[],
+  receivedAtMs: number,
+): UpdateResult {
+  const byId = new Map(reread.map(account => [account.account_id, account]));
+  let next = state;
+  for (const accountId of event.accounts) {
+    const fresh = byId.get(accountId);
+    if (fresh === undefined) return { state, applied: false };
+    const ownRunOpen = Object.keys(state.refreshRuns?.[accountId] ?? {}).length > 0;
+    const result = withAccount(next, accountId, account => {
+      const {
+        refreshing: _refreshing,
+        last_refresh: _lastRefresh,
+        last_fallback: _lastFallback,
+        ...rest
+      } = account;
+      const refreshing = fresh.refreshing ?? (ownRunOpen ? account.refreshing : undefined);
+      return {
+        ...rest,
+        collectors: fresh.collectors,
+        ...(refreshing !== undefined ? { refreshing } : {}),
+        ...(fresh.last_refresh ? { last_refresh: fresh.last_refresh } : {}),
+        ...(fresh.last_fallback ? { last_fallback: fresh.last_fallback } : {}),
+      };
+    });
+    if (!result.applied) return { state, applied: false };
+    next = result.state;
+  }
+  return { state: { ...next, clockOffsetMs: event.now_ms - receivedAtMs }, applied: true };
 }
 
 // =============================================================================
@@ -1428,7 +1723,15 @@ export interface DashboardModel {
   totalAccounts: number;
   shownAccounts: number;
   providers: Array<{ provider: string; label: string }>;
-  /** Where the merged state comes from (AL16); `null` without a sync status. */
+  /** Where the accounts come from (AL41): the hub's view, or a local copy as a warning banner. */
+  viewLine: ViewLineModel;
+  /**
+   * The second header line (AL16, narrowed by AL41). Under a `view`, only
+   * when this device's own readings are not reaching the hub
+   * ({@link toPushLine}); from a daemon older than AL40, which sends no
+   * `view`, the AL16 sync line ({@link toSyncLine}). `null` when there is
+   * nothing to say.
+   */
   syncLine: SyncLineModel | null;
 }
 
@@ -1439,6 +1742,10 @@ export interface RenderOptions {
   refreshStates?: RefreshStates;
   /** The daemon's server synchronization (AL16). */
   syncStatus?: AccountLimitsSyncStatus;
+  /** Where the accounts come from (AL41); absent from a daemon older than AL40. */
+  view?: AccountLimitsView;
+  /** How the page receives updates, for the hub's view line (AL41). */
+  live?: AccountLimitsLiveMode;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -2155,6 +2462,8 @@ export interface RefreshRecordModel {
   text: string;
   /** `ok` when a path served, `warning` when none did. */
   tone: 'ok' | 'warning';
+  /** The device that ran the refresh (AL41), or `null` when the server does not say. */
+  deviceId: string | null;
   /** The serving path's source label, or `null` when none served. */
   source: string | null;
   /** The serving collector, or `null`. */
@@ -2201,16 +2510,22 @@ export function toRefreshRecordModel(
     ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
     : -1;
   const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  // AL41: the hub's view holds every device's refreshes, so the line names
+  // the device that ran it (`device_id`, which a server older than AL39 does
+  // not send).
+  const deviceId = record.device_id ?? null;
+  const on = deviceId === null ? '' : ` on ${deviceId}`;
   let text: string;
   if (served) {
-    text = `${label} ${age} via ${source}`;
+    text = `${label} ${age}${on} via ${source}`;
     if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
   } else {
-    text = `${label} ${age}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+    text = `${label} ${age}${on}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
   }
   return {
     text,
     tone: served ? 'ok' : 'warning',
+    deviceId,
     source,
     servedBy: record.served_by ?? null,
     fellBack: record.fell_back,
@@ -2291,7 +2606,7 @@ export function toAccountCardModel(
     refreshing:
       account.refreshing === undefined
         ? null
-        : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+        : `Refreshing…${account.refreshing.device_id ? ` on ${account.refreshing.device_id}` : ''} (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
     lastRefresh: account.last_refresh
       ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
       : null,
@@ -2366,7 +2681,14 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
-    syncLine: toSyncLine(options.syncStatus, nowMs, options.clock),
+    viewLine: toViewLine(options.view, nowMs, {
+      ...(options.clock ? { clock: options.clock } : {}),
+      ...(options.live ? { live: options.live } : {}),
+    }),
+    syncLine:
+      options.view === undefined
+        ? toSyncLine(options.syncStatus, nowMs, options.clock)
+        : toPushLine(options.syncStatus, nowMs, options.clock),
   };
 }
 
@@ -2408,6 +2730,14 @@ export type AccountRefreshState =
       untilMs: number | null;
       detail: string | null;
       atMs: number;
+      /**
+       * The hub's part (AL41): while the page shows the hub's view, a
+       * refresh that read the account is `waiting` until the daemon's
+       * `refresh_pushed` says the hub has its rows (`acked`) or not
+       * (`failed`). Absent when the page shows a local copy, whose reading
+       * is in once the refresh ends.
+       */
+      push?: 'waiting' | 'acked' | 'failed';
     }
   /** A `409`, or an account a refresh of all accounts skipped. */
   | {
@@ -2587,10 +2917,21 @@ export function applyRefreshStarted(
     : started;
 }
 
+/** Options of {@link applyRefreshFinished}. */
+export interface RefreshFinishedOptions {
+  /**
+   * The page shows the hub's view (AL41): a refresh that read the account
+   * waits for `refresh_pushed` before its outcome line says the hub has
+   * the reading.
+   */
+  awaitPush?: boolean;
+}
+
 /** The stream's `refresh_finished`. The windows it read arrive as `window_updated`. */
 export function applyRefreshFinished(
   states: RefreshStates,
   event: AccountLimitsRefreshFinished,
+  options: RefreshFinishedOptions = {},
 ): RefreshStates {
   // An unattended refresh (AL25: `trigger` set) shows as running while it
   // runs, and leaves no outcome behind: nobody pressed the button.
@@ -2610,6 +2951,31 @@ export function applyRefreshFinished(
     untilMs: event.until_ms ?? null,
     detail: event.detail ?? null,
     atMs: event.now_ms,
+    ...(options.awaitPush && event.outcome === 'ok' ? { push: 'waiting' as const } : {}),
+  });
+}
+
+/**
+ * The stream's `refresh_pushed` (AL40, applied from AL41): the daemon pushed
+ * a manual refresh's rows to the hub, and the hub acknowledged them or not.
+ * Only the refresh it names, and only while its outcome waits for it; a
+ * refresh the page did not wait for (a local copy was shown) is unchanged.
+ */
+export function applyRefreshPushed(
+  states: RefreshStates,
+  event: AccountLimitsRefreshPushed,
+): RefreshStates {
+  const current = states[event.account_id];
+  if (
+    current?.phase !== 'finished' ||
+    current.refreshId !== event.refresh_id ||
+    current.push !== 'waiting'
+  ) {
+    return states;
+  }
+  return withState(states, event.account_id, {
+    ...current,
+    push: event.acked ? 'acked' : 'failed',
   });
 }
 
@@ -2791,6 +3157,39 @@ export function refreshFailureMessage(status: number | null): string {
   }
 }
 
+/**
+ * The outcome line of a refresh that read the account while the page shows
+ * the hub's view (AL41; spec § WebUI dashboard, "The view line"): the
+ * reading is in the hub's view only once the hub acknowledged it, so the
+ * line says so only after `refresh_pushed`. A push that never reports back
+ * (the stream dropped meanwhile) is given up on after
+ * {@link REFRESH_RESULT_TIMEOUT_MS}, like a refresh.
+ */
+function pushPhrase(
+  state: Extract<AccountRefreshState, { phase: 'finished' }>,
+  phrase: { text: string; tone: RefreshTone },
+  nowMs: number,
+): { text: string; tone: RefreshTone } {
+  switch (state.push) {
+    case undefined:
+      return phrase;
+    case 'acked':
+      return { text: `${phrase.text}; the hub has it`, tone: phrase.tone };
+    case 'failed':
+      return {
+        text: `${phrase.text} on this device; the hub has not acknowledged it yet`,
+        tone: 'warning',
+      };
+  }
+  // `waiting`
+  return nowMs - state.atMs >= REFRESH_RESULT_TIMEOUT_MS
+    ? {
+        text: `${phrase.text} on this device; the hub has not confirmed it yet`,
+        tone: 'warning',
+      }
+    : { text: `${phrase.text} on this device; sending it to the hub…`, tone: 'progress' };
+}
+
 /** The Refresh button of `account` at `nowMs` (the server's clock). */
 export function toRefreshButtonModel(
   account: AccountLimits,
@@ -2848,11 +3247,12 @@ export function toRefreshButtonModel(
         nowMs,
         clock,
       );
+      const pushed = state.phase === 'finished' ? pushPhrase(state, phrase, nowMs) : phrase;
       return {
         ...idle,
         disabled: TIMED_CODES.has(code) && state.untilMs !== null,
-        status: phrase.text,
-        tone: phrase.tone,
+        status: pushed.text,
+        tone: pushed.tone,
       };
     }
   }

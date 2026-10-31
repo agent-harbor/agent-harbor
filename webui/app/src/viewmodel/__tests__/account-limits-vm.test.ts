@@ -25,11 +25,17 @@ import type {
   AccountLimitsList,
   AccountLastRefresh,
   AccountLimitsRefreshFinished,
+  AccountLimitsView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
 import {
   accountGuidance,
+  applyDeviceStatus,
+  applyRefreshPushed,
+  applyView,
+  toPushLine,
+  toViewLine,
   toSubscriptionModel,
   accountIdFromHash,
   accountLimitsCardHref,
@@ -2828,5 +2834,418 @@ describe('account-limits view model polishes the dense table (AL44)', () => {
       });
       expect(none.rowRefreshNote).toBeNull();
     });
+  });
+});
+
+// =============================================================================
+// AL41: the hub's view, its local fallback, and other devices' refreshes
+// =============================================================================
+
+describe('account-limits view model words every view origin (AL41)', () => {
+  /** 11:00 UTC: when the outage began. */
+  const SINCE = NOW - HOUR;
+  /** 10:00 UTC: the local copy's last merge with the hub. */
+  const AS_OF = NOW - 2 * HOUR;
+  const fallback = (overrides: Partial<AccountLimitsView> = {}): AccountLimitsView => ({
+    origin: 'local_fallback',
+    hub: 'hub-a',
+    as_of_ms: AS_OF,
+    hub_unreachable_since_ms: SINCE,
+    reason: 'unreachable',
+    scope: 'fleet',
+    ...overrides,
+  });
+  /** `view` without the optional members `keys` (an older or unnamed hub). */
+  const omit = (view: AccountLimitsView, ...keys: Array<keyof AccountLimitsView>) =>
+    Object.fromEntries(
+      Object.entries(view).filter(([key]) => !keys.includes(key as keyof AccountLimitsView)),
+    ) as unknown as AccountLimitsView;
+  const line = (view: AccountLimitsView | undefined, live?: 'connecting' | 'live' | 'polling') =>
+    toViewLine(view, NOW, { ...UTC, ...(live ? { live } : {}) });
+
+  it("words the hub's view as a quiet line, with how the page is updated", () => {
+    const hub: AccountLimitsView = { origin: 'hub', hub: 'hub-a', as_of_ms: NOW };
+    expect(line(hub, 'live')).toEqual({
+      origin: 'hub',
+      tone: 'info',
+      banner: false,
+      text: 'Fleet view from hub hub-a · live',
+    });
+    expect(line(hub, 'polling').text).toBe('Fleet view from hub hub-a · updating every 60 s');
+    expect(line(hub).text).toBe('Fleet view from hub hub-a');
+    // A WebUI the hub serves itself: its answers name no catalog entry.
+    expect(line({ origin: 'hub', as_of_ms: NOW }, 'live').text).toBe(
+      'Fleet view from this hub · live',
+    );
+  });
+
+  it('words a device without a hub as a quiet line', () => {
+    expect(line({ origin: 'local_only', as_of_ms: null, reason: 'not_configured' })).toEqual({
+      origin: 'local_only',
+      tone: 'info',
+      banner: false,
+      text: "This device's data only (no hub configured)",
+    });
+  });
+
+  it("words the fleet fallback as a banner naming the hub, what failed and the copy's time", () => {
+    const cases: Array<[string, string]> = [
+      [
+        'unreachable',
+        "Hub hub-a unreachable since 11:00; showing this device's local copy as of 10:00",
+      ],
+      [
+        'timeout',
+        "Hub hub-a not answering since 11:00; showing this device's local copy as of 10:00",
+      ],
+      [
+        'refused',
+        "Hub hub-a refused this device's credential since 11:00; showing this device's local " +
+          'copy as of 10:00. Check its [servers.hub-a] entry, or run ah login --server hub-a',
+      ],
+      [
+        'unavailable',
+        "Hub hub-a unavailable (server error) since 11:00; showing this device's local copy as of 10:00",
+      ],
+      [
+        'unsupported',
+        "Hub hub-a does not serve account limits since 11:00; showing this device's local copy " +
+          'as of 10:00',
+      ],
+      // A reason a later daemon may add is never guessed at.
+      [
+        'some_new_reason',
+        "Hub hub-a could not be read since 11:00; showing this device's local copy as of 10:00",
+      ],
+    ];
+    for (const [reason, text] of cases) {
+      expect(line(fallback({ reason }), 'live'), reason).toEqual({
+        origin: 'local_fallback',
+        tone: 'warning',
+        banner: true,
+        text,
+      });
+    }
+    // The copy's time is a friendly local time: the weekday beyond today.
+    expect(line(fallback({ as_of_ms: NOW - 2 * DAY + HOUR })).text).toBe(
+      "Hub hub-a unreachable since 11:00; showing this device's local copy as of Mon 13:00",
+    );
+    // Without a catalog name or an outage start, it still says what it is.
+    expect(line(omit(fallback(), 'hub', 'hub_unreachable_since_ms')).text).toBe(
+      "The hub unreachable; showing this device's local copy as of 10:00",
+    );
+  });
+
+  it("words the own-device fallback: this device's readings only, and why", () => {
+    expect(line(fallback({ scope: 'own_device', as_of_ms: NOW - 2 * DAY }))).toEqual({
+      origin: 'local_fallback',
+      tone: 'warning',
+      banner: true,
+      text:
+        "Hub hub-a unreachable since 11:00; showing this device's own readings only (the fleet " +
+        'copy, as of Mon 12:00, is too old to show)',
+    });
+    expect(line(fallback({ scope: 'own_device', as_of_ms: null })).text).toBe(
+      "Hub hub-a unreachable since 11:00; showing this device's own readings only (this device " +
+        'has no fleet copy)',
+    );
+  });
+
+  it('words a local copy asked for as a banner that is not the hub view', () => {
+    expect(
+      line({
+        origin: 'local',
+        hub: 'hub-a',
+        as_of_ms: AS_OF,
+        reason: 'forced_local',
+        scope: 'fleet',
+      }),
+    ).toEqual({
+      origin: 'local',
+      tone: 'warning',
+      banner: true,
+      text: "Showing this device's local copy as of 10:00, as asked; not hub hub-a's fleet view",
+    });
+  });
+
+  it('reads a list without a view (a daemon older than AL40) as local', () => {
+    const list: AccountLimitsList = { now_ms: NOW, accounts: [account('claude:work-a')] };
+    const state = stateFromList(list, NOW);
+    expect(state.view).toBeUndefined();
+    const model = toDashboardModel(state.accounts, DEFAULT_SORT, DEFAULT_FILTERS, NOW, UTC);
+    expect(model.viewLine).toEqual({
+      origin: 'local',
+      tone: 'warning',
+      banner: true,
+      text: "Showing this device's local copy; this daemon does not report a hub view",
+    });
+  });
+
+  it('no wording of a fallback or a local copy reads like the hub view', () => {
+    const views: Array<AccountLimitsView | undefined> = [
+      undefined,
+      { origin: 'local', as_of_ms: null, reason: 'forced_local', scope: 'fleet' },
+      { origin: 'local', hub: 'hub-a', as_of_ms: AS_OF, reason: 'forced_local', scope: 'fleet' },
+      { origin: 'some_new_origin', hub: 'hub-a', as_of_ms: NOW },
+    ];
+    for (const reason of ['unreachable', 'timeout', 'refused', 'unavailable', 'unsupported', 'x']) {
+      for (const scope of ['fleet', 'own_device']) {
+        for (const as_of_ms of [AS_OF, null]) {
+          views.push(fallback({ reason, scope, as_of_ms }));
+          views.push(omit(fallback({ reason, scope, as_of_ms }), 'hub'));
+        }
+      }
+    }
+    for (const view of views) {
+      for (const live of ['live', 'polling', 'connecting'] as const) {
+        const model = line(view, live);
+        const what = JSON.stringify(view);
+        expect(model.tone, what).toBe('warning');
+        expect(model.banner, what).toBe(true);
+        expect(model.text, what).not.toMatch(/fleet view from/i);
+        expect(model.text, what).not.toContain('· live');
+      }
+    }
+    // The positive control: only the hub's own view reads so.
+    expect(line({ origin: 'hub', hub: 'hub-a', as_of_ms: NOW }, 'live').text).toMatch(
+      /^Fleet view from hub hub-a/,
+    );
+  });
+
+  it('keeps the view of the list and the snapshot, and follows a view event', () => {
+    const hub: AccountLimitsView = { origin: 'hub', hub: 'hub-a', as_of_ms: NOW };
+    const state = stateFromList({ now_ms: NOW, accounts: [], view: hub }, NOW);
+    expect(state.view).toEqual(hub);
+    const down = applyView(state, fallback());
+    expect(down.view?.origin).toBe('local_fallback');
+    expect(state.view).toEqual(hub);
+    const model = toDashboardModel(down.accounts, DEFAULT_SORT, DEFAULT_FILTERS, NOW, {
+      ...UTC,
+      ...(down.view ? { view: down.view } : {}),
+      live: 'live',
+    });
+    expect(model.viewLine.banner).toBe(true);
+    expect(model.viewLine.text).toContain('Hub hub-a unreachable since 11:00');
+  });
+
+  it("keeps the AL16 line under a view only while this device's readings do not reach the hub", () => {
+    const hub: AccountLimitsView = { origin: 'hub', hub: 'hub-a', as_of_ms: NOW };
+    const model = (syncStatus: AccountLimitsList['sync_status']) =>
+      toDashboardModel([], DEFAULT_SORT, DEFAULT_FILTERS, NOW, {
+        ...UTC,
+        view: hub,
+        ...(syncStatus ? { syncStatus } : {}),
+      }).syncLine;
+    expect(
+      model({ state: 'connected', server: 'hub-a', last_sync_at_ms: NOW - SECOND }),
+    ).toBeNull();
+    expect(model({ state: 'connecting', server: 'hub-a' })).toBeNull();
+    expect(model(undefined)).toBeNull();
+    expect(
+      model({
+        state: 'unreachable',
+        server: 'hub-a',
+        unreachable_since_ms: SINCE,
+        reason: 'unreachable',
+      }),
+    ).toEqual({
+      tone: 'warning',
+      text: "This device's readings have not reached hub hub-a since 11:00",
+    });
+    expect(
+      toPushLine(
+        { state: 'unreachable', server: 'hub-a', reason: 'device_identity_required' },
+        NOW,
+        UTC.clock,
+      )?.text,
+    ).toBe(
+      "This device's readings have not reached hub hub-a (it refused this device's credential)",
+    );
+    expect(model({ state: 'connected', server: 'hub-a', reason: 'hub_partial' })).toEqual({
+      tone: 'warning',
+      text: 'Hub hub-a does not store credential expiry or refresh state; update it',
+    });
+  });
+});
+
+describe('account-limits view model follows other devices and the hub acknowledgement (AL41)', () => {
+  const WORK_A = 'claude:work-a';
+  const WORK_B = 'claude:work-b';
+  const viaApi: AccountLastRefresh = {
+    finished_at_ms: NOW - 2 * MINUTE,
+    trigger: 'scheduled',
+    served_by: 'anthropic.oauth_usage',
+    source: 'provider_api',
+    outcome: 'ok',
+    windows: 2,
+    fell_back: false,
+    attempts: [
+      { collector: 'anthropic.oauth_usage', source: 'provider_api', outcome: 'ok', called: true },
+    ],
+    device_id: 'device-b',
+  };
+
+  it("applies another device's refresh mark and record from the re-read accounts", () => {
+    const state = stateFromList({ now_ms: NOW, accounts: [account(WORK_A), account(WORK_B)] }, NOW);
+    const reread = account(WORK_A, {
+      // The windows of a re-read are not applied: their own events do.
+      windows: [window({ used_percent: 99 })],
+      refreshing: { started_at_ms: NOW - 12 * SECOND, trigger: 'stale', device_id: 'device-b' },
+      last_refresh: viaApi,
+      collectors: [
+        {
+          collector: 'anthropic.oauth_usage',
+          last_outcome: 'ok',
+          last_success_at_ms: NOW - 2 * MINUTE,
+          next_due_at_ms: null,
+          backoff_until_ms: null,
+        },
+      ],
+    });
+    const result = applyDeviceStatus(
+      state,
+      { device_id: 'device-b', accounts: [WORK_A], now_ms: NOW + 5 * SECOND },
+      [reread],
+      NOW,
+    );
+    expect(result.applied).toBe(true);
+    const card = toAccountCardModel(result.state.accounts[0]!, NOW, UTC);
+    expect(card.refreshing).toBe('Refreshing… on device-b (started 12s ago)');
+    expect(card.lastRefresh?.text).toBe('Last refresh 2m ago on device-b via provider API');
+    expect(card.lastRefresh?.deviceId).toBe('device-b');
+    expect(result.state.accounts[0]!.collectors).toHaveLength(1);
+    expect(result.state.accounts[0]!.windows[0]!.used_percent).toBe(40);
+    // The other account and the input are untouched; the clock is re-based.
+    expect(result.state.accounts[1]).toBe(state.accounts[1]);
+    expect(state.accounts[0]!.refreshing).toBeUndefined();
+    expect(result.state.clockOffsetMs).toBe(5 * SECOND);
+
+    // The device's refresh ended: the re-read has no mark, and the card none.
+    const ended = applyDeviceStatus(
+      result.state,
+      { device_id: 'device-b', accounts: [WORK_A], now_ms: NOW + 9 * SECOND },
+      [account(WORK_A, { last_refresh: viaApi })],
+      NOW,
+    );
+    expect(toAccountCardModel(ended.state.accounts[0]!, NOW, UTC).refreshing).toBeNull();
+  });
+
+  it("keeps this daemon's open refresh, and re-reads the list for an account it does not hold", () => {
+    let state = stateFromList({ now_ms: NOW, accounts: [account(WORK_A)] }, NOW);
+    state = applyRefreshActivityStarted(state, {
+      refresh_id: 'r-own',
+      account_id: WORK_A,
+      now_ms: NOW - 3 * SECOND,
+    }).state;
+    const kept = applyDeviceStatus(
+      state,
+      { device_id: 'device-b', accounts: [WORK_A], now_ms: NOW },
+      [account(WORK_A)],
+      NOW,
+    );
+    expect(kept.state.accounts[0]!.refreshing?.started_at_ms).toBe(NOW - 3 * SECOND);
+    // A new account, or one the re-read did not return: the caller re-reads the list.
+    const unknown = applyDeviceStatus(
+      state,
+      { device_id: 'device-b', accounts: ['claude:work-new'], now_ms: NOW },
+      [account('claude:work-new')],
+      NOW,
+    );
+    expect(unknown).toEqual({ state, applied: false });
+    expect(
+      applyDeviceStatus(state, { device_id: 'device-b', accounts: [WORK_A], now_ms: NOW }, [], NOW)
+        .applied,
+    ).toBe(false);
+  });
+
+  it('names no device for a record or mark that carries none (an older server)', () => {
+    const { device_id: _device, ...record } = viaApi;
+    const card = toAccountCardModel(
+      account(WORK_A, {
+        last_refresh: record,
+        refreshing: { started_at_ms: NOW - 12 * SECOND, trigger: 'manual' },
+      }),
+      NOW,
+      UTC,
+    );
+    expect(card.lastRefresh?.text).toBe('Last refresh 2m ago via provider API');
+    expect(card.lastRefresh?.deviceId).toBeNull();
+    expect(card.refreshing).toBe('Refreshing… (started 12s ago)');
+  });
+
+  it("says the reading is in only after refresh_pushed while the page shows the hub's view", () => {
+    const finished: AccountLimitsRefreshFinished = {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      windows: 2,
+      now_ms: NOW,
+    };
+    const button = (states: RefreshStates, at = NOW + SECOND) =>
+      toRefreshButtonModel(account(WORK_A), states[WORK_A], at, UTC.clock);
+    const running = refreshAccepted({}, { refresh_id: 'r-1', accounts: [WORK_A] }, NOW - SECOND);
+    const waiting = applyRefreshFinished(running, finished, { awaitPush: true });
+    expect(button(waiting)).toMatchObject({
+      disabled: false,
+      status: 'Refreshed from the provider API (2 windows) on this device; sending it to the hub…',
+      tone: 'progress',
+    });
+    // Another refresh's acknowledgement changes nothing.
+    expect(
+      applyRefreshPushed(waiting, {
+        refresh_id: 'r-other',
+        account_id: WORK_A,
+        acked: true,
+        now_ms: NOW,
+      }),
+    ).toBe(waiting);
+    const acked = applyRefreshPushed(waiting, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      acked: true,
+      now_ms: NOW + SECOND,
+    });
+    expect(button(acked)).toMatchObject({
+      status: 'Refreshed from the provider API (2 windows); the hub has it',
+      tone: 'ok',
+    });
+    const failed = applyRefreshPushed(waiting, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      acked: false,
+      now_ms: NOW + SECOND,
+    });
+    expect(button(failed)).toMatchObject({
+      status:
+        'Refreshed from the provider API (2 windows) on this device; the hub has not ' +
+        'acknowledged it yet',
+      tone: 'warning',
+    });
+    // A push that never reports back is given up on, as a refresh is.
+    expect(button(waiting, NOW + REFRESH_RESULT_TIMEOUT_MS)).toMatchObject({
+      status:
+        'Refreshed from the provider API (2 windows) on this device; the hub has not confirmed ' +
+        'it yet',
+      tone: 'warning',
+    });
+    // A local copy: the reading is in once the refresh ends, and a late
+    // refresh_pushed changes nothing.
+    const local = applyRefreshFinished(running, finished);
+    expect(button(local).status).toBe('Refreshed from the provider API (2 windows)');
+    expect(
+      applyRefreshPushed(local, {
+        refresh_id: 'r-1',
+        account_id: WORK_A,
+        acked: true,
+        now_ms: NOW,
+      }),
+    ).toBe(local);
+    // A refresh that read nothing waits for no push.
+    const nothing = applyRefreshFinished(
+      running,
+      { ...finished, outcome: 'no_collector', windows: 0 },
+      { awaitPush: true },
+    );
+    expect(button(nothing).status).toBe('No refresh source yet for this account');
   });
 });

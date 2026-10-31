@@ -29,7 +29,9 @@ import type {
 import { AccountLimitsDashboard } from '../AccountLimitsDashboard';
 import {
   DEFAULT_FILTERS,
+  applyDeviceStatus,
   applyRefreshFinished,
+  applyView,
   applyWindowUpdated,
   refreshAccepted,
   refreshRefused,
@@ -37,6 +39,7 @@ import {
   stateFromList,
   toDashboardModel,
   toRefreshAllModel,
+  type AccountLimitsState,
   type RefreshStates,
   type AccountLimitsSortMode,
   type DashboardModel,
@@ -986,5 +989,144 @@ describe('AccountLimitsDashboard polish (AL44)', () => {
     expect(liveness.querySelector('[title]')?.getAttribute('title')).toBe(
       'Newest reading 09:00 via proxy',
     );
+  });
+});
+
+describe('AccountLimitsDashboard view banner (AL41)', () => {
+  /** The model of `state` as the route builds it: its view, live. */
+  const modelOf = (state: AccountLimitsState): DashboardModel =>
+    toDashboardModel(state.accounts, 'alphabetical', DEFAULT_FILTERS, NOW, {
+      ...UTC,
+      ...(state.view ? { view: state.view } : {}),
+      ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
+      live: 'live',
+    });
+
+  it("shows the hub's view as a line, the fallback as a status banner in its place, and the hub again", () => {
+    let state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a'), account('claude:work-b')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+        sync_status: { state: 'connected', server: 'hub-a', last_sync_at_ms: NOW - SECOND },
+      },
+      NOW,
+    );
+    const setModel = renderDashboard(modelOf(state), 'alphabetical');
+    const region = screen.getByTestId('account-limits-view');
+    expect(region.getAttribute('role')).toBe('status');
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.getAttribute('data-origin')).toBe('hub');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+    // A connected device's push says nothing more.
+    expect(screen.queryByTestId('account-limits-sync-status')).toBeNull();
+
+    // The stream's `view`: the hub was lost.
+    state = applyView(state, {
+      origin: 'local_fallback',
+      hub: 'hub-a',
+      as_of_ms: NOW - 2 * HOUR,
+      hub_unreachable_since_ms: NOW - HOUR,
+      reason: 'unreachable',
+      scope: 'fleet',
+    });
+    setModel(modelOf(state));
+    const banner = screen.getByTestId('account-limits-view');
+    // The same status region, replaced in place, so the switch is announced.
+    expect(banner).toBe(region);
+    expect(banner.getAttribute('role')).toBe('status');
+    expect(banner.getAttribute('data-banner')).toBe('true');
+    expect(banner.getAttribute('data-tone')).toBe('warning');
+    expect(screen.getByTestId('account-limits-view-text').textContent).toBe(
+      "Hub hub-a unreachable since 11:00; showing this device's local copy as of 10:00",
+    );
+    expect(banner.textContent).not.toMatch(/fleet view from/i);
+    // A warning glyph beside the words, hidden from assistive technology.
+    expect(banner.querySelector('[aria-hidden="true"]')?.textContent?.trim()).toBe('⚠');
+
+    // And back: the hub answers again.
+    state = applyView(state, { origin: 'hub', hub: 'hub-a', as_of_ms: NOW });
+    setModel(modelOf(state));
+    expect(screen.getByTestId('account-limits-view')).toBe(region);
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+  });
+
+  it("marks another device's refresh from device_status_updated", () => {
+    let state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+      },
+      NOW,
+    );
+    const setModel = renderDashboard(modelOf(state), 'alphabetical');
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBeNull();
+
+    const reread = account('claude:work-a', {
+      refreshing: { started_at_ms: NOW - 12 * SECOND, trigger: 'stale', device_id: 'device-b' },
+      last_refresh: {
+        finished_at_ms: NOW - 2 * MINUTE,
+        trigger: 'scheduled',
+        served_by: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'ok',
+        windows: 2,
+        fell_back: false,
+        attempts: [
+          {
+            collector: 'anthropic.oauth_usage',
+            source: 'provider_api',
+            outcome: 'ok',
+            called: true,
+          },
+        ],
+        device_id: 'device-b',
+      },
+    });
+    const result = applyDeviceStatus(
+      state,
+      { device_id: 'device-b', accounts: ['claude:work-a'], now_ms: NOW },
+      [reread],
+      NOW,
+    );
+    expect(result.applied).toBe(true);
+    state = result.state;
+    setModel(modelOf(state));
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBe('true');
+    expect(screen.getByTestId('account-limits-refreshing-claude-work-a').textContent).toBe(
+      'Refreshing… on device-b (started 12s ago)',
+    );
+    expect(screen.getByTestId('account-limits-last-refresh-claude-work-a').textContent).toBe(
+      'Last refresh 2m ago on device-b via provider API',
+    );
+  });
+
+  it("keeps the AL16 line under the hub's view only while this device's readings do not reach it", () => {
+    const state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+        sync_status: {
+          state: 'unreachable',
+          server: 'hub-a',
+          unreachable_since_ms: NOW - HOUR,
+          reason: 'unreachable',
+        },
+      },
+      NOW,
+    );
+    renderDashboard(modelOf(state), 'alphabetical');
+    expect(screen.getByTestId('account-limits-view').getAttribute('data-banner')).toBe('false');
+    const push = screen.getByTestId('account-limits-sync-status');
+    expect(push.textContent).toBe("This device's readings have not reached hub hub-a since 11:00");
+    expect(push.getAttribute('data-tone')).toBe('warning');
   });
 });

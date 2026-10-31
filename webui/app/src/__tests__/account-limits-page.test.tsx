@@ -23,7 +23,11 @@
  * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
  * AL7 fragment test records `scrollIntoView` calls rather than scrolling;
  * and (OB7) that each sealed coding-plan account renders its own row with
- * its provider's label.
+ * its provider's label; and (AL41) the hub's view: the view line from the
+ * snapshot, the fallback banner on a `view` event and the hub's line again,
+ * `device_status_updated` re-reading the account it names, and a refresh's
+ * outcome waiting for `refresh_pushed`. The one-account read is answered by
+ * the same fake `fetch`.
  * The real server, stream and sign-in are exercised end to end by
  * `webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts`.
  * Every account name and device id is an invented fixture.
@@ -138,6 +142,10 @@ let answer: () => Response;
 /** The refresh POSTs the page sent (AL11b), with their `X-AH-Requested-With`. */
 let refreshPosts: Array<{ path: string; requestedWith: string | null }> = [];
 let refreshAnswer: () => Response;
+/** The one-account reads the page made (AL41: `device_status_updated`), by path. */
+let accountReads: string[] = [];
+/** The answer to a one-account read; `404` unless a test scripts one. */
+let accountAnswer: (path: string) => Response;
 
 /** Let the page's promise chains (fetch, JSON, `.then`) settle. */
 async function settle(): Promise<void> {
@@ -175,6 +183,8 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource);
   refreshPosts = [];
   refreshAnswer = () => json(503, { type: 'about:blank', title: 'no scheduler', status: 503 });
+  accountReads = [];
+  accountAnswer = () => json(404, { type: 'about:blank', title: 'not found', status: 404 });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -186,6 +196,10 @@ beforeEach(() => {
       if (path.endsWith('/refresh') && request.method === 'POST') {
         refreshPosts.push({ path, requestedWith: request.headers.get('x-ah-requested-with') });
         return refreshAnswer();
+      }
+      if (path.startsWith('/api/v1/account-limits/') && request.method === 'GET') {
+        accountReads.push(path);
+        return accountAnswer(path);
       }
       if (path !== '/api/v1/account-limits') {
         return json(404, { type: 'about:blank', title: 'not found', status: 404 });
@@ -790,5 +804,131 @@ describe('the account limits page', () => {
         screen.getByTestId(`account-limits-provider-icon-${id}`).getAttribute('aria-label'),
       ).not.toBe('Other providers');
     }
+  });
+});
+
+describe('the account limits page on the hub view (AL41)', () => {
+  const HUB = { origin: 'hub', hub: 'hub-a', as_of_ms: Date.now() } as const;
+
+  it('shows the view line, the fallback banner on a view event, and the hub again', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const region = screen.getByTestId('account-limits-view');
+    expect(region.getAttribute('role')).toBe('status');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+
+    // The hub is lost: the line turns into the banner before the snapshot.
+    const since = Date.now() - 5 * MINUTE;
+    const fallback = {
+      origin: 'local_fallback',
+      hub: 'hub-a',
+      as_of_ms: since - MINUTE,
+      hub_unreachable_since_ms: since,
+      reason: 'timeout',
+      scope: 'fleet',
+    };
+    stream.emit('view', fallback);
+    await settle();
+    expect(screen.getByTestId('account-limits-view')).toBe(region);
+    expect(region.getAttribute('data-banner')).toBe('true');
+    expect(region.textContent).toContain('Hub hub-a not answering since');
+    expect(region.textContent).toContain("showing this device's local copy as of");
+    stream.emit('snapshot', { ...list(), view: fallback });
+    await settle();
+    expect(region.getAttribute('data-banner')).toBe('true');
+
+    // And back.
+    stream.emit('view', HUB);
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+  });
+
+  it('re-reads the account device_status_updated names, and applies its refresh mark', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    accountAnswer = () =>
+      json(200, {
+        ...account(),
+        refreshing: {
+          started_at_ms: Date.now() - 20_000,
+          trigger: 'stale',
+          device_id: 'device-al41-other',
+        },
+      } satisfies AccountLimits);
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const callsBefore = listCalls;
+    stream.emit('device_status_updated', {
+      device_id: 'device-al41-other',
+      accounts: ['claude:work-a'],
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(accountReads).toEqual(['/api/v1/account-limits/claude%3Awork-a']);
+    // Applied in place: no list read.
+    expect(listCalls).toBe(callsBefore);
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBe('true');
+    expect(screen.getByTestId('account-limits-refreshing-claude-work-a').textContent).toContain(
+      'Refreshing… on device-al41-other',
+    );
+
+    // An account the page does not hold: the list is re-read instead.
+    stream.emit('device_status_updated', {
+      device_id: 'device-al41-other',
+      accounts: ['claude:work-new'],
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(listCalls).toBe(callsBefore + 1);
+  });
+
+  it("waits for refresh_pushed before saying the hub has a refresh's reading", async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-41', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    stream.emit('refresh_started', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 2,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe(
+      'Refreshed from the provider API (2 windows) on this device; sending it to the hub…',
+    );
+    stream.emit('refresh_pushed', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      acked: true,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe('Refreshed from the provider API (2 windows); the hub has it');
   });
 });

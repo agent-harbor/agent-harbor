@@ -38,6 +38,13 @@
  * never hidden; on the narrowest screens the table scrolls sideways inside
  * its frame rather than squeezing them.
  *
+ * Where the data comes from (AL41): above the table, one `role="status"`
+ * region says it, "Fleet view from hub hub-a · live" as a quiet line, or, for
+ * a local copy (the hub could not be read, or the copy was asked for), a
+ * warning banner naming the hub and the copy's time. A `view` event changes
+ * the same element, so a switch is announced. The AL16 sync line stays below
+ * it only while this device's own readings are not reaching the hub.
+ *
  * Manual refresh (AL11b): each row with a limit source has a Refresh button in
  * its detail, and the toolbar a "Refresh all". A button that cannot be used
  * now is `aria-disabled`, not `disabled`, so it keeps keyboard focus.
@@ -53,6 +60,7 @@ import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'sol
 import type {
   AccountCardModel,
   AccountLimitsFilters,
+  AccountLimitsLiveMode,
   AccountLimitsSortMode,
   AccountStateFilter,
   CredentialDeviceModel,
@@ -77,7 +85,7 @@ import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
 // =============================================================================
 
 /** How the page currently receives updates. */
-export type LiveMode = 'connecting' | 'live' | 'polling';
+export type LiveMode = AccountLimitsLiveMode;
 
 export interface AccountLimitsDashboardProps {
   model: DashboardModel;
@@ -1302,7 +1310,34 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         </span>
       </div>
 
-      {/* AL16: where the merged state comes from. */}
+      {/*
+        AL41: where the accounts come from. One status region, updated in
+        place on a `view` event so a switch is announced: a quiet line for
+        the hub's view and for a device without a hub, a warning banner (its
+        border, background, glyph and words) for a local copy, which must
+        never be mistaken for the hub's view.
+      */}
+      <div
+        role="status"
+        data-testid="account-limits-view"
+        data-origin={props.model.viewLine.origin}
+        data-tone={props.model.viewLine.tone}
+        data-banner={props.model.viewLine.banner ? 'true' : 'false'}
+        class={
+          props.model.viewLine.banner
+            ? 'flex items-start gap-2 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-sm font-medium text-status-warning'
+            : 'text-xs text-secondary'
+        }
+      >
+        <Show when={props.model.viewLine.banner}>
+          <span aria-hidden="true" class="shrink-0">
+            ⚠
+          </span>
+        </Show>
+        <span data-testid="account-limits-view-text">{props.model.viewLine.text}</span>
+      </div>
+
+      {/* AL16, narrowed by AL41: this device's own readings are not reaching the hub. */}
       <Show when={props.model.syncLine}>
         {line => (
           <p
