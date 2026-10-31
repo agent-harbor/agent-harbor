@@ -665,6 +665,35 @@ filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) &
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# `a_crafted_lmdb_file_never_panics_the_reader`, which is a fuzzer wearing a
+# unit test's clothes. It flips EVERY byte of the fixture store one at a time,
+# and for each one writes the crafted file to disk and reads it back, then does
+# the same for a cut at every 61st byte and at every page boundary. The
+# assertions are trivial; the cost is one write-plus-read per iteration, so its
+# wall time is set by how contended the disk is and not by anything in the
+# code under test.
+#
+# Which is why it has been three different tests depending on where it ran. On
+# run 41006370744 it was TERMINATED at 60.109s on x86_64-linux by the default
+# budget (30s x 2) and did not even register as slow on aarch64-darwin in the
+# same run; on 40975859051 darwin reported it `SLOW [> 30.000s]` and passed it.
+# So the observed range is under 30s to over 60s on the same commit.
+#
+# 60s x 3 is about three times the highest reading, which is the honest shape
+# of a budget for something this variable -- and deliberately not derived as
+# "the failure was 60s, so make it 120s". What would actually settle it is
+# making the loop stop paying for the disk (a tmpfs, or crafting in memory),
+# and that is a change to the test rather than to its budget. Until someone
+# does that, this keeps a genuinely wedged reader terminating while not
+# failing the gate over I/O contention.
+#
+# Per the caution on the entry above: this is one run's evidence, so if it
+# times out again at 180s do not simply raise this -- the per-iteration disk
+# write is the thing to remove.
+filter = 'package(=ah-agents) & test(=zed_session::tests::a_crafted_lmdb_file_never_panics_the_reader)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
 #
 # These read as pure hashing/carrier-contract unit tests, but each cache-key or

@@ -2783,6 +2783,14 @@ impl Server {
                     "/auth/step-up/passkey",
                     post(crate::data_access::handlers::register_passkey),
                 )
+                // SDS27: audit a revealed value copied to the clipboard and arm
+                // a clear-after-timeout. Human-UI-only and under the step-up
+                // path, so it needs a live grant and is reachable only by a
+                // signed-in UI.
+                .route(
+                    "/auth/step-up/clipboard-copy",
+                    post(crate::data_access::handlers::clipboard_copy),
+                )
                 .route(
                     "/audit/data-sources",
                     get(crate::data_access::handlers::list_audit),
@@ -3594,6 +3602,7 @@ async fn boot_real_hosted_cell(
         EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
+    use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
     use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
@@ -3676,6 +3685,16 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the M1 gate's other half -- the generated
+        // third-party API contract plus a green conformance run. The source is
+        // a payload-free selector, so this line declares that the deployment
+        // stands behind the contract it was built from and the evidence is
+        // produced by running that contract's conformance suite in-process;
+        // there is no field here a configuration could use to present a run
+        // that never happened. While `third_party_flags` asks for nothing the
+        // interlock short-circuits before resolving it, so it costs this boot
+        // nothing. Spelled out rather than defaulted, like the fields above.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         // M26, closing M12 residual 3: the deployment topology the relay's three
         // per-process stores are sound under. Spelled out rather than defaulted,
         // because `RelayStoreTopology` has no `Default` — a deployment has to

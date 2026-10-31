@@ -36,6 +36,12 @@ match file.write_all(&data) {
 
 **Lint rule:** Anti-halting modules should use `#![deny(clippy::unwrap_used, clippy::expect_used)]`.
 
+**Text is UTF-8, not bytes.** The OutputGuard analyses arbitrary agent output. Slicing a `&str` at a byte offset (`&s[..n]`, `split_at`, `truncate`, an offset computed on one string applied to another) panics when the offset lands inside a multi-byte character — an em dash in a Claude session did exactly that and aborted the session (2026-10-31). Work in `char`s, split on `char` patterns, or use `str::get`. `ah-output-guard` enforces this outside its tests with `#![deny(clippy::string_slice, clippy::indexing_slicing)]`.
+
+**Containment on the live path.** A panic that escapes the OutputGuard must still not end the session. The live monitor (`AntiHaltingMonitor`) runs every guard operation under `catch_unwind`; when one panics it logs the panic once, retires that command's guard, and keeps monitoring the command without it (a command's stop then reports only its byte count). The next command gets a fresh guard.
+
+Containment only works where panics unwind. The workspace's release profile sets `panic = "abort"`, under which a panic aborts the process before anything can catch it, so in shipped builds the no-panic rule and its lints above are the protection; containment covers unwinding builds (development and tests) and any future change of the profile.
+
 #### 2. Bounded Loops with Wall-Clock Deadlines
 
 **Rule:** Every "loop until resolved" pattern must have:

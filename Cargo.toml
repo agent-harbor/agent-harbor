@@ -561,6 +561,7 @@ ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
+ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
 ah-local-db = { path = "./crates/ah-local-db" }

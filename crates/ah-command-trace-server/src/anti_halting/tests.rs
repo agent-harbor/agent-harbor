@@ -828,6 +828,82 @@ fn test_output_truncation_feedback() {
     }
 }
 
+/// The output a live session was printing when the guard's analysis panicked
+/// on its em dash and aborted `ah` with the agent (2026-10-31).
+const EM_DASH_OUTPUT: &[u8] =
+    "> issuer — under `services.isonim-web.*`. The two can run on one machine and\n".as_bytes();
+
+/// A panic in the guard's analysis when a command ends (where the analysis
+/// runs) costs only the guard's report: the stop succeeds with a byte-count
+/// summary and the monitor goes on monitoring the next command.
+#[test]
+fn a_panic_in_the_output_analysis_does_not_end_the_session() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_in_the_output_analysis_does_not_end_the_session");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("process_output: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    guard_panic_injection::arm("summarising");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.stop_command(Some(0))
+    }));
+    log.line(format!("stop_command: {stopped:?}"));
+    let summary = match stopped {
+        Ok(Ok(summary)) => summary,
+        other => panic!("the stop survives the analysis panic, got {other:?}: {log}"),
+    };
+    assert_eq!(summary.total_bytes, EM_DASH_OUTPUT.len(), "{log}");
+    assert!(!monitor.is_monitoring(), "{log}");
+
+    // The next command gets a guard of its own, which works.
+    monitor.start_command(12346, "cat notes.md").expect("restart");
+    assert!(
+        matches!(monitor.process_output(EM_DASH_OUTPUT), Ok(None)),
+        "{log}"
+    );
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    assert_eq!(summary.head_lines.len(), 1, "{log}");
+}
+
+/// A panic while the guard takes a chunk retires the guard for that command
+/// (logged once) instead of propagating: the chunk is still counted, later
+/// chunks skip the guard, and the command stays monitored.
+#[test]
+fn a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+
+    guard_panic_injection::arm("taking a chunk");
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.process_output(EM_DASH_OUTPUT)
+    }));
+    log.line(format!("first chunk: {taken:?}"));
+    assert!(
+        matches!(taken, Ok(Ok(None))),
+        "the chunk survives the panic: {log}"
+    );
+    assert!(monitor.is_monitoring(), "{log}");
+
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("second chunk: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    log.line(format!("summary: {summary:?}"));
+    assert_eq!(summary.total_bytes, 2 * EM_DASH_OUTPUT.len(), "{log}");
+    assert!(
+        summary.head_lines.is_empty(),
+        "the retired guard reported nothing: {log}"
+    );
+}
+
 /// Test feedback from classification.
 #[test]
 fn test_feedback_from_classification() {

@@ -4,7 +4,31 @@
     "allowJs": true,
     "checkJs": true,
     "noEmit": true,
-    "rootDir": "."
+    "rootDir": ".",
+    // Resolve `@agent-harbor/webui-shared/*` to the SOURCES, the way
+    // `ide-plugins/vscode/tsconfig.json` and both `webui/app` tsconfigs
+    // already do. Without it this is the one consumer of that package left
+    // resolving through its `exports` map into `dist`, and lint then depends
+    // on a prior build: on run 41032450004
+    // `electron-app/src/main/account-limits-notifications.ts` failed
+    // `import-x/no-unresolved` on
+    // `@agent-harbor/webui-shared/viewmodel/account-limits-vm` while
+    // `src/main/tray-activity.ts` imported `viewmodel/mockup-disclaimer-vm`
+    // from the same package and passed -- because the persistent runner's
+    // `webui/shared/dist` predated one file and not the other.
+    //
+    // `eslint.config.mjs` states the principle for exactly this ("a clean
+    // checkout has no ignored build output yet. Keep lint strict without
+    // making it depend on a prior build by falling back to the corresponding
+    // source entry points"); its `fallback` map only covers root entry
+    // points, so a subpath import needs the path mapping instead.
+    //
+    // Lint-only on purpose: this file is what `eslint.config.mjs` names as
+    // the electron project, and the real build keeps resolving the package the
+    // way it ships.
+    "paths": {
+      "@agent-harbor/webui-shared/*": ["../webui/shared/src/*"]
+    }
   },
   "include": [
     "src/**/*.ts",

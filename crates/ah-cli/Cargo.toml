@@ -475,6 +475,9 @@ ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 ah-hang-diag = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
+# SDS21: `ah health` reports the Tier-1 key-custody protection level and the
+# budget it tightens to (`health::key_custody`).
+ah-key-custody = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }

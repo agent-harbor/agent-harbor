@@ -34,6 +34,7 @@ use super::policy::{PeerPolicy, decide};
 use super::{process, sys, yama_ptrace_scope};
 use crate::key::ReadKey;
 use crate::protocol::{GREETING, MAX_LINE, Refusal, RefusalCode, Request, Response};
+use crate::service::CustodyService;
 
 /// Why a broker could not start.
 #[derive(Debug, thiserror::Error)]
@@ -66,12 +67,13 @@ pub enum BrokerError {
     Capabilities(io::Error),
 }
 
-/// A broker: a listening socket, a policy and a key.
+/// A broker: a listening socket, a policy and the custody service it hands
+/// every verified request to.
 pub struct Broker {
     listener: UnixListener,
     path: PathBuf,
     policy: PeerPolicy,
-    key: ReadKey,
+    service: CustodyService,
 }
 
 /// What one exchange ended with.
@@ -84,13 +86,28 @@ pub struct Outcome {
 }
 
 impl Broker {
-    /// Listen on `path` (mode `socket_mode`) with `policy`, holding `key`.
-    /// The path must not exist.
+    /// Listen on `path` (mode `socket_mode`) with `policy`, holding `key`. The
+    /// broker serves the SDS13 `MAC` served-proof only (a MAC-only
+    /// [`CustodyService`]); use [`Broker::bind_service`] to serve budgeted,
+    /// masked content queries too. The path must not exist.
     pub fn bind(
         path: &Path,
         socket_mode: u32,
         policy: PeerPolicy,
         key: ReadKey,
+    ) -> Result<Self, BrokerError> {
+        Self::bind_service(path, socket_mode, policy, CustodyService::mac_only(key))
+    }
+
+    /// Listen on `path` (mode `socket_mode`) with `policy`, handing every
+    /// verified request to `service` — the full SDS21 custody service that
+    /// answers budgeted, masked `SEARCH`/`FETCH`/`DEBUG` queries as well as the
+    /// `MAC` served-proof. The path must not exist.
+    pub fn bind_service(
+        path: &Path,
+        socket_mode: u32,
+        policy: PeerPolicy,
+        service: CustodyService,
     ) -> Result<Self, BrokerError> {
         let own_uid = sys::effective_uid();
         if own_uid != policy.served_uid
@@ -116,7 +133,7 @@ impl Broker {
             listener,
             path: path.to_path_buf(),
             policy,
-            key,
+            service,
         })
     }
 
@@ -214,9 +231,12 @@ impl Connection<'_> {
         };
         let verdict = process::snapshot(&pidfd)
             .and_then(|peer| decide(&self.broker.policy, &peer, yama_ptrace_scope()));
-        let response = match (verdict, request) {
-            (Ok(()), Request::Mac(message)) => Response::Served(self.broker.key.mac(&message)),
-            (Err(refusal), _) => Response::Refused(refusal),
+        // A verified peer's request is answered by the custody service, which
+        // masks and budgets it and never returns key bytes; an unverified peer
+        // is refused before the request is ever answered.
+        let response = match verdict {
+            Ok(()) => self.broker.service.handle(&request),
+            Err(refusal) => Response::Refused(refusal),
         };
         (response, Some(pid))
     }

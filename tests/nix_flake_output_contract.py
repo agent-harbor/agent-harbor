@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "da4394665e5c6e821247d93a6de6cc640ae8263e"
-PLATFORM_NAR = "sha256-GsbevQ4adPDAgHnO9lUXl8mLynN8Ppm6vIrrZWhvJCc="
-PLATFORM_LAST_MODIFIED = 1793433206
+PLATFORM_REV = "203ac0e0136532f452a3492d262d395cca100586"
+PLATFORM_NAR = "sha256-GczPYUS6BIMEnJSsQ1gUtG74KqwuTbEPeOHH/Yt4Elo="
+PLATFORM_LAST_MODIFIED = 1793446964
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"

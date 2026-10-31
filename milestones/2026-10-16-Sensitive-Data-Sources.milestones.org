@@ -2149,7 +2149,7 @@ cryptography; it is the networked sibling of the SDS13 custodian
 
 ** SDS21: Tier 1 key-custody service on Linux
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS5 SDS13
 :complexity: large
 :requires: os.linux
@@ -2157,24 +2157,130 @@ cryptography; it is the networked sibling of the SDS13 custodian
 
 *** Deliverables
 
-- [ ] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries.
-- [ ] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build.
-- [ ] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states.
-- [ ] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build.
-- [ ] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active.
+- [-] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries. (The platform-neutral response path is landed and Linux-tested: =ah_key_custody::service::CustodyService= holds a =ReadKey= it never releases, dispatches =MAC=/=SEARCH=/=FETCH=/=DEBUG=, masks every content answer (=ah_key_custody::mask=) and charges content reads to a focused =ReadBudget= (=ah_key_custody::budget=), refusing =budget-exhausted= when spent. The =nix/nixos-modules/ah-key-custody.nix= module declares the service's own =ah-key-custody= system uid, the socket runtime directory and the hardening, dormant by default; it is eval-verified by =nix-shell-tests/key-custody-module.nix=. The elevated installer's privileged system-uid activation and =nixos-rebuild switch=, and the =ah server key-custody= CLI entrypoint that binds the production socket as the service uid, are OUTSTANDING — see Outstanding Tasks.)
+- [x] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build. (The SDS13 =PeerPolicy=/=decide= + pidfd/=/proc= snapshot gate is composed into the service path: the broker (=bind_service=) hands only verified peers' requests to the custody service. Linux-tested by =test_custody_service_refuses_unverified_peer=.)
+- [-] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states. (The =ah_key_custody::stepup= trait seam =HardwareToken= (mirroring SDS20's =Fido2Authenticator=) models a presence-gated touch; an enrolled-token touch is strong evidence earning =STRONG_INCREMENT=, no token is weak evidence earning the strictly-smaller =WEAK_INCREMENT=, and both feed the real =ReadBudget::grant=. Linux-tested with a mock token (justified in the test header). Real FIDO2/CTAP2 hardware is OUTSTANDING — CI has no token.)
+- [-] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build. (The hardened fuse configuration is landed as a single source of truth (=electron-app/build-resources/fuses.config.cjs=) and flipped on every platform by the =afterPack= hook (=flip-fuses.cjs=, wired into =afterPack.cjs=), with =@electron/fuses= added to =devDependencies=. The hardened values are verified by =fuses.config.check.cjs= (8 checks, run with node). The launch-based =test_electron_run_as_node_disabled= could NOT run here — packaging the GUI is infeasible in this environment (no network to install =@electron/fuses= or download Electron, unbuilt yarn workspace libs, heavy toolchain) — so it stays pending; see Outstanding Tasks.)
+- [x] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active. (=ah health= gained a Key custody section (=crates/ah-cli/src/health/key_custody.rs=, JSON =key_custody=) reporting the active =ProtectionTier= and the read budget it selects; the budget is the tightened Tier-1 value when only Tier 1 is active and strictly larger with Tier 2. Linux-tested.)
 
 *** Verification
 
 - test_name: test_custody_service_refuses_unverified_peer
-  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served.
-  status: pending
-  negative_control: The real AH binary from /nix/store gets results on the same socket.
+  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served. Composes the SDS13 broker/probe harness with the SDS21 service path (=bind_service= behind a content store): the pinned, root-owned =/nix/store= probe (added with =nix-store --add=) is served its =MAC= and a masked =FETCH= over the socket, while a user-writable copy of the same binary is refused =not-pinned= on both the =MAC= and =FETCH= paths.
+  status: passing on Linux 2026-10-31
+  negative_control: The real AH binary from /nix/store (the pinned probe) gets results on the same socket — both the =MAC= served-proof (the MAC the broker's key makes) and a masked =FETCH= whose content has the planted =sk-ant-…= secret replaced by =[redacted:anthropic-key]= — so the refusals are non-vacuous; and a refusal never carries the secret.
+  falsifying_mutation: Gating the store-pinning checks off (=if false && pinned.is_none()= and =if false && (exe.owner_uid != …)=) stopped the user-writable copy being refused =not-pinned= (it then fell to the =foreign-code= mapping guard — the third independent layer), failing the =not-pinned= assertion; and neutering the masker (=mask= returning its input) made the served =FETCH= leak the raw secret, failing the "served content leaked the secret" assertion. Both reverted after confirming (2026-10-31).
 - test_name: test_custody_service_never_returns_key_material
-  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget.
-  status: pending
+  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget. Drives =CustodyService::handle_line= over the wire protocol with every request type — =MAC=, =SEARCH=, =FETCH=, =DEBUG= — and a battery of malformed/unknown/debug-ish lines, asserting no response line and no decoded =SERVED=/=CONTENT= payload ever contains the known key's bytes or hex, that the =MAC= answer is an independently-recomputed HMAC (not the key), and that content answers are masked.
+  status: passing on Linux 2026-10-31
+  negative_control: The raw stored content provably contains the planted =sk-ant-…= secret (so a masked answer lacking it proves masking, not an empty store), and a two-session budget serves the first two =FETCH=es and refuses the third =budget-exhausted= (a one-snippet budget likewise refuses the second =SEARCH=) — so charging and fail-closed exhaustion are real.
+  falsifying_mutation: Disabling the session charge (=if false && self.used_sessions >= …=) made the third =FETCH= return masked =Content= instead of =Refused(budget-exhausted)=, failing the exhaustion assertion; neutering the masker made the =FETCH= answer carry the raw secret, failing the masking assertion. Both reverted after confirming (2026-10-31).
 - test_name: test_electron_run_as_node_disabled
   description: Launching the packaged GUI with ELECTRON_RUN_AS_NODE=1 or --inspect does not yield a Node REPL or inspector.
   status: pending
+  note: OUTSTANDING here — packaging/launching the Electron GUI is infeasible in this environment (no network to install =@electron/fuses= or download Electron, unbuilt yarn workspace libs, heavy electron-builder toolchain). The hardened fuse configuration IS in place (=fuses.config.cjs=, flipped by =flip-fuses.cjs= from =afterPack.cjs=) and the lighter honest check =fuses.config.check.cjs= passes (8 checks: RunAsNode off, inspector off, NODE_OPTIONS off, asar integrity on, per-platform binary resolution). The genuine launch-based test must run where the GUI can be packaged and launched.
+
+*** Implementation Details
+
+SDS21 composes the landed SDS13 custodian (=ah_key_custody=) rather than
+reinventing it: the SDS13 =linux::broker= peer gate (=SO_PEERCRED= +
+=SCM_PIDFD= + =/proc= snapshot + =/nix/store= pinning, pidfd authoritative) is
+the service's peer verification, and the new platform-neutral modules add the
+budgeted, masked response path on top.
+
+- *The custody service* (=service::CustodyService=) holds the =ReadKey= it never
+  releases, a =ContentStore=, and a shared =ReadBudget= behind a mutex. Its
+  =handle= dispatches a verified request: =MAC= returns an HMAC (the SDS13
+  served-proof, not charged); =SEARCH=/=FETCH= return masked content charged to
+  the budget; =DEBUG= returns a masked status; a line that cannot be parsed, or
+  an unknown verb, is refused =malformed=. No branch can emit key bytes.
+- *The broker* now delegates: =Broker::bind= builds a MAC-only service (the
+  unchanged SDS13 shape, so SDS13's tests still pass verbatim), and the new
+  =Broker::bind_service= serves the full budgeted, masked service over the same
+  verified socket.
+- *The read budget* (=budget::ReadBudget=) is a focused sliding-window budget
+  (sessions/snippets/bytes) composing the SDS6 concept; the =ProtectionTier=
+  (None/Tier1/Tier1Tier2) selects tightened limits, strictly smaller as the
+  tier weakens, which =ah health= reports. The full SDS6 server-side ledger
+  lives in the daemon's data-access layer and cannot be depended on from this
+  foundational crate; keeping the two in step is an Outstanding Task.
+- *Masking* (=mask=) is a focused prefix/shape masker for the documented
+  credential shapes (=sk-ant-…=, =sk-…=, =xai-…=, JWT, PEM), mirroring the
+  authoritative =ah_domain_types::secret_patterns= set, which is too heavy a
+  dependency (chrono-tz, schemars, validator, …) to pull into this foundational
+  crate; composing the shared set at the integration layer is an Outstanding
+  Task.
+- *Step-up evidence tiers* (=stepup=) are the =HardwareToken= trait seam (one
+  presence-gated touch) and the strength→increment mapping: a token touch earns
+  a larger budget increment than no-token weak evidence.
+- *The NixOS module* (=nix/nixos-modules/ah-key-custody.nix=) declares the
+  service's own =ah-key-custody= system uid, its socket =RuntimeDirectory=, a
+  =0700= state dir, and the systemd hardening (=NoNewPrivileges=,
+  =ProtectSystem=strict=, =MemoryDenyWriteExecute=, =AF_UNIX= only, and
+  =CAP_SYS_PTRACE= bounded-not-ambient for cross-uid peer inspection), dormant
+  by default like =ah-enrollment-daemon.nix=.
+- *Electron fuses* (=electron-app/build-resources/fuses.config.cjs= +
+  =flip-fuses.cjs= + =afterPack.cjs=) flip =RunAsNode= off, the Node inspector
+  and =NODE_OPTIONS= off, and asar integrity on, on every platform's packaged
+  binary before signing.
+
+*** Key Source Files
+
+- =crates/ah-key-custody/src/service.rs= — =CustodyService= (the budgeted,
+  masked response path, never releases keys) and =ContentStore= (new).
+- =crates/ah-key-custody/src/budget.rs= — =ProtectionTier=, =BudgetLimits=, the
+  tier→budget tightening, and =ReadBudget= (new).
+- =crates/ah-key-custody/src/stepup.rs= — the =HardwareToken= seam, evidence
+  strengths and budget increments, and =step_up= (new).
+- =crates/ah-key-custody/src/mask.rs= — the focused credential-shape masker (new).
+- =crates/ah-key-custody/src/protocol.rs= — extended with =SEARCH=/=FETCH=/=DEBUG=
+  requests, the =CONTENT= response and the =budget-exhausted=/=step-up-required=
+  refusal codes.
+- =crates/ah-key-custody/src/linux/broker.rs= — =Broker::bind_service= and the
+  dispatch of every verified request through the service.
+- =crates/ah-key-custody/src/bin/ah-key-custody-probe.rs= — the =fetch= probe mode.
+- =crates/ah-key-custody/tests/service_refusals.rs=,
+  =tests/service_no_key_material.rs= — the two acceptance tests (real broker,
+  real sockets, real probe processes, real crypto; only the FIDO2 token is
+  mocked).
+- =crates/ah-cli/src/health/key_custody.rs= — the =ah health= Key custody
+  section (new); wired into =crates/ah-cli/src/health/mod.rs=.
+- =nix/nixos-modules/ah-key-custody.nix= — the NixOS module (new; registered in
+  =default.nix=), with =nix-shell-tests/key-custody-module.nix= (nix-eval
+  verified).
+- =electron-app/build-resources/fuses.config.cjs=, =flip-fuses.cjs=,
+  =fuses.config.check.cjs= — the Electron fuse configuration, the =afterPack=
+  flip hook and the runnable config check (new).
+
+*** Outstanding Tasks
+
+- [ ] *Privileged system-uid install*: the elevated installer's activation of
+  the custody service under its own system uid, and =nixos-rebuild switch= of
+  the module, are SUDO-blocked and were not performed; only the module eval and
+  the same-uid test convention (creating a system account needs root) were
+  exercised here.
+- [ ] *The =ah server key-custody= entrypoint*: the production CLI subcommand
+  that binds the socket as the service uid, loads the at-rest key, and runs
+  =Broker::bind_service= is not wired yet; the NixOS module's =ExecStart= names
+  the planned path so the two stay in lockstep.
+- [ ] *Real FIDO2/CTAP2 + PRF hardware step-up*: the =HardwareToken= seam is
+  tested with a mock (CI has no token); the real authenticator transport and
+  the WebAuthn/CTAP2 =prf= extension are outstanding (shared with SDS20).
+- [ ] *The packaged-GUI launch test*: =test_electron_run_as_node_disabled= must
+  run where the Electron GUI can be packaged and launched (network for
+  =@electron/fuses= and the Electron download, built yarn workspace libs), which
+  this environment lacks; the hardened fuse configuration and the config check
+  are in place.
+- [ ] *Budget/masking convergence with SDS6*: the focused =ReadBudget= limits
+  and the focused =mask= here must stay in step with the authoritative SDS6
+  server-side ledger (=data_access/budget.rs=) and the shared
+  =ah_domain_types::secret_patterns= detector set; the clean fix is to extract
+  the detector set to a leaf crate both can share, or compose SDS6 at the
+  integration layer.
+- [ ] *macOS (SDS22) and Windows (SDS23)*: Tier 1 on those platforms are
+  separate milestones; the platform-neutral service, budget, masking and
+  step-up core built here is shared, but the per-OS peer verification and key
+  storage are theirs.
 
 ** SDS22: Tier 1 key custody on macOS
 :PROPERTIES:
@@ -2304,7 +2410,7 @@ cryptography; it is the networked sibling of the SDS13 custodian
 
 ** SDS27: Display is disclosure
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS6
 :complexity: medium
 :END:
@@ -2313,21 +2419,73 @@ Implements SDS-AREQ12 ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data
 
 *** Deliverables
 
-- [ ] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch.
-- [ ] Grant-wide unmasking (operator decision 2026-10-29): a step-up lifts masking for the whole conversation for the grant's lifetime and re-masks when the grant ends; the lift rides the step-up grant (no separate unmask budget); reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it.
-- [ ] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS.
-- [ ] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none).
-- [ ] The screen activity archive excludes AH windows by default (SAA-AREQ9).
+- [x] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch. The GUI/WebUI/TUI all read content through the same REST endpoints (=GET /api/v1/chat-history/sessions[/:id]=, =GET /api/v1/history/…=), and those endpoints already route every read through the SDS6 =DataAccess::begin_read= / =ContentRead::commit= budget-and-audit path, so display is charged exactly like the equivalent fetch. SDS27 adds the over-budget skeleton: a =content=metadata= (titles-less) list view that carries no content and is therefore charged nothing (=ReadKind::Metadata=), which is what a UI shows alongside the step-up prompt once the content budget is spent.
+- [x] Grant-wide unmasking (operator decision 2026-10-29): a step-up lifts masking for the whole conversation for the grant's lifetime and re-masks when the grant ends; the lift rides the step-up grant (no separate unmask budget); reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it. Grant-wide unmask + re-mask + no-separate-budget is the SDS6 =ContentRead::masks= path (one decision point, keyed on the live grant). SDS27 adds the clipboard-copy audit (=data-source.clipboard-copy=, which requires a live grant and records the conversation/field/byte-count, never the value) and the clear-after-timeout seam (=data_access::clipboard=, unit-tested). Real per-OS clipboard clearing is outstanding (the daemon owns no clipboard).
+- [-] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS. The Electron GUI main window (which shows revealed transcripts) now calls =setContentProtection(true)=, which Electron maps to =SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)= on Windows and =NSWindowSharingNone= on macOS, so the single call-site covers both named platforms. Verifying the blanking on a real Windows capture is outstanding (needs the Windows fleet; see =test_secret_window_excluded_from_capture_on_windows=).
+- [x] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none). New =health::screen_capture= section: the Linux branch detects Wayland-vs-X11 and the presence of a screen-capture portal and reports =wayland-portal= / =none= / =unknown=; macOS reports =tcc= and Windows =none=. Reading the actual macOS TCC Screen-Recording permission state is outstanding.
+- [x] The screen activity archive excludes AH windows by default (SAA-AREQ9). New =ExclusionReason::AgentHarborWindow= in =ah_screen_activity::exclusions=: AH's GUI/TUI windows are excluded by application identity and the WebUI by the daemon's origin in the browser URL, by default, before any entry is formed (composes the SDS16 capture filter). The archive-AH opt-in (store at source sensitivity) is modelled at the seam but its routing is outstanding.
+
+*** Implementation Details
+
+Deliverable 1 and 2 are server-side contracts on the landed SDS6/SDS7 cores and
+are fully tested on Linux. Display-is-charged is not new plumbing: the WebUI/TUI
+paging issues the same REST requests an API client does, and those handlers
+already charge and audit. What SDS27 adds is (a) the =content=metadata= no-content
+list mode so an over-budget UI can still render a dated skeleton without paying
+content budget (=ReadKind::Metadata= touches no budget dimension and is charged
+=Charge::default()=), and (b) the clipboard-copy audit verb plus the
+clear-after-timeout scheduler (=ClipboardClears=: a newer copy supersedes an older
+pending clear; a platform without a programmatic clear schedules nothing). The
+grant-wide unmask was already the shipped SDS6 behaviour (=ContentRead::masks=);
+SDS27 makes it the documented, SDS27-owned rule and adds the re-mask / no-separate
+-budget / reveal-and-copy-audit assertions.
+
+Deliverable 3's controllable surface is the Electron GUI; one
+=setContentProtection(true)= call covers Windows and macOS. The Windows
+Desktop-Duplication verification is not runnable off the Windows fleet.
+Deliverables 4 (Linux branch) and 5 are the actionable platform pieces and are
+tested at their seams.
+
+*** Key Source Files
+
+- =crates/ah-rest-server/src/data_access/mod.rs= — =ReadKind::Metadata= (no-content, not charged); =ContentRead::masks= grant-wide decision; clipboard field/=with_clipboard=.
+- =crates/ah-rest-server/src/handlers/chat_history.rs= — =content=metadata= titles-less view, strips content and charges nothing.
+- =crates/ah-rest-server/src/handlers/chat_history/filters.rs= — the =content= parameter.
+- =crates/ah-rest-server/src/data_access/clipboard.rs= — clear-after-timeout seam (new).
+- =crates/ah-rest-server/src/data_access/audit.rs= — =VERB_CLIPBOARD= and =ClipboardDetail= (no secret bytes).
+- =crates/ah-rest-server/src/data_access/handlers.rs= — =clipboard_copy= handler (requires a live grant).
+- =crates/ah-rest-server/src/server.rs=, =src/data_auth.rs= — the human-UI-only clipboard route.
+- =crates/ah-cli/src/health/screen_capture.rs= — the =ah health= screen-capture gate (new).
+- =crates/ah-screen-activity/src/exclusions.rs= — =ExclusionReason::AgentHarborWindow= (SAA-AREQ9).
+- =electron-app/src/main/index.ts= — =setContentProtection(true)= on the history window.
+- =crates/ah-rest-server/tests/data_access_step_up.rs= — the two named integration tests.
+
+*** Outstanding Tasks
+
+- =WDA_EXCLUDEFROMCAPTURE= / Desktop-Duplication verification on Windows (=test_secret_window_excluded_from_capture_on_windows=): needs the Windows fleet (win-ci-bare-001). The Electron call-site is in place; only the on-Windows capture assertion is outstanding.
+- macOS =setContentProtection= verification under ScreenCaptureKit (weaker there per the spec), and reading the macOS TCC Screen-Recording permission *state* in =ah health= (only the gate kind is reported now).
+- Real per-OS clipboard clearing: the GUI/TUI clipboard sinks that actually write and clear the system clipboard (the timing/supersede logic is landed and unit-tested).
+- A full real-browser (headless-Chromium) e2e driving the WebUI chrome for =test_ui_paging_exhausts_budget_like_api=; the budget-parity contract is tested through the exact REST requests the WebUI issues.
+- The archive-Agent-Harbor opt-in routing (store AH-window entries at the source's sensitivity); the default-exclude filter is landed.
 
 *** Verification
 
 - test_name: test_ui_paging_exhausts_budget_like_api
   description: A scripted browser paging through history in the WebUI hits step-up-required after the same content volume as the API loop.
-  status: pending
-  negative_control: Paging titles-only views (no content) does not consume the content budget.
+  status: passing on Linux 2026-10-31
+  negative_control: Paging titles-only (=content=metadata=) views carries no content, is served even over budget, and does not move the snippet usage however many times it is paged.
+  falsifying_mutation: Charging the metadata view one snippet per row (instead of =Charge::default()=) makes the over-budget metadata GET refuse with step-up-required and moves the usage, failing the negative control.
 - test_name: test_unmask_is_grant_wide_and_audited
   description: One step-up unmasks the whole conversation for the grant's lifetime and it re-masks when the grant ends; the lift rides the step-up grant and is not separately budgeted; each reveal and each clipboard copy is in the audit log.
-  status: pending
+  status: passing on Linux 2026-10-31
+  falsifying_mutation: Making =ContentRead::masks= ignore the grant (=self.policy.masking= alone) leaves the conversation masked after step-up, so the unmasked-read assertion and the maskingLifted reveal record both fail.
 - test_name: test_secret_window_excluded_from_capture_on_windows
   description: A Desktop Duplication capture of a window showing a revealed secret yields a blank region.
   status: pending
+  note: Outstanding — not runnable off the Windows fleet (win-ci-bare-001). The Electron =setContentProtection(true)= call-site that drives =WDA_EXCLUDEFROMCAPTURE= on Windows is landed in =electron-app/src/main/index.ts=; only the on-Windows capture assertion remains.
+
+*** Additional tests (landed, passing on Linux 2026-10-31)
+
+- =ah_screen_activity::exclusions::tests::agent_harbor_gui_and_tui_windows_are_excluded_by_default=, =::the_webui_tab_is_excluded_by_the_daemon_origin=, =::the_opt_in_stops_excluding_agent_harbor_windows= — SAA-AREQ9 default-exclude (deliverable 5).
+- =ah_cli::health::screen_capture::tests= (4 tests) — the =ah health= screen-capture gate (deliverable 4).
+- =ah_rest_server::data_access::clipboard::tests= (3 tests) — clear-after-timeout timing and supersede logic (deliverable 2 seam).

@@ -74,6 +74,11 @@ pub enum ExclusionReason {
     /// timeout, an unidentifiable application, an unreadable URL): excluded
     /// because it might have been any of the above.
     UnknownState,
+    /// An Agent Harbor window of our own (the Electron GUI, the TUI's terminal,
+    /// or a browser tab showing the daemon's WebUI). Excluded by default so the
+    /// archive cannot launder Agent Harbor content past its budgets and masking
+    /// (`specs/Screen-Activity-Archive.md` § "SAA-AREQ9"; SDS27 deliverable 5).
+    AgentHarborWindow,
 }
 
 /// The verdict on one window.
@@ -452,6 +457,22 @@ pub const ADDRESS_BAR_NAMES: &[&str] = &[
     "url",
 ];
 
+/// Application identities of Agent Harbor's own windows (SAA-AREQ9), matched
+/// against every identity the platform reports: the Electron GUI's bundle id
+/// (`com.agentharbor.AgentHarbor`, `electron-app/electron-builder.yml`), its
+/// X11 `WM_CLASS` / package name (`agent-harbor-gui`), its product name
+/// (`Agent Harbor`), and the `ah` process that hosts the TUI. These are
+/// matched exactly or as globs like any other [`AppPattern`], so `ah` matches
+/// only a window whose application identity is exactly `ah`, never a substring
+/// of another name.
+pub const AGENT_HARBOR_APPS: &[&str] = &[
+    "com.agentharbor.*",
+    "agent-harbor-gui",
+    "agent harbor",
+    "agent-harbor",
+    "ah",
+];
+
 fn patterns(raw: &[&str]) -> Vec<AppPattern> {
     raw.iter().filter_map(|p| AppPattern::parse(p).ok()).collect()
 }
@@ -513,6 +534,13 @@ pub struct ExclusionPolicy {
     deny_urls: Vec<UrlPattern>,
     always_private: Vec<AppPattern>,
     browsers: Vec<AppPattern>,
+    /// Agent Harbor's own application identities (SAA-AREQ9). Non-empty by
+    /// default; cleared only by the archive-Agent-Harbor opt-in.
+    agent_harbor: Vec<AppPattern>,
+    /// The daemon's WebUI origins (`host[:port]`), so a browser tab showing
+    /// the WebUI is recognised by its URL even when its application is a
+    /// generic browser (SAA-AREQ9). Supplied at runtime; empty until set.
+    agent_harbor_origins: Vec<UrlPattern>,
     enforce: bool,
 }
 
@@ -532,8 +560,33 @@ impl ExclusionPolicy {
             deny_urls: deny_urls.iter().map(|p| UrlPattern::parse(p)).collect::<Result<_, _>>()?,
             always_private: patterns(ALWAYS_PRIVATE_APPS),
             browsers: patterns(BROWSER_APPS),
+            agent_harbor: patterns(AGENT_HARBOR_APPS),
+            agent_harbor_origins: Vec::new(),
             enforce: true,
         })
+    }
+
+    /// Also recognise the WebUI by the daemon's web `origins` (SAA-AREQ9): a
+    /// browser tab whose URL is under one of them is an Agent Harbor window
+    /// even though its application is a generic browser. Each origin is a
+    /// [`UrlPattern`] (`host`, `host:port`, `scheme://host[:port]`); a
+    /// malformed one is an error, so capture refuses rather than archive the
+    /// WebUI. The daemon passes the origins `ah webui` binds.
+    pub fn with_agent_harbor_origins(mut self, origins: &[String]) -> Result<Self, PatternError> {
+        self.agent_harbor_origins =
+            origins.iter().map(|p| UrlPattern::parse(p)).collect::<Result<_, _>>()?;
+        Ok(self)
+    }
+
+    /// The archive-Agent-Harbor opt-in (SAA-AREQ9): stop excluding Agent
+    /// Harbor's own windows by this rule, because the user chose to archive
+    /// them. The entries they then produce must be stored at the sensitivity
+    /// of the source they show — that routing is not yet wired, so this is
+    /// used only by tests and negative controls for now.
+    pub fn archiving_agent_harbor_windows(mut self) -> Self {
+        self.agent_harbor.clear();
+        self.agent_harbor_origins.clear();
+        self
     }
 
     /// The always-on rules only: no pause, empty deny lists.
@@ -563,9 +616,17 @@ impl ExclusionPolicy {
         self.enforce && self.paused
     }
 
-    /// Whether URL patterns are configured.
+    /// Whether URL patterns are configured (a deny list, or the WebUI origins
+    /// that mark an Agent Harbor browser tab), so a browser window whose URL
+    /// cannot be read is an unknown state that fails closed.
     pub fn has_url_patterns(&self) -> bool {
-        !self.deny_urls.is_empty()
+        !self.deny_urls.is_empty() || !self.agent_harbor_origins.is_empty()
+    }
+
+    /// Whether `identities` name one of Agent Harbor's own applications
+    /// (SAA-AREQ9).
+    pub fn is_agent_harbor_app(&self, identities: &[&str]) -> bool {
+        identities.iter().any(|id| self.agent_harbor.iter().any(|p| p.matches(id)))
     }
 
     /// Whether `identities` name a web browser.
@@ -590,6 +651,15 @@ impl ExclusionPolicy {
         }
         let identities: Vec<&str> =
             facts.identities.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        // SAA-AREQ9: Agent Harbor's own windows are excluded by default, like a
+        // password field, so the archive cannot launder content past the read
+        // budgets and masking that govern it. The GUI and TUI are recognised by
+        // application identity; the WebUI, which runs in a generic browser, by
+        // the daemon's origin in the window's URL (checked in the URL section
+        // below so an unreadable bar fails closed as an unknown state).
+        if self.is_agent_harbor_app(&identities) {
+            return WindowVerdict::Excluded(R::AgentHarborWindow);
+        }
         if !self.deny_apps.is_empty() {
             if identities.is_empty() {
                 return WindowVerdict::Excluded(R::UnknownState);
@@ -612,7 +682,7 @@ impl ExclusionPolicy {
             None => return WindowVerdict::Excluded(R::UnknownState),
             Some(false) => {}
         }
-        if self.deny_urls.is_empty() {
+        if self.deny_urls.is_empty() && self.agent_harbor_origins.is_empty() {
             return WindowVerdict::Allowed;
         }
         match &facts.url {
@@ -620,6 +690,11 @@ impl ExclusionPolicy {
             UrlFact::Unknown => WindowVerdict::Excluded(R::UnknownState),
             UrlFact::Shown(shown) => match ObservedUrl::parse(shown) {
                 None => WindowVerdict::Excluded(R::UnknownState),
+                // The WebUI is checked first: a daemon-served tab is an Agent
+                // Harbor window whatever else a deny list might also say.
+                Some(url) if self.agent_harbor_origins.iter().any(|p| p.matches(&url)) => {
+                    WindowVerdict::Excluded(R::AgentHarborWindow)
+                }
                 Some(url) if self.deny_urls.iter().any(|p| p.matches(&url)) => {
                     WindowVerdict::Excluded(R::DeniedUrl)
                 }
@@ -1030,6 +1105,96 @@ mod tests {
     fn a_malformed_entry_refuses_the_policy() {
         assert!(ExclusionPolicy::new(false, &["*".into()], &[]).is_err());
         assert!(ExclusionPolicy::new(false, &[], &["a@b.example".into()]).is_err());
+    }
+
+    /// SAA-AREQ9 (SDS27): Agent Harbor's own GUI and TUI windows are excluded
+    /// by default, identified by application identity, with no deny list
+    /// configured. A non-Agent-Harbor window is still allowed, so the rule is
+    /// not a blanket exclusion.
+    #[test]
+    fn agent_harbor_gui_and_tui_windows_are_excluded_by_default() {
+        let policy = ExclusionPolicy::always_on();
+        for identity in [
+            "com.agentharbor.AgentHarbor",
+            "agent-harbor-gui",
+            "Agent Harbor",
+            "ah",
+        ] {
+            assert_eq!(
+                policy.assess(&facts(&[identity], "History", UrlFact::NotABrowser)),
+                WindowVerdict::Excluded(ExclusionReason::AgentHarborWindow),
+                "{identity}"
+            );
+        }
+        // A window of a different application with a similar-looking name is
+        // not swept up: matching is exact/glob, not substring.
+        for other in ["ahoy", "graham", "bash"] {
+            assert_eq!(
+                policy.assess(&facts(&[other], "Notes", UrlFact::NotABrowser)),
+                WindowVerdict::Allowed,
+                "{other}"
+            );
+        }
+    }
+
+    /// SAA-AREQ9: the WebUI runs in a generic browser, so it is recognised by
+    /// the daemon's origin in the tab's URL. A browser tab on another site is
+    /// allowed; the WebUI tab is excluded as an Agent Harbor window, not merely
+    /// as a denied URL.
+    #[test]
+    fn the_webui_tab_is_excluded_by_the_daemon_origin() {
+        let policy = ExclusionPolicy::always_on()
+            .with_agent_harbor_origins(&["localhost:8081".into()])
+            .expect("origins parse");
+        assert_eq!(
+            policy.assess(&facts(
+                &["firefox"],
+                "Agent Harbor",
+                UrlFact::Shown("http://localhost:8081/history".into())
+            )),
+            WindowVerdict::Excluded(ExclusionReason::AgentHarborWindow)
+        );
+        assert_eq!(
+            policy.assess(&facts(
+                &["firefox"],
+                "Docs",
+                UrlFact::Shown("https://news.example/".into())
+            )),
+            WindowVerdict::Allowed
+        );
+        // A browser tab whose bar cannot be read, with WebUI origins set,
+        // fails closed rather than being archived.
+        assert_eq!(
+            policy.assess(&facts(&["firefox"], "Agent Harbor", UrlFact::Unknown)),
+            WindowVerdict::Excluded(ExclusionReason::UnknownState)
+        );
+    }
+
+    /// The archive-Agent-Harbor opt-in stops the default exclusion, so a user
+    /// who chooses to archive Agent Harbor windows gets them (routing them at
+    /// source sensitivity is separate, outstanding work).
+    #[test]
+    fn the_opt_in_stops_excluding_agent_harbor_windows() {
+        let policy = ExclusionPolicy::always_on()
+            .with_agent_harbor_origins(&["localhost:8081".into()])
+            .expect("origins parse")
+            .archiving_agent_harbor_windows();
+        assert_eq!(
+            policy.assess(&facts(
+                &["com.agentharbor.AgentHarbor"],
+                "History",
+                UrlFact::NotABrowser
+            )),
+            WindowVerdict::Allowed
+        );
+        assert_eq!(
+            policy.assess(&facts(
+                &["firefox"],
+                "Agent Harbor",
+                UrlFact::Shown("http://localhost:8081/history".into())
+            )),
+            WindowVerdict::Allowed
+        );
     }
 
     #[test]

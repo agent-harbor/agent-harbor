@@ -1324,6 +1324,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-identity-provider",
  "ah-ipc",
+ "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
  "ah-local-db",
