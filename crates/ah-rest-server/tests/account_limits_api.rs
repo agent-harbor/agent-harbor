@@ -4500,3 +4500,59 @@ async fn e2e_al39_only_a_device_credential_pushes_roster_facts_and_status() {
     assert_eq!(roster_only["windows"].as_array().map(Vec::len), Some(0));
     assert_eq!(roster_only["created_at_ms"], at - 2 * DAY_MS);
 }
+
+/// AL39 (spec § "Push: every collection point to the hub", "As implemented",
+/// "What each sender may push"): a session token is the daemon's own
+/// proxies' credential (sink (b)), which report windows only. Its batch
+/// carrying credential facts, a roster or a device status is `403` and stores
+/// nothing, its window neither, although the account is one its session's
+/// ledger shows; the same token's windows-only batch is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al39_a_session_token_pushes_no_members() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    launch_on_work_a_and_fail_over_to_work_b(&server.proxy_db, &server.agent_session_id).await;
+    let authorization = format!("AhSessionToken {}", server.session_token(&[]));
+    let now = now_ms();
+    for (label, facts, roster, status) in [
+        ("facts", true, false, false),
+        ("roster", false, true, false),
+        ("device_status", false, false, true),
+        ("every member", true, true, true),
+    ] {
+        let at = now - 10_000;
+        let body = members_batch("claude:work-a", at, 1, facts, roster, status, true);
+        let (code, response, _) = post_batch(&server, &authorization, &body).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{label}: {response}");
+        // The daemon derives facts of its own registry under this same
+        // device, so the pushed facts are told apart by their expiry.
+        let (_, roster, statuses, windows) =
+            stored_members(&server.proxy_db, INGEST_DAEMON_DEVICE, at).await;
+        assert_eq!(
+            (roster, statuses, windows),
+            (None, 0, 0),
+            "{label}: nothing of the batch is stored, its window neither"
+        );
+        let pushed_expiry = Some(at + 300 * DAY_MS);
+        assert!(
+            AccountLimitStore::new(server.proxy_db.pool())
+                .credential_facts(DEFAULT_TENANT_ID, None)
+                .await
+                .expect("facts")
+                .iter()
+                .all(|facts| facts.issued_token_expires_at_ms != pushed_expiry),
+            "{label}: the pushed facts are not stored"
+        );
+    }
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        0
+    );
+    let windows_only = members_batch("claude:work-a", now - 9_000, 1, false, false, false, true);
+    let (code, response, _) = post_batch(&server, &authorization, &windows_only).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert!(ack(&response).accepted.is_empty(), "{response}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        1
+    );
+}
