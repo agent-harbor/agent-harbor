@@ -969,4 +969,40 @@ describe('the account limits page on the hub view (AL41)', () => {
     expect(pending).toHaveLength(0);
     expect(listCalls).toBe(callsBefore);
   });
+
+  it('does not wait for refresh_pushed on a page the hub serves itself', async () => {
+    // A hub marks its own answers `{origin: hub}` without a catalog name; it
+    // pushes to no hub, so no `refresh_pushed` ever comes.
+    const OWN_HUB = { origin: 'hub', as_of_ms: Date.now() } as const;
+    answer = () => json(200, { ...list(), view: OWN_HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: OWN_HUB });
+    await settle();
+    expect(screen.getByTestId('account-limits-view').textContent).toBe(
+      'Fleet view from this hub · live',
+    );
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-41h', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    stream.emit('refresh_started', {
+      refresh_id: 'r-41h',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-41h',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 2,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe('Refreshed from the provider API (2 windows)');
+  });
 });

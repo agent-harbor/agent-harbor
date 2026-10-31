@@ -53,7 +53,7 @@
  *   and records in place, one re-read at a time (the events that arrive
  *   meanwhile are re-read together after it, so a burst costs two rounds);
  *   it re-reads the list when it names an account the page does not hold,
- *   or many. While the page shows the hub's view, a manual refresh's
+ *   or many. While the page shows a named hub's view, a manual refresh's
  *   outcome line waits for the daemon's `refresh_pushed` before it says the
  *   hub has the reading.
  */
@@ -237,8 +237,13 @@ export default function PortalAccountLimitsPage() {
     }
     if (event.type === 'refresh_finished') {
       // AL41: under the hub's view the reading is in once the hub has it
-      // (`refresh_pushed`), not when the refresh ends on this device.
-      const awaitPush = current?.view?.origin === 'hub';
+      // (`refresh_pushed`), not when the refresh ends on this device. Only a
+      // daemon relaying a named hub pushes: a hub marks its own answers
+      // without a name, and sends no `refresh_pushed` (its readings are in).
+      const awaitPush =
+        current?.view?.origin === 'hub' &&
+        typeof current.view.hub === 'string' &&
+        current.view.hub !== '';
       setRefreshStates(states => applyRefreshFinished(states, event.data, { awaitPush }));
       if (current !== null) {
         const result = applyRefreshActivityFinished(current, event.data);
