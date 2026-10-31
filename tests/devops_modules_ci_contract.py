@@ -67,10 +67,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "73e6ac02a12d9db29edfaab308d004d77570ecfc"
+EXPECTED_PLATFORM_REV = "a356a0b72ea25df09cee644de2a59d19195c9f63"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1793282545,
-    "narHash": "sha256-hdtmH5Uwkey41Jy24tHIgJ67uF5bezu6Hgxr7vnOZ4U=",
+    "lastModified": 1793392768,
+    "narHash": "sha256-BJfg/wp/rtsxCvZBiWReNTVREop29/NB7k+1l37EsVQ=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

@@ -1178,6 +1178,28 @@ impl Server {
                 get(handlers::operations::list_wait_events)
                     .post(handlers::operations::deliver_wait_event),
             )
+            // GW4: durable workflow-graph runs — a pinned definition lowered
+            // into rounds of node instances, each operation node an operation
+            // of the task. SDK routes: see `handlers::workflow_runs` for the
+            // role gate and `sdk_auth::authorize_workflow_run_tail` for the
+            // allowlist.
+            .route(
+                "/tasks/:id/workflow-runs",
+                get(handlers::workflow_runs::list_workflow_runs)
+                    .post(handlers::workflow_runs::start_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id",
+                get(handlers::workflow_runs::read_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/wait",
+                get(handlers::workflow_runs::wait_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/cancel",
+                post(handlers::workflow_runs::cancel_workflow_run),
+            )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
             // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to

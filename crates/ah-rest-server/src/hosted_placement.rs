@@ -526,16 +526,31 @@ pub async fn choose_executor(
 /// The placement requirement of an operation's execution session: an
 /// executor that runs operation programs (`operations.program`, major
 /// version one) and, for a `workflow` operation, registers exactly the
-/// pinned program (`workflow_pin` is `<name>@<digest>`).
-pub fn operation_program_requirement(workflow_pin: Option<&str>) -> RequiredFeature {
+/// pinned program (`workflow_pin` is `<name>@<digest>`), and for a `script`,
+/// runs its pinned interpreter (`interpreter` among its advertised
+/// `interpreters`).
+pub fn operation_program_requirement(
+    workflow_pin: Option<&str>,
+    interpreter: Option<&str>,
+) -> RequiredFeature {
     let mut requirement = serde_json::json!({
         "feature": OPERATION_PROGRAM_FEATURE,
         "versionReq": "^1",
     });
+    let mut constraints = Vec::new();
     if let Some(pin) = workflow_pin {
-        requirement["attributeConstraints"] = serde_json::json!([
+        constraints.push(serde_json::json!(
             {"contains": {"key": WORKFLOW_PINS_ATTRIBUTE, "value": pin}}
-        ]);
+        ));
+    }
+    if let Some(interpreter) = interpreter {
+        constraints.push(serde_json::json!({"contains": {
+            "key": ah_executor_control_proto::INTERPRETERS_ATTRIBUTE,
+            "value": interpreter,
+        }}));
+    }
+    if !constraints.is_empty() {
+        requirement["attributeConstraints"] = serde_json::Value::Array(constraints);
     }
     serde_json::from_value(requirement)
         .expect("the operations.program requirement is a well-formed RequiredFeature")
@@ -1128,6 +1143,47 @@ async fn dispatch_request(
     Ok(request)
 }
 
+/// The credential environment an operation's execution is dispatched with:
+/// for a registered workflow command, the SDK token bound to its operation
+/// and the SDK base URL executors reach this deployment at
+/// ([`crate::operation_execution::execution_sdk_environment`]); for a
+/// script, nothing.
+async fn dispatched_credentials(
+    state: &AppState,
+    tenant: &TenantContext,
+    execution: &ah_executor_control_proto::OperationExecutionRequest,
+) -> anyhow::Result<Vec<AgentCredentialEnv>> {
+    if !matches!(
+        execution.program,
+        ah_executor_control_proto::OperationProgram::Workflow { .. }
+    ) {
+        return Ok(Vec::new());
+    }
+    let row = ah_local_db::TaskOperationStore::new(state.db.as_ref(), tenant)
+        .get(&execution.task_id, &execution.operation_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "operation {} of task {} does not exist",
+                execution.operation_id,
+                execution.task_id
+            )
+        })?;
+    let stored =
+        crate::task_operations::StoredOperation::from_row(row).map_err(anyhow::Error::msg)?;
+    let environment = crate::operation_execution::execution_sdk_environment(
+        &state.sdk_tokens.expiring_in(crate::executor_routing::EXECUTE_AGENT_TIMEOUT),
+        &executor_api_base_url(&state.config),
+        &stored,
+        Some(tenant.org_id().as_ref()),
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(environment
+        .into_iter()
+        .map(|(name, value)| AgentCredentialEnv { name, value })
+        .collect())
+}
+
 /// Dispatch a placed session to its executor through the durable command
 /// queue, and record the executor's result as the SESSION's outcome.
 ///
@@ -1590,8 +1646,28 @@ async fn execute_operation_job(
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
+    // A registered command's execution is given an SDK token bound to its
+    // own operation (Graph-Workflows GW4), minted now by the dispatching
+    // replica and sealed by the router into a grant only this command's
+    // executor redeems — never stored with the placed request.
+    let mut dispatched = execution.clone();
+    match dispatched_credentials(state, tenant, &execution).await {
+        Ok(credentials) => dispatched.credential_env = credentials,
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to mint the execution's SDK credential");
+            append_log(
+                state,
+                session_id,
+                SessionLogLevel::Error,
+                format!("Hosted execution failed: {err}"),
+            )
+            .await;
+            let _ = assignment_store.set_status(session_id, "failed").await;
+            return;
+        }
+    }
     let call_client = std::sync::Arc::clone(&client);
-    let call = call_client.call(PullRpcRequest::ExecuteOperation(execution.clone()));
+    let call = call_client.call(PullRpcRequest::ExecuteOperation(dispatched));
     tokio::pin!(call);
     let mut started_at: Option<String> = None;
     let mut recorded_start = false;
@@ -2016,6 +2092,40 @@ mod tests {
             PlacementRefusal::NoConnectedExecutor { requested: None }.into_unavailable(),
             ServerError::ServiceUnavailable(_)
         ));
+    }
+
+    /// GW4 asset placement: a script's execution requires an executor whose
+    /// `operations.program` capability lists the script's pinned interpreter;
+    /// an executor that lists another one — or none, as one that predates the
+    /// attribute — is never chosen for it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_script_is_placed_only_where_its_interpreter_is() {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+        };
+        let capability = |interpreters: Option<serde_json::Value>| FeatureDescriptor {
+            name: FeatureName::new(OPERATION_PROGRAM_FEATURE).expect("feature"),
+            version: "1.0.0".to_string(),
+            attributes: interpreters
+                .map(|list| {
+                    std::collections::BTreeMap::from([(
+                        ah_executor_control_proto::INTERPRETERS_ATTRIBUTE.to_string(),
+                        list,
+                    )])
+                })
+                .unwrap_or_default(),
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        };
+        let python = operation_program_requirement(None, Some("python"));
+        assert!(python.matches(&capability(Some(serde_json::json!(["bash", "python"])))));
+        assert!(!python.matches(&capability(Some(serde_json::json!(["node"])))));
+        assert!(!python.matches(&capability(None)));
+        // A registered command's requirement still names only its pin, and an
+        // execution with neither matches any capable executor.
+        let any = operation_program_requirement(None, None);
+        assert!(any.matches(&capability(None)));
     }
 
     #[test]

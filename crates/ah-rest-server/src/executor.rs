@@ -2579,8 +2579,24 @@ impl TaskExecutor {
         operations: Arc<crate::operation_registry::OperationsConfig>,
         lease: Duration,
     ) -> Self {
+        let sdk = self.execution_settings.sdk.take();
         self.execution_settings =
             crate::operation_execution::ExecutionSettings::new(operations, lease);
+        self.execution_settings.sdk = sdk;
+        self
+    }
+
+    /// Give the executions of registered workflow commands this executor
+    /// runs an SDK token bound to their own operation
+    /// ([`crate::operation_execution::ExecutionSdk`]), reaching the server at
+    /// `base_url`.
+    pub fn with_execution_sdk(
+        mut self,
+        issuer: Arc<crate::sdk_auth::SdkTokenIssuer>,
+        base_url: String,
+    ) -> Self {
+        self.execution_settings.sdk =
+            Some(crate::operation_execution::ExecutionSdk { issuer, base_url });
         self
     }
 
@@ -4808,12 +4824,25 @@ impl TaskExecutor {
         let files = prepare_run_files(&run_root, &execution_plan).with_context(|| {
             format!("prepare the run directory of execution session {session_id}")
         })?;
+        // A registered command's execution reaches the SDK with a token bound
+        // to its own operation (Graph-Workflows GW4); a script gets none.
+        let credentials = match settings.sdk.as_ref() {
+            Some(sdk) => crate::operation_execution::execution_sdk_environment(
+                &sdk.issuer,
+                &sdk.base_url,
+                &operation,
+                internal_session.session.org_id.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?,
+            None => Vec::new(),
+        };
         let command = build_command(
             &execution_plan,
             &files,
             &target.identity(),
             Some(&cwd),
             sandbox.as_ref(),
+            &credentials,
         );
 
         // Stopped or cancelled before its program started: the operation

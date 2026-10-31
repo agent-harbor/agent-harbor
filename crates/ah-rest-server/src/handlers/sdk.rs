@@ -100,6 +100,11 @@ const SDK_CAPABILITIES: &[&str] = &[
     "reconcileOperation",
     "deliverWaitEvent",
     "listWaitEvents",
+    "startWorkflowRun",
+    "readWorkflowRun",
+    "listWorkflowRuns",
+    "waitWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// Capabilities only `{manager, supervisor}` may call
@@ -118,6 +123,8 @@ const ROLE_GATED_CAPABILITIES: &[&str] = &[
     "resumeOperation",
     "reconcileOperation",
     "deliverWaitEvent",
+    "startWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// The roles the gated capabilities are open to.
@@ -171,6 +178,12 @@ pub struct SdkLimits {
     wait_event_payload_bytes: usize,
     /// How many unconsumed wait events this task may buffer.
     wait_event_buffer: usize,
+    /// The most workflow runs one task may hold.
+    workflow_runs: usize,
+    /// The most node instances one run may materialize.
+    workflow_run_instances: usize,
+    /// The longest one `waitWorkflowRun` call holds the request open.
+    workflow_run_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +621,9 @@ pub async fn discover_sdk(
             execution_result_bytes: crate::task_operations::MAX_EXECUTION_RESULT_BYTES,
             wait_event_payload_bytes: ah_rest_api_contract::workflow::MAX_WAIT_EVENT_PAYLOAD_BYTES,
             wait_event_buffer: state.config.operations.wait_event_buffer,
+            workflow_runs: crate::workflow_run::MAX_RUNS_PER_TASK,
+            workflow_run_instances: crate::workflow_run::MAX_INSTANCES_PER_RUN,
+            workflow_run_wait_ms: crate::handlers::workflow_runs::MAX_RUN_WAIT_MILLIS,
         },
     }))
 }
@@ -1391,10 +1407,11 @@ async fn admit_sub_session(
     );
     if let Some((_, stored)) = hosted_execution.as_deref() {
         // Only an executor that runs operation programs — and, for a
-        // registered command, registers exactly the pinned program — may be
-        // handed this session.
+        // registered command, registers exactly the pinned program; for a
+        // script, runs its pinned interpreter — may be handed this session.
         required_features.push(crate::hosted_placement::operation_program_requirement(
             hosted_workflow_pin(stored).as_deref(),
+            hosted_script_interpreter(stored),
         ));
     }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
@@ -2037,7 +2054,35 @@ async fn record_result(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))?;
+    persist_session_labels(state, internal).await
+}
+
+/// Make the labels the server wrote on a session after its launch — its
+/// validated result, its failure reason — DURABLE: written to the launch
+/// parameters every replica reads a session's labels from
+/// ([`ah_local_db::TaskLaunchParamsStore::set_labels`]).
+///
+/// The session store's update keeps them only in this replica's cache, so
+/// without this another replica — or this one after a restart — reads a
+/// session that ended with a result as one that ended without it, and a
+/// `session` operation (or a workflow run's session node) bound to it would
+/// settle `output_missing` (Graph-Workflows GW4: a run survives any replica
+/// stopping).
+async fn persist_session_labels(state: &AppState, internal: &InternalSession) -> ServerResult<()> {
+    let tenant = match internal.session.org_id.as_deref() {
+        Some(org_id) => TenantContext::new(ah_local_db::TenantId::new(org_id).map_err(|err| {
+            ServerError::Internal(format!("session organization is unreadable: {err}"))
+        })?),
+        None => TenantContext::default(),
+    };
+    let labels = serde_json::to_string(&internal.session.task.labels)
+        .map_err(|err| ServerError::Internal(format!("failed to encode session labels: {err}")))?;
+    ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant)
+        .set_labels(&internal.session.id, &labels)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to persist session labels: {err}")))?;
+    Ok(())
 }
 
 /// End a session that never produced a conforming result.
@@ -2093,7 +2138,8 @@ async fn terminate_output_schema_unsatisfied(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))?;
+    persist_session_labels(state, internal).await
 }
 
 pub async fn read_loop_state(
@@ -3722,6 +3768,15 @@ async fn hosted_execution_operation(
     ))
 }
 
+/// The interpreter a `script` operation's executor must run (its pinned
+/// interpreter); `None` for any other kind.
+fn hosted_script_interpreter(stored: &crate::task_operations::StoredOperation) -> Option<&str> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Script {
+        return None;
+    }
+    stored.record.pinned.as_ref()?.interpreter.as_deref()
+}
+
 /// The `<name>@<digest>` a `workflow` operation's executor must register;
 /// `None` for a script, which any `operations.program` executor runs.
 fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
@@ -5025,6 +5080,7 @@ mod tests {
             active_team_id: Some(team_a.as_str().to_string()),
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
+            origin: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -5142,6 +5198,7 @@ mod tests {
             active_team_id: None,
             subject: format!("session:{role}"),
             role: role.to_string(),
+            origin: None,
         }
     }
 
@@ -5233,6 +5290,46 @@ mod tests {
                 "role {role} must be able to record its own session's result"
             );
         }
+    }
+
+    /// A submitted result is DURABLE: another replica's session store — or
+    /// this replica's after a restart — reads it from the session's launch
+    /// parameters, not only from the replica that recorded it. Before GW4 the
+    /// result lived only in the recording replica's cache, so a `session`
+    /// operation read anywhere else settled `output_missing`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submitted_result_is_read_back_by_a_fresh_session_store() {
+        let task_id = "sdk-structured-result-durable";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let sdk = sdk_context(task_id, &tenant, "manager");
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(Some(verdict_schema()), "review")),
+        )
+        .await
+        .expect("spawn");
+        submit_result(
+            Extension(tenant.clone()),
+            Extension(sdk),
+            State(state.clone()),
+            Path(child.id.clone()),
+            Json(serde_json::json!({"findings": []})),
+        )
+        .await
+        .expect("submit");
+        // A store with an empty cache, as another replica (or a restart) has.
+        let fresh = DatabaseSessionStore::new(Arc::clone(&state.db));
+        let sessions = task_sessions_in(&fresh, &tenant, task_id).await.expect("list");
+        let observed = observe_task_sessions_in(&fresh, &sessions).await;
+        assert_eq!(
+            observed.get(&child.id).and_then(|session| session.result.clone()),
+            Some(serde_json::json!({"findings": []})),
+            "the result is read back from durable state"
+        );
     }
 
     /// What DOES bound `submitResult`: the session must belong to the token's

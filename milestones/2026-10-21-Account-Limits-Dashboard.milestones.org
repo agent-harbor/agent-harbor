@@ -8,6 +8,23 @@
   :executive_summary: AL1-AL10, AL11 (REST and CLI manual refresh), AL11b (WebUI Refresh button), AL12 (Claude API collector), AL12b (ChatGPT and Gemini API collectors), AL2c and AL15 partially completed: ah credentials status --refresh reads Claude OAuth, Codex ChatGPT and Gemini CLI accounts from the provider APIs with unattended refresh off; refresh scheduler in device daemons, store, proxy header and usage-body recording, REST/SSE, CLI, WebUI, expiry facts, registry-backed /credentials, selection and wait-out on the store done; just-recipe legs need sudo; live checks pending.
   :END:
 
+  AL39-AL43 (the hub as the source of truth) came from the operator's
+  architecture decision of 2026-10-30, relayed by the subscription campaign's
+  manager: every collection point pushes its limit observations to the
+  central hub, every display surface pulls the fleet-wide view from the hub,
+  and a marked local copy is the fallback when the hub cannot be reached;
+  with it, an =ah account-limits= CLI verb and a native limits page in
+  =ah tui=. Spec § "Hub as the source of truth". The decision is a design
+  change, not a defect, so no issue was filed for it; Open Questions 16-22
+  hold what it left undecided. Specifying it surfaced one doc/behaviour
+  mismatch (the spec said a sync batch carries credential facts; as built it
+  carries windows only), recorded as
+  [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][an issue]]
+  that AL39 closes. They are numbered from AL39 because the
+  subscription-model campaign's AL33-AL38 landed meanwhile: AL39 and AL40
+  deliver its AL33 (the hub source, handed to this campaign), AL42 moves
+  its AL34 verb onto the hub, and AL43 finishes its AL35 page on the hub.
+
 * Introduction
   :PROPERTIES:
   :initiative_goals: For every account in the credential registry (several per provider: Claude, ChatGPT/Codex, Gemini, Grok, Copilot, Cursor and the API-key providers), show each usage-limit window's state and reset time, and each credential's expiry, in one dashboard. Keep that data current through cheap passive recording first, and provider APIs and paced headless browser scraping as fallbacks, never logging in. Merge observations from the workstation, the fleet executors and the remote proxy on the self-hosted server. Serve the data through REST, the CLI, the WebUI and the Electron app, with no secret on any surface.
@@ -69,6 +86,17 @@
     and notifications (AL21). They come last so that they never delay the
     items above. Each depends only on earlier milestones and may be picked
     up whenever capacity allows.
+  - *AL39-AL43, the hub as the source of truth* (operator decision,
+    2026-10-30; spec § "Hub as the source of truth"). The hub's view made
+    complete by the push (AL39: credential facts, the registry roster and
+    device status), then one reader for every surface with the daemon's
+    relay and the marked local fallback (AL40), then the surfaces: WebUI
+    and Electron (AL41), the =ah account-limits= CLI verb (AL42) and the
+    =ah tui= limits page (AL43), which can run in parallel. The push comes
+    first, before any surface reads the hub, because the hub lacks facts,
+    no-data accounts and device state today, and a surface switched first
+    would lose them. AL39 and AL40 together are AL33's delivery; AL42
+    builds on AL34 and AL43 on AL35.
 
   *Queue order (operator re-prioritization, 2026-10-23).* After the Claude
   manual-refresh path (AL11, AL12), the headings below run in this order:
@@ -7601,6 +7629,14 @@
     hub can serve exactly what the daemon serves today and widen it
     afterwards.
 
+*** Delivery (account-limits campaign, 2026-10-30)
+    Designed in spec § "Hub as the source of truth" (operator decision of
+    2026-10-30) and delivered as AL39 (the push made complete: credential
+    facts, the roster, device status) and AL40 (=HubViewReader=, the
+    daemon's relay, the marked local fallback). AL42 and AL43 implement the
+    two seams above over =HubViewReader=. The hub is the open server a
+    device's =credentials.account-limits.sync-server= names.
+
 *** Manual steps required
     None known yet; the hub side is the Self-Hosted-Fleet campaign's, so the
     milestone is wired with that campaign rather than owned here.
@@ -7932,6 +7968,451 @@
     login (the cross-instance adoption of Claude Code 2.1.286+) and that the
     Keychain item is updated rather than replaced — no new prompt from Claude
     Code afterwards, which is what the in-place update is for.
+
+** AL39: Hub view completeness: credential facts, the roster and device status reach the hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL16 AL17 AL25 AL26
+   :prior_milestones: AL6 AL7 AL10
+   :complexity: large
+   :END:
+
+*** Goal
+    Operator decision of 2026-10-30: the hub is the source of truth for every
+    display surface (spec § "Hub as the source of truth", "Push: every
+    collection point to the hub"). Before any surface reads the hub, the hub
+    must hold everything a device daemon's own list holds today, or switching
+    the surfaces would lose data: other devices' credential expiry (as built,
+    AL16 and AL17 push windows only), registry accounts with no reading yet
+    ("no data yet"), and each device's collector state, in-flight refreshes
+    and refresh records. Accepted when, against a real hub process and two
+    real device daemons and an enrolled executor, the hub's list holds every
+    device's facts, the union of the rosters and every device's status, each
+    with its device, and a reading recorded on a device reaches the hub
+    within about one round trip. Closes
+    [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][the batch-payload facts issue]].
+
+*** Status
+    Planned (2026-10-30). Not started.
+
+*** Deliverables
+    - [ ] *Contract.* =AccountLimitObservationsBatch= gains the optional
+      =facts= (=AccountCredentialFactsUpload=, the facts fields without
+      =device_id=, at most 500), =roster= (={accounts: [{account_id, agent,
+      name, created_at_ms?}]}=, at most 2000) and =device_status=
+      (={collectors, refreshing, last_refresh}=) members; the acknowledgement
+      gains =accepted=. =collectors[]=, =refreshing=, =last_refresh= and
+      =last_fallback= gain an optional =device_id=. The SSE
+      =device_status_updated= event. OpenAPI and the TypeScript mirror
+      regenerated. Every addition optional on the wire.
+    - [ ] *Store, both backends.* A migration adds the hub-side tables: the
+      latest roster per =(org_id, device_id)= and the latest device status
+      per =(org_id, device_id)= (no history); facts reuse
+      =account_credential_facts= by =(account_id, device_id)=. A
+      =refreshing= entry not restated for 2 minutes is not served.
+    - [ ] *Ingest.* The batch route and the executor report
+      (=report_executor_observations=) store =facts= under the
+      credential's device in the batch's transaction; the REST route also
+      stores =roster= and =device_status=; a proxy service token's batch
+      carrying any of them is refused =403= and stores nothing; an
+      executor's carrying =roster= or =device_status= is refused
+      =bad_request=.
+    - [ ] *Listing.* The hub's list, one-account route and SSE =snapshot=
+      list exactly the union of the devices' latest rosters when any roster
+      exists (else every account with rows, as today), with
+      =created_at_ms= the earliest stated, every device's facts, and every
+      device's status entries with =device_id=. A daemon fills its own
+      =device_id=.
+    - [ ] *Device sender.* The AL16 worker sends unacknowledged own facts,
+      the roster when it changed or every 10 minutes, and the device status
+      when it changed; it reads =accepted= and reports
+      =sync_status.reason= =hub_partial= when the hub stored none of them.
+      The AL17 executor sender sends its facts.
+    - [ ] *Push on write.* The worker is woken by every local write to the
+      account-limit tables (the store's change notification, debounced 250
+      ms); the 5 s round remains the floor.
+
+*** Verification
+    - test_name: e2e_al39_facts_roster_and_device_status_reach_the_hub
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: A real hub process (=ah server start=, SQLite) and two real device daemons with named keys, as =account_limits_sync.rs= starts them. Daemon A's registry holds =claude:work-a= and =claude:fresh-b= (no reading), with facts (a setup token expiring in 355 days) and a collector row; daemon B's holds =claude:work-a= with OAuth facts. The hub's =GET /api/v1/account-limits= lists exactly both accounts, =fresh-b= with no windows, both devices' facts each with its =device_id=, and A's collector with A's =device_id=; =credential_summary= is computed over both devices.
+      status: pending (not implemented)
+      allowed_mocks: none (real processes and databases); readings and facts are recorded directly through each daemon's store, as in AL16, so no provider is called
+      falsifying_mutation: the worker sends no =roster=: =fresh-b= is not listed on the hub
+    - test_name: e2e_al39_a_reading_reaches_the_hub_on_write_not_on_the_round
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: With the round interval raised to 60 s for the test (a =test-support= override), a reading recorded on daemon A is in the hub's list within 2 s.
+      status: pending (not implemented)
+      allowed_mocks: none
+      falsifying_mutation: the write wake-up removed: the reading waits for the 60 s round and the test times out
+    - test_name: e2e_al39_an_executor_reports_its_credential_facts
+      file: crates/ah-rest-server/tests/account_limits_executor_report.rs
+      description: An enrolled executor's report carrying =facts= over its SVID-authenticated QUIC connection is stored under =executor:<executor id>=; the hub's list shows them for the account; a report carrying =roster= is refused =bad_request= and stores nothing of the batch.
+      status: pending (not implemented)
+      allowed_mocks: none (the real gateway and executor connection of AL17's test)
+    - test_name: test_al39_rosters_device_status_and_pushed_facts_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: On SQLite and PostgreSQL: a roster replaces the device's previous one whole; the listed accounts are the union of the latest rosters, every account with rows when there is none; a replayed facts row is stored once and an older one never replaces a newer one; a device status replaces the previous one and a =refreshing= entry older than 2 minutes is not served.
+      status: pending (not implemented)
+    - test_name: e2e_al39_only_a_device_credential_pushes_roster_facts_and_status
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A proxy service token's batch with =facts=, =roster= or =device_status= is =403= and stores nothing (its windows neither); a named key's is stored under the device its header binds; a GUI token and the WebUI cookie are =403= as for windows.
+      status: pending (not implemented)
+    - test_name: e2e_al39_an_older_hub_is_told_apart
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: Against a hub that ignores the new members (a =test-support= switch that drops them and answers no =accepted=), the daemon keeps pushing windows and its =sync_status.reason= is =hub_partial=.
+      status: pending (not implemented)
+    - test_name: e2e_al39_pushed_members_carry_no_secret
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: Seeded secret byte strings (a token in the credential file, a cookie value, a TOTP seed) appear in no captured batch, executor report, hub response or SSE frame.
+      status: pending (not implemented)
+    - test_name: just test-rust-package ah-cli account_limits_hub_view
+      description: The recipe leg of the hub-view tests.
+      status: pending (not implemented)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on their hub, workstation and one enrolled
+    executor, after deploying the build to all three):
+
+    1. On the workstation, =ah credentials status --json= (the local list);
+       then read the hub's list with the workstation's catalog credential
+       (=ah account-limits --json= once AL42 lands, else =curl= with the
+       named key into a file). Every registry account is on the hub, and
+       each account's facts name the workstation's and the executor's
+       devices.
+    2. Run one prompt with an account on the executor; the hub's list shows
+       the reading under =executor:<id>= within a few seconds.
+    3. Grep the saved hub answer: =grep -ciE 'bearer|sk-|ya29|eyJ|gho_'=
+       prints =0=.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-api-contract/src/account_limits.rs= (=AccountLimitObservationsBatch=, =AccountCredentialFacts=)
+    - =crates/ah-rest-server/src/account_limits/sync.rs= (=SyncWorker=), =crates/ah-cli/src/daemon/account_limits_sync.rs=
+    - =crates/ah-rest-server/src/handlers/account_limits.rs= (=store_ingest_batch=, the list builder), =crates/ah-rest-server/src/enrollment/account_limits.rs=
+    - =crates/ah-cli/tests/account_limits_sync.rs= (the two-daemons-and-hub harness to reuse)
+
+** AL40: The hub-view reader, the daemon's relay and the local fallback
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL39
+   :prior_milestones: AL3 AL16 AL18
+   :complexity: large
+   :END:
+
+*** Goal
+    Operator decision of 2026-10-30, spec § "Pull: every display surface
+    from the hub", "The hub's fleet view API", "Real-time updates", "The
+    local fallback copy" and "Failure modes". One reader pulls the fleet
+    view from the hub for every surface and falls back to the device's local
+    copy, always marked; the device daemon's read routes become a
+    read-through relay to the hub, so REST consumers, the WebUI and the
+    Electron app read the hub with no client change. Accepted when, against
+    a real hub process and a real daemon, the daemon's list is the hub's,
+    stopping the hub turns every answer and the stream into the marked
+    fallback within the timeout, starting it again turns them back, and no
+    fallback answer lacks its mark.
+
+*** Status
+    Planned (2026-10-30). Not started.
+
+*** Deliverables
+    - [ ] *Reader crate.* =crates/ah-account-limits-hub=: =HubViewReader=
+      (=list=, =account=, =history=, =events=) over the hub's routes with a
+      catalog credential (=server_access::resolve_server_access=), a
+      =LocalCopy= trait for the fallback, the =view= object on every
+      answer, the per-reader outage state (serve the fallback at once
+      during an outage and re-probe in the background, 1 s doubling to 30
+      s), =hub-timeout= per request, 45 s of stream silence as a timeout,
+      an 8 MiB answer limit, the =scope: own_device= filter when the copy
+      is older than =fallback-max-age=.
+    - [ ] *Contract.* =AccountLimitsView= (=origin=, =hub=, =as_of_ms=,
+      =hub_unreachable_since_ms=, =reason=, =scope=) on the list, the
+      one-account and history answers and the =snapshot=; the =view= SSE
+      event; the daemon's =refresh_pushed= event. A hub serves
+      ={origin: hub, as_of_ms}=.
+    - [ ] *Relay.* With a =sync-server=, the daemon answers =GET
+      /account-limits=, =/{account_id}=, =/{account_id}/history= and
+      =/events= through its reader: its own catalog credential, never the
+      caller's; only the configured hub; the route's query parameters
+      validated and forwarded, =view=local= kept local; one upstream stream
+      per daemon fanned out to its subscribers, with the daemon's own
+      refresh events merged in; a fresh =snapshot= after every =view=
+      change. Without one, the local store marked =local_only=.
+    - [ ] *Refresh hand-over.* After a manual refresh the daemon wakes the
+      sync worker and sends =refresh_pushed= when the hub acknowledged the
+      refresh's rows (or the push failed).
+    - [ ] *Settings.* =credentials.account-limits.hub-timeout= (default
+      3s) and =fallback-max-age= (default 24h), any scope, in
+      =Configuration.md= and =configuration-keys-inventory.md=; the
+      =sync-server= comment there names the hub.
+
+*** Verification
+    - test_name: e2e_al40_the_daemon_list_is_the_hubs_view
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: A real hub and two real daemons. Daemon B's =GET /api/v1/account-limits= (with its GUI token) equals the hub's list for the same =now_ms= rules, with =view.origin= =hub= and =view.hub= the catalog name; a reading recorded on daemon A appears in B's answer, and in B's SSE stream as =window_updated=, within 3 s, before B's own sync pull could have brought it (B's pull round raised to 60 s for the test).
+      status: pending (not implemented)
+      allowed_mocks: none (real processes and databases; readings recorded through the store)
+      falsifying_mutation: the relay answering from the local store: A's reading is absent from B's answer until B's pull, and the test times out
+    - test_name: e2e_al40_a_stopped_hub_turns_every_read_into_the_marked_fallback
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: The hub is killed. Within =hub-timeout= each read route of daemon B answers 200 with =view.origin= =local_fallback=, =reason= =unreachable=, =hub_unreachable_since_ms= and =as_of_ms= = B's last sync, holding B's local copy; the open stream sends =view= then a =snapshot= of the local copy; a second read answers at once (no second timeout). The hub is restarted on the same port and database; within 30 s the stream sends =view= =hub= and a hub =snapshot=, and the list is the hub's again.
+      status: pending (not implemented)
+      allowed_mocks: none
+      vacuity_guard: the local copy holds at least one row of A's (pulled before the outage) and one of B's, and both are asserted present
+    - test_name: e2e_al40_a_copy_older_than_the_bound_shows_only_this_devices_rows
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: With =fallback-max-age= 1s and the hub stopped, the fallback has =scope= =own_device= and holds only rows whose =device_id= is B's; with the default bound it has =fleet= and A's rows too.
+      status: pending (not implemented)
+    - test_name: e2e_al40_every_failure_has_its_reason
+      file: crates/ah-account-limits-hub/tests/reader_failures.rs
+      description: Against a real =ah-rest-server= hub (=RestHarness=) and a loopback listener that stalls: unreachable port → =unreachable=; a stalled answer → =timeout= after =hub-timeout=; a revoked key → =refused=; a server without the routes → =unsupported=; a 404 for one account is passed on as 404, not a fallback; =--local= equivalent → =local= with =forced_local=; no hub → =local_only=. No reason carries response text.
+      status: pending (not implemented)
+      allowed_mocks: the stalling listener stands in for a hub that accepts and never answers, which a real server cannot be made to do deterministically (external determinism)
+    - test_name: test_al40_no_answer_leaves_the_reader_without_a_view
+      file: crates/ah-account-limits-hub/src/lib.rs
+      description: Property test over the reader's outcomes (hub answer, every failure, forced local, no hub): every list, account, history answer and stream frame sequence the reader yields carries a =view=, and every one whose data came from the local copy has an origin other than =hub=.
+      status: pending (not implemented)
+    - test_name: e2e_al40_the_relay_forwards_no_caller_credential_and_no_target
+      file: crates/ah-rest-server/tests/account_limits_hub_relay.rs
+      description: A recording hub (a real =ah-rest-server= with request capture) sees the daemon's own key on every relayed read, never the caller's GUI token or cookie; a request naming another target (=?hub=, =?url=, a =Host= header) is ignored or refused; an answer above 8 MiB is refused and served as =unavailable= fallback.
+      status: pending (not implemented)
+      allowed_mocks: none
+    - test_name: e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: A manual refresh on daemon B against the fixture provider (=ah-cred-test-server=) yields =refresh_finished= then =refresh_pushed= =acked: true=, after which the hub's list holds the reading; with the hub stopped, =refresh_pushed= =acked: false=.
+      status: pending (not implemented)
+      allowed_mocks: the fixture provider of =ah-cred-test-server= (spec § Tests and fixtures: no real accounts, external determinism, blast radius)
+    - test_name: e2e_al40_relayed_and_fallback_answers_carry_no_secret
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: Seeded secret byte strings, the hub's API key among them, appear in no relayed answer, fallback answer, SSE frame or daemon log line.
+      status: pending (not implemented)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, hub and workstation on the new build):
+
+    1. Open the WebUI on the workstation: the header says "Fleet view from
+       hub <name> · live", and an account used only on an executor shows its
+       reading.
+    2. Stop the hub (=systemctl stop ah-fleet-hub= or its equivalent): within
+       a few seconds the page shows the warning banner with the hub's name and
+       the copy's time; start it again and the banner goes.
+    3. Note the time the list takes to open with the hub on the operator's
+       network (expected: tens of milliseconds over a tailnet) for the
+       latency expectation in the spec.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/server_access.rs= (=resolve_server_access=)
+    - =crates/ah-rest-server/src/handlers/account_limits.rs= (the four read handlers, the SSE stream)
+    - =crates/ah-local-db/src/account_limit_changes.rs= (change detection, the write wake-up of AL39)
+    - =crates/ah-rest-server/src/account_limits/sync.rs= (=sync_status=, the backoff to reuse)
+
+** AL41: WebUI and Electron on the hub view
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL40 AL28 AL21
+   :complexity: medium
+   :END:
+
+*** Goal
+    Spec § WebUI dashboard, "The view line (AL41)", and § Electron app, "On
+    the hub view (AL41)". The page's data already comes from the hub after
+    AL40; this milestone makes the page and the app say where it comes from,
+    shows every device's refresh state, and keeps the notifications sound
+    across origin switches. Accepted when the page renders the view line for
+    each origin and the fallback as a banner that cannot be mistaken for the
+    hub's view, and an origin switch never notifies.
+
+*** Status
+    Planned (2026-10-30). Not started.
+
+*** Deliverables
+    - [ ] *View model.* =toViewLine= in =account-limits-vm.ts= words each
+      origin, reason and scope (spec § "The local fallback copy"), with a
+      tone (=info= for =hub= and =local_only=, =warning= for
+      =local_fallback= and =local=); =applyView= and =applyDeviceStatus=;
+      the refresh line names the device that refreshed.
+    - [ ] *Component.* The header line, the warning banner
+      (=role="status"=) replaced in place on a =view= event; the AL16 sync
+      line only when this device's push fails; the Refresh outcome waits
+      for =refresh_pushed=.
+    - [ ] *Electron.* =account-limits-notifications.ts= treats the
+      =snapshot= after a =view= change as a baseline; notifications for
+      readings of other devices (the relayed fleet stream).
+    - [ ] *TypeScript client.* =AccountLimitsView=, the =view=,
+      =device_status_updated= and =refresh_pushed= events in
+      =js-libs/rest-client=.
+
+*** Verification
+    - test_name: account-limits view model words every view origin (AL41)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: =toViewLine= for =hub=, =local_fallback= (=fleet= and =own_device=, each reason), =local= and =local_only=; no wording of a fallback reads like the hub's; a list without =view= reads as =local=.
+      status: pending (not implemented)
+    - test_name: AccountLimitsDashboard view banner (AL41)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The banner appears on a =view= event to =local_fallback= with the hub's name and the copy's time, is a status region, and goes on =view= =hub=; =device_status_updated= marks another device's refresh.
+      status: pending (not implemented)
+    - test_name: account limits page follows the hub and its fallback
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: Playwright against a real daemon and a real hub (the =start-servers.sh= harness extended with a hub process): the page shows the hub's view, the banner when the hub is stopped, and the hub's view again when it is restarted.
+      status: pending (not implemented)
+      allowed_mocks: none (real daemon, real hub, real browser)
+    - test_name: account limits notifications ignore an origin switch
+      file: electron-app/tests/account-limits.spec.ts
+      description: A pinned account limited before a hub outage and available in the fallback's =snapshot= does not notify; a reading from another device that crosses 90 % does, once.
+      status: pending (not implemented)
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's desktop app, pin an account, use it to its
+    limit on an executor, and check the notification; stop the hub and check
+    the banner on the dashboard page.
+
+*** Modules to Study & Entry Points
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=toSyncLine=, =stateFromList=)
+    - =webui/app/src/components/portal/AccountLimitsDashboard.tsx=
+    - =electron-app/src/main/account-limits-notifications.ts=
+
+** AL42: The ah account-limits CLI verb, and ah credentials status on the hub view
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL40 AL28 AL34
+   :prior_milestones: AL4 AL4b AL11 AL18
+   :complexity: medium
+   :END:
+
+*** Goal
+    Operator decision of 2026-10-30: the account limits must be obtainable
+    from the CLI, from the hub. Spec § CLI, "=ah account-limits=" and
+    "Transport from AL42", and =specs/CLI/account-limits.md=. Accepted when
+    =ah account-limits= prints the hub's fleet view in the WebUI table's
+    columns and default order, keeping AL34's form (=[ACCOUNT]=,
+    =--history <WINDOW>=, =--watch=, =--json=, =--refresh=) and adding
+    =--local=, =--no-fallback= and =--hub=, the exit statuses of the page,
+    and =ah credentials status= reads the hub through the same reader. The
+    table's divergence from =ah credentials status= is Open Question 22.
+
+*** Status
+    Planned (2026-10-30). Not started.
+
+*** Deliverables
+    - [ ] AL34's =DaemonConnection= seam implemented over =HubViewReader=,
+      so =ah account-limits= (the table, =ACCOUNT=, =ACCOUNT --history=) and
+      =ah credentials status= read the hub; its =LocalCopy= the daemon's
+      routes with =view=local=, else the daemon database read-only through
+      the REST server's own list and history readers.
+    - [ ] The table (ACCOUNT, 5H, WEEKLY, RESETS, BANKABLE, DATA), the
+      =under= / =over= / =full= words from =ah_account_limits::pacing='s
+      =expected_fraction=, =--sort= with the WebUI's orders (default
+      =underutilization=, the pacing order at the command's clock), the
+      width fitting in the WebUI's collapse order.
+    - [ ] =--hub= (a catalog name; a URL exits 2), =--local=,
+      =--no-fallback=, =--hub-timeout=; the fallback line on stderr; exit
+      statuses 0, 1, 2, 3, 4; =--watch= over the hub's stream (NDJSON with
+      =--json=), redrawn every second.
+    - [ ] =ah credentials status= on the reader: the hub first, the
+      existing daemon-or-database path as the marked fallback (exit 3), the
+      new flags, =--refresh= waiting for =refresh_pushed= before it reads
+      the hub, =--history= from the hub.
+    - [ ] Clap help text matching =specs/CLI/account-limits.md=; shell
+      completion.
+
+*** Verification
+    - test_name: e2e_al42_account_limits_lists_the_fleet_from_the_hub
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: A real hub and two real daemons with invented accounts. =ah account-limits --json= on device B equals the hub's list plus =view.origin= =hub=; the table lists A's and B's accounts in the underutilization order of the shared pacing vectors, with =under=, =over= and =full= where the vectors put them, and exits 0. B's daemon is stopped first, to show the command needs no daemon.
+      status: pending (not implemented)
+      allowed_mocks: none (real processes and databases; readings recorded through the store)
+      falsifying_mutation: the table sorted by account id: the order assertion fails
+    - test_name: e2e_al42_the_cli_falls_back_marked_and_exits_3
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: With the hub stopped, =ah account-limits= prints the local copy, the fallback line on stderr naming the hub and the copy's time, and exits 3; =--json= has =view.origin= =local_fallback=; =--no-fallback= prints nothing and exits 4; =--local= prints the copy and exits 0; =--hub https://example.com= exits 2; with no hub configured, exit 0 and the no-hub line.
+      status: pending (not implemented)
+    - test_name: e2e_al42_watch_follows_the_hub_and_its_outage
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: =ah account-limits --watch --json= prints =snapshot= with =view= =hub=, a =window_updated= for a reading recorded on daemon A, then =view= =local_fallback= and a =snapshot= when the hub is stopped; Ctrl-C (SIGINT) exits 0.
+      status: pending (not implemented)
+    - test_name: e2e_al42_credentials_status_reads_the_hub_and_refreshes_through_the_daemon
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: =ah credentials status --json= on B lists A's facts (from the hub); =--refresh claude:work-a= against the fixture provider waits for =refresh_pushed= and prints the refreshed reading as the hub holds it; =--history 5h= lists A's and B's readings from the hub.
+      status: pending (not implemented)
+      allowed_mocks: the fixture provider of =ah-cred-test-server= for the refresh (spec § Tests and fixtures)
+    - test_name: e2e_al42_cli_output_carries_no_secret
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: Seeded secrets, the hub's API key among them, appear in no stdout, stderr or =--json= output of any form (the table, ACCOUNT, --history), in either origin.
+      status: pending (not implemented)
+    - test_name: the_account_limits_help_matches_the_cli_spec
+      file: crates/ah-cli/src/account_limits.rs
+      description: The clap help's synopsis and options equal the blocks in =specs/CLI/account-limits.md=.
+      status: pending (not implemented)
+
+*** Manual steps required
+    NEEDS-LIVE: on the workstation, =ah account-limits= and =ah account-limits
+    --watch= with the hub up, then with it stopped (the line and =echo $?=
+    printing 3), and =ah account-limits --json | grep -ciE
+    'bearer|sk-|ya29|eyJ|gho_'= printing =0=.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/credentials/= (=status=, its offline reader and watch loop)
+    - =crates/ah-account-limits/src/pacing.rs= and =tests/fixtures/pacing/vectors.json=
+    - =specs/CLI/account-limits.md=, =specs/CLI/credentials.md= § =ah credentials status=
+
+** AL43: The ah tui limits page, live from the hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL40 AL28 AL35
+   :complexity: medium
+   :END:
+
+*** Goal
+    Operator decision of 2026-10-30: the =ah tui= dashboard gets its own
+    limits page with real-time data pulled from the hub. Spec § "TUI limits
+    page". Accepted when the page shows the WebUI dense table's columns in
+    the 5-hour underutilization order, follows the hub's stream, and marks
+    the fallback in its header.
+
+*** Status
+    Planned (2026-10-30). Not started.
+
+*** Deliverables
+    - [ ] AL35's page (=ah_tui::account_limits=) made reachable (Model,
+      ViewModel, View per =TUI-Testing-Architecture.md=, the modal plumbing
+      AL35 names): the header button "Limits",
+      =keys:open-account-limits= with its default binding recorded in
+      =TUI-Keyboard-Shortcuts.md=, =keys:dismiss-overlay= back.
+    - [ ] AL35's =AccountLimitsApi= implemented over =HubViewReader= (the
+      =sync-server= hub; the local copy as for the CLI), the hub's stream
+      applied in place, the reader's reconnect backoff.
+    - [ ] The columns, the bars with the =│= ideal-burn marker and the
+      =under= / =over= / =full= words, the collapse order, the one-open row
+      detail, the sort key cycling the WebUI's orders (persisted with the
+      TUI's per-user state), the one-second tick.
+    - [ ] The view line in the page's header, warning style plus words for
+      the fallback.
+
+*** Verification
+    - test_name: tui_al43_limits_page_renders_the_dense_table_in_pacing_order
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Golden =TestBackend= frames at 160, 100 and 70 columns from a scenario of contract-typed list and events: the columns, the pacing order of the shared vectors, the marker and words, and the collapse order.
+      status: pending (not implemented)
+      allowed_mocks: the scenario-driven REST client of =TUI-Testing-Architecture.md= for rendering only (fake time makes the countdown frames deterministic); the data path is tested against a real hub below
+    - test_name: e2e_al43_limits_page_follows_the_hub_and_marks_the_fallback
+      file: crates/ah-tui/tests/account_limits_page_hub.rs
+      description: The page's model fed by a real =HubViewReader= against a real hub process and a real daemon: a reading recorded on another daemon appears within 3 s; stopping the hub puts the fallback line, with the hub's name and the copy's time, in the header; restarting it removes it.
+      status: pending (not implemented)
+      allowed_mocks: none (real processes)
+    - test_name: tui_al43_limits_page_frames_carry_no_secret
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Seeded secrets in the scenario's credential fields never reach a rendered frame.
+      status: pending (not implemented)
+
+*** Manual steps required
+    NEEDS-LIVE: in =ah tui= on the workstation, open the limits page, compare
+    it with the WebUI dashboard side by side (same rows, same order), and
+    stop the hub to see the header line change.
+
+*** Modules to Study & Entry Points
+    - =specs/TUI-PRD.md= § Simplified Task-Centric Layout (the header buttons), § Scheduled Tasks View (a page added to the dashboard)
+    - =specs/TUI-Testing-Architecture.md=, =crates/ah-tui-test=
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (the dense table's rules to mirror)
 
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.

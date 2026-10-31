@@ -636,7 +636,24 @@ Whether `ah credentials status` keeps its limits table once this verb exists is
 open (AL34's manual step); until it is settled both are served, from one
 implementation.
 
+☐ Planned (AL42, operator decision of 2026-10-30): the verb reads the fleet view
+from the hub, with a marked local fallback, gains the hub options, and prints
+the WebUI dashboard's dense table in the WebUI's default order. Its full
+command surface is [account-limits.md](account-limits.md).
+
 ### ah credentials status
+
+> ☐ **Planned (AL42, operator decision of 2026-10-30).** The fleet view has its
+> own read verb, [`ah account-limits`](account-limits.md), with the WebUI
+> dashboard's columns and order. This command stays the credential-centric view
+> (badges, `--refresh`, `--history`), and both read the **hub** first: from
+> AL42 a plain read goes to the hub with the catalog entry's credential, the
+> daemon-or-database path below becomes the marked local fallback (stderr line,
+> exit status 3), and the command gains `--hub <NAME>`, `--local` and
+> `--no-fallback` with the meanings of
+> [account-limits.md § Hub selection and the local copy](account-limits.md#hub-selection-and-the-local-copy).
+> `--refresh` still asks the local daemon and reads the hub once the refreshed
+> rows reached it (Account-Limits-Dashboard.md § CLI, "Transport from AL42").
 
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]

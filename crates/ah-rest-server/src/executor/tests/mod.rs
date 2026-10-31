@@ -4409,6 +4409,7 @@ async fn the_agent_path_claims_exclusively_and_refuses_an_operations_execution_s
         stored_revision: None,
         execution_report: None,
         effect_nonce: None,
+        nesting: Vec::new(),
     };
     ah_local_db::TaskOperationStore::new(db.as_ref(), &tenant)
         .insert(&operation.to_row().map_err(anyhow::Error::msg)?, 16)

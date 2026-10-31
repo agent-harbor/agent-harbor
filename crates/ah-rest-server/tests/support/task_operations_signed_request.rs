@@ -430,6 +430,7 @@ fn operation_row(
         stored_revision: None,
         execution_report: None,
         effect_nonce: None,
+        nesting: Vec::new(),
     };
     stored.push_event(OperationEventKind::IntentRecorded, at, None, None, None);
     stored.record.status = status;

@@ -72,6 +72,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
+
+use private_tmux::{PrivateTmux, tmux_available};
+
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longer than the recorder's double-ESC confirmation window (1 s), so an
 /// Esc typed after another one is a single press again.
@@ -96,67 +101,28 @@ impl TestLog {
     }
 }
 
-/// A private tmux server: its own socket name and `TMUX_TMPDIR`, no
-/// configuration, killed on drop.
-struct TmuxServer {
-    socket: String,
-    tmpdir: PathBuf,
+/// The shared private tmux server (`common/private_tmux.rs`: its own socket
+/// and `TMUX_TMPDIR`, no configuration, killed on drop or when the test
+/// process dies), with the pasting and logged waits these tests use.
+struct TmuxServer(PrivateTmux);
+
+impl std::ops::Deref for TmuxServer {
+    type Target = PrivateTmux;
+
+    fn deref(&self) -> &PrivateTmux {
+        &self.0
+    }
 }
 
 impl TmuxServer {
-    fn command(&self) -> Command {
-        let mut command = Command::new("tmux");
-        command
-            .env("TMUX_TMPDIR", &self.tmpdir)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .args(["-L", &self.socket, "-f", "/dev/null"]);
-        command
-    }
-
     fn start(root: &Path, label: &str, shell_command: &str) -> Self {
-        let tmpdir = root.join("tmux");
-        std::fs::create_dir_all(&tmpdir).expect("tmux dir");
-        let server = Self {
-            socket: format!("ahux-{label}-{}", std::process::id()),
-            tmpdir,
-        };
-        let status = server
-            .command()
-            .args(["new-session", "-d", "-s", "t", "-x", "140", "-y", "40"])
-            .arg(shell_command)
-            .status()
-            .expect("run tmux new-session");
-        assert!(status.success(), "start the private tmux server");
-        server
-    }
-
-    fn screen(&self) -> String {
-        let output = self
-            .command()
-            .args(["capture-pane", "-p", "-t", "t"])
-            .output()
-            .expect("tmux capture-pane");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    fn keys(&self, keys: &[&str]) {
-        let status = self
-            .command()
-            .args(["send-keys", "-t", "t"])
-            .args(keys)
-            .status()
-            .expect("tmux send-keys");
-        assert!(status.success(), "tmux send-keys {keys:?}");
-    }
-
-    fn type_text(&self, text: &str) {
-        let status = self
-            .command()
-            .args(["send-keys", "-t", "t", "-l", text])
-            .status()
-            .expect("tmux send-keys -l");
-        assert!(status.success(), "tmux send-keys -l");
+        Self(PrivateTmux::start_running(
+            &root.join("tmux"),
+            label,
+            &[shell_command],
+            140,
+            40,
+        ))
     }
 
     /// Paste `text` as a terminal does: bracketed when the application in the
@@ -237,19 +203,6 @@ impl TmuxServer {
             log.path.display()
         );
     }
-}
-
-impl Drop for TmuxServer {
-    fn drop(&mut self) {
-        let _ = self.command().arg("kill-server").status();
-    }
-}
-
-fn tmux_available() -> bool {
-    Command::new("tmux")
-        .arg("-V")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 /// The agent binary under test: `binary_env`, else `name` on `PATH`.

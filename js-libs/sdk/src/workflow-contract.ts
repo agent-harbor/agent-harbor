@@ -25,6 +25,8 @@ export const OPERATIONS_CONTRACT_VERSION = 1;
 export const WORKFLOW_GRAPH_SCHEMA_VERSION = 1;
 /** The registry revision contract version this SDK reads. */
 export const WORKFLOW_REGISTRY_CONTRACT_VERSION = 1;
+/** The workflow-run contract version this SDK writes (GW4). */
+export const WORKFLOW_RUN_CONTRACT_VERSION = 1;
 
 // ---------------------------------------------------------------------------
 // Capability negotiation
@@ -49,6 +51,12 @@ export interface SdkContracts {
   operations: { versions: number[]; kinds: OperationKind[]; lifecycle: string[] };
   workflowGraph: { schemaVersions: number[]; nodeKinds: string[]; expressionOperators: string[] };
   workflowRegistry: { versions: number[] };
+  /**
+   * Durable workflow-graph runs (GW4). Absent on a server that predates them.
+   * `builtinGates` are the completion gates the server evaluates itself
+   * (`review`); any other `commandGate` names a registered workflow command.
+   */
+  workflowRuns?: { versions: number[]; lifecycle: string[]; builtinGates: string[] };
 }
 
 // ---------------------------------------------------------------------------
@@ -442,6 +450,9 @@ export const CONTRACT_ERROR_CODES = [
   'wait_timed_out',
   'event_buffer_full',
   'not_registered',
+  'run_not_found',
+  'condition_unknown',
+  'completion_gate_unmet',
 ] as const;
 
 export type ContractErrorCode = (typeof CONTRACT_ERROR_CODES)[number];
@@ -621,4 +632,222 @@ export interface WorkflowRevision {
   publishedAt: string;
   publishedBy?: string;
   provenance?: { authoringSessionId?: string; campaignFingerprint?: string; sourcePath?: string };
+}
+
+// ---------------------------------------------------------------------------
+// Workflow runs (GW4) — mirror of `crates/ah-rest-api-contract/src/workflow_run.rs`
+// ---------------------------------------------------------------------------
+
+/** `POST /tasks/{taskId}/workflow-runs`. */
+export interface StartWorkflowRunRequest {
+  contractVersion: number;
+  /** The caller's stable name for this run within the task. */
+  key: string;
+  /** The raw definition; the server validates it against `assets`. */
+  definition: unknown;
+  /** Asset path → UTF-8 bytes of every asset the definition lists. */
+  assets?: Record<string, string>;
+  input?: unknown;
+}
+
+/** Where a run has got to. `blocked` is settled but not terminal. */
+export type WorkflowRunStatus = 'running' | 'blocked' | 'succeeded' | 'failed' | 'cancelled';
+
+export const TERMINAL_WORKFLOW_RUN_STATUSES: readonly WorkflowRunStatus[] = [
+  'succeeded',
+  'failed',
+  'cancelled',
+];
+
+/** Terminal, or blocked: what a run wait returns on. */
+export function isSettledWorkflowRunStatus(status: WorkflowRunStatus): boolean {
+  return status === 'blocked' || TERMINAL_WORKFLOW_RUN_STATUSES.includes(status);
+}
+
+export type NodeInstanceStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled'
+  | 'blocked'
+  | 'deferred';
+
+/** One loop frame an instance runs in. */
+export type InstanceFrame =
+  | { loop: 'iteration'; node: string; iteration: number }
+  | { loop: 'item'; node: string; key: string };
+
+export interface BudgetShortfall {
+  unit: string;
+  remaining?: number;
+  reserved: number;
+  available?: number;
+  required: number;
+}
+
+/** Why a run is blocked. */
+export interface RunBlocker {
+  code: ContractErrorCode;
+  detail: string;
+  nodeId?: string;
+  instanceId?: string;
+  budget?: BudgetShortfall;
+}
+
+export interface RunLineageEntry {
+  taskId: string;
+  runId: string;
+  nodeId: string;
+  instanceId: string;
+}
+
+export interface RoundRecord {
+  round: number;
+  repeatNode?: string;
+  repeatInstance?: string;
+  iteration?: number;
+  startedAt: string;
+  settledAt?: string;
+  status?: NodeInstanceStatus;
+}
+
+export interface RunBudgets {
+  iterationsUsed: number;
+  maxIterations?: number;
+  runningOperations: number;
+  maxConcurrency?: number;
+  costTokensUsed?: number;
+  maxCostTokens?: number;
+  deadline?: string;
+}
+
+export interface UncountedReviewerEvidence {
+  instanceId: string;
+  nodeId: string;
+  status: NodeInstanceStatus;
+  reason: string;
+}
+
+export interface ReviewGateEvidence {
+  round?: number;
+  cleanReviewers: string[];
+  dirtyReviewers: string[];
+  uncountedReviewers: UncountedReviewerEvidence[];
+  requiredCleanReviewers: number;
+}
+
+export interface CompletionEvidence {
+  /** `none`, `outputPredicate` or `commandGate` (`output` while the output is unknown). */
+  policy: string;
+  gate?: string;
+  passed?: boolean;
+  detail: string;
+  review?: ReviewGateEvidence;
+  gateInstance?: string;
+}
+
+export type RunEventKind =
+  | 'run_started'
+  | 'round_started'
+  | 'round_settled'
+  | 'instance_materialized'
+  | 'instance_admitted'
+  | 'instance_settled'
+  | 'decision_recorded'
+  | 'budget_exhausted'
+  | 'blocked'
+  | 'unblocked'
+  | 'gate_evaluated'
+  | 'cancel_requested'
+  | 'run_settled';
+
+export interface RunEvent {
+  seq: number;
+  at: string;
+  kind: RunEventKind;
+  instanceId?: string;
+  nodeId?: string;
+  detail?: string;
+}
+
+/** The durable run resource. */
+export interface WorkflowRunRecord<O = unknown> {
+  contractVersion: number;
+  id: string;
+  taskId: string;
+  key: string;
+  definitionDigest: string;
+  definition: WorkflowDefinition;
+  requestDigest: string;
+  status: WorkflowRunStatus;
+  revision: number;
+  input: unknown;
+  /** Present ONLY when the run succeeded. */
+  output?: O;
+  error?: ContractErrorBody;
+  blockers?: RunBlocker[];
+  lineage?: RunLineageEntry[];
+  depth: number;
+  rounds: RoundRecord[];
+  budgets: RunBudgets;
+  completion?: CompletionEvidence;
+  events: RunEvent[];
+  createdBy: { role: string; subject: string };
+  createdAt: string;
+  updatedAt: string;
+  settledAt?: string;
+}
+
+/** One materialized node instance. */
+export interface NodeInstanceRecord {
+  id: string;
+  runId: string;
+  nodeId: string;
+  kind: string;
+  path: string;
+  frames?: InstanceFrame[];
+  parentId?: string;
+  round: number;
+  iteration?: number;
+  itemKey?: string;
+  attempt: number;
+  status: NodeInstanceStatus;
+  operationId?: string;
+  sessionId?: string;
+  input?: unknown;
+  result?: unknown;
+  error?: ContractErrorBody;
+  decision?: unknown;
+  state?: unknown;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  settledAt?: string;
+}
+
+/**
+ * The graph schema version a run's node instances are a projection of: the
+ * task graph scheduler's versioned node union (version 1 is the legacy,
+ * session-only graph `putGraph` accepts and `readGraph` returns).
+ */
+export const WORKFLOW_RUN_GRAPH_SCHEMA_VERSION = 2;
+
+/** A run and every node instance it materialized, in materialization order. */
+export interface WorkflowRunView<O = unknown> {
+  graphSchemaVersion: number;
+  run: WorkflowRunRecord<O>;
+  nodes: NodeInstanceRecord[];
+}
+
+export interface StartWorkflowRunResponse<O = unknown> {
+  disposition: 'created' | 'existing';
+  graphSchemaVersion: number;
+  run: WorkflowRunRecord<O>;
+  nodes: NodeInstanceRecord[];
+}
+
+export interface WorkflowRunList {
+  runs: WorkflowRunRecord[];
 }

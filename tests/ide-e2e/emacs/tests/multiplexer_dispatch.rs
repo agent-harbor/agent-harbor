@@ -9,6 +9,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[path = "../../../../crates/ah-cli/tests/common/private_tmux.rs"]
+mod private_tmux;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -50,7 +53,10 @@ async fn scenario_emacs_open_new_instance_tmux_inner(harness: &mut ScenarioHarne
     let error_path = harness.evidence_dir().join("emacs-error.txt");
     let result_path = harness.evidence_dir().join("emacs-mux-result.json");
     let elisp = harness.evidence_dir().join("emacs-mux.el");
-    let socket = format!("ah-m18-emacs-{}", std::process::id());
+    // A test socket name, and the owner watchdog on the server below
+    // (`private_tmux.rs`): the server daemonizes, so a killed test would
+    // otherwise leave it, and Emacs in it, running.
+    let socket = private_tmux::test_socket_name("emacs");
     let session = format!("ah-m18-emacs-{}", std::process::id());
     let tmux_tmp = tmp_dir.join("tmux-emacs");
     std::fs::create_dir_all(&tmux_tmp)?;
@@ -95,6 +101,7 @@ async fn scenario_emacs_open_new_instance_tmux_inner(harness: &mut ScenarioHarne
             "idle",
             "sleep 120",
         ])
+        .args(private_tmux::owner_watchdog_args())
         .status()
         .context("starting tmux fixture")?;
     if !status.success() {

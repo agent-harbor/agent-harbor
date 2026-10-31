@@ -823,6 +823,17 @@ filter = 'package(=ah-rest-server) & binary(=gw_script_action_wait) & (test(=e2e
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Graph-Workflows GW4's verification and its two supporting scenarios run real
+# server and executor replicas over one database, real scripts and registered
+# commands, and real restarts: replicas are started fresh after each stop, and
+# the nested-path test creates graphDepth + 1 tasks with runs. About 15 s on an
+# idle host; under the full `just test-rust` load the replica start-ups stretch
+# it past the 60 s default wall. Every wait inside carries its own bounded
+# deadline, so a genuine hang still fails.
+filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
