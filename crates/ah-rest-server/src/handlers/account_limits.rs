@@ -1330,7 +1330,7 @@ async fn relay_events(
     sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
 ) -> ServerResult<Sse<AccountLimitsEventStream>> {
     let (shared, frames, snapshot) = relay.subscribe(&query).await?;
-    let feed = RelayFeed {
+    let mut feed = RelayFeed {
         state,
         org_id,
         relay,
@@ -1339,9 +1339,13 @@ async fn relay_events(
         frames,
         refresh_events,
         sync_events,
+        views: crate::account_limits::relay::SubscriberViews::default(),
+        pending: VecDeque::new(),
     };
+    feed.queue(StreamFrame::Snapshot(snapshot));
     let first = feed
-        .encode(StreamFrame::Snapshot(snapshot))
+        .pending
+        .pop_front()
         .ok_or_else(|| ServerError::Internal("encode the snapshot".to_string()))?;
     let updates = futures::stream::unfold(feed, |mut feed| async move {
         let event = feed.next_event().await?;
@@ -1364,28 +1368,31 @@ struct RelayFeed {
     frames: Receiver<StreamFrame>,
     refresh_events: Option<Receiver<RefreshEvent>>,
     sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
+    /// What this subscriber has been told of the view: the shared upstream's
+    /// own `view` events follow the upstream's history, not this
+    /// subscriber's, whose first snapshot came from a list read.
+    views: crate::account_limits::relay::SubscriberViews,
+    /// Events ready to send (a `view` and its `snapshot`).
+    pending: VecDeque<Event>,
 }
 
 impl RelayFeed {
     /// The next event; `None` ends the stream (the upstream task ended).
     async fn next_event(&mut self) -> Option<Event> {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
             tokio::select! {
                 frame = self.frames.recv() => match frame {
-                    Ok(frame) => {
-                        if let Some(event) = self.encode(frame) {
-                            return Some(event);
-                        }
-                    }
+                    Ok(frame) => self.queue(frame),
                     // A subscriber that fell behind is sent the whole view
                     // again instead of the frames it missed.
                     Err(RecvError::Lagged(_)) => {
                         if let Ok(snapshot) =
                             self.relay.reader().list(&self.query, ReadMode::Hub).await
                         {
-                            if let Some(event) = self.encode(StreamFrame::Snapshot(snapshot)) {
-                                return Some(event);
-                            }
+                            self.queue(StreamFrame::Snapshot(snapshot));
                         }
                     }
                     Err(RecvError::Closed) => return None,
@@ -1410,6 +1417,16 @@ impl RelayFeed {
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => self.sync_events = None,
                 },
+            }
+        }
+    }
+
+    /// Queue `frame` for this subscriber, preceded by a `view` when it
+    /// changes the view this subscriber was last told.
+    fn queue(&mut self, frame: StreamFrame) {
+        for frame in self.views.frames(frame) {
+            if let Some(event) = self.encode(frame) {
+                self.pending.push_back(event);
             }
         }
     }

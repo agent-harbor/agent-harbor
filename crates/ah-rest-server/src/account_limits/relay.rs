@@ -204,6 +204,54 @@ impl HubRelay {
     }
 }
 
+/// What one subscriber of a shared stream has been told of the view
+/// (spec § "Real-time updates": a `view` event whenever the view changes,
+/// followed by a `snapshot`). The shared upstream sends `view` when *its*
+/// view changes, but a subscriber's first snapshot comes from a list read,
+/// which can differ from the upstream's (the hub fails between the two), so
+/// each subscriber's sequence is kept here: a snapshot whose view differs
+/// from the last one this subscriber was told is preceded by a `view`, and a
+/// `view` it already holds is not repeated.
+#[derive(Default)]
+pub(crate) struct SubscriberViews {
+    last: Option<ah_rest_api_contract::AccountLimitsView>,
+}
+
+impl SubscriberViews {
+    /// The frames to send this subscriber for `frame`, in order.
+    pub(crate) fn frames(&mut self, frame: StreamFrame) -> Vec<StreamFrame> {
+        match frame {
+            StreamFrame::View(view) => {
+                if self.last.as_ref().is_some_and(|last| same_view(last, &view)) {
+                    return Vec::new();
+                }
+                self.last = Some(view.clone());
+                vec![StreamFrame::View(view)]
+            }
+            StreamFrame::Snapshot(snapshot) => {
+                let view = snapshot.view().clone();
+                let mut frames = Vec::with_capacity(2);
+                if self.last.as_ref().is_some_and(|last| !same_view(last, &view)) {
+                    frames.push(StreamFrame::View(view.clone()));
+                }
+                self.last = Some(view);
+                frames.push(StreamFrame::Snapshot(snapshot));
+                frames
+            }
+            frame => vec![frame],
+        }
+    }
+}
+
+/// Whether two views are the same for a subscriber: the origin, the reason,
+/// the scope and the hub (a newer `as_of_ms` is not a change).
+fn same_view(
+    a: &ah_rest_api_contract::AccountLimitsView,
+    b: &ah_rest_api_contract::AccountLimitsView,
+) -> bool {
+    a.origin == b.origin && a.reason == b.reason && a.scope == b.scope && a.hub == b.hub
+}
+
 /// A reader error as the route answers it.
 pub(crate) fn read_error(error: ah_account_limits_hub::ReadError) -> ServerError {
     match error {
@@ -403,6 +451,60 @@ mod tests {
             agent: Some(format!("al40-agent-{n}")),
             ..AccountLimitsQuery::default()
         }
+    }
+
+    /// Milestone AL40 (review): each subscriber is told every change of the
+    /// view it holds. Its first snapshot can differ from the shared
+    /// upstream's (the hub failed between the list read and the upstream's
+    /// own snapshot), and the upstream sends no `view` for that, so a
+    /// snapshot of another view is preceded by one; a `view` the subscriber
+    /// already holds is not repeated.
+    #[tokio::test]
+    async fn each_subscriber_is_told_every_view_change() {
+        let relay = relay();
+        let reader = relay.reader();
+        let query = AccountLimitsQuery::default();
+        let only = reader.list(&query, ReadMode::Hub).await.expect("local_only");
+        let local = reader.list(&query, ReadMode::Local).await.expect("local");
+        let names = |frames: Vec<StreamFrame>| -> Vec<(&'static str, String)> {
+            frames
+                .iter()
+                .map(|frame| {
+                    let origin = match frame {
+                        StreamFrame::View(view) => view.origin.clone(),
+                        StreamFrame::Snapshot(list) => list.view().origin.clone(),
+                        _ => String::new(),
+                    };
+                    (frame.event_name(), origin)
+                })
+                .collect()
+        };
+        let mut views = SubscriberViews::default();
+        assert_eq!(
+            names(views.frames(StreamFrame::Snapshot(only.clone()))),
+            [("snapshot", "local_only".to_string())],
+            "the first snapshot needs no view"
+        );
+        assert_eq!(
+            names(views.frames(StreamFrame::Snapshot(local.clone()))),
+            [
+                ("view", "local".to_string()),
+                ("snapshot", "local".to_string())
+            ],
+            "a snapshot of another view is announced"
+        );
+        assert!(
+            views.frames(StreamFrame::View(local.view().clone())).is_empty(),
+            "a view the subscriber holds is not repeated"
+        );
+        assert_eq!(
+            names(views.frames(StreamFrame::View(only.view().clone()))),
+            [("view", "local_only".to_string())]
+        );
+        assert_eq!(
+            names(views.frames(StreamFrame::Snapshot(only))),
+            [("snapshot", "local_only".to_string())]
+        );
     }
 
     /// Milestone AL40: subscribers' queries come from the daemon's callers,
