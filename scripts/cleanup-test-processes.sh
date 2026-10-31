@@ -969,8 +969,19 @@ cleanup_windows_worktree_binaries() {
           (Test-ContainsWorktreeTestRun $process.CommandLine)
         $staleHelper = $broadSafe -and ($helperNames -contains $name) -and
           (Test-ContainsWorktreeTestRun $process.ExecutablePath)
+        # An AgentHarborFS WinFsp host is per-user and outlives the test that
+        # started it (the sandbox tests make it permanent on purpose; nothing
+        # stops it but process termination). The suite points LOCALAPPDATA
+        # into its temp root, so a host serving a mount there belongs to this
+        # run; and with an external CARGO_TARGET_DIR a stale one is recognised
+        # by its executable under the target root of this worktree.
+        $isHost = $name -eq "agentharborfs-winfsp-host"
+        $currentHost = $isHost -and $testTmp -and
+          (Test-CommandContainsRoot $process.CommandLine $testTmp)
+        $staleTargetHost = $broadSafe -and $isHost -and $targetRoot -and
+          (Test-PathWithin $process.ExecutablePath $targetRoot)
         return $broadOwned -or $currentAh -or $currentHelper -or
-          $staleCachedAh -or $staleHelper
+          $staleCachedAh -or $staleHelper -or $currentHost -or $staleTargetHost
       }
 
       function Get-OwnedProcesses {

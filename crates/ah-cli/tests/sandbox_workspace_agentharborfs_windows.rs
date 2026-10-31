@@ -562,6 +562,12 @@ fn shim_log_root(workspace: &std::path::Path) -> PathBuf {
 /// without elevation, which `%SystemRoot%\Temp` is not.
 fn temp_root_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
+    // `scripts/run-test-suite.sh` moves `TEMP` and `LOCALAPPDATA` onto the
+    // run's temp root, i.e. onto one drive, and names a scratch directory of
+    // the run on another drive here when the machine has one.
+    if let Some(off_drive) = std::env::var_os("AH_TEST_OFF_DRIVE_TMPDIR") {
+        candidates.push(PathBuf::from(off_drive));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("Temp"));
     }
