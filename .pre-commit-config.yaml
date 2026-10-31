@@ -178,6 +178,24 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: webui-deps-fingerprint
+        name: the WebUI dependency fingerprint matches its pin
+        # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
+        # the flake's consumers -- when a WebUI dependency input (package.json,
+        # yarn.lock, .yarnrc.yml, any workspace member's package.json) moves
+        # without a repin. Only CI's `lint` job evaluated that, after the push:
+        # bd442f4bee reached `agents` with a new electron-app devDependency, no
+        # lockfile entry and no repin, and broke the Nix build of every pin
+        # cut from it. This recomputes the fingerprint without Nix (a dozen
+        # file reads) and names the repin steps.
+        entry: python3 scripts/hooks/check-webui-deps-fingerprint.py
+        language: system
+        # `always_run`: the platform package.json it hashes moves with a
+        # gitlink change, which the changed-file list does not surface.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: tpwi-ledger-citations
         name: TPWI ledger citations resolve to their parts
         # M14 residual 10 split the campaign ledger into an index plus six

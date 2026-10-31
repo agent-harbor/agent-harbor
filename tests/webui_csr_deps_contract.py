@@ -16,8 +16,8 @@ SOURCE = ROOT / "nix/webui-csr.nix"
 # in the same commit. 2026-10-30: `4179bbe584` moved only the Nix side, and
 # `lint` kept failing in `Verify executable Nix flake outputs` on this file
 # rather than on the one that had been repinned.
-EXPECTED_FINGERPRINT = "ad032f923cc383e0784a042609c61e28643e2b619a6ffc3d79019309818d8c5e"
-EXPECTED_CACHE_HASH = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU="
+EXPECTED_FINGERPRINT = "605805f67c68fea70180312a16e98ffc02e6b5636183f3787a9da3d8ddb7af2f"
+EXPECTED_CACHE_HASH = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE="
 
 
 class ContractError(RuntimeError):
