@@ -160,6 +160,48 @@ pub fn claude_oauth_identity(oauth: &Value) -> Option<String> {
     None
 }
 
+/// Which credential a Claude account holds, and therefore how it reaches a
+/// Claude Code instance.
+///
+/// The two are not interchangeable, and conflating them is how a bare token
+/// ends up in a file whose shape it does not have
+/// (`crates/ah-cli/src/agent/start.rs`: "never write the bare token there").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeCredentialForm {
+    /// A claude.ai login (`claudeAiOauth`): an access token with a refresh
+    /// token, scopes and a plan. This is what the configuration directory's
+    /// store holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § Store),
+    /// so it is the only form a rotation can write there.
+    ClaudeAiOauth,
+    /// A `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`): inference scope
+    /// only, no plan, no refresh. It is **not** of the store's OAuth shape
+    /// and is delivered in the launch environment instead
+    /// ([`crate::setup_token_projection`]), where it also outranks whatever
+    /// the store holds (that spec's § Precedence).
+    SetupToken,
+    /// Something a rotation cannot deliver: an API key, or no credential at
+    /// all.
+    Neither,
+}
+
+/// The form of the credential `payload` holds.
+///
+/// A claude.ai login is looked for first: an account that somehow holds both
+/// is rotated by its login, which is the form the store takes.
+pub fn claude_credential_form(payload: &Value) -> ClaudeCredentialForm {
+    if claude_oauth_of(payload)
+        .and_then(|oauth| oauth.get("accessToken"))
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        return ClaudeCredentialForm::ClaudeAiOauth;
+    }
+    if crate::provider_headers::claude_setup_token(payload).is_some() {
+        return ClaudeCredentialForm::SetupToken;
+    }
+    ClaudeCredentialForm::Neither
+}
+
 /// The window readings that explain a pick, as the account-limits store
 /// stated them. `None` means nothing observed that window, which is not the
 /// same as "unused" and is reported as unknown.
@@ -353,6 +395,54 @@ mod tests {
         assert!(claude_oauth_of(&document).is_some());
         assert!(claude_oauth_of(&serde_json::json!({"claudeAiOauth": 7})).is_none());
         assert!(claude_oauth_of(&serde_json::json!({})).is_none());
+    }
+
+    /// The two credential forms a Claude account can hold, told apart, and
+    /// the shapes that are neither. The distinction decides whether a
+    /// rotation writes the directory's store at all.
+    #[test]
+    fn a_setup_token_is_not_a_claude_ai_login() {
+        let login = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "sk-ant-oat01-login", "refreshToken": "r"}
+        });
+        assert_eq!(
+            claude_credential_form(&login),
+            ClaudeCredentialForm::ClaudeAiOauth
+        );
+
+        let setup = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-setup",
+            "token_kind": "setup-token",
+        });
+        assert_eq!(
+            claude_credential_form(&setup),
+            ClaudeCredentialForm::SetupToken
+        );
+
+        // An API key is neither, and so is an empty payload.
+        for neither in [
+            serde_json::json!({"ANTHROPIC_API_KEY": "sk-ant-api03-x"}),
+            serde_json::json!({}),
+            // A login object with a blank token is no login.
+            serde_json::json!({"claudeAiOauth": {"accessToken": "   "}}),
+        ] {
+            assert_eq!(
+                claude_credential_form(&neither),
+                ClaudeCredentialForm::Neither,
+                "{neither}"
+            );
+        }
+
+        // An account holding both is rotated by its login, the form the
+        // store takes.
+        let both = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "sk-ant-oat01-login"},
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-setup",
+        });
+        assert_eq!(
+            claude_credential_form(&both),
+            ClaudeCredentialForm::ClaudeAiOauth
+        );
     }
 
     /// The three variables that outrank a written login, and only when they
