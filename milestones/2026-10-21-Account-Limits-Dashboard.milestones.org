@@ -8463,10 +8463,10 @@
     OpenAPI golden tests (=public_contract_tests=), which fail identically
     on =84407b1a0b= in a clean worktree: =public-repo/api/openapi.json=
     lacks a description b303ef46ec changed in =types.rs= (another
-    campaign's; recorded in
-    =issues/2026-10-31-the-published-openapi-document-lags-the-session-proxy-silence-detail-description.org=);
-    the generated document differs from the committed one in that string
-    only, so AL44's schemas are what the generator emits; ah-rest-server
+    campaign's; recorded in review, then closed when the merge of
+    =origin/agents= brought 652448159d, which regenerated the document:
+    after that merge both golden tests pass and the generated document
+    equals the committed one, AL44's schemas included); ah-rest-server
     --all-features (lib and the eight account-limits binaries) 1527 of
     1527, Postgres included; ah-local-db =account_limits_store= with the
     account-limits, scheduler and API binaries 251 of 251; ah-cli
