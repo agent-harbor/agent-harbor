@@ -1917,25 +1917,106 @@ or delivery:
 
 ** SDS19: Organization-monitored mode
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS16
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds.
-- [ ] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed.
-- [ ] Personal archives on the same machine stay unreadable by the organization, and vice versa.
+- [x] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds. (Linux core. A new =OrgMonitoredArchiver= composes the SDS16 sealed-chunk writer of the =org-monitored= archive, which has its own X25519 key pair: the archiver holds only the public key — SAA-AREQ4 — so the vendor and the capture path never hold the organization's private key; the organization's administrators do. The enable is modelled as an *organization policy* decision by the new =OrgMonitoringPolicy= resolver, the inverse of the SDS18 agent-session opt-in: only an organization/admin layer may set it, and a lower-trust layer — the monitored user's own input or an untrusted workspace layer — can neither enable it nor silently disable it. The *live* daemon policy→capture loop wiring is SDS16's still-outstanding live loop — see Outstanding Tasks.)
+- [-] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed. (Enforcement contract only. The =MonitoringIndicator= trait is the library/service seam the archiver consults *before every capture and every seal*: while the indicator is present capture proceeds, and the moment it is removed capture *stops* — no further chunk is sealed — reported as a distinct =MonitoredOutcome::Halted=, and the halt latches so a re-raised indicator does not silently resume. Driven in the test through the real =LivenessToken= seam the overlay would raise. The actual persistent on-screen overlay widget on every *physical* display, and the policy-visible-to-the-user UI, are GUI/platform work — see Outstanding Tasks.)
+- [x] Personal archives on the same machine stay unreadable by the organization, and vice versa. (A genuine cross-key negative control on SDS16's per-trust-mode X25519 keypairs: on one machine root, the organization archive and the personal archive mint distinct keys, and the organization key fails to open a personal chunk while the personal key fails to open an organization chunk, both as a real AEAD authentication failure.)
 
 *** Verification
 
 - test_name: test_org_monitoring_indicator_required
-  description: With monitoring on, the indicator is present on every display; killing the indicator process stops capture.
-  status: pending
+  description: An =OrgMonitoredArchiver= refuses a non-org-monitored archive. With the indicator present a capture is recorded and seals a chunk (=MonitoredOutcome::Recorded{flushed: Some}=, one =.chunk= on disk); the indicator is then removed (its =LivenessToken= lowered, modelling the overlay process gone) and a subsequent capture returns =MonitoredOutcome::Halted= and seals *no* new chunk, and the halt latches (a re-raised indicator still halts). What was sealed before the halt carries no agent-session or preceding-action metadata (that is another trust mode) and is recoverable only with the organization key.
+  status: passing on Linux 2026-10-31
+  negative_control: a parallel control archiver whose indicator stays present seals the *same* second capture into a second chunk — so the stop was caused by the removed indicator, not by anything about the snapshot; the positive branch (indicator present → a chunk) makes the halt assertion non-vacuous.
+  falsifying_mutation: disabling the indicator check in =record_snapshot= (gating it on =false=) made the post-removal capture return =Recorded= instead of =Halted=, failing the test; reverted after confirming (2026-10-31).
 - test_name: test_org_and_personal_archives_are_mutually_unreadable
-  description: The organization key cannot open the personal archive and the user's key cannot open the organization archive.
-  status: pending
+  description: On one temp machine root, an invented org secret is sealed into the =org-monitored= archive (through the gated archiver) and an invented personal secret into the =personal= archive (through the raw SDS16 writer); the two archives have distinct recipient keys; neither secret is in its chunk's bytes at rest; the organization key opens the organization chunk and recovers the org secret and the personal key opens the personal chunk and recovers the personal secret (positive controls); and crossing the keys — the organization key on the personal chunk, the personal key on the organization chunk — fails to open, as does an unrelated key on either.
+  status: passing on Linux 2026-10-31
+  negative_control: the positive controls (each key opens its own archive and recovers its own invented secret) make the cross-key failures non-vacuous — the chunks are real sealed data a matching key does open.
+  falsifying_mutation: sealing the personal entry to the *organization* archive's key (a shared key) failed the test — the personal key no longer opened the personal chunk and the organization key would have opened it, collapsing mutual unreadability; reverted after confirming (2026-10-31).
+- test_name: org_monitoring_is_built_only_when_policy_enables_it
+  description: =OrgMonitoredArchiver::for_policy= builds no archiver when the organization policy is off (nothing is sealed) and an indicator-gated archiver when it is on (a capture seals a chunk).
+  status: passing on Linux 2026-10-31
+- test_name: org_monitoring_enable_is_an_org_policy_decision
+  description: The =[screen-activity] org-monitored= resolver (=OrgMonitoringPolicy=): off by default; an organization/admin (=Configured=) layer may enable *and* disable it; a lower-trust layer (=InvokingUser= or =Untrusted=) can neither enable it nor disable an organization enable (the attempt is ignored and reported), and a malformed section fails the resolution. Five unit tests in =ah_config_types::screen_activity= (=org_monitoring_is_off_by_default=, =the_org_layer_enables_and_disables=, =a_lower_trust_layer_cannot_enable_org_monitoring=, =a_lower_trust_layer_cannot_silently_disable_org_monitoring=, =org_monitoring_rejects_a_malformed_section=).
+  status: passing on Linux 2026-10-31
+
+*** Implementation Details
+
+SDS19 composes landed work; it reinvents no sealing, chaining, capture or key
+custody:
+
+- *The org-monitored archiver* (=ah_screen_archive::org_monitored=, new) seals an
+  already-redacted SDS15 [[=Snapshot=]] into the SDS16 =org-monitored= archive
+  through the landed =ChunkWriter= (public key only — SAA-AREQ4). It refuses any
+  archive that is not [[=TrustMode::OrgMonitored=]], so a monitored capture is
+  always encrypted to the organization key, never the personal or agent-session
+  one. Org-monitored entries carry no session or preceding-action link (those
+  belong to SDS18's agent-session mode). The shared keyframe-encoding and
+  skip-reason helpers are factored out of the SDS18 archiver so the two modes
+  reuse one rule each rather than duplicating it.
+- *The non-covert indicator gate* (SAA-AREQ2) is the =MonitoringIndicator=
+  trait the archiver consults before every =record_snapshot= and every =flush=.
+  A removed indicator (=is_present()= false) stops capture: nothing is buffered
+  or sealed, the outcome is the distinct =MonitoredOutcome::Halted= (observable,
+  not a silent no-op), and the halt latches. =LivenessToken= is a real,
+  cheaply-cloneable shared flag (the overlay would raise it while painting; the
+  archiver holds a clone) — the platform-neutral core of "disabling the
+  indicator ends capture", with the actual overlay widget left outstanding.
+- *The enable is an organization policy decision* resolved by
+  =OrgMonitoringPolicy::from_layers=, the inverse of SDS18's
+  =AgentSessionArchivePolicy=: there the invoking user may opt their own session
+  in and only an untrusted layer is barred; here the monitored user is a
+  lower-trust party for the decision, so *only* a =ConfigScopeTier::Configured=
+  (organization/admin) layer may set =[screen-activity] org-monitored= at all,
+  and any attempt by a lower-trust layer to enable or to disable it is ignored
+  and reported like any other rejected relaxation. =OrgMonitoredArchiver::for_policy=
+  returns no archiver when monitoring is off.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/org_monitored.rs= — the =OrgMonitoredArchiver=,
+  the =MonitoringIndicator= trait and the =LivenessToken= seam, =OrgMonitorOptions=,
+  =MonitoredOutcome= and the =for_policy= gate (new).
+- =crates/ah-screen-archive/src/session.rs= — =encode_keyframe= and =skip_reason=
+  made =pub(crate)= and shared with the new archiver (no duplicated logic).
+- =crates/ah-screen-archive/src/lib.rs= — the re-exports.
+- =crates/ah-config-types/src/screen_activity.rs= — the =org-monitored= enable key
+  and the =OrgMonitoringPolicy= resolver (org-admin-only, the inverse of the
+  SDS18 opt-in), with its unit tests.
+- =crates/ah-screen-archive/tests/org_monitored_archive.rs= — the mutual-unreadability
+  and indicator-gated-capture integration tests (real capture building block,
+  real per-trust-mode sealing, real cross-key negative controls).
+
+*** Outstanding Tasks
+
+- [ ] *The real per-display on-screen overlay widget* — the persistent indicator
+  painted on *every physical display* (and in the system tray / menu bar) while
+  org monitoring runs — is not built. SDS19 lands the enforcement *contract*
+  (capture halts when the indicator's liveness is gone, via the
+  =MonitoringIndicator=/=LivenessToken= seam); the GUI overlay that raises that
+  liveness, and that the monitored person actually sees, is outstanding
+  (WebUI/desktop GUI).
+- [ ] *The policy-visible-to-the-user UI*: the monitored user must be able to see
+  the organization's capture policy (what is captured, retention, who may
+  search). The policy is resolved (=OrgMonitoringPolicy=) but the UI surface that
+  shows it to the person at the screen is not built.
+- [ ] *Live daemon wiring of the org policy → capture loop*: the daemon does not
+  yet resolve =OrgMonitoringPolicy=, construct the =OrgMonitoredArchiver= bound to
+  the live overlay's indicator, and drive =capture_focused=/=capture_display= on
+  a cadence. This is SDS16's still-outstanding live capture→archive→unlock loop;
+  SDS19's archiver is the library that loop will call, exercised here through the
+  scripted =SnapshotSource= harness as the SDS15/SDS16/SDS18 tests are.
+- [ ] *macOS and Windows*: the archiver, the indicator seam and the policy
+  resolver are platform-neutral, but they were built and tested on Linux only;
+  the macOS/Windows build, the per-OS overlay, and the per-OS indicator-liveness
+  probe are outstanding (no cross-toolchain on this host).
 
 ** SDS20: Remote key holders
 :PROPERTIES:

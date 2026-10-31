@@ -72,6 +72,13 @@ pub struct ScreenActivityConfig {
     /// choice: a repository or workspace layer, and any untrusted layer, may
     /// turn it **off** but not on — see [`AgentSessionArchivePolicy`].
     pub archive_agent_sessions: Option<bool>,
+    /// Enable **organization-monitored** capture into the `org-monitored`
+    /// screen-activity archive (SDS19), **off by default**. This is an
+    /// *organization policy* decision: only an organization/admin layer may set
+    /// it, and a lower-trust layer (the monitored user's own input, or any
+    /// untrusted workspace layer) can neither enable it nor silently disable it
+    /// — see [`OrgMonitoringPolicy`].
+    pub org_monitored: Option<bool>,
 }
 
 /// `[screen-activity.exclusions]`.
@@ -284,6 +291,94 @@ impl AgentSessionArchivePolicy {
     }
 }
 
+/// The resolved organization-monitored capture policy (SDS19:
+/// `[screen-activity] org-monitored`).
+///
+/// Organization monitoring captures the screen **for the organization**, not
+/// for the person at it, so enabling it is an *organization policy* decision —
+/// the table in `specs/Screen-Activity-Archive.md` § "Trust modes" says the
+/// `org-monitored` mode is enabled by "the organization's policy". This
+/// **inverts** the SDS18 agent-session trust predicate: there the invoking user
+/// may opt their own session in, and only an untrusted layer is barred; here
+/// the monitored user is themselves a lower-trust party for the decision, so
+/// **only an organization/admin layer** ([`ConfigScopeTier::Configured`]: the
+/// system file and the database org/team/workspace layers, and the user's own
+/// admin-authored config) may set it. A lower-trust layer — the invoking
+/// user's per-invocation input ([`ConfigScopeTier::InvokingUser`]) or any
+/// untrusted workspace layer ([`ConfigScopeTier::Untrusted`]) — can neither
+/// enable monitoring (it is not theirs to impose) nor **silently disable** it
+/// once the organization has enabled it (the whole point of SAA-AREQ2 is that
+/// monitoring cannot be quietly removed from the config either). Such an
+/// attempt is ignored and reported in [`Self::ignored_relaxations`]. Off by
+/// default: a machine no organization policy monitors captures nothing in this
+/// mode.
+///
+/// Removing the *on-screen* indicator is the enforcement path that actually
+/// stops a running capture (see
+/// `ah_screen_archive::org_monitored::MonitoringIndicator`); this policy is the
+/// configuration-layer half — who may turn the mode on and off at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrgMonitoringPolicy {
+    /// Whether organization-monitored capture is enabled.
+    enabled: bool,
+    ignored: Vec<String>,
+}
+
+impl OrgMonitoringPolicy {
+    /// Fold the `[screen-activity] org-monitored` key of every layer, lowest
+    /// precedence first.
+    ///
+    /// # Errors
+    ///
+    /// A `[screen-activity]` section that does not parse (the same failure the
+    /// exclusion folding raises), so a caller never monitors on a section it
+    /// could not read.
+    pub fn from_layers<'a>(
+        layers: impl IntoIterator<Item = (&'a str, ConfigScopeTier, &'a Value)>,
+    ) -> Result<Self, String> {
+        let mut enabled = false;
+        let mut ignored = Vec::new();
+        for (tag, tier, document) in layers {
+            let Some(section) = document.get("screen-activity").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let config: ScreenActivityConfig = serde_json::from_value(section.clone())
+                .map_err(|e| format!("{tag}: invalid [screen-activity] section: {e}"))?;
+            let Some(requested) = config.org_monitored else {
+                continue;
+            };
+            // Only an organization/admin layer governs org-monitored capture.
+            // The invoking user is the *monitored* party here, so — unlike the
+            // SDS18 agent-session opt-in — their own layer may not touch it
+            // either, in neither direction.
+            if tier == ConfigScopeTier::Configured {
+                enabled = requested;
+            } else {
+                let verb = if requested { "enable" } else { "disable" };
+                ignored.push(format!(
+                    "{tag}: screen-activity.org-monitored = {requested} would {verb} \
+                     organization monitoring and was ignored (only an organization policy \
+                     layer may set it)"
+                ));
+            }
+        }
+        Ok(Self { enabled, ignored })
+    }
+
+    /// Whether organization-monitored capture is enabled.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The changes a lower-trust layer attempted and that were ignored, for the
+    /// caller to report (an audit warning, like the exclusion folding's). A
+    /// rejected *disable* here is the security-relevant case: a lower-trust
+    /// layer cannot silently turn organization monitoring off.
+    pub fn ignored_relaxations(&self) -> &[String] {
+        &self.ignored
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +576,115 @@ mod tests {
             "a repository may turn archiving off even though it cannot turn it on"
         );
         assert!(policy.ignored_relaxations().is_empty());
+    }
+
+    // === SDS19: the organization-monitored enable (inverse trust direction) ===
+
+    fn org_policy(layers: &[(&str, ConfigScopeTier, Value)]) -> OrgMonitoringPolicy {
+        OrgMonitoringPolicy::from_layers(layers.iter().map(|(t, tier, v)| (*t, *tier, v)))
+            .expect("resolves")
+    }
+
+    #[test]
+    fn org_monitoring_is_off_by_default() {
+        let policy = org_policy(&[("user", ConfigScopeTier::InvokingUser, json!({}))]);
+        assert!(!policy.enabled());
+        assert!(policy.ignored_relaxations().is_empty());
+    }
+
+    #[test]
+    fn the_org_layer_enables_and_disables() {
+        let on = org_policy(&[(
+            "org",
+            ConfigScopeTier::Configured,
+            json!({"screen-activity": {"org-monitored": true}}),
+        )]);
+        assert!(
+            on.enabled(),
+            "an organization policy layer may enable monitoring"
+        );
+        assert!(on.ignored_relaxations().is_empty());
+
+        // The same (org/admin) tier may turn its own monitoring back off.
+        let off = org_policy(&[
+            (
+                "org",
+                ConfigScopeTier::Configured,
+                json!({"screen-activity": {"org-monitored": true}}),
+            ),
+            (
+                "org-override",
+                ConfigScopeTier::Configured,
+                json!({"screen-activity": {"org-monitored": false}}),
+            ),
+        ]);
+        assert!(!off.enabled());
+        assert!(off.ignored_relaxations().is_empty());
+    }
+
+    #[test]
+    fn a_lower_trust_layer_cannot_enable_org_monitoring() {
+        // Neither the invoking user nor an untrusted workspace layer may impose
+        // organization monitoring on the machine.
+        for tier in [ConfigScopeTier::InvokingUser, ConfigScopeTier::Untrusted] {
+            let policy = org_policy(&[(
+                "lower",
+                tier,
+                json!({"screen-activity": {"org-monitored": true}}),
+            )]);
+            assert!(
+                !policy.enabled(),
+                "{tier:?} enabled org monitoring from a non-org layer"
+            );
+            assert!(
+                policy
+                    .ignored_relaxations()
+                    .iter()
+                    .any(|line| line.contains("org-monitored") && line.contains("enable")),
+                "{tier:?}: the rejected enable is reported"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lower_trust_layer_cannot_silently_disable_org_monitoring() {
+        // The organization enables monitoring; a later lower-trust layer (the
+        // monitored user's own input, or an untrusted workspace layer) cannot
+        // turn it off — SAA-AREQ2: monitoring cannot be silently removed.
+        for tier in [ConfigScopeTier::InvokingUser, ConfigScopeTier::Untrusted] {
+            let policy = org_policy(&[
+                (
+                    "org",
+                    ConfigScopeTier::Configured,
+                    json!({"screen-activity": {"org-monitored": true}}),
+                ),
+                (
+                    "lower",
+                    tier,
+                    json!({"screen-activity": {"org-monitored": false}}),
+                ),
+            ]);
+            assert!(
+                policy.enabled(),
+                "{tier:?} disabled org monitoring the organization had enabled"
+            );
+            assert!(
+                policy
+                    .ignored_relaxations()
+                    .iter()
+                    .any(|line| line.contains("org-monitored") && line.contains("disable")),
+                "{tier:?}: the rejected disable is reported"
+            );
+        }
+    }
+
+    #[test]
+    fn org_monitoring_rejects_a_malformed_section() {
+        let bad = json!({"screen-activity": {"org-monitored": "yes"}});
+        let layers = [("org", ConfigScopeTier::Configured, bad)];
+        assert!(
+            OrgMonitoringPolicy::from_layers(layers.iter().map(|(t, tier, v)| (*t, *tier, v)))
+                .is_err()
+        );
     }
 }

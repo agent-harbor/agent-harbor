@@ -307,23 +307,36 @@ impl AgentSessionArchiver {
     /// The redacted keyframe PNG to store for `snapshot`, honouring
     /// `capture_images`. Only a captured snapshot with an image yields one.
     fn keyframe_of(&self, snapshot: &Snapshot) -> Result<Option<Vec<u8>>> {
-        if !self.options.capture_images {
-            return Ok(None);
-        }
-        let Snapshot::Captured(window) = snapshot else {
-            return Ok(None);
-        };
-        match &window.image {
-            Some(frame) => Ok(Some(frame.encode_png().map_err(|e| {
-                ArchiveError::Invalid(format!("encode agent-session keyframe: {e}"))
-            })?)),
-            None => Ok(None),
-        }
+        encode_keyframe(snapshot, self.options.capture_images)
     }
 }
 
-/// The reason a non-captured snapshot produced no entry.
-fn skip_reason(snapshot: &Snapshot) -> SkipReason {
+/// The redacted keyframe PNG to store for `snapshot`, honouring
+/// `capture_images`. Only a captured snapshot that carries an already-redacted
+/// image yields one; a text-first capture yields `None`. Shared by every
+/// trust-mode archiver so the keyframe-encoding rule lives in one place.
+pub(crate) fn encode_keyframe(
+    snapshot: &Snapshot,
+    capture_images: bool,
+) -> Result<Option<Vec<u8>>> {
+    if !capture_images {
+        return Ok(None);
+    }
+    let Snapshot::Captured(window) = snapshot else {
+        return Ok(None);
+    };
+    match &window.image {
+        Some(frame) => Ok(Some(frame.encode_png().map_err(|e| {
+            ArchiveError::Invalid(format!("encode archive keyframe: {e}"))
+        })?)),
+        None => Ok(None),
+    }
+}
+
+/// The reason a non-captured snapshot produced no entry. Shared by the
+/// trust-mode archivers: an excluded, discarded or focus-less snapshot carries
+/// no content out of the SDS15 building block, so it reaches no chunk.
+pub(crate) fn skip_reason(snapshot: &Snapshot) -> SkipReason {
     match snapshot {
         Snapshot::Captured(_) => SkipReason::Discarded, // unreachable: Captured yields an entry
         Snapshot::Excluded { .. } => SkipReason::Excluded,
