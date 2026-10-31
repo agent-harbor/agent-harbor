@@ -291,17 +291,11 @@ fn is_progress_line(line: &str) -> bool {
 
 /// Checks if a line contains a percentage pattern.
 fn contains_percentage(line: &str) -> bool {
-    // Look for patterns like "50%", "100.0%", etc.
-    let bytes = line.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'%' && i > 0 {
-            // Check if preceded by a digit
-            if bytes[i - 1].is_ascii_digit() {
-                return true;
-            }
-        }
-    }
-    false
+    // Look for patterns like "50%", "100.0%", etc.: a '%' preceded by a
+    // digit. Both are ASCII, so a byte pair matches only whole characters.
+    line.as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [digit, b'%'] if digit.is_ascii_digit()))
 }
 
 /// Checks if a line contains a progress bar pattern.
@@ -401,17 +395,10 @@ fn is_stack_trace_line(line: &str) -> bool {
 
 /// Checks if a line contains a line number pattern.
 fn contains_line_number(line: &str) -> bool {
-    // Look for patterns like ":123" or ":123:"
-    let bytes = line.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i] == b':' {
-            // Check if followed by digits
-            if bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
-                return true;
-            }
-        }
-    }
-    false
+    // Look for patterns like ":123" or ":123:": a ':' followed by a digit.
+    line.as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b':', digit] if digit.is_ascii_digit()))
 }
 
 /// Checks if a line looks like JSON content.
@@ -436,13 +423,21 @@ fn is_log_line(line: &str) -> bool {
     // [INFO] ...
     // INFO: ...
 
-    // Check for timestamp-like patterns at the start
-    if trimmed.len() >= 10 {
-        let start = &trimmed[..10.min(trimmed.len())];
-        // ISO date format
-        if start.contains('-') && start.chars().filter(|c| c.is_ascii_digit()).count() >= 4 {
-            return true;
-        }
+    // Check for timestamp-like patterns in the first ten characters (an ISO
+    // date, `2024-01-01`, is exactly ten). Counted in characters, never
+    // sliced by byte offset: agent output is arbitrary UTF-8, and a byte
+    // index can land inside a multi-byte character (an em dash spans three
+    // bytes), which panics.
+    let mut start_chars = 0;
+    let mut start_has_dash = false;
+    let mut start_digits = 0;
+    for ch in trimmed.chars().take(10) {
+        start_chars += 1;
+        start_has_dash |= ch == '-';
+        start_digits += usize::from(ch.is_ascii_digit());
+    }
+    if start_chars == 10 && start_has_dash && start_digits >= 4 {
+        return true;
     }
 
     // Check for log level prefixes
@@ -740,5 +735,67 @@ mod tests {
         assert!(analysis.has_stack_traces());
         assert!(analysis.appears_json);
         assert!(analysis.appears_log);
+    }
+
+    /// Multi-byte characters of every width, for the char-boundary tests: an
+    /// em dash (3 bytes), a CJK ideograph (3), an emoji (4), and a letter
+    /// with a combining acute accent (1 + 2, two `char`s).
+    const MULTI_BYTE: [&str; 4] = ["—", "中", "😀", "e\u{301}"];
+
+    /// The line whose em dash straddled byte 10 and panicked `is_log_line`
+    /// inside a live `ai --ah-lite claude` session (2026-10-31).
+    #[test]
+    fn log_detection_survives_the_em_dash_line_that_aborted_a_session() {
+        let line = "> issuer — under `services.isonim-web.*`. The two can run on one machine and";
+
+        assert!(!is_log_line(line));
+        let analysis = ContentAnalysis::analyze(&[line.to_string()]);
+        assert_eq!(analysis.line_count, 1);
+        assert!(!analysis.appears_log);
+    }
+
+    /// A multi-byte character at every offset around the ten-character
+    /// timestamp prefix `is_log_line` inspects, with and without a date in
+    /// front of it, through the whole analysis.
+    #[test]
+    fn analysis_survives_multi_byte_characters_at_every_offset() {
+        for ch in MULTI_BYTE {
+            for offset in 0..=14 {
+                let line = format!("{}{ch}{}", "x".repeat(offset), "y".repeat(16));
+                assert!(!is_log_line(&line), "{line:?} is not a log line");
+                let analysis = ContentAnalysis::analyze(std::slice::from_ref(&line));
+                assert_eq!(analysis.line_count, 1, "{line:?}");
+
+                // A date before the character is still detected wherever
+                // the character falls, inside the prefix or past it.
+                let dated = format!("2024-01-{}{ch}{}", "1".repeat(offset), "z".repeat(4));
+                assert!(is_log_line(&dated), "{dated:?} is a log line");
+            }
+        }
+    }
+
+    /// Ten characters are a full timestamp prefix; ten bytes are not.
+    #[test]
+    fn log_prefix_is_counted_in_characters_not_bytes() {
+        // Nine characters, eleven bytes: too short for a date.
+        assert!(!is_log_line("2024-01-—"));
+        // Ten characters, the last one multi-byte.
+        assert!(is_log_line("2024-01-1中"));
+        // Ten characters with a combining mark counted as its own `char`.
+        assert!(is_log_line("2024-01-e\u{301}"));
+    }
+
+    /// The byte-pair scans for `50%` and `:42` match only ASCII pairs, so a
+    /// multi-byte character next to `%` or `:` is never taken for a digit.
+    #[test]
+    fn percentage_and_line_number_scans_ignore_multi_byte_neighbours() {
+        for ch in MULTI_BYTE {
+            assert!(!contains_percentage(&format!("{ch}%")));
+            assert!(contains_percentage(&format!("{ch}5%")));
+            assert!(!contains_line_number(&format!(":{ch}")));
+            assert!(contains_line_number(&format!("{ch}:4{ch}")));
+        }
+        assert!(!contains_percentage("%"));
+        assert!(!contains_line_number(":"));
     }
 }
