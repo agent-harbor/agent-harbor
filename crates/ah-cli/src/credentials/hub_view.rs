@@ -261,16 +261,15 @@ impl CliHub {
             ),
             ReadError::BadRequest(message) => anyhow::anyhow!("{message}"),
             ReadError::Unavailable => {
-                if self.no_fallback {
-                    eprintln!("{}", self.no_fallback_line());
-                } else {
-                    eprintln!(
-                        "Hub {} could not be read{}, and this device has no local copy to show \
-                         (no daemon answers and its database cannot be read)",
-                        self.name,
-                        self.outage_words()
-                    );
-                }
+                eprintln!(
+                    "{}",
+                    unavailable_line(
+                        &self.name,
+                        self.mode,
+                        self.no_fallback,
+                        &self.outage_words()
+                    )
+                );
                 LimitsExit::new(EXIT_NOTHING_PRINTED).into()
             }
         }
@@ -278,11 +277,7 @@ impl CliHub {
 
     /// The line of `--no-fallback` when the hub cannot be read.
     pub(crate) fn no_fallback_line(&self) -> String {
-        format!(
-            "Hub {} could not be read{}; nothing printed (--no-fallback)",
-            self.name,
-            self.outage_words()
-        )
+        unavailable_line(&self.name, ReadMode::Hub, true, &self.outage_words())
     }
 
     /// ` (unreachable)`: why the hub cannot be read, in the view's words.
@@ -291,6 +286,22 @@ impl CliHub {
             Some((_, failure)) => format!(" ({})", failure_words(failure.reason())),
             None => String::new(),
         }
+    }
+}
+
+/// The line of a read that printed nothing (exit status 4) because neither
+/// the hub nor a local copy could be read. `--local` never asked the hub, so
+/// its line names only the missing copy; `--no-fallback` refused the copy;
+/// otherwise both failed. `outage` is [`CliHub::outage_words`]'s.
+fn unavailable_line(hub: &str, mode: ReadMode, no_fallback: bool, outage: &str) -> String {
+    const NO_COPY: &str =
+        "this device has no local copy to show (no daemon answers and its database cannot be read)";
+    if mode == ReadMode::Local {
+        format!("Nothing printed: {NO_COPY}")
+    } else if no_fallback {
+        format!("Hub {hub} could not be read{outage}; nothing printed (--no-fallback)")
+    } else {
+        format!("Hub {hub} could not be read{outage}, and {NO_COPY}")
     }
 }
 
@@ -719,6 +730,30 @@ mod tests {
             ["This device's data only (no hub configured)"]
         );
         assert!(view_lines(None, NOW, day, Subject::Copy).is_empty());
+    }
+
+    /// Exit status 4's line says what failed: `--local` never asked the hub,
+    /// so it does not blame the hub; `--no-fallback` names the option; a
+    /// plain read names both the hub and the missing copy.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_nothing_printed_line_blames_only_what_was_read() {
+        let local = unavailable_line("hub-a", ReadMode::Local, false, "");
+        assert!(!local.contains("Hub"), "{local}");
+        assert!(local.contains("no local copy"), "{local}");
+        let refused = unavailable_line("hub-a", ReadMode::Hub, true, " (unreachable)");
+        assert_eq!(
+            refused,
+            "Hub hub-a could not be read (unreachable); nothing printed (--no-fallback)"
+        );
+        let both = unavailable_line("hub-a", ReadMode::Hub, false, " (unreachable)");
+        assert!(
+            both.starts_with(
+                "Hub hub-a could not be read (unreachable), and this device has no \
+                              local copy"
+            ),
+            "{both}"
+        );
     }
 
     /// `--hub` takes a catalog name: a URL is refused by clap (exit status
