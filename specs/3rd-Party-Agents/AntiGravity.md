@@ -14,10 +14,20 @@ Canonical invocations for starting tasks with the Antigravity GUI launcher:
   ```bash
   ah antigravity "Implement new auth module"
   ```
-- Specifying model (pro, flash, flash_lite):
+- Specifying a model: `agy` takes a display name with an effort level, as
+  `agy models` lists it (1.3.5: "Gemini 4 Argon (Medium)", "Claude Opus 5.5
+  (Medium)", …). The names are version-specific; `pro`, `flash` and
+  `flash_lite` are not accepted.
   ```bash
-  ah antigravity --model pro "Refactor core loop"
+  ah antigravity --model "Gemini 4 Argon (High)" "Refactor core loop"
   ```
+
+Without `--model`, Agent Harbor passes the AntiGravity policy model
+(`AH_MODEL_DEFAULT_ANTIGRAVITY`, see
+[Configuration § Quality-first model defaults](../Configuration.md#quality-first-model-defaults))
+only when `agy` has no native choice: no `AGY_MODEL`, and no `model` in the
+`settings.json` of the app data directory the launch's last `--app_data_dir`
+selects (`.gemini/antigravity-cli` without one).
 
 For a managed task, Agent Harbor launches `agy` with `--new-project` and
 `--add-dir <workspace>`. AntiGravity does not infer an active workspace from

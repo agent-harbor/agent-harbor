@@ -4034,17 +4034,18 @@ The source of truth is
 [`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
 Deployment overrides are inherited environment configuration:
 
-| Route                                 | Built-in model                               | Override                      |
-| ------------------------------------- | -------------------------------------------- | ----------------------------- |
-| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
-| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
-| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
-| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
-| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
-| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
-| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
-| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
-| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+| Route                                 | Built-in model                               | Override                       |
+| ------------------------------------- | -------------------------------------------- | ------------------------------ |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`      |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`   |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`      |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`      |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`         |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`        |
+| AntiGravity (`agy`)                   | `gemini-3.1-pro-high` (unverified, below)    | `AH_MODEL_DEFAULT_ANTIGRAVITY` |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`      |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`      |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER`  |
 
 Per-launch `--model` and agent-specific model flags override these defaults.
 Existing configured agent choices and deployment endpoint model selections remain
@@ -4104,7 +4105,10 @@ AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
 `AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
 required sign-in in the review environment; availability is therefore an
 unverified assumption based on the documented native ID format. A rejection
-must be surfaced, never silently downgraded. Goose resolves native
+must be surfaced, never silently downgraded. AntiGravity's native choice is
+`AGY_MODEL` or the `model` of `settings.json` in the app data directory the
+launch's last `--app_data_dir` selects (`.gemini/<value>`, else
+`.gemini/antigravity-cli`), as `agy` reads it. Goose resolves native
 `GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
 unknown/custom providers retain their own model configuration.
 

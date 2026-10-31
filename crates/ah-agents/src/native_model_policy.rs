@@ -86,9 +86,23 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
             &["QWEN_MODEL", "OPENAI_MODEL"],
             vec![config.home_dir.join(".qwen/settings.json")],
         ),
+        // agy reads `settings.json` from its app data directory, which the
+        // last `--app_data_dir` of the launch selects (`.gemini/<value>`;
+        // `.gemini/antigravity-cli` without one). The dotfiles `ai` passes
+        // `--app_data_dir=antigravity`, so a model chosen only in
+        // `~/.gemini/antigravity/settings.json` is agy's native choice and
+        // must not be displaced (specs/Configuration.md §"Quality-first model
+        // defaults"). A value agy refuses (absolute, or leaving `HOME`) names
+        // no settings: agy does not start, so no native choice exists.
         AgentSoftware::AntiGravity => (
             &["AGY_MODEL"],
-            vec![config.home_dir.join(".gemini/antigravity-cli/settings.json")],
+            match crate::antigravity::selected_data_root(&config.passthrough_args) {
+                crate::antigravity::AgyAppDataDir::UnderHome(dir) => {
+                    vec![config.home_dir.join(dir).join("settings.json")]
+                }
+                crate::antigravity::AgyAppDataDir::Absolute
+                | crate::antigravity::AgyAppDataDir::OutsideHome => vec![],
+            },
         ),
         AgentSoftware::Cursor | AgentSoftware::CursorCli => (
             &["CURSOR_MODEL"],
@@ -708,6 +722,105 @@ mod tests {
             opencode_model_for_provider(&config, "openai"),
             None,
             "XDG state"
+        );
+    }
+
+    /// FC4: agy reads `settings.json` from the app data directory the last
+    /// `--app_data_dir` selects, so a model set only there is agy's native
+    /// choice and the policy `--model` is withheld; with no model anywhere the
+    /// policy applies; and only the last `--app_data_dir` counts, as for agy.
+    /// Every home here is a temporary directory and `copy_credentials` is off,
+    /// so the developer's own `~/.gemini` is never read.
+    ///
+    /// Fails with the check reading only `.gemini/antigravity-cli` (the first
+    /// assertion gets the policy model).
+    #[test]
+    #[serial_test::serial(env)]
+    fn antigravity_reads_the_settings_of_the_selected_app_data_dir() {
+        let _guards: Vec<EnvVarGuard> = ["AGY_MODEL", "AH_MODEL_DEFAULT_ANTIGRAVITY"]
+            .into_iter()
+            .map(EnvVarGuard::remove)
+            .collect();
+        let policy = ah_domain_types::model_defaults::agent_model(AgentSoftware::AntiGravity);
+        assert!(policy.is_some(), "AntiGravity has a policy model");
+        let launch = |home: &std::path::Path, args: &[&str]| {
+            AgentLaunchConfig::new(home)
+                .copy_credentials(false)
+                .passthrough_args(args.iter().map(|arg| arg.to_string()).collect())
+        };
+
+        let home = tempfile::tempdir().expect("agent home");
+        write(
+            &home.path().join(".gemini/antigravity/settings.json"),
+            r#"{"model":"fixture-model"}"#,
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::AntiGravity,
+                &launch(home.path(), &["--app_data_dir=antigravity"])
+            ),
+            None,
+            "a model in the selected data root is agy's choice"
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::AntiGravity,
+                &launch(home.path(), &["-app_data_dir", "antigravity"])
+            ),
+            None,
+            "the separate-value spelling selects the same root"
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::AntiGravity,
+                &launch(
+                    home.path(),
+                    &[
+                        "--app_data_dir=antigravity",
+                        "--app_data_dir=antigravity-ide"
+                    ]
+                )
+            ),
+            policy,
+            "the last --app_data_dir wins: its root names no model"
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::AntiGravity,
+                &launch(
+                    home.path(),
+                    &[
+                        "--app_data_dir=antigravity-ide",
+                        "--app_data_dir=antigravity"
+                    ]
+                )
+            ),
+            None,
+            "the last --app_data_dir wins: its root names the model"
+        );
+        assert_eq!(
+            native_policy_model(AgentSoftware::AntiGravity, &launch(home.path(), &[])),
+            policy,
+            "without --app_data_dir agy reads the default root, which has no model"
+        );
+
+        let empty = tempfile::tempdir().expect("agent home without settings");
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::AntiGravity,
+                &launch(empty.path(), &["--app_data_dir=antigravity"])
+            ),
+            policy,
+            "no model anywhere: the policy applies"
+        );
+        write(
+            &empty.path().join(".gemini/antigravity-cli/settings.json"),
+            r#"{"model":"fixture-model"}"#,
+        );
+        assert_eq!(
+            native_policy_model(AgentSoftware::AntiGravity, &launch(empty.path(), &[])),
+            None,
+            "a model in the default root is agy's choice when no root is selected"
         );
     }
 
