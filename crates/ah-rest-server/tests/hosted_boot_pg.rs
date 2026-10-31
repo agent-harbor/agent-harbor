@@ -222,6 +222,7 @@ use ah_platform_api::schema::{
 };
 use ah_platform_api::test_support;
 use ah_platform_api::test_support::HostedFixture;
+use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
 use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
 use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
@@ -1707,6 +1708,11 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         // `t_arming_the_interlock_refuses_on_the_unwritten_planes`.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the same API-contract source `server.rs`'s
+        // production boot declares, so this fixture keeps asserting the
+        // production shape. With no BYOS flag asked for, `arm` short-circuits
+        // before resolving it, so nothing is run and the timings are unchanged.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         relay_store_topology: RelayStoreTopology::SingleReplica,
     };
     let cell = boot_prepared_hosted_serving_cell(params).await.expect(
@@ -1808,6 +1814,7 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
         billing_client_override: None,
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         relay_store_topology: RelayStoreTopology::SingleReplica,
     })
     .await
@@ -9604,6 +9611,7 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
             // posture check alone.
             third_party_flags: ThirdPartyFeatureFlagRequest::none(),
             third_party_harness_dir: None,
+            third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
             relay_store_topology: RelayStoreTopology::SingleReplica,
         })
         .await
