@@ -323,7 +323,22 @@ async fn e2e_al39_facts_roster_and_device_status_reach_the_hub() {
         "{summary:?}"
     );
     assert!(list.sync_status.is_none(), "a hub synchronizes with no one");
-    // Each daemon says its hub stores everything it pushes.
+    // Each daemon says its hub stores everything it pushes. A daemon says
+    // `connecting` until its first round has pulled, which the hub's list can
+    // show the round's pushes before, so wait for the round's end.
+    wait_until(
+        "both daemons finished a round",
+        &[&hub.node, &a, &b],
+        || async {
+            let mut connected = true;
+            for node in [&a, &b] {
+                connected &=
+                    node.list().await.sync_status.is_some_and(|status| status.state == "connected");
+            }
+            connected
+        },
+    )
+    .await;
     for node in [&a, &b] {
         let status = node.list().await.sync_status.expect("a daemon's sync status");
         assert_eq!(status.state, "connected", "{status:?}");
@@ -743,10 +758,17 @@ async fn e2e_al39_pushed_members_carry_no_secret() {
 
     // And nothing reached the hub's database files.
     hub.node.stop();
-    for suffix in ["", "-wal", "-shm"] {
-        let path = hub.node.home().join(format!("daemon.sqlite{suffix}"));
-        if let Ok(bytes) = std::fs::read(&path) {
-            assert_no_secret(&format!("the hub's {}", path.display()), &bytes);
+    let mut scanned = std::fs::read(hub.node.home().join("daemon.sqlite"))
+        .expect("the hub's database file is read");
+    for suffix in ["-wal", "-shm"] {
+        // These exist only while the database is not checkpointed.
+        if let Ok(bytes) = std::fs::read(hub.node.home().join(format!("daemon.sqlite{suffix}"))) {
+            scanned.extend_from_slice(&bytes);
         }
     }
+    assert!(
+        scanned.windows(b"browser-c".len()).any(|window| window == b"browser-c"),
+        "vacuity: the scanned database files hold the pushed roster"
+    );
+    assert_no_secret("the hub's database files", &scanned);
 }
