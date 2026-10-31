@@ -2482,6 +2482,9 @@
         agentharborfs-interpose-shim-binary = agentharborfs-interpose-shim-binary;
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;
+        # The WebUI dependency fingerprint and its pins, evaluated without the
+        # assertion in nix/webui-csr.nix (see `dependencyPins` there).
+        webuiDependencyPins = webuiCsr.dependencyPins;
       };
 
       checks = {

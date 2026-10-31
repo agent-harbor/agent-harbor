@@ -93,7 +93,7 @@ def validate(source: str) -> None:
     expected_assertion_prefix = (
         "  webuiDepsSrc =\n"
         "    assert lib.assertMsg (dependencyManifestFingerprint == expectedDependencyManifestFingerprint)\n"
-        '      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; repin the fingerprint and fixed-output cache together";\n'
+        '      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; run `just repin-webui-deps` to repin the fingerprint and fixed-output cache together";\n'
         "    "
     )
     if assertion_prefix != expected_assertion_prefix:
