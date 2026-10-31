@@ -2783,6 +2783,14 @@ impl Server {
                     "/auth/step-up/passkey",
                     post(crate::data_access::handlers::register_passkey),
                 )
+                // SDS27: audit a revealed value copied to the clipboard and arm
+                // a clear-after-timeout. Human-UI-only and under the step-up
+                // path, so it needs a live grant and is reachable only by a
+                // signed-in UI.
+                .route(
+                    "/auth/step-up/clipboard-copy",
+                    post(crate::data_access::handlers::clipboard_copy),
+                )
                 .route(
                     "/audit/data-sources",
                     get(crate::data_access::handlers::list_audit),

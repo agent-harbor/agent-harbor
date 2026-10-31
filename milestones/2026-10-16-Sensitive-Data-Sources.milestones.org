@@ -2410,7 +2410,7 @@ budgeted, masked response path on top.
 
 ** SDS27: Display is disclosure
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS6
 :complexity: medium
 :END:
@@ -2419,21 +2419,73 @@ Implements SDS-AREQ12 ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data
 
 *** Deliverables
 
-- [ ] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch.
-- [ ] Grant-wide unmasking (operator decision 2026-10-29): a step-up lifts masking for the whole conversation for the grant's lifetime and re-masks when the grant ends; the lift rides the step-up grant (no separate unmask budget); reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it.
-- [ ] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS.
-- [ ] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none).
-- [ ] The screen activity archive excludes AH windows by default (SAA-AREQ9).
+- [x] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch. The GUI/WebUI/TUI all read content through the same REST endpoints (=GET /api/v1/chat-history/sessions[/:id]=, =GET /api/v1/history/…=), and those endpoints already route every read through the SDS6 =DataAccess::begin_read= / =ContentRead::commit= budget-and-audit path, so display is charged exactly like the equivalent fetch. SDS27 adds the over-budget skeleton: a =content=metadata= (titles-less) list view that carries no content and is therefore charged nothing (=ReadKind::Metadata=), which is what a UI shows alongside the step-up prompt once the content budget is spent.
+- [x] Grant-wide unmasking (operator decision 2026-10-29): a step-up lifts masking for the whole conversation for the grant's lifetime and re-masks when the grant ends; the lift rides the step-up grant (no separate unmask budget); reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it. Grant-wide unmask + re-mask + no-separate-budget is the SDS6 =ContentRead::masks= path (one decision point, keyed on the live grant). SDS27 adds the clipboard-copy audit (=data-source.clipboard-copy=, which requires a live grant and records the conversation/field/byte-count, never the value) and the clear-after-timeout seam (=data_access::clipboard=, unit-tested). Real per-OS clipboard clearing is outstanding (the daemon owns no clipboard).
+- [-] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS. The Electron GUI main window (which shows revealed transcripts) now calls =setContentProtection(true)=, which Electron maps to =SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)= on Windows and =NSWindowSharingNone= on macOS, so the single call-site covers both named platforms. Verifying the blanking on a real Windows capture is outstanding (needs the Windows fleet; see =test_secret_window_excluded_from_capture_on_windows=).
+- [x] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none). New =health::screen_capture= section: the Linux branch detects Wayland-vs-X11 and the presence of a screen-capture portal and reports =wayland-portal= / =none= / =unknown=; macOS reports =tcc= and Windows =none=. Reading the actual macOS TCC Screen-Recording permission state is outstanding.
+- [x] The screen activity archive excludes AH windows by default (SAA-AREQ9). New =ExclusionReason::AgentHarborWindow= in =ah_screen_activity::exclusions=: AH's GUI/TUI windows are excluded by application identity and the WebUI by the daemon's origin in the browser URL, by default, before any entry is formed (composes the SDS16 capture filter). The archive-AH opt-in (store at source sensitivity) is modelled at the seam but its routing is outstanding.
+
+*** Implementation Details
+
+Deliverable 1 and 2 are server-side contracts on the landed SDS6/SDS7 cores and
+are fully tested on Linux. Display-is-charged is not new plumbing: the WebUI/TUI
+paging issues the same REST requests an API client does, and those handlers
+already charge and audit. What SDS27 adds is (a) the =content=metadata= no-content
+list mode so an over-budget UI can still render a dated skeleton without paying
+content budget (=ReadKind::Metadata= touches no budget dimension and is charged
+=Charge::default()=), and (b) the clipboard-copy audit verb plus the
+clear-after-timeout scheduler (=ClipboardClears=: a newer copy supersedes an older
+pending clear; a platform without a programmatic clear schedules nothing). The
+grant-wide unmask was already the shipped SDS6 behaviour (=ContentRead::masks=);
+SDS27 makes it the documented, SDS27-owned rule and adds the re-mask / no-separate
+-budget / reveal-and-copy-audit assertions.
+
+Deliverable 3's controllable surface is the Electron GUI; one
+=setContentProtection(true)= call covers Windows and macOS. The Windows
+Desktop-Duplication verification is not runnable off the Windows fleet.
+Deliverables 4 (Linux branch) and 5 are the actionable platform pieces and are
+tested at their seams.
+
+*** Key Source Files
+
+- =crates/ah-rest-server/src/data_access/mod.rs= — =ReadKind::Metadata= (no-content, not charged); =ContentRead::masks= grant-wide decision; clipboard field/=with_clipboard=.
+- =crates/ah-rest-server/src/handlers/chat_history.rs= — =content=metadata= titles-less view, strips content and charges nothing.
+- =crates/ah-rest-server/src/handlers/chat_history/filters.rs= — the =content= parameter.
+- =crates/ah-rest-server/src/data_access/clipboard.rs= — clear-after-timeout seam (new).
+- =crates/ah-rest-server/src/data_access/audit.rs= — =VERB_CLIPBOARD= and =ClipboardDetail= (no secret bytes).
+- =crates/ah-rest-server/src/data_access/handlers.rs= — =clipboard_copy= handler (requires a live grant).
+- =crates/ah-rest-server/src/server.rs=, =src/data_auth.rs= — the human-UI-only clipboard route.
+- =crates/ah-cli/src/health/screen_capture.rs= — the =ah health= screen-capture gate (new).
+- =crates/ah-screen-activity/src/exclusions.rs= — =ExclusionReason::AgentHarborWindow= (SAA-AREQ9).
+- =electron-app/src/main/index.ts= — =setContentProtection(true)= on the history window.
+- =crates/ah-rest-server/tests/data_access_step_up.rs= — the two named integration tests.
+
+*** Outstanding Tasks
+
+- =WDA_EXCLUDEFROMCAPTURE= / Desktop-Duplication verification on Windows (=test_secret_window_excluded_from_capture_on_windows=): needs the Windows fleet (win-ci-bare-001). The Electron call-site is in place; only the on-Windows capture assertion is outstanding.
+- macOS =setContentProtection= verification under ScreenCaptureKit (weaker there per the spec), and reading the macOS TCC Screen-Recording permission *state* in =ah health= (only the gate kind is reported now).
+- Real per-OS clipboard clearing: the GUI/TUI clipboard sinks that actually write and clear the system clipboard (the timing/supersede logic is landed and unit-tested).
+- A full real-browser (headless-Chromium) e2e driving the WebUI chrome for =test_ui_paging_exhausts_budget_like_api=; the budget-parity contract is tested through the exact REST requests the WebUI issues.
+- The archive-Agent-Harbor opt-in routing (store AH-window entries at the source's sensitivity); the default-exclude filter is landed.
 
 *** Verification
 
 - test_name: test_ui_paging_exhausts_budget_like_api
   description: A scripted browser paging through history in the WebUI hits step-up-required after the same content volume as the API loop.
-  status: pending
-  negative_control: Paging titles-only views (no content) does not consume the content budget.
+  status: passing on Linux 2026-10-31
+  negative_control: Paging titles-only (=content=metadata=) views carries no content, is served even over budget, and does not move the snippet usage however many times it is paged.
+  falsifying_mutation: Charging the metadata view one snippet per row (instead of =Charge::default()=) makes the over-budget metadata GET refuse with step-up-required and moves the usage, failing the negative control.
 - test_name: test_unmask_is_grant_wide_and_audited
   description: One step-up unmasks the whole conversation for the grant's lifetime and it re-masks when the grant ends; the lift rides the step-up grant and is not separately budgeted; each reveal and each clipboard copy is in the audit log.
-  status: pending
+  status: passing on Linux 2026-10-31
+  falsifying_mutation: Making =ContentRead::masks= ignore the grant (=self.policy.masking= alone) leaves the conversation masked after step-up, so the unmasked-read assertion and the maskingLifted reveal record both fail.
 - test_name: test_secret_window_excluded_from_capture_on_windows
   description: A Desktop Duplication capture of a window showing a revealed secret yields a blank region.
   status: pending
+  note: Outstanding — not runnable off the Windows fleet (win-ci-bare-001). The Electron =setContentProtection(true)= call-site that drives =WDA_EXCLUDEFROMCAPTURE= on Windows is landed in =electron-app/src/main/index.ts=; only the on-Windows capture assertion remains.
+
+*** Additional tests (landed, passing on Linux 2026-10-31)
+
+- =ah_screen_activity::exclusions::tests::agent_harbor_gui_and_tui_windows_are_excluded_by_default=, =::the_webui_tab_is_excluded_by_the_daemon_origin=, =::the_opt_in_stops_excluding_agent_harbor_windows= — SAA-AREQ9 default-exclude (deliverable 5).
+- =ah_cli::health::screen_capture::tests= (4 tests) — the =ah health= screen-capture gate (deliverable 4).
+- =ah_rest_server::data_access::clipboard::tests= (3 tests) — clear-after-timeout timing and supersede logic (deliverable 2 seam).

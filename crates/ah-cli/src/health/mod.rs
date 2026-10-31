@@ -17,6 +17,7 @@ mod key_custody;
 mod leaks;
 mod local_state;
 pub mod proxy_trust;
+mod screen_capture;
 mod self_test;
 pub mod starting_points;
 pub(crate) mod terminal;
@@ -254,6 +255,12 @@ impl HealthArgs {
         // touches a key.
         let key_custody = key_custody::collect();
 
+        // Screen capture (SDS27): which OS gate applies to silent screen
+        // capture on this host (TCC, a Wayland portal, or none). Reads only the
+        // session environment and installed portal service files; never the
+        // display or the session bus.
+        let screen_capture = screen_capture::collect();
+
         // Leaked resources: ZFS objects that outlived their owner and
         // sandboxes whose launcher is gone — the leak GC's own selection,
         // read-only (`specs/Task-Resource-Management.md` § "Owner death and
@@ -339,6 +346,10 @@ impl HealthArgs {
                     serde_json::to_value(&key_custody).unwrap_or_default(),
                 );
                 map.insert(
+                    "screen_capture".to_string(),
+                    serde_json::to_value(&screen_capture).unwrap_or_default(),
+                );
+                map.insert(
                     "session_root".to_string(),
                     serde_json::to_value(&session_root).unwrap_or_default(),
                 );
@@ -392,6 +403,7 @@ impl HealthArgs {
             print!("{}", environment::format_human(&environment_caps));
             print!("{}", local_state::format_human(&local_state));
             print!("{}", key_custody::format_human(&key_custody));
+            print!("{}", screen_capture::format_human(&screen_capture));
             print!(
                 "{}",
                 crate::server::session_root_probe::format_human(&session_root)
