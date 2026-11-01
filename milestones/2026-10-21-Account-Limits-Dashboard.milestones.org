@@ -8880,8 +8880,9 @@
     the fallback in its header.
 
 *** Status
-    Partially completed (2026-11-01). Every deliverable is implemented and
-    every verification test passes under =cargo nextest=
+    Partially completed (2026-11-01; reviewed 2026-11-01, see Review
+    below). Every deliverable is implemented and every verification test
+    passes under =cargo nextest=
     (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=); each
     falsifying mutation below was applied, turned its test red, and was
     reverted. Outstanding: the just-recipe leg (snapshot daemon restart
@@ -8954,6 +8955,63 @@
     setup script =build-ah-for-account-limits-tests= builds =ah= for it;
     =mock-tui-dashboard= passes =account_limits: None=.
 
+    *Review (2026-11-01).* No defect in the page's code. Found and fixed,
+    each test red under its mutation and green without it:
+    - The rewrite had dropped one of AL35's intents, availability "now, a
+      wait or a stated reason": the page words it in the row detail, but
+      only "available now" was ever drawn. Restored as
+      =availability_reads_as_now_a_wait_or_a_stated_reason= (now, "available
+      in 22m (08:22)", "unknown (signed out)"; red with the wait's words
+      changed).
+    - Nothing drew the "Limits F7" button: =the_limits_button_is_drawn_only_with_a_source=
+      renders the dashboard without and with a source and clicks the drawn
+      cell's hit zone (red with the button drawn without a source, and with
+      its hit zone not registered).
+    - Nothing checked that closing the page stops its feed:
+      =closing_the_page_stops_its_feed= holds a drop guard in a stream that
+      never yields and sees it dropped after Esc (red with the page's =Drop=
+      not aborting the feed). The reader's own outage re-probe (AL40) is
+      not the page's: it lives as long as the reader, so with the page
+      closed during an outage it keeps trying the hub, at most every 30 s,
+      until the hub answers or the TUI exits.
+    - The =single= nextest profile (=just test-rust-package-focused=) has
+      its own setup scripts and lacked =build-ah-for-account-limits-tests=,
+      so the e2e test fell back to whatever =target/debug/ah= held; now
+      declared there too (the run shows the setup step and passes).
+    Not as claimed: =view.rs= was not =rustfmt=-clean and =ah-tui='s
+    =Cargo.toml= not =cargo-sort=-ed (the =bytes= dev-dependency); both
+    fixed before the commits, whose hooks (workspace =clippy
+    --all-features --all-targets -D warnings=, =cargo fmt=, =cargo-sort=)
+    then passed on every intermediate commit. Checked and found as the
+    spec says: the CLI's output (AL42's tests unchanged and green), the
+    rules against =account-limits-vm.ts= (=applyWindowUpdated=,
+    =applyCredentialsUpdated=, =applyDeviceStatus=, =toViewLine=,
+    =toLimitBarModel=, =limitEtaOf=, the orders), no dependency cycle and
+    no =test-support= feature in =ah-cli='s normal dependency tree, F7
+    bound nowhere else, the feed on a Tokio task with the render loop only
+    draining a channel, =tui-state.toml= written to a temporary file and
+    renamed over, and an unreadable or unknown value read as the default.
+    One difference from the WebUI, which no spec decides: "By provider"
+    groups by the limit provider's id (the TUI shows the id), the WebUI by
+    its label.
+
+    Review runs (2026-11-01, after the fixes): the AL43 set (the render,
+    view and e2e binaries and the dense and state-file unit tests) 5 times,
+    21/21 each; the e2e alone under the =single= profile, 1/1; =ah-tui=
+    and =ah-account-limits-hub= complete but for
+    =snapshot_indicator_integration= (not run: it records real agents
+    through =ah agent fs snapshot=), 2095/2103; the 8 failures are the
+    agent-catalog ones named below, the same 8 on =origin/agents=
+    =0d2479ae04= in a scratch worktree, recorded in
+    =issues/2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org=;
+    =ah-cli= with =account-limits-test-support= (the AL42, AL40/AL39, AL16,
+    AL4-AL44 and scheduler-spawn binaries over the changed harness, and the
+    lib tests named below), 153/153. Every falsifying mutation below
+    re-applied and red: sorted by id; Data's source kept first; no marker;
+    no word; the fallback line quiet (also red in the e2e test); the served
+    credential label; raw factor kinds; F7 not handled; =window_updated=
+    dropped from the stream; the stream ended at once.
+
 *** Deliverables
     - [X] AL35's page (=ah_tui::account_limits=) made reachable (Model,
       ViewModel, View per =TUI-Testing-Architecture.md=, the modal plumbing
@@ -9021,16 +9079,16 @@
       falsifying_mutation: added: the credential line printing the served =agent_credential.label=: red; factor kinds printed raw: red (each verified 2026-11-01)
     - test_name: account_limits_view_tests (AL35's binary, rewritten for AL43)
       file: crates/ah-tui/tests/account_limits_view_tests.rs
-      description: Added/rewritten. The row reads the account-wide windows and the detail the rest; an unstated share stays unknown (=?=, no fill); a no-source account says so; the view line of every origin and reason; the stream applied in place (an unknown account and an un-reread device status not applied); an unreadable source reported; the page's feed (the list, then the stream: a =device_status_updated= re-read, an unknown account re-reading the list, the one-second redraw); the dashboard plumbing (F7 opens, the page takes the keys, =s= cycles and keeps the order, Esc closes, the reopened page keeps it, the header button's action opens it).
-      status: passing (2026-11-01, 8/8, and 5 of 5 repeated runs)
+      description: Added/rewritten. The row reads the account-wide windows and the detail the rest; an unstated share stays unknown (=?=, no fill); a no-source account says so; the view line of every origin and reason; the stream applied in place (an unknown account and an un-reread device status not applied); an unreadable source reported; the page's feed (the list, then the stream: a =device_status_updated= re-read, an unknown account re-reading the list, the one-second redraw); the dashboard plumbing (F7 opens, the page takes the keys, =s= cycles and keeps the order, Esc closes, the reopened page keeps it, the header button's action opens it). Review additions: availability in the detail (now, a wait, a stated reason; AL35's intent); the "Limits F7" button drawn only with a source, top right, its cell the hit zone that opens the page; closing the page drops the stream it followed.
+      status: passing (2026-11-01, 11/11 after the review, and 5 of 5 repeated runs)
       allowed_mocks: =MockAccountLimitsApi= and =ScenarioAccountLimitsApi= (justified in the file header: the page's own logic; the data path is the e2e test's)
-      falsifying_mutation: added: =keys:open-account-limits= not handled: red, "F7 opens the page" (verified 2026-11-01)
+      falsifying_mutation: added: =keys:open-account-limits= not handled: red, "F7 opens the page" (verified 2026-11-01); review: the wait's words changed, the button drawn without a source, its hit zone not registered, the page's =Drop= not aborting the feed: each red (verified 2026-11-01)
     - test_name: dense rules and the state file (unit tests)
       file: crates/ah-account-limits-hub/src/dense.rs, crates/ah-tui/src/account_limits/prefs.rs
       description: Added. The order cycle and spellings; the bar against the marker, depleted, rolled over and an unstated share; the ETA's words; friendly clock times (today, a weekday, a date, another year, an offset); the availability and provider orders at the clock; the sort order in =tui-state.toml= (survives a new reader, keeps the file's other keys, an unknown or unreadable value reads as none).
       status: passing (2026-11-01, 5/5 and 1/1)
     - test_name: regression runs of the packages AL43 touches
-      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. ah-tui and ah-account-limits-hub, every test: 2182/2193; the 11 failures are outside AL43's code: 8 read the agent catalog (=arena_opponent_defaults_tests= ×3, =dashboard_defaults_tests::test_default_fallback_labels_include_claude_opus=, =event_loop_harness_tests::ds030_claude_opus_in_model_list=, =model_viewmodel_tests= ×2, =prd_input_tests::mouse::deselect_agent_enter_preserves_remaining_selection=: "Opus should be in catalog"; the catalog now lists "Claude Fable", not Opus) and 3 are =snapshot_indicator_integration= real-agent captures (two timed out at 250 s, =snapshot_indicator_goose= failed at 40 s); not re-run on =origin/agents= (none touches the page, the keymap path it adds, or the dense rules). The AL43 set (the two render/plumbing binaries, the state-file and dense unit tests) 5 times, 17/17 each; the e2e 5 times, 1/1 each. ah-cli with =account-limits-test-support=: the AL42, AL40/AL39, AL16 and AL4-AL44 binaries =account_limits_cli_hub=, =account_limits_hub_view=, =account_limits_sync=, =credentials_status= (over the changed shared harness) and the lib tests of =account_limits=, =credentials::status=, =dense_table=, =hub_view=, =completions=, =server_access= and =tui::=: 152/152. =cargo clippy --all-targets -D warnings= clean for ah-account-limits-hub, ah-tui and ah-cli (=account-limits-test-support=); =rustfmt --check= clean on every touched Rust file (no untouched file reformatted).
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. ah-tui and ah-account-limits-hub, every test: 2182/2193; the 11 failures are outside AL43's code: 8 read the agent catalog (=arena_opponent_defaults_tests= ×3, =dashboard_defaults_tests::test_default_fallback_labels_include_claude_opus=, =event_loop_harness_tests::ds030_claude_opus_in_model_list=, =model_viewmodel_tests= ×2, =prd_input_tests::mouse::deselect_agent_enter_preserves_remaining_selection=: "Opus should be in catalog"; the catalog now lists "Claude Fable", not Opus) and 3 are =snapshot_indicator_integration= real-agent captures (two timed out at 250 s, =snapshot_indicator_goose= failed at 40 s); the same 8 fail on =origin/agents= 0d2479ae04 (checked in the review; the 3 were not run there, see Review). The AL43 set (the two render/plumbing binaries, the state-file and dense unit tests) 5 times, 17/17 each; the e2e 5 times, 1/1 each. ah-cli with =account-limits-test-support=: the AL42, AL40/AL39, AL16 and AL4-AL44 binaries =account_limits_cli_hub=, =account_limits_hub_view=, =account_limits_sync=, =credentials_status= (over the changed shared harness) and the lib tests of =account_limits=, =credentials::status=, =dense_table=, =hub_view=, =completions=, =server_access= and =tui::=: 152/152. =cargo clippy --all-targets -D warnings= clean for ah-account-limits-hub, ah-tui and ah-cli (=account-limits-test-support=); =rustfmt --check= clean on every touched Rust file (no untouched file reformatted).
       status: passing (2026-11-01; the failures named are outside AL43's code)
     - test_name: just test-rust-package ah-tui account_limits
       description: The recipe leg of the AL43 tests.
