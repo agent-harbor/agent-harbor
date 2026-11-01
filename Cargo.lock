@@ -3175,6 +3175,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "unicode-script",
  "url",
