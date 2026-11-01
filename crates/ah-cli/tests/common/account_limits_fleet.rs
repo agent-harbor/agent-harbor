@@ -26,7 +26,10 @@
 //! port, so no request can reach a provider.
 //!
 //! Including test files declare `mod private_daemon` (`common/private_daemon.rs`)
-//! beside this module.
+//! beside this module. Another package's test may include both by `#[path]`
+//! (`crates/ah-tui/tests/account_limits_page_hub.rs`, milestone AL43): the
+//! harness names `ah` through [`crate::private_daemon::ah_binary`] and the pid
+//! file through `ah-server`, never through `ah-cli` itself.
 
 #![allow(dead_code)] // each including test uses the part it needs
 
@@ -112,7 +115,7 @@ impl Node {
     }
 
     pub fn base_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+        let mut command = Command::new(crate::private_daemon::ah_binary());
         self.daemon.configure(&mut command);
         let home = self.home();
         for variable in ah_account_limits::api_collectors::BASE_URL_OVERRIDE_ENVS {
@@ -165,7 +168,11 @@ impl Node {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             if let Ok(raw) = std::fs::read_to_string(self.daemon.pid_file()) {
-                if let Ok(parsed) = serde_json::from_str::<ah_cli::daemon::DaemonPidFile>(&raw) {
+                // The pid file `ah-server` writes (`ah_cli::daemon` re-exports
+                // it), named by its own crate so that another package's test
+                // can include this file.
+                if let Ok(parsed) = serde_json::from_str::<ah_server::pidfile::DaemonPidFile>(&raw)
+                {
                     if parsed.rest.is_some() {
                         return;
                     }

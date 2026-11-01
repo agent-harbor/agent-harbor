@@ -127,6 +127,9 @@ ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
+# `tests/account_limits_page_hub.rs` includes `ah-cli`'s account limits fleet
+# harness, whose SSE reader names `bytes::Bytes`.
+bytes = "1"
 ci-skip-tracker = { workspace = true }
 # Every test process gets an `AH_HOME` of its own before `main`
 # (`tests/support/user_config_home.rs`), so no test saves to the real user

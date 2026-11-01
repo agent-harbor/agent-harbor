@@ -183,6 +183,22 @@ slow-timeout = { period = "300s" }
 filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
 setup = 'prebuild-nested-cargo-catalog-targets'
 
+# ── the `ah` binary of other packages' account limits fleet tests ────────
+# Account Limits AL43: the `ah tui` limits page's hub test
+# (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
+# workstation daemons, each an `ah` process, through `ah-cli`'s fleet harness.
+# `cargo nextest run -p ah-tui` does not build `ah`; built here with
+# `account-limits-test-support`, as `ah-cli`'s own fleet tests run it, and
+# handed over as `AH_TEST_AH_BINARY`. Same rationale as
+# `build-standalone-cli-binaries` above.
+[scripts.setup.build-ah-for-account-limits-tests]
+command = ['bash', 'scripts/build-ah-for-account-limits-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+setup = 'build-ah-for-account-limits-tests'
+
 [profile.default]
 fail-fast = false
 
@@ -2164,6 +2180,14 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 filter = '''
 package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|account_limits_hub_view|direct_session_activity)$/)
 '''
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Account Limits AL43: the `ah tui` limits page's hub test starts a real hub
+# and two real workstation daemons (`ah` processes), as the `ah-cli` fleet
+# binaries above do, so it shares their cap and timeout.
+[[profile.default.overrides]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 

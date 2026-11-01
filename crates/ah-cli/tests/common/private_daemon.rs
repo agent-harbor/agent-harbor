@@ -84,7 +84,7 @@ impl PrivateDaemon {
         }
         // A case about WHICH `ah` runs names its own.
         if !pinned_bin {
-            command.env("AH_BIN", env!("CARGO_BIN_EXE_ah"));
+            command.env("AH_BIN", ah_binary());
         }
         command
             .env("AH_HOME", &self.home)
@@ -133,4 +133,22 @@ impl Drop for PrivateDaemon {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The `ah` binary a namespace runs: the one Cargo built for this test when
+/// the including crate is `ah-cli` (`CARGO_BIN_EXE_ah`), else the one the
+/// including test names in `AH_TEST_AH_BINARY` (another package's test, such
+/// as `ah-tui`'s `account_limits_page_hub.rs`, which builds it first), else
+/// the workspace's `target/debug/ah`.
+pub fn ah_binary() -> PathBuf {
+    if let Some(built) = option_env!("CARGO_BIN_EXE_ah") {
+        return PathBuf::from(built);
+    }
+    if let Some(named) = std::env::var_os("AH_TEST_AH_BINARY").filter(|value| !value.is_empty()) {
+        return PathBuf::from(named);
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    target.join("debug").join(if cfg!(windows) { "ah.exe" } else { "ah" })
 }
