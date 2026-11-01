@@ -522,3 +522,65 @@
    | `ah-proc-contain` stopped leftover     | reproduces only where `/proc` is restricted, i.e. only on runners |
    | darwin `Extras package tests`, `opencode` stdin, keychain partition | not yet diagnosed |
    | linux `gosti binding gate`             | not yet diagnosed |
+
+* 2026-11-02: what the Linux gate found once it could finish, and a regression of mine
+
+  `Rust tests | x86_64-linux` reached its test step again on run 41032450004
+  and reported eight failures where the run before had two. Sorting them by
+  whether they reproduce is what made them tractable.
+
+  | failure                                                        | verdict |
+  |----------------------------------------------------------------+---------|
+  | `ah-proc-contain` stopped leftover                             | reproduces on both runs; restricted `/proc`; see the 2026-10-13 issue |
+  | `ah-core effective_local_data_dir_stays_inside_the_isolated_home` | deterministic, caused by `0da9ac5ea4`; fixed |
+  | `ah-logging test_standard_log_path_for_component`              | same cause; fixed |
+  | `ah-domain-types default_model_ids_have_one_source_of_truth`    | a regression of mine; fixed |
+  | `ah-local-db a_store_that_never_answers...`                    | timing, absent from the previous run |
+  | `ah-stall-detector test_planned_wait_pauses_stall_detection`   | timing, absent from the previous run |
+  | `ah-vm lima_import_replace_never_exposes_partial_bytes`        | scheduling, absent from the previous run |
+  | `ah-cli vm::recipe::...rebuilds_changed_layer3...`             | 60s timeout, absent from the previous run |
+
+** Two tests that measured an isolation fix instead of their subject
+
+   `0da9ac5ea4` moved the run's XDG directories off the developer's real ones.
+   `point_ambient_home_env_at` redirected `HOME` and `USERPROFILE` only, so a
+   test that asked for an isolated home still had its data and state
+   directories pointing at the run's shared tree -- every resolver reads XDG
+   first. And `ah-logging` asserted the literal `.local/share`, which is the
+   XDG data dir only when `XDG_DATA_HOME` is unset.
+
+   Same shape as the `AH_LOG_FILE` defect in `Sandbox isolation`, from the
+   other side: the run-wide environment is right, and a test written before it
+   existed is measuring the environment rather than the code.
+
+** The model_defaults timeout was mine
+
+   `586a77cf83` split one tree scan into two passes, and each read every file:
+   4946 `.rs` files, 145 MB, so the second read was pure waste plus a
+   `canonicalize` per file. The test went `SLOW [> 30s]` then out at 60s. The
+   split was necessary, reading twice was not; the first pass now decides which
+   files the second needs. Three tests in 4.965s after, where this one alone
+   was timing out.
+
+   That is the second regression of mine this campaign has caught, and both
+   were caught only because a gate started finishing. A gate that never
+   completes does not hold anyone to anything, including me.
+
+** Four timing failures left alone, on purpose
+
+   The last four in the table appear on one run and not the other, on the same
+   commit range. `.config/nextest.toml` says what that is worth: "the same
+   linux suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+   run-to-run variance of that size, one before/after pair cannot establish
+   that a timeout change fixed anything." Four tolerances widened on one
+   observation each would be four guesses. They are recorded here instead.
+
+** Operational note: prek stashes, so joint fixes need one commit
+
+   Two dead-code gates were needed before any `.rs` commit could be made from
+   a Mac at all (`cleanup` in `ah-cli`'s lib, dead off Linux and Windows;
+   `EnvSnapshot` in `tests/common`, dead in the binaries that do not use it --
+   the third and fourth instances of that shape after `InSandbox`).
+   Committing either alone failed: prek stashes unstaged changes before running
+   hooks, so the hook saw the other one's dead code every time. They had to
+   land together.

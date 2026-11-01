@@ -1049,13 +1049,31 @@ mod tests {
 
         // Should be in the standard log directory
         #[cfg(target_os = "macos")]
-        assert!(path_str.contains("Library/Logs"));
+        assert!(path_str.contains("Library/Logs"), "{path_str}");
 
+        // On Linux the standard directory is the XDG data dir, which is
+        // `$HOME/.local/share` only when `XDG_DATA_HOME` is unset. The suite
+        // runner sets it for the whole run -- `0da9ac5ea4` keeps tests off the
+        // real one -- so asserting the literal `.local/share` was asserting
+        // the absence of that redirect rather than anything about the path:
+        // it read `/var/tmp/.aht-<hash>/run-<pid>/xdg-data/...` and failed.
+        // Check what the function is actually for, which is that the path
+        // lands under the data directory in effect.
         #[cfg(target_os = "linux")]
-        assert!(path_str.contains(".local/share"));
+        match std::env::var_os("XDG_DATA_HOME") {
+            Some(data_home) => {
+                let data_home = std::path::Path::new(&data_home);
+                assert!(
+                    path.starts_with(data_home),
+                    "{path_str} is not under XDG_DATA_HOME {}",
+                    data_home.display()
+                );
+            }
+            None => assert!(path_str.contains(".local/share"), "{path_str}"),
+        }
 
         #[cfg(target_os = "windows")]
-        assert!(path_str.contains("AppData"));
+        assert!(path_str.contains("AppData"), "{path_str}");
 
         match prev_instance {
             Some(val) => std::env::set_var("AH_INSTANCE_NAME", val),

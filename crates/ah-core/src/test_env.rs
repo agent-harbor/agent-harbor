@@ -25,13 +25,27 @@
 use std::ffi::OsString;
 
 /// The variables a home-redirecting test touches: the ambient homes, the
-/// test-only override, and the config locations derived from them.
+/// test-only override, and the config, data, state and cache locations
+/// derived from them.
+///
+/// The XDG entries are not decoration. `scripts/run-test-suite.sh` exports
+/// `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` for the whole run
+/// (`0da9ac5ea4`, keeping tests off the real ones), and anything that resolves
+/// a data or state directory honours them ahead of `$HOME`. A test that
+/// redirects only `HOME` therefore does not redirect every home this process
+/// writes through, which is the promise `point_ambient_home_env_at` makes --
+/// `effective_local_data_dir_stays_inside_the_isolated_home` caught that by
+/// resolving to `$AH_TEST_TMPDIR/xdg-data`, outside the isolated home it had
+/// just created.
 pub(crate) const HOME_VARS: &[&str] = &[
     "HOME",
     "USERPROFILE",
     crate::user_home::AH_TEST_HOME_ENV,
     "AH_HOME",
     "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
     "AH_USER_CONFIG_LOCATION",
 ];
 

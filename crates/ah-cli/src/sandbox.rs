@@ -111,6 +111,15 @@ impl SandboxPreparedWorkspace {
     /// Release a workspace the sandbox never ran in (a refused or failed
     /// launch). A busy ZFS target is reported at once: nothing of this launch
     /// holds it, so waiting cannot cure it.
+    ///
+    /// Every caller is inside a `linux` or `windows` launch path, so on macOS
+    /// the method is dead and `-D warnings` makes that a build failure -- it
+    /// broke the clippy hook, and so every `.rs` commit, on an
+    /// aarch64-darwin workstation. Spelled as "wherever neither launch path
+    /// is compiled" rather than "on macOS" so a fourth platform inherits the
+    /// right answer. Same shape as `InSandbox` in
+    /// `transparent_capture_ahr.rs` (`020a0955df`).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     async fn cleanup(&mut self, workspace_path: &Path) -> Result<()> {
         self.cleanup_with(workspace_path, false).await
     }
