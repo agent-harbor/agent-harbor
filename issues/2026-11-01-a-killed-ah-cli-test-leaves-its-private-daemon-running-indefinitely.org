@@ -1,0 +1,68 @@
+#+TITLE: A killed =ah-cli= test leaves the daemon of its =PrivateDaemon= namespace running indefinitely
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor @ 98a48bc0b9 (origin/agents); the leaked process was started on 2026-10-25 from the account-limits worktree's =crates/ah-cli= build, Linux x86_64 (NixOS)
+  :area: =crates/ah-cli/tests/common/private_daemon.rs= (=PrivateDaemon=), and through it =crates/ah-cli/tests/common/account_limits_fleet.rs= (=Node=), =crates/ah-cli/tests/credentials_status.rs= (=Fixture=) and every other test that includes it, =crates/ah-tui/tests/account_limits_page_hub.rs= among them
+  :END:
+
+* Observed
+
+  On 2026-11-01 a daemon of the AL25 test
+  =credentials_status::e2e_a_stale_account_is_refreshed_without_a_flag=
+  (=Fixture::new("ah-al25-a-")=) was still running, a week after the test
+  that started it:
+
+  #+begin_src text
+  ah --log-file /tmp/ah-al25-a-XXXX/daemon.log server start \
+     --acp-uds /tmp/ah-al25-a-XXXX/acp.sock --no-access-point-loop
+  #+end_src
+
+  started 2026-10-25 23:20, rotating about 40 MB of logs in its namespace
+  directory, which still existed. It was stopped and its directory removed by
+  hand.
+
+  The daemon is the one the test's =ah credentials status --watch= starts
+  through the auto-daemonization spawner (=local_daemon_ensure_options_with=
+  in =crates/ah-cli/src/rest_cli.rs=, =spawn_detached= in
+  =crates/ah-server/src/spawn.rs=). It runs with no =--idle-timeout= and is
+  detached with =setsid()=, so it is neither a child nor in the process group
+  of the test. The only thing that stops it is =PrivateDaemon='s =Drop=, which
+  reads the namespace's pid file and signals that pid.
+
+  =Drop= does not run when the test process is ended by a signal:
+
+  - cargo-nextest ends a test that overruns its =slow-timeout= (for
+    =credentials_status=, the =daemon-spawn-heavy= override in
+    =.config/nextest.toml=: 90 s × 5, grace 10 s) by sending =SIGTERM= to the
+    test's process group and =SIGKILL= after the grace period. A Rust test
+    process takes the default action on =SIGTERM=: it ends without unwinding.
+  - Ctrl-C delivers =SIGINT= to the foreground process group, with the same
+    result.
+
+  The group signal does not reach the daemon either, because =setsid()= took
+  it out of the group. The surviving directory fits this: the =TempDir= the
+  fixture drops after the daemon was never removed, so no destructor of the
+  fixture ran. =account_limits_fleet::Node= spawns =ah server start= as a
+  direct child, still in the test's group, but a test process killed on its
+  own (=kill -9 <pid>=, an OOM kill) leaves that child re-parented to init and
+  running, and it has the same =Drop=-only teardown.
+
+  =crates/ah-cli/tests/common/private_tmux.rs= solved the same problem for
+  daemonizing tmux servers with an owner watchdog that outlives the test's
+  process group; =PrivateDaemon= has none.
+
+* Expected
+
+  Not specified. Proposed: a test's private daemon does not outlive the test
+  process however that process ends. The repository already holds tests to
+  this for the processes they start: =ah-test-process-tree= ("found on a
+  development host 11–19 hours after the failed runs that started them") and
+  =private_tmux.rs='s owner watchdog. =PrivateDaemon= should start a watchdog
+  outside the test's process group that, once the test process is gone, stops
+  the daemon its pid file names (checked to be this namespace's, so a reused
+  pid is never signalled), and a test should SIGKILL a process holding a
+  =PrivateDaemon= with a running daemon and assert that the daemon is gone
+  within seconds.
