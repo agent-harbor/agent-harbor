@@ -600,15 +600,25 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
-  --diff-base <REV>     ☐ Also check the milestone's review record against the
-                        diff since REV, as `ah milestone complete --diff-base`.
-  --shared-context-fork ☐ Warm a single base review session that reads the diff,
-                        the milestone's Spec Changes / governing specs, and the
-                        Key Source Files once, then fork each selected specialist
-                        reviewer (`goal-adherence`, `security`, `architecture`,
-                        `test-integrity`, …) from that warm session so every
+
+                        NOT IMPLEMENTED: `--diff-base <REV>` (also check the
+                        milestone's review record against the diff since REV, the
+                        way `ah milestone complete --diff-base` is specified). It
+                        is planned (☐): no milestone builds it, and `ah milestone
+                        complete` does not accept it either. The binary answers
+                        `unexpected argument '--diff-base'`.
+
+                        NOT IMPLEMENTED: `--shared-context-fork` (warm a single
+                        base review session that reads the diff, the milestone's
+                        Spec Changes / governing specs, and the Key Source Files
+                        once, then fork each selected specialist reviewer —
+                        `goal-adherence`, `security`, `architecture`,
+                        `test-integrity`, … — from that warm session so every
                         reviewer gets a 100% prompt-cache hit on the shared
-                        context (Variant Sweep).
+                        context; Variant Sweep). It is planned (☐) and built by
+                        FM11 of `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`
+                        together with the same flag of COMMON REVIEW OPTIONS. The
+                        binary answers `unexpected argument '--shared-context-fork'`.
 
 EXIT CODES
   0   Review passed; milestone status set to `completed`
