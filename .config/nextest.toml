@@ -1688,6 +1688,15 @@ setup = 'resource-guard'
 filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
 setup = 'prebuild-nested-cargo-catalog-targets'
 
+# Account Limits AL43: `just test-rust-package-focused ah-tui <filter>` runs
+# this profile and builds no helper binary, so without the setup script the
+# limits page's hub test would fall back to whatever `target/debug/ah` holds
+# (stale, or built without `account-limits-test-support`, whose collectors
+# then call a real provider with the test's invented credentials).
+[[profile.single.scripts]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+setup = 'build-ah-for-account-limits-tests'
+
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
 # is shared across all profiles.
 
