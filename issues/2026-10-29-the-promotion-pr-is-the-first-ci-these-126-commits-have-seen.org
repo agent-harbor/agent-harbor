@@ -301,13 +301,19 @@
    `agents`, authored by others, and `ccd04b94a8` is the base of more than a
    hundred commits.
 
-   So it is an operator decision, and there are only two honest options.
-   Rewrite the batch's headers, which means rewriting published history that
-   other branches descend from; or relax `header-max-length` to what the
-   repository actually writes, which is a decision about the rule rather than
-   about these commits. Weakening the rule quietly to make a red check green
-   would be the wrong one, and raising the cap to let the check run is what
-   surfaced the question rather than what created it.
+   So it is an operator decision -- and it is now a measured one rather than a
+   dilemma. Over the last 4000 commits, 29 exceed 120 characters: 0.7%, with
+   the longest at 213. The rule is calibrated to what this repository actually
+   writes, so "relax `header-max-length` because the repo does not keep it" is
+   simply false, and that option is out.
+
+   Which leaves rewriting five published subject lines, on history that more
+   than a hundred commits descend from, against leaving one non-required check
+   red for this batch. The recommendation is the second: the rule is right, the
+   violations are historical, `commitlint` is not a required gate, and
+   rewriting the history of a shared branch to repair five subject lines is
+   out of proportion to what it buys. A future batch is held to the rule by
+   the check now actually running, which is the part that was broken.
 
 ** =Editor support benchmarks=: it finishes now, and the smoke profile is still too slow
 
