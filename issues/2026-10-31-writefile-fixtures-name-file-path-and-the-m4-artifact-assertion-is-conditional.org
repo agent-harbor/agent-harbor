@@ -1,0 +1,82 @@
+#+TITLE: writeFile scenario fixtures name file_path, which mock-agent never reads, and the M4 artifact assertion is guarded by `if exists()` so it cannot notice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d64b90934f8 (origin/agents) + the TPWI M29 C1 working tree
+  :area: crates/mock-agent/src/executor.rs, tests/scenarios/**, tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_tool_execution.rs
+  :END:
+
+* Observed
+
+  =mock-agent= reads a =writeFile= tool use's destination from =args.path= and
+  from no other key:
+
+  #+begin_src rust
+  // crates/mock-agent/src/executor.rs:1720-1726
+  if tool.tool_name == "writeFile" {
+      let path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+      let content = tool.args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
+  #+end_src
+
+  Thirteen checked-in scenario fixtures spell that key **=file_path=**, among
+  them =tests/scenarios/e2e/tool_write_file.yaml=,
+  =tests/scenarios/e2e/tool_execution_file_write.yaml=,
+  =tests/scenarios/e2e/{multi_turn_basic,multi_turn_context,session_load,mode_change}.yaml=,
+  =tests/scenarios/errors/{permission_denied,invalid_tool_call}.yaml=,
+  =tests/scenarios/perf/{many_tool_calls,concurrent_sessions}.yaml= and
+  =tests/scenarios/session/{gemini,goose,qwen}_resume.yaml=. Their writes are
+  therefore dispatched with the EMPTY path, which
+  =ah_rest_server::acp_client::validate_path= cannot resolve, and the failure is
+  only =warn!=-logged by =replay_side_effects=
+  (=crates/mock-agent/src/executor.rs:2646=) — never surfaced as a tool error
+  and never fatal to the session. A fourteenth,
+  =tests/scenarios/basic/basic_file_write.yaml=, gets the path right and spells
+  the content key =text=, which =args.get("content")= does not read either, so
+  its write lands with =mock-agent='s generated placeholder content instead of
+  the scenario's.
+
+  =tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_tool_execution.rs=
+  consumes =tool_execution_file_write.yaml= and comments its artifact check
+  "CRITICAL M4 ASSERTION: Verify REAL filesystem side-effect" — but the check is
+  the body of an =if expected_file_path.exists()=, whose =else= branch logs
+  "NOTE: Output file was not created. This is expected if mock-agent is running
+  in simulation mode without real tool execution." The test's only
+  unconditional assertion is =!events.is_empty()=. So the one test that exists
+  to prove the write lands passes whether it lands or not, which is why the key
+  error has survived.
+
+* Expected
+
+  One spelling, enforced. Either =mock-agent= accepts =file_path= as an alias
+  for =path= (and =text= for =content=), or the fixtures are corrected — and
+  either way an unknown =writeFile= argument set should be an error rather than
+  an empty-path write, because the current failure mode is silent. Separately,
+  =rest_task_tool_execution.rs='s artifact assertion must be unconditional: a
+  test whose documented critical assertion sits inside an =if= that guards the
+  very condition it asserts is not a test of it.
+
+* Evidence
+
+  2026-10-31, measured through the TPWI M29 C1 target
+  (=just test-tpwi-m29-c1=, =tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs=),
+  which drives the same =RestTaskHarness= path with an UNCONDITIONAL artifact
+  assertion. With =path=, both scripted artifacts appear:
+
+  : artifact c1-artifact-one.txt present=true len=15
+  : artifact nested/c1-artifact-two.txt present=true len=15
+  : workspace_tree=["c1-artifact-one.txt", "nested/c1-artifact-two.txt"]
+
+  Changing that one key to =file_path= on the FIRST step only, with nothing else
+  altered, removes that one artifact and leaves the other:
+
+  : artifact c1-artifact-one.txt present=false len=0
+  : artifact nested/c1-artifact-two.txt present=true len=15
+  : workspace_tree=["nested/c1-artifact-two.txt"]
+
+  and the session still reports =status:Completed= with the step still in its
+  executed-step ledger
+  (=tool_use:writeFile:{"content":"c1 artifact one","file_path":"c1-artifact-one.txt"}=).
+  The event stream is therefore not evidence that the write happened, which is
+  the second half of why the guarded assertion hid this.

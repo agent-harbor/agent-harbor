@@ -6374,6 +6374,55 @@ smoke-hosted-local-with-negative-control:
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
+# TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM
+# ----------------------------------------------------------------------------
+# `tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs`
+# drives an AcpScenarioPlaybackAgent scenario through the production REST server
+# against REAL PostgreSQL — a per-run database carrying the platform's
+# forced-RLS security layer, served under the production signed org context —
+# with `llm-api-proxy test-server` as the only mock, and asserts that the
+# scenario's real `writeFile` steps left real
+# artifacts on a real filesystem. Every arm is in the one target, so this single
+# command runs the positive arm AND its negative control (the same stack driven
+# by the scenario that withholds the artifact-producing steps, required to
+# report them absent) AND the tripwire on the fail-closed org-context guard the
+# first two satisfy. A smoke check only ever observed in its passing arm cannot
+# be distinguished from one that asserts nothing.
+#
+# The serving login is the cluster's migration-capable identity and NOT the
+# restricted request role, so this recipe establishes nothing about forced-RLS
+# read scoping. That is a measured product constraint — no single non-superuser
+# login can serve a deployment that also runs the session — recorded in the
+# test's module header and filed as
+# `issues/2026-10-31-a-postgresql-deployment-outside-the-hosted-plane-cannot-serve-under-a-least-privilege-login.org`.
+# The restricted-role readings live in
+# `crates/ah-rest-server/tests/{hosted_rls_boot,draft_store_request_role_pg,hosted_boot_pg}.rs`.
+#
+# Three things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a superuser `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping: C1's subject is the real
+#    database, so a skip would be indistinguishable from a pass. It needs a
+#    SUPERUSER URL because the designated migrator creates the platform's
+#    schemas and roles. It provisions its own database inside that cluster and
+#    releases both the database and the cluster-global roles through
+#    `ah_platform_api::test_support::HostedFixture`'s `Drop` guard.
+#  - the two binaries the stack spawns are built first. `mock-agent` is the
+#    AcpScenarioPlaybackAgent itself and `llm-api-proxy` is the one permitted
+#    mock; the test fails rather than skips when either is missing, so building
+#    them here is what makes a run possible, not merely faster.
+#  - `--test scenario_task_only_llm_mocked_m29` narrows the build to this ONE
+#    test target. `cargo nextest run -p acp-client-runs-scenario` compiles all
+#    ~110 of this package's test binaries to run four of them — the same trap
+#    the durable-HA recipe below documents.
+
+# TPWI M29 C1: the scenario task against real Postgres, AND its negative control
+test-tpwi-m29-c1: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_task_only_llm_mocked_m29 --profile single'
+
+# ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
 # ----------------------------------------------------------------------------
 # Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test

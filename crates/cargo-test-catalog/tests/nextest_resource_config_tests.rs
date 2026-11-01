@@ -155,6 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
+    "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
@@ -321,6 +322,36 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-rest-server",
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+    PgcryptoMutationTarget {
+        // TPWI M29 unit C1, and the first e2e target to install the
+        // signed-context PostgreSQL layer. It serves the production REST server
+        // from a real PostgreSQL database prepared by `ah_migrate::run_migration`
+        // with `platform_names`, so C1's "real Postgres" clause is met by the
+        // store the session actually runs on.
+        //
+        // Unlike every fixture above it, this one does NOT serve under the
+        // restricted request role. Its serving identity is the
+        // migration-capable one, because no single non-superuser login can
+        // serve a deployment that also runs the session itself -- measured
+        // rather than reasoned: as the request role the session insert was
+        // refused by the `ah_tenant_isolation` policy's `WITH CHECK`, and
+        // keying the request-side stores to the signed-transaction variant
+        // then refused the boot for want of a background-worker store. The gap
+        // is filed as
+        // `issues/2026-10-31-a-postgresql-deployment-outside-the-hosted-plane-cannot-serve-under-a-least-privilege-login.org`,
+        // and the target file's module header carries both measurements under
+        // "Why the serving identity is the migration identity". So this target
+        // establishes nothing about forced-RLS read scoping.
+        //
+        // None of that affects why it belongs HERE: that migration creates the
+        // cluster-global `ah_crypto_executor` membership edge, so this target
+        // joins the singleton authority group for exactly the same reason every
+        // fixture above it does.
+        source: "tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs",
+        package: "acp-client-runs-scenario",
+        cargo_target_args: &["--test", "scenario_task_only_llm_mocked_m29"],
+        nextest_target: "acp-client-runs-scenario::scenario_task_only_llm_mocked_m29",
     },
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
