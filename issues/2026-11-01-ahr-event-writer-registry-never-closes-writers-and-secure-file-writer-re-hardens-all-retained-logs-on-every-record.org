@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (nixos-ci-bare-002:fix-ahr-event-writer-registry-never-closes-w)
   :recorded: 2026-11-01
   :observed_in: agent-harbor 0.6.16 and agents @ cb1cf9567
   :area: crates/ah-rest-server/src/ahr_events.rs (AhrEventWriterRegistry::finalize_session), crates/ah-rest-server/src/handlers/recording.rs (finalize_recording), crates/ah-server/src/recorder.rs (RecordingAggregator), crates/ah-logging/src/file_logging.rs (ManagedLog::write_record_bounded), crates/ah-rest-server/src/task_socket.rs (TerminalStreamRegistry::push)
