@@ -2673,6 +2673,26 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Replace the row's `runtime_config` alone, leaving its lifecycle and
+    /// agent columns as they are: a direct session's re-registration
+    /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
+    /// it stores there.
+    pub async fn update_runtime_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET runtime_config = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        sqlx::query(&sql)
+            .bind(config)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Count the sessions currently **live** on each account, for
     /// `ah_credentials::selection::AccountCandidate::concurrent_sessions`
     /// (`specs/Credentials-Management.md` § Durable Persistence and Lifecycle
@@ -7861,6 +7881,42 @@ mod tests {
             serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
         assert_eq!(config["model"], "fable", "{config}");
         assert_eq!(config["count"], 1, "launch identity is retained: {config}");
+    }
+
+    /// `update_runtime_config` replaces the runtime configuration alone: the
+    /// status and the agent configuration stay as they were.
+    #[tokio::test]
+    async fn update_runtime_config_changes_only_the_runtime_config() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(db.pool(), "runtime-only", tenant_ctx.org_id().as_str())
+            .await
+            .expect("insert session");
+        let agent = r#"{"agent":{"software":"claude","version":"1.2.3"},"model":"","count":1}"#;
+        session_store
+            .update_agent_config("runtime-only", agent)
+            .await
+            .expect("agent config");
+        let before = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        let config = r#"{"workspace":{"snapshotProvider":"","mountPath":"","host":"build-07"}}"#;
+        session_store
+            .update_runtime_config("runtime-only", config)
+            .await
+            .expect("update the runtime config");
+        let row = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        assert_eq!(row.runtime_config.as_deref(), Some(config));
+        assert_eq!(row.agent_config.as_deref(), Some(agent));
+        assert_eq!(row.status, before.status);
+        // Another tenant's row is out of reach.
+        let other =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        SessionStore::new(db.pool(), &other)
+            .update_runtime_config("runtime-only", "{}")
+            .await
+            .expect("a no-op for another tenant");
+        let row = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        assert_eq!(row.runtime_config.as_deref(), Some(config));
     }
 
     /// The acknowledged model replaces only the `default` launch placeholder.

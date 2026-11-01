@@ -827,11 +827,17 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
         .filter(|value| !value.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| "default".to_string());
+    // The detected version when the launcher has one; `latest` (a stand-in,
+    // `ah_rest_api_contract::reported_agent_detail`) otherwise.
+    let version = args
+        .agent_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("latest")
+        .to_string();
     let agent = AgentChoice {
-        agent: AgentSoftwareBuild {
-            software,
-            version: "latest".to_string(),
-        },
+        agent: AgentSoftwareBuild { software, version },
         model,
         count: 1,
         settings: HashMap::new(),
@@ -1589,6 +1595,7 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            agent_version: None,
             follow_native_session: None,
             follow_native_session_in_place: false,
             process_timeouts_mode: None,
@@ -1961,6 +1968,59 @@ mod session_metadata_tests {
             payload["task_prompt"].as_str(),
             Some("Review VM session startup"),
             "payload must carry trimmed task_prompt: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    /// The launcher's detected agent version and `--model` are what the
+    /// session's metadata records; without them it records the `latest` and
+    /// `default` stand-ins, which no reader takes for values.
+    #[test]
+    fn session_metadata_event_records_the_detected_agent_version() {
+        let log = write_test_log(
+            "session-metadata-agent-version",
+            "verifies session_metadata.agent carries the launcher's detected version and model\n",
+        );
+        let agent_of = |args: &RecordArgs| -> serde_json::Value {
+            let event = session_metadata_event(args).expect("metadata event must be emitted");
+            let SessionEvent::Orchestration(orchestration) = event else {
+                panic!(
+                    "expected an Orchestration event; {}",
+                    log_failure_hint(&log)
+                );
+            };
+            let payload: serde_json::Value =
+                serde_json::from_slice(&orchestration.payload.expect("payload")).expect("JSON");
+            payload["agent"].clone()
+        };
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        let agent = agent_of(&args);
+        assert_eq!(
+            agent["agent"]["version"],
+            "latest",
+            "{agent}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            agent["model"],
+            "default",
+            "{agent}; {}",
+            log_failure_hint(&log)
+        );
+        args.agent_version = Some(" 1.2.3 ".to_string());
+        args.agent_model = Some("opus".to_string());
+        let agent = agent_of(&args);
+        assert_eq!(
+            agent["agent"]["version"],
+            "1.2.3",
+            "{agent}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            agent["model"],
+            "opus",
+            "{agent}; {}",
             log_failure_hint(&log)
         );
     }
@@ -5770,6 +5830,12 @@ pub struct RecordArgs {
     /// Agent model metadata for daemon-recorded foreground sessions.
     #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
     pub agent_model: Option<String>,
+
+    /// The agent's version, as the launcher detected it (`<agent> --version`),
+    /// for the session's metadata. Without it the metadata records the
+    /// `latest` stand-in, which no reader takes for a version.
+    #[arg(long = "agent-version", value_name = "VERSION", hide = true)]
+    pub agent_version: Option<String>,
 
     /// The native transcript of the session the recorded agent resumes, which
     /// the launcher installed before starting it (`ah session resume

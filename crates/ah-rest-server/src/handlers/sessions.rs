@@ -2119,7 +2119,10 @@ fn reconcile_session_with_event_summary(
         return;
     }
 
-    if placeholder_session_prompt(&session.task.prompt) {
+    // A prompt the session's machine withholds stays withheld: neither the
+    // first input nor the recorded task prompt fills it in.
+    let prompt_withheld = session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT);
+    if placeholder_session_prompt(&session.task.prompt) && !prompt_withheld {
         if let Some(title) = &summary.first_prompt_title {
             session.task.prompt = title.clone();
         }
@@ -2166,20 +2169,23 @@ fn reconcile_session_with_event_summary(
         (agent_config_authority, summary.agent.clone())
     {
         session.agent = agent;
+    } else if let Some(recorded) = summary.agent.as_ref() {
+        fill_unreported_agent_details(&mut session.agent, recorded);
     }
     // Acknowledged runtime selection supersedes the launch placeholder, even
     // when replaying durable events without the original daemon database.
     if let Some(model) = &summary.selected_model {
         session.agent.model = model.clone();
     }
-    if session.task.prompt.trim().is_empty() {
+    if session.task.prompt.trim().is_empty() && !prompt_withheld {
         if let Some(task_prompt) = summary.task_prompt.clone() {
             session.task.prompt = task_prompt;
         }
     }
     if let Some(workspace_path) = summary.workspace_path.clone() {
-        if session.workspace.mount_path.trim().is_empty()
-            || session.workspace.mount_path == "/tmp/workspace"
+        if !session.withholds(ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE)
+            && (session.workspace.mount_path.trim().is_empty()
+                || session.workspace.mount_path == "/tmp/workspace")
         {
             session.workspace.mount_path = workspace_path;
         }
@@ -2189,6 +2195,30 @@ fn reconcile_session_with_event_summary(
             || session.workspace.snapshot_provider == "in_place"
         {
             session.workspace.snapshot_provider = workspace_provider;
+        }
+    }
+}
+
+/// Fill a persisted agent's version and model from the recording's
+/// `session_metadata` agent when the persisted one holds only a launch-time
+/// stand-in (`latest`, `default`, `unknown`, or nothing:
+/// [`ah_rest_api_contract::reported_agent_detail`]) and the recording names a
+/// real value — the version the launcher detected, the `--model` it was given.
+/// The persisted launch configuration stays authoritative for everything it
+/// knows; this only replaces what it never knew. Same agent software only.
+fn fill_unreported_agent_details(persisted: &mut AgentChoice, recorded: &AgentChoice) {
+    use ah_rest_api_contract::reported_agent_detail;
+    if persisted.agent.software != recorded.agent.software {
+        return;
+    }
+    if reported_agent_detail(&persisted.agent.version).is_none() {
+        if let Some(version) = reported_agent_detail(&recorded.agent.version) {
+            persisted.agent.version = version.to_string();
+        }
+    }
+    if reported_agent_detail(&persisted.model).is_none() {
+        if let Some(model) = reported_agent_detail(&recorded.model) {
+            persisted.model = model.to_string();
         }
     }
 }
@@ -2779,6 +2809,8 @@ fn legacy_internal_session_from_summary(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: summary.activity,
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3940,6 +3972,8 @@ pub async fn create_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -5040,6 +5074,8 @@ async fn create_hosted_session_branch(
             context_reconstruction_warning: context_reconstruction_warning.clone(),
             ..Default::default()
         },
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -5576,6 +5612,8 @@ async fn create_session_branch_from_request(
             context_reconstruction_warning: context_reconstruction_warning.clone(),
             ..Default::default()
         },
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -10892,6 +10930,122 @@ mod session_logs_tests {
         assert_eq!(session.agent.model, "gpt-5.4-mini");
     }
 
+    /// A persisted launch configuration that holds only stand-ins for the
+    /// version and model (`latest`, `default`: a direct launch's row) takes
+    /// the values the recording names — the version the launcher detected,
+    /// the `--model` it was given — while one that knows them keeps its own;
+    /// and the prompt and working directory of a session whose machine
+    /// withholds them are never filled in from its events.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn reconciliation_fills_unreported_agent_details_and_keeps_withheld_fields_withheld() {
+        let log = write_test_log(
+            "reconciliation-unreported-agent-details",
+            "verifies persisted placeholder version/model are filled from session_metadata and \
+             withheld prompt/workspace stay empty\n",
+        );
+        let tenant = TenantContext::default();
+        let metadata = |agent: &AgentChoice| {
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"session_metadata".to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: Some(
+                    serde_json::to_vec(&serde_json::json!({
+                        "agent": agent,
+                        "task_prompt": "the launch prompt",
+                        "workspace_path": "/somewhere/on/the/host",
+                    }))
+                    .unwrap(),
+                ),
+                timestamp: 1_700_000_000_000,
+            })
+        };
+        let choice = |version: &str, model: &str| AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: version.to_string(),
+            },
+            model: model.to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+        let events = vec![
+            metadata(&choice("1.2.3", "opus")),
+            SessionEvent::user_input(
+                "the first input".into(),
+                "text",
+                None,
+                None,
+                1_700_000_001_000,
+            ),
+        ];
+
+        let mut placeholder = legacy_internal_session_from_events(&tenant, "s-launch", &[]);
+        placeholder.session.agent = choice("latest", "default");
+        let filled = reconcile_internal_session_with_events(
+            placeholder,
+            events.clone(),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            filled.session.agent.agent.version,
+            "1.2.3",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            filled.session.agent.model,
+            "opus",
+            "{}",
+            log_failure_hint(&log)
+        );
+
+        let mut known = legacy_internal_session_from_events(&tenant, "s-known", &[]);
+        known.session.agent = choice("2.0.0", "sonnet");
+        let kept = reconcile_internal_session_with_events(
+            known,
+            events.clone(),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            kept.session.agent,
+            choice("2.0.0", "sonnet"),
+            "{}",
+            log_failure_hint(&log)
+        );
+
+        let mut withheld = legacy_internal_session_from_events(&tenant, "s-direct", &[]);
+        withheld.session.agent = choice("", "");
+        withheld.session.task.prompt = String::new();
+        withheld.session.workspace.mount_path = String::new();
+        withheld.session.withheld = vec![
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT.to_string(),
+        ];
+        let direct = reconcile_internal_session_with_events(
+            withheld,
+            events,
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(direct.session.task.prompt, "", "{}", log_failure_hint(&log));
+        assert_eq!(
+            direct.session.workspace.mount_path,
+            "",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            direct.session.agent.agent.version,
+            "1.2.3",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn persisted_session_reconciliation_preserves_complete_agent_choice() {
@@ -14714,6 +14868,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),
@@ -15950,9 +16106,7 @@ mod tests {
             headers,
             Json(DirectSessionRegistration {
                 agent: Some("claude-code".to_string()),
-                status: ah_rest_api_contract::SessionStatus::Running,
-                started_at: None,
-                ended_at: None,
+                ..DirectSessionRegistration::bare(ah_rest_api_contract::SessionStatus::Running)
             }),
         )
         .await

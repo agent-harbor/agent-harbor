@@ -74,6 +74,17 @@ something else hold the session record they run inside?
   store a level; when a layer set one the launch prints, on stderr,
   `warning: session priority <level> (from <layer>) is not stored: …` and runs.
 
+**Which description.** `--description <TEXT>` gives the session a one-line
+label, stored on the session's record next to its priority (so a `--no-record`
+launch keeps none) and printed by `ah session list` and `ah session show`. It is
+what this machine's daemon discloses to the servers it registers the session
+with, where it identifies the session in place of the working directory they
+never learn ([Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The
+text is trimmed and must be one line of at most 200 characters with no control
+characters; anything else is refused before the launch starts. A launch without
+it has no description, here or on a server: none is derived from the working
+directory or the prompt.
+
 ### ah session priority
 
 ```text
@@ -140,6 +151,10 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
+- Each row is the session's short id and status, then, when known, the
+  agent's reported outcome, whether it awaits input, `host: <name>` when the
+  session names the machine it runs on, and the session's `--description`;
+  `--json` carries them as `workspace.host` and `description`.
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
@@ -1290,6 +1305,16 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
+`show` prints the session's `Description:` when it has one and its `Host:`
+when the server names one. A field the server does not know is printed as
+such, never as a stand-in value: for a session another machine registered,
+whose working directory, prompt and repository that machine withholds
+(`withheld` in the REST session), `show` prints `Workspace: not disclosed by
+its host (runs on <host>)` and `Prompt: not disclosed by its host` and no
+repository lines, and an agent version or model the machine did not report
+prints as `not reported` (`Agent: claude 1.2.3 (model: not reported, count:
+1)`).
+
 `show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
 prints the turns of the session around the turns that match QUERY, from the
 server's session index (`GET /api/v1/sessions/{id}/excerpt`,
@@ -1799,6 +1824,10 @@ options) accepts:
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
   --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
 ```
+
+✓ `--description` is implemented (2026-10-31) for `ah session new` and every
+direct launcher, with `list` and `show` printing it; see
+[Which description](#ah-session-new). The rest of this item is planned.
 
 An alias is unique among a workspace's sessions and is written `@NAME` wherever a
 `SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An

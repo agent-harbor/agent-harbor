@@ -4052,6 +4052,7 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-device-id",
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",

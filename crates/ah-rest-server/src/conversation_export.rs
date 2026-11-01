@@ -461,6 +461,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),

@@ -321,6 +321,7 @@ for line in sys.stdin:
                         agent: None,
                         workers: &[],
                         priority: Default::default(),
+                        description: None,
                     })
                     .await;
             });
@@ -940,6 +941,7 @@ mod settlement {
                     agent: None,
                     workers: &[],
                     priority: Default::default(),
+                    description: None,
                 })
                 .await;
             ah_cli::session_report::start_report(

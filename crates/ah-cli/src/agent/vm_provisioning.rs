@@ -340,6 +340,7 @@ impl AgentStartArgs {
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
+            description: None,
             passthrough_args: Vec::new(),
             no_record: true,
             no_monitoring: false,

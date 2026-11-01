@@ -970,6 +970,7 @@ mod tests {
             agent: None,
             workers: &[],
             priority: SessionPriority::Low,
+            description: None,
         })
         .await;
         assert_eq!(

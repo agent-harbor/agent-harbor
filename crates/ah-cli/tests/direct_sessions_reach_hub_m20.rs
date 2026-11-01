@@ -159,6 +159,10 @@ impl Machine {
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
+            // The name this machine reports for itself, through the production
+            // override (`ah_device_id::DEVICE_NAME_ENV`), so the host name a
+            // hub records is this test's and not the build machine's.
+            .env("AH_DEVICE_NAME", self.device_name())
             .env_remove("AH_SERVERS_CONFIG")
             .env_remove("AH_API_KEY")
             .env_remove("AH_API_KEY_FILE")
@@ -175,6 +179,14 @@ impl Machine {
             .env_remove("IN_AGENT_SHELL");
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
         command
+    }
+
+    /// The device name this machine reports (`AH_DEVICE_NAME`): `m20-<label>`.
+    fn device_name(&self) -> String {
+        format!(
+            "m20-{}",
+            self.root.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
+        )
     }
 
     fn run(&self, args: &[&str], log: &mut TestLog) -> Result<Output> {
@@ -219,27 +231,39 @@ impl Machine {
     /// `ah claude --detach`: a direct launch, from this machine's terminal
     /// session, of the fake agent in the working copy.
     fn launch_detached(&self, log: &mut TestLog) -> Result<(String, Duration)> {
+        self.launch_detached_with(&[], log)
+    }
+
+    /// [`Self::launch_detached`] with `extra` launcher flags.
+    fn launch_detached_with(
+        &self,
+        extra: &[&str],
+        log: &mut TestLog,
+    ) -> Result<(String, Duration)> {
         let started = Instant::now();
-        let output = self.run(
-            &[
-                "claude",
-                "--detach",
-                "--no-viewer",
-                "--no-sandbox",
-                "--working-copy",
-                "in-place",
-                "--cwd",
-                &self.work.to_string_lossy(),
-            ],
-            log,
-        )?;
+        let work = self.work.to_string_lossy().to_string();
+        let mut args = vec![
+            "claude",
+            "--detach",
+            "--no-viewer",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            &work,
+        ];
+        args.extend_from_slice(extra);
+        // Ids an earlier launch on this machine left, so the one returned is
+        // this launch's.
+        let previous = std::fs::read_to_string(&self.session_ids).unwrap_or_default();
+        let output = self.run(&args, log)?;
         let took = started.elapsed();
         ensure!(
             output.status.success(),
             "ah claude --detach failed; {}",
             log.context()
         );
-        let id = self.wait_for_session_id(log)?;
+        let id = self.wait_for_session_id(&previous, log)?;
         log.record(format!("launched {id} in {took:?}"));
         Ok((id, took))
     }
@@ -265,6 +289,7 @@ impl Machine {
                 None => builder.env_remove(name),
             }
         }
+        let previous = std::fs::read_to_string(&self.session_ids).unwrap_or_default();
         builder.env_remove("TMUX");
         builder.args(["claude", "--no-viewer", "--cwd"]);
         builder.arg(&self.work);
@@ -297,19 +322,20 @@ impl Machine {
             _master: pty.master,
             session_id: String::new(),
         };
-        launch.session_id = self.wait_for_session_id(log)?;
+        launch.session_id = self.wait_for_session_id(&previous, log)?;
         log.record(format!("launched {} in a terminal", launch.session_id));
         Ok(launch)
     }
 
-    /// The id of the session the fake agent last started as.
-    fn wait_for_session_id(&self, log: &mut TestLog) -> Result<String> {
+    /// The id of the session the fake agent last started as, once it is not
+    /// one of the `previous` ids an earlier launch left.
+    fn wait_for_session_id(&self, previous: &str, log: &mut TestLog) -> Result<String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(id) = std::fs::read_to_string(&self.session_ids)
                 .ok()
                 .and_then(|text| text.lines().last().map(str::to_string))
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.is_empty() && !previous.lines().any(|seen| seen == id))
             {
                 return Ok(id);
             }
@@ -1481,6 +1507,220 @@ async fn a_session_owed_when_the_daemon_stopped_is_paid_by_the_next_daemon() -> 
     )
     .await?;
     assert_hub_recording_equals_local(&hub, &host, &session_id, &mut log).await?;
+    hub_process.stop();
+    Ok(())
+}
+
+/// The operator's label of the identified launch.
+const DESCRIPTION: &str = "nightly flaky-test triage";
+
+/// The model the identified launch names.
+const MODEL: &str = "claude-m20-test-model";
+
+/// The version the fake agent's `--version` reports.
+const AGENT_VERSION: &str = "1.2.3";
+
+/// What a hub must never present as a direct session's own: the placeholders
+/// it used to fill the withheld fields with.
+const PLACEHOLDERS: [&str; 3] = ["/tmp/workspace", "Unknown task", "in_place"];
+
+/// The session `id` of a `session list --json` answer.
+fn listed_item(listed: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    listed["items"]
+        .as_array()
+        .or_else(|| listed.as_array())?
+        .iter()
+        .find(|item| item["id"].as_str() == Some(id))
+        .cloned()
+}
+
+/// `text` carries none of [`PLACEHOLDERS`] and not the session's working
+/// directory.
+fn ensure_no_placeholders(text: &str, work: &str, what: &str, log: &TestLog) -> Result<()> {
+    for placeholder in PLACEHOLDERS {
+        ensure!(
+            !text.contains(placeholder),
+            "{what} must not present the placeholder {placeholder:?} as the session's own: \
+             {text}; {}",
+            log.context()
+        );
+    }
+    ensure!(
+        !text.contains(work),
+        "{what} must not carry the session's working directory: {text}; {}",
+        log.context()
+    );
+    Ok(())
+}
+
+/// The hub's record of a direct launch identifies it, read from another
+/// machine through `--server`: the host it runs on (as the host's daemon names
+/// it), the agent's version and model, and the operator's `--description`, with
+/// the withheld working directory, prompt and repository shown as withheld
+/// rather than as placeholders (`specs/Auto-Daemonization.md` § Daemon as local
+/// proxy item 6; `specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
+/// A launch with neither `--model` nor `--description` sends neither, and
+/// `show` says the model was not reported instead of printing an empty one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "identified_on_the_hub")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20i")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+    let host_name = host.device_name();
+    let work = host.work.to_string_lossy().to_string();
+
+    let (session_id, _) =
+        host.launch_detached_with(&["--description", DESCRIPTION, "--model", MODEL], &mut log)?;
+    let path = format!("/api/v1/sessions/{session_id}");
+    // The registration carries the identity as soon as the host's daemon knows
+    // it; the version arrives with the recorder's metadata, which may be a
+    // re-registration after the first.
+    let identified = wait_for_hub(
+        &hub,
+        &path,
+        "the hub names the session's host, agent version, model and description",
+        DEADLINE,
+        &mut log,
+        |body| {
+            body["workspace"]["host"].as_str() == Some(host_name.as_str())
+                && body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
+                && body["agent"]["model"].as_str() == Some(MODEL)
+                && body["description"].as_str() == Some(DESCRIPTION)
+        },
+    )
+    .await;
+    if identified.is_err() {
+        log.record(format!(
+            "the hub's record: {:?}",
+            hub_get(&hub, &path).await
+        ));
+    }
+    identified?;
+
+    // `show --json` from the other machine.
+    let shown = other.run(
+        &["--json", "session", "show", &session_id, "--server", "hub"],
+        &mut log,
+    )?;
+    ensure!(shown.status.success(), "{}", log.context());
+    let shown_text = stdout(&shown);
+    let shown_json: serde_json::Value = serde_json::from_str(&shown_text)
+        .with_context(|| format!("show --json answers JSON; {}", log.context()))?;
+    let shown_session = if shown_json.get("session").is_some() {
+        &shown_json["session"]
+    } else {
+        &shown_json
+    };
+    ensure!(
+        shown_session["workspace"]["host"].as_str() == Some(host_name.as_str())
+            && shown_session["description"].as_str() == Some(DESCRIPTION)
+            && shown_session["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
+            && shown_session["agent"]["model"].as_str() == Some(MODEL)
+            && shown_session["task"]["prompt"].as_str() == Some(""),
+        "show --json --server must name the host, the description, the agent's version and \
+         model, and carry no prompt: {shown_text}; {}",
+        log.context()
+    );
+    ensure_no_placeholders(&shown_text, &work, "show --json --server", &log)?;
+
+    // `show` (human) from the other machine.
+    let shown = other.run(
+        &["session", "show", &session_id, "--server", "hub"],
+        &mut log,
+    )?;
+    ensure!(shown.status.success(), "{}", log.context());
+    let shown_text = stdout(&shown);
+    for line in [
+        format!("Host:      {host_name}\n"),
+        format!("Description: {DESCRIPTION}\n"),
+        format!("Agent:     claude {AGENT_VERSION} (model: {MODEL}, count: 1)\n"),
+        format!("Workspace: not disclosed by its host (runs on {host_name})\n"),
+        "Prompt:    not disclosed by its host\n".to_string(),
+    ] {
+        ensure!(
+            shown_text.contains(&line),
+            "show --server must print {line:?}: {shown_text}; {}",
+            log.context()
+        );
+    }
+    ensure_no_placeholders(&shown_text, &work, "show --server", &log)?;
+
+    // `list --json` and `list` from the other machine.
+    let listed = other.run(&["--json", "session", "list", "--server", "hub"], &mut log)?;
+    ensure!(listed.status.success(), "{}", log.context());
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout)
+        .with_context(|| format!("list --json answers JSON; {}", log.context()))?;
+    let item = listed_item(&listed_json, &session_id)
+        .with_context(|| format!("list --json lists the session; {}", log.context()))?;
+    ensure!(
+        item["workspace"]["host"].as_str() == Some(host_name.as_str())
+            && item["description"].as_str() == Some(DESCRIPTION)
+            && item["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
+            && item["task"]["prompt"].as_str() == Some(""),
+        "list --json --server must name the host, the description and the agent's version, and \
+         carry no prompt: {item}; {}",
+        log.context()
+    );
+    ensure_no_placeholders(&item.to_string(), &work, "list --json --server", &log)?;
+    let listed = other.run(&["session", "list", "--server", "hub"], &mut log)?;
+    let row = stdout(&listed)
+        .lines()
+        .find(|line| session_id.starts_with(line.split('\t').next().unwrap_or("-")))
+        .map(str::to_string)
+        .with_context(|| format!("list --server lists the session; {}", log.context()))?;
+    ensure!(
+        row.contains(&format!("host: {host_name}")) && row.contains(DESCRIPTION),
+        "list --server must show the session's host and description: {row:?}; {}",
+        log.context()
+    );
+
+    // The host's own view carries the description too.
+    let local = host.run(&["session", "show", &session_id], &mut log)?;
+    ensure!(
+        stdout(&local).contains(&format!("Description: {DESCRIPTION}\n")),
+        "the host's own show must print the description; {}",
+        log.context()
+    );
+
+    // A launch that names neither a model nor a description: the hub learns
+    // neither, and says the model was not reported.
+    let (bare_id, _) = host.launch_detached(&mut log)?;
+    let bare_path = format!("/api/v1/sessions/{bare_id}");
+    let bare = wait_for_hub(
+        &hub,
+        &bare_path,
+        "the hub records the bare launch with its version",
+        DEADLINE,
+        &mut log,
+        |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+    )
+    .await?;
+    ensure!(
+        bare.get("description").is_none() && bare["agent"]["model"].as_str() == Some(""),
+        "a launch without --description or --model must send neither: {bare}; {}",
+        log.context()
+    );
+    let shown = other.run(&["session", "show", &bare_id, "--server", "hub"], &mut log)?;
+    let shown_text = stdout(&shown);
+    ensure!(
+        shown_text.contains(&format!(
+            "Agent:     claude {AGENT_VERSION} (model: not reported, count: 1)\n"
+        )) && !shown_text.contains("Description:"),
+        "show --server must say the model was not reported and print no description: \
+         {shown_text}; {}",
+        log.context()
+    );
+    ensure_no_placeholders(&shown_text, &work, "show --server of the bare launch", &log)?;
+
+    for id in [&session_id, &bare_id] {
+        let _ = host.run(&["session", "prompt", id, "QUIT"], &mut log)?;
+    }
     hub_process.stop();
     Ok(())
 }

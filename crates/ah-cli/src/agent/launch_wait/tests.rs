@@ -930,6 +930,7 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                description: None,
             })
             .await;
         let row = crate::session_priority::AdoptedRowLocation::for_tests(&session_id, &path);

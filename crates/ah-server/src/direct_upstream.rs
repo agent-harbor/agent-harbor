@@ -78,8 +78,10 @@ use crate::server_pool::{ConnectionState, ServerConnectionPool};
 /// state ([`AppStateLocalSessions`]); tests substitute their own.
 #[async_trait::async_trait]
 pub trait LocalSessions: Send + Sync {
-    /// The session's agent, status and times, as this machine sees them.
-    /// `None` when the daemon does not know the session.
+    /// The session's identity (agent, version, model, this machine's name,
+    /// description), status and times, as this machine sees them. `None` when
+    /// the daemon does not know the session. What is sent is this through
+    /// [`DirectSessionRegistration::sanitized`].
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration>;
 
     /// The session's diff: the status and body this machine's own
@@ -629,12 +631,33 @@ enum Pass {
 /// What the worker remembers of a session within one connection.
 #[derive(Default)]
 struct Sent {
-    /// The registration last accepted on this connection.
-    registration: Option<(SessionStatus, bool)>,
+    /// What the registration last accepted on this connection said: its
+    /// status, whether it was ended, and the session's identity.
+    registration: Option<RegistrationKey>,
     /// The length of the local `events.ahr` and its record count when it
     /// was last read: a live session whose file has not grown is not read
     /// again.
     seen: Option<(u64, u64)>,
+}
+
+/// What a registration is compared by: a session is registered again when its
+/// status, its having ended, or its identity changes — a model the agent
+/// selected after launch, or a version the recorder reported after the first
+/// registration (`specs/Auto-Daemonization.md` § AHR streaming upstream,
+/// step 0). The times are not part of it: an ended session's end time is
+/// filled in on every pass until its machine records one.
+type RegistrationKey = (
+    SessionStatus,
+    bool,
+    ah_rest_api_contract::DirectSessionIdentity,
+);
+
+fn registration_key(registration: &DirectSessionRegistration) -> RegistrationKey {
+    (
+        registration.status.clone(),
+        registration.ended_at.is_some(),
+        registration.identity(),
+    )
 }
 
 fn origin_headers(device_id: &str) -> reqwest::header::HeaderMap {
@@ -806,13 +829,12 @@ async fn pay_session(
             }
         }
     };
-    let mut registration =
-        inner.local.describe(session_id).await.unwrap_or(DirectSessionRegistration {
-            agent: None,
-            status: SessionStatus::Running,
-            started_at: None,
-            ended_at: None,
-        });
+    let mut registration = inner
+        .local
+        .describe(session_id)
+        .await
+        .unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
+        .sanitized();
     // Its recorder is gone and the daemon has not caught up yet: the
     // session's own events say how it ended.
     if !live && !registration.status.is_terminal() {
@@ -828,8 +850,9 @@ async fn pay_session(
     };
     let headers = origin_headers(device_id);
 
-    // Step 0: register (once per connection, and on every status change).
-    let wanted = (registration.status.clone(), registration.ended_at.is_some());
+    // Step 0: register (once per connection, and whenever the status or the
+    // session's identity changes).
+    let wanted = registration_key(&registration);
     if sent.registration.as_ref() != Some(&wanted) {
         let path = format!("/api/v1/sessions/{session_id}/direct");
         let result: Result<serde_json::Value, RestClientError> = with_timeout(
@@ -995,8 +1018,9 @@ async fn pay_session(
 /// agent and the kind of workspace. Everything else it carries — the launch's
 /// working directory and prompt, its repository starting point, its LLM
 /// proxy — stays on this machine (`specs/Auto-Daemonization.md` § Daemon as
-/// local proxy, item 6: the server learns the agent, the times, the status and
-/// the events, never the working directory or the prompt).
+/// local proxy, item 6: the server learns the agent with its version and
+/// model, the machine's name, the operator's description, the times, the
+/// status and the events, never the working directory or the prompt).
 const UPSTREAM_SESSION_METADATA_KEYS: &[&str] = &["agent", "workspace_provider"];
 
 /// A session event as a server is sent it: [`UPSTREAM_SESSION_METADATA_KEYS`]
@@ -1488,12 +1512,46 @@ async fn file_content_answer(
 /// terminal WebSocket give a local client.
 pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
+    /// This machine's name, as every registration names it.
+    host: Option<String>,
 }
 
 impl AppStateLocalSessions {
+    /// Over `state`, naming this machine by its device name
+    /// ([`ah_device_id::reported_device_name`]: `AH_DEVICE_NAME`, else the
+    /// host name), resolved once.
     pub fn new(state: ah_rest_server::state::AppState) -> Self {
-        Self { state }
+        Self {
+            state,
+            host: ah_device_id::reported_device_name(),
+        }
     }
+}
+
+/// The registration of the session `session` describes, as this machine
+/// knows it. A launch-time stand-in for the version or model (`latest`,
+/// `default`) is not a value and is left out ([`reported_agent_detail`]); so
+/// is an agent name the server could not accept.
+///
+/// [`reported_agent_detail`]: ah_rest_api_contract::reported_agent_detail
+pub fn registration_of(
+    session: &ah_rest_api_contract::Session,
+    host: Option<&str>,
+) -> DirectSessionRegistration {
+    let detail =
+        |value: &str| ah_rest_api_contract::reported_agent_detail(value).map(str::to_string);
+    DirectSessionRegistration {
+        agent: Some(session.agent.agent.software.to_string())
+            .filter(|agent| ah_rest_api_contract::valid_direct_agent_name(agent)),
+        agent_version: detail(&session.agent.agent.version),
+        model: detail(&session.agent.model),
+        host: host.map(str::to_string),
+        description: session.description.clone(),
+        status: session.status.clone(),
+        started_at: session.started_at.or(Some(session.created_at)),
+        ended_at: session.ended_at,
+    }
+    .sanitized()
 }
 
 #[async_trait::async_trait]
@@ -1507,15 +1565,7 @@ impl LocalSessions for AppStateLocalSessions {
         .await
         .ok()?
         .0;
-        let session = view.session;
-        let agent = Some(session.agent.agent.software.to_string())
-            .filter(|agent| !agent.is_empty() && agent.len() <= 64);
-        Some(DirectSessionRegistration {
-            agent,
-            status: session.status,
-            started_at: session.started_at.or(Some(session.created_at)),
-            ended_at: session.ended_at,
-        })
+        Some(registration_of(&view.session, self.host.as_deref()))
     }
 
     async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
