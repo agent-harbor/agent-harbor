@@ -2490,14 +2490,10 @@ pub fn credentials_summary(
     Some(format!("{} {noun} · {here} here · ok", active.len()))
 }
 
-/// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
-/// that has a readable limit source but no observation yet (AL4b). It is not
-/// `-`, which means "this account has no such window", nor "unknown", which
-/// is reserved for accounts with no limit source.
-pub const NO_DATA_CELL: &str = "—";
-
-/// The AVAILABLE cell of an account with no observation yet.
-pub const NO_DATA_AVAILABLE: &str = "no data yet";
+/// The placeholder of a cell of an account with a readable limit source and
+/// no observation yet (AL4b), and the AVAILABLE cell of such an account: the
+/// dense table rules every terminal surface shares (milestone AL43).
+pub use ah_account_limits_hub::dense::{NO_DATA_AVAILABLE, NO_DATA_CELL};
 
 /// The footer printed under a table that has an account with no observation
 /// yet, so that empty cells do not read as a bug (AL4b; operator note 1).
@@ -2737,9 +2733,7 @@ fn newest_facts(account: &AccountLimits) -> Option<&AccountCredentialFacts> {
 /// Whether the account has a readable limit source but no observation yet:
 /// "no data yet", which is not "unknown". `no_limit_source` is the server's
 /// `!LimitProvider::has_limit_source()`, the one rule every surface uses.
-pub(super) fn awaits_first_observation(account: &AccountLimits) -> bool {
-    !account.no_limit_source && account.windows.is_empty()
-}
+pub(super) use ah_account_limits_hub::dense::awaits_first_observation;
 
 /// `<agent>:<name>`, with the limit provider appended in parentheses when it
 /// is not the one the agent implies (an API key of a subscription agent,
@@ -2904,41 +2898,20 @@ fn banked_count_cell(window: &AccountLimitWindow) -> String {
 /// The account's bankable resets (milestone AL27): the server's, or (from a
 /// server that predates the field, and after a `window_updated` event) the
 /// same rule applied to the windows here.
-pub(super) fn banked_resets(account: &AccountLimits) -> Option<AccountResetCredits> {
-    account
-        .reset_credits
-        .clone()
-        .or_else(|| AccountResetCredits::of(&account.limit_provider, &account.windows))
-}
+pub(super) use ah_account_limits_hub::dense::banked_resets;
 
 /// The bankable resets in words, by the provider's model (spec § "Banked
 /// resets"): Codex banks a count (`3 banked`, `0 banked`); Claude has a
 /// reset usable now (`1 available`) or the time the next one becomes
 /// available (`next: 18:00`, or `next: 18:00 (passed; not observed since)`
 /// once that time has gone by unobserved); `0 available` when it names none.
+/// In this command's local clock times ([`ah_account_limits_hub::dense::reset_phrase`]).
 pub(super) fn reset_phrase(
     banked: &AccountResetCredits,
     limit_provider: &str,
     now_ms: i64,
 ) -> String {
-    let noun = if limit_provider == "openai-chatgpt" {
-        "banked"
-    } else {
-        "available"
-    };
-    match banked.next_available_at_ms {
-        Some(next) if banked.available_count == 0 => {
-            if banked.freshness == "rolled_over" || next <= now_ms {
-                format!(
-                    "next: {} (passed; not observed since)",
-                    local_clock(next, now_ms)
-                )
-            } else {
-                format!("next: {}", local_clock(next, now_ms))
-            }
-        }
-        _ => format!("{} {noun}", banked.available_count),
-    }
+    ah_account_limits_hub::dense::reset_phrase(banked, limit_provider, now_ms, &local_clock)
 }
 
 /// The OTHER column's note of the bankable resets: `resets: 3 banked`,
@@ -3126,7 +3099,7 @@ fn age_cell(account: &AccountLimits, now_ms: i64) -> String {
 }
 
 /// The mark of an account whose refresh is in flight.
-pub(super) const REFRESHING: &str = "refreshing…";
+pub(super) use ah_account_limits_hub::dense::REFRESHING;
 
 /// The single-account view's `Refreshing` line (milestone AL25): how long
 /// the refresh has run, its trigger and its collector.
@@ -3165,16 +3138,7 @@ fn stored_age_cell(account: &AccountLimits, now_ms: i64) -> String {
 }
 
 /// A window source's short name.
-pub(super) fn source_name(source: &str) -> &str {
-    match source {
-        "proxy_header" | "proxy_body" => "proxy",
-        "provider_api" => "api",
-        "browser_page" => "browser",
-        "agent_output" => "agent",
-        "legacy_accounts_toml" => "legacy",
-        other => other,
-    }
-}
+pub(super) use ah_account_limits_hub::dense::source_name;
 
 // ---------------------------------------------------------------------------
 // The single-account view
@@ -3583,21 +3547,7 @@ fn render_account_details(
 
 /// A duration as its two largest units, truncated: `3d4h`, `1h12m`, `22m`;
 /// `<1m` under a minute.
-pub(super) fn short_duration(ms: i64) -> String {
-    const MINUTE: i64 = 60_000;
-    if ms < MINUTE {
-        return "<1m".to_string();
-    }
-    let minutes = ms / MINUTE;
-    let (days, hours, minutes) = (minutes / (24 * 60), (minutes / 60) % 24, minutes % 60);
-    match (days, hours, minutes) {
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, 0) => format!("{hours}h"),
-        (0, hours, minutes) => format!("{hours}h{minutes}m"),
-        (days, 0, _) => format!("{days}d"),
-        (days, hours, _) => format!("{days}d{hours}h"),
-    }
-}
+pub(super) use ah_account_limits_hub::dense::short_duration;
 
 /// A duration as its largest unit only, rounded down: `355d`, `6h`, `45m`;
 /// `<1m` under a minute. The credential badges use it (operator note 1: one

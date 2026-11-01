@@ -20,268 +20,87 @@
 //! presumed reset of a rolled-over window applied at that clock too, so a
 //! watched table re-orders as windows roll over.
 //!
+//! The rules themselves (the order, the bar's reading of the marker, the
+//! reset, bankable-reset and freshness cells) are
+//! [`ah_account_limits_hub::dense`]'s, which the `ah tui` limits page reads
+//! too (milestone AL43), so both terminal surfaces say the same thing about
+//! the same account; this module lays them out as text columns.
+//!
 //! On a terminal the table is fitted to its width in the WebUI's collapse
 //! order: DATA's source goes first, then DATA, then the plan; the windows,
 //! the reset times and the reset count stay. Off a terminal every column is
 //! printed whole.
 
-use std::cmp::Ordering;
+use ah_account_limits::WindowKind;
+use ah_account_limits_hub::dense::{self, BarCell, DenseOrder};
+use ah_rest_api_contract::{AccountLimits, AccountLimitsList};
 
-use ah_account_limits::{PacingWindow, WindowKind, WindowStatus};
-use ah_rest_api_contract::{AccountLimitWindow, AccountLimits, AccountLimitsList};
+use super::status::{LimitsSort, NO_DATA_CELL, awaits_first_observation, local_clock};
 
-use super::status::{
-    LimitsSort, NO_DATA_CELL, REFRESHING, awaits_first_observation, banked_resets, reset_phrase,
-    short_duration, source_name,
-};
+pub use ah_account_limits_hub::dense::{data_cell, pace_phrase, resets_in_cell};
 
 /// The headers, in the WebUI's column order.
 pub const HEADERS: [&str; 6] = ["ACCOUNT", "5H", "WEEKLY", "RESETS IN", "RESETS", "DATA"];
 
+impl From<LimitsSort> for DenseOrder {
+    fn from(sort: LimitsSort) -> Self {
+        match sort {
+            LimitsSort::Underutilization => DenseOrder::Underutilization,
+            LimitsSort::NearestReset => DenseOrder::NearestReset,
+            LimitsSort::Alphabetical => DenseOrder::Alphabetical,
+            LimitsSort::Age => DenseOrder::Age,
+            LimitsSort::Availability => DenseOrder::Availability,
+            LimitsSort::Provider => DenseOrder::Provider,
+        }
+    }
+}
+
 /// Put `list`'s accounts in `sort`'s order at `now_ms`. `availability` and
 /// `provider` are the server's orders and are kept as served; the others
-/// are evaluated here. Ties fall to the account id in every order.
+/// are evaluated here ([`dense::sort_accounts`]). Ties fall to the account
+/// id in every order.
 pub fn sort_accounts(list: &mut AccountLimitsList, sort: LimitsSort, now_ms: i64) {
     match sort {
         LimitsSort::Availability | LimitsSort::Provider => {}
-        LimitsSort::Underutilization => list.accounts.sort_by(|a, b| {
-            let (pa, pb) = (pacing_at(a, now_ms), pacing_at(b, now_ms));
-            ah_account_limits::pacing_order(&pa, &pb).then_with(|| a.account_id.cmp(&b.account_id))
-        }),
-        LimitsSort::NearestReset => list.accounts.sort_by(|a, b| {
-            let (ra, rb) = (
-                pacing_at(a, now_ms).nearest_reset_at_ms,
-                pacing_at(b, now_ms).nearest_reset_at_ms,
-            );
-            none_last(ra, rb).then_with(|| a.account_id.cmp(&b.account_id))
-        }),
-        LimitsSort::Alphabetical => list.accounts.sort_by(|a, b| a.account_id.cmp(&b.account_id)),
-        LimitsSort::Age => list.accounts.sort_by(|a, b| {
-            none_last(a.created_at_ms, b.created_at_ms)
-                .then_with(|| a.account_id.cmp(&b.account_id))
-        }),
+        evaluated => dense::sort_accounts(&mut list.accounts, evaluated.into(), now_ms),
     }
-}
-
-/// Ascending, with `None` after every value.
-fn none_last(a: Option<i64>, b: Option<i64>) -> Ordering {
-    match (a, b) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-/// Whether `window` has rolled over at `now_ms`: the server said so, or its
-/// reset has passed since it was observed (spec § Staleness and presumed
-/// resets). Its share then reads a presumed 0 % with status `unknown`.
-fn rolled_over(window: &AccountLimitWindow, now_ms: i64) -> bool {
-    window.freshness == "rolled_over"
-        || window
-            .reset_at_ms
-            .is_some_and(|reset| reset <= now_ms && window.observed_at_ms < reset)
-}
-
-/// The pacing rules' view of `account`'s windows at `now_ms`, the presumed
-/// reset applied (a window this version cannot parse is left out, as the
-/// server leaves it out).
-fn pacing_windows(account: &AccountLimits, now_ms: i64) -> Vec<PacingWindow<'_>> {
-    account
-        .windows
-        .iter()
-        .filter_map(|window| {
-            let rolled = rolled_over(window, now_ms);
-            Some(PacingWindow {
-                kind: WindowKind::parse(&window.window_kind).ok()?,
-                scope: &window.scope,
-                used_percent: if rolled {
-                    Some(0.0)
-                } else {
-                    window.used_percent
-                },
-                status: if rolled {
-                    WindowStatus::Unknown
-                } else {
-                    WindowStatus::parse(&window.status).ok()?
-                },
-                reset_at_ms: window.reset_at_ms,
-                window_seconds: window.window_seconds,
-            })
-        })
-        .collect()
-}
-
-/// `account`'s pacing at `now_ms` (`ah_account_limits::pacing`).
-fn pacing_at(account: &AccountLimits, now_ms: i64) -> ah_account_limits::Pacing {
-    ah_account_limits::pacing(&pacing_windows(account, now_ms), now_ms)
-}
-
-/// The row detail's 5-hour pace (spec § WebUI dashboard, "Row detail"):
-/// `0.40× ideal pace`, `depleted (weekly)`; `None` without a 5-hour reading.
-pub fn pace_phrase(account: &AccountLimits, now_ms: i64) -> Option<String> {
-    let pacing = pacing_at(account, now_ms);
-    match pacing.state {
-        ah_account_limits::PacingState::Paced => {
-            pacing.score.map(|score| format!("{score:.2}× ideal pace"))
-        }
-        ah_account_limits::PacingState::Depleted => Some(match pacing.depleted_window {
-            Some(WindowKind::Weekly) => "depleted (weekly)".to_string(),
-            _ => "depleted (5h)".to_string(),
-        }),
-        ah_account_limits::PacingState::Unknown => None,
-    }
-}
-
-/// The account-wide window of `kind`.
-fn account_wide<'a>(account: &'a AccountLimits, kind: &str) -> Option<&'a AccountLimitWindow> {
-    account
-        .windows
-        .iter()
-        .find(|window| window.window_kind == kind && window.scope.is_empty())
 }
 
 /// A 5H or WEEKLY cell: the used share and how it compares with the
 /// ideal-burn marker, in words. `—` no data yet, `-` a window the account
 /// does not have, `0% (reset, not observed since)` once it rolled over.
 pub fn bar_cell(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> String {
-    if account.no_limit_source {
-        return "-".to_string();
-    }
-    if awaits_first_observation(account) {
-        return NO_DATA_CELL.to_string();
-    }
-    let Some(window) = account_wide(account, kind.as_str()) else {
-        return "-".to_string();
+    let bar = match dense::bar_of(account, kind, now_ms) {
+        BarCell::Absent => return "-".to_string(),
+        BarCell::NoData => return NO_DATA_CELL.to_string(),
+        BarCell::Bar(bar) => bar,
     };
-    if rolled_over(window, now_ms) {
+    if bar.rolled_over {
         return "0% (reset, not observed since)".to_string();
     }
-    let depleted = window.status == "limited"
-        || window.used_percent.is_some_and(|used| used.is_finite() && used >= 100.0);
-    let Some(used) = window.used_percent.filter(|used| used.is_finite()) else {
-        return if depleted {
+    let Some(used) = bar.used_percent else {
+        return if bar.depleted {
             "full".to_string()
         } else {
             "?".to_string()
         };
     };
-    let used = used.max(0.0);
-    if depleted {
-        return format!("{used:.0}% full");
-    }
-    // The ideal-burn marker: the elapsed share, unfloored (spec § Pacing,
-    // "The ideal-burn marker"); none without a reset or a length.
-    match ah_account_limits::expected_fraction(
-        kind,
-        window.reset_at_ms,
-        window.window_seconds,
-        now_ms,
-    ) {
-        Some(expected) if used <= expected * 100.0 => format!("{used:.0}% under"),
-        Some(_) => format!("{used:.0}% over"),
+    match bar.pace.word() {
+        // The marker unknown (no reset or no length): the share alone.
+        Some(word) => format!("{used:.0}% {word}"),
         None => format!("{used:.0}%"),
     }
 }
 
-/// RESETS IN: the time to the 5-hour reset, then to the weekly one
-/// (`4h40m · 3d6h`); `-` for a side with no reset ahead.
-pub fn resets_in_cell(account: &AccountLimits, now_ms: i64) -> String {
-    if account.no_limit_source {
-        return "-".to_string();
-    }
-    if awaits_first_observation(account) {
-        return NO_DATA_CELL.to_string();
-    }
-    let ahead = |kind: &str| {
-        account_wide(account, kind)
-            .and_then(|window| window.reset_at_ms)
-            .filter(|reset| *reset > now_ms)
-            .map(|reset| short_duration(reset - now_ms))
-    };
-    match (ahead("rolling_5h"), ahead("weekly")) {
-        (None, None) => "-".to_string(),
-        (five, weekly) => format!(
-            "{} · {}",
-            five.unwrap_or_else(|| "-".to_string()),
-            weekly.unwrap_or_else(|| "-".to_string())
-        ),
-    }
-}
-
-/// RESETS: the bankable resets by their label (`3 banked`, `1 available`,
-/// `next: 18:00`), `?` after an unconfirmed reading (Claude's mapping) and
-/// `stale` after a stale one; `—` for a Claude or Codex account whose count
-/// was not observed yet and `-` for a provider without the feature.
+/// RESETS: [`dense::resets_cell`] with the command's local clock times.
 pub fn resets_cell(account: &AccountLimits, now_ms: i64) -> String {
-    match banked_resets(account) {
-        Some(banked) => {
-            let mut cell = reset_phrase(&banked, &account.limit_provider, now_ms);
-            if !banked.confirmed {
-                cell.push('?');
-            }
-            if banked.freshness == "stale" {
-                cell.push_str(" stale");
-            }
-            cell
-        }
-        None if matches!(
-            account.limit_provider.as_str(),
-            "anthropic" | "openai-chatgpt"
-        ) =>
-        {
-            NO_DATA_CELL.to_string()
-        }
-        None => "-".to_string(),
-    }
+    dense::resets_cell(account, now_ms, &local_clock)
 }
 
-/// DATA: the freshness, age and (with `source`) source of the newest
-/// reading (`fresh · 2m · api`), `refreshing…` while some device refreshes
-/// the account, `no data yet`, or `no limit source`.
-pub fn data_cell(account: &AccountLimits, now_ms: i64, source: bool) -> String {
-    if account.refreshing.is_some() {
-        return REFRESHING.to_string();
-    }
-    if account.no_limit_source {
-        return "no limit source".to_string();
-    }
-    let Some(newest) = account.windows.iter().max_by_key(|window| window.observed_at_ms) else {
-        return super::status::NO_DATA_AVAILABLE.to_string();
-    };
-    let freshness = if rolled_over(newest, now_ms) {
-        "reset since"
-    } else {
-        match newest.freshness.as_str() {
-            "fresh" => "fresh",
-            "stale" => "stale",
-            "held" => "held",
-            _ => "unknown",
-        }
-    };
-    let age = short_duration(now_ms.saturating_sub(newest.observed_at_ms));
-    if source {
-        format!("{freshness} · {age} · {}", source_name(&newest.source))
-    } else {
-        format!("{freshness} · {age}")
-    }
-}
-
-/// ACCOUNT: `<agent>:<name>`, then (with `plan`) the plan when one is known:
-/// the subscription's `family · tier` when served, else the plan tier.
+/// ACCOUNT: `<agent>:<name>`, then (with `plan`) the plan when one is known
+/// ([`dense::plan_label`]).
 pub fn account_cell(account: &AccountLimits, plan: bool) -> String {
-    let known = account
-        .subscription
-        .as_ref()
-        .and_then(|subscription| {
-            subscription
-                .tier
-                .as_deref()
-                .or(subscription.raw_tier.as_deref())
-                .map(|tier| format!("{} · {tier}", subscription.family))
-        })
-        .or_else(|| account.plan_tier.clone());
-    match known {
+    match dense::plan_label(account) {
         Some(known) if plan => format!("{}  {known}", account.account_id),
         _ => account.account_id.clone(),
     }
@@ -398,7 +217,7 @@ mod tests {
     //! functions over contract values: no mock.
 
     use super::*;
-    use ah_rest_api_contract::AccountAvailability;
+    use ah_rest_api_contract::{AccountAvailability, AccountLimitWindow};
 
     /// 2026-10-21T12:00:00Z, the shared vectors' clock.
     const NOW: i64 = 1_792_584_000_000;

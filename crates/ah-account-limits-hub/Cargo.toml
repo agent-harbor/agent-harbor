@@ -18,12 +18,19 @@ repository.workspace = true
 # copy (the `LocalCopy` trait).
 
 [dependencies]
+# `dense`: the dense table's rules (the pacing score, the ideal-burn marker,
+# the ETA to a limit) that `ah account-limits` and the `ah tui` limits page
+# share. Pure model code; no credential crate (its own dependency-closure
+# test).
+ah-account-limits = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # The hub's credential, renewed after a `401` like every other REST call, and
 # the SSE decoder.
 ah-rest-client = { workspace = true }
 async-stream = "0.3"
 async-trait = { workspace = true }
+# `dense::friendly_clock`: a clock time in the caller's time zone.
+chrono = { workspace = true }
 futures = { workspace = true }
 # `{account_id}` is percent-encoded into the path.
 percent-encoding = "2"
@@ -39,10 +46,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `tests/reader_failures.rs`: a real `ah-rest-server` hub (`RestHarness`) and
 # the daemon's own local copy over a real database.
-ah-account-limits = { workspace = true }
 ah-local-db = { workspace = true }
 ah-rest-server = { workspace = true, features = ["test-support"] }
-chrono = { workspace = true }
 # The property test of `src/lib.rs`.
 proptest = "1.6"
 tempfile = { workspace = true }

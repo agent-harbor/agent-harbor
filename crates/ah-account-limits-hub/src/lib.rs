@@ -44,7 +44,14 @@
 //! re-encoded by the caller, so a field the contract does not have is
 //! dropped, and the hub's own `sync_status` (the hub's synchronization, not
 //! this device's) is cleared.
+//!
+//! **The dense table's rules.** [`dense`] holds what the terminal surfaces
+//! that read this reader's view must agree on (the WebUI's dense-table order,
+//! the bar's reading of the ideal-burn marker, the ETA's words, the reset,
+//! bankable-reset and freshness cells): `ah account-limits` and the `ah tui`
+//! limits page (milestones AL42, AL43) both lay them out.
 
+pub mod dense;
 mod stream;
 pub mod transport;
 
