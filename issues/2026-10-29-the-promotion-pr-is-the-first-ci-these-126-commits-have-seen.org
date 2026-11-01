@@ -572,14 +572,34 @@
    were caught only because a gate started finishing. A gate that never
    completes does not hold anyone to anything, including me.
 
-** Four timing failures left alone, on purpose
+** Four timing failures left alone -- and then measured
 
    The last four in the table appear on one run and not the other, on the same
    commit range. `.config/nextest.toml` says what that is worth: "the same
    linux suite took 2219s on run 40068765958 and 421s on run 40318704437. With
    run-to-run variance of that size, one before/after pair cannot establish
    that a timeout change fixed anything." Four tolerances widened on one
-   observation each would be four guesses. They are recorded here instead.
+   observation each would be four guesses.
+
+   So a second observation was taken rather than a guess made. Five runs each
+   on home-pc, through the suite runner, at load average 11:
+
+   | test                                                      | local | CI 41006370744 | CI 41032450004 |
+   |-----------------------------------------------------------+-------+----------------+----------------|
+   | `a_store_that_never_answers_does_not_hold_the_cli_runtime` | 5/5   | passed         | failed         |
+   | `test_planned_wait_pauses_stall_detection`                 | 5/5   | passed         | failed         |
+   | `lima_import_replace_never_exposes_partial_bytes_to_readers` | 5/5 | passed         | failed         |
+
+   One failure in seven or more observations each, and the one failure is on
+   the run where `Rust tests | x86_64-linux` was also carrying eight others.
+   They are load-sensitive, not broken, and the honest record is that rate --
+   not a widened tolerance derived from the single run that failed.
+
+   What this does NOT establish is that they pass under CI's load: home-pc at
+   load 11 is not a runner executing twenty thousand tests beside three other
+   jobs. If one of them starts failing on most runs rather than one in seven,
+   the thing to measure then is the specific assertion's margin, with the runs
+   to back it.
 
 ** Operational note: prek stashes, so joint fixes need one commit
 

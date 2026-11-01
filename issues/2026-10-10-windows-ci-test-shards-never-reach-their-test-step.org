@@ -656,6 +656,29 @@
       were deleted and "nothing replaced it" (ci.yml, on the WinFsp step), so
       that route is gone by decision, not by oversight.
 
+** Checked against the action's whole interface, not inferred
+
+   The claim above is that no input of `setup-dev-env` can supply the trust
+   the runner is missing. That is now read off the action rather than reasoned
+   about. Its inputs mention `caches.conf` and `REPRO_CACHES_CONFIG` zero
+   times. `substituters` and `trusted-public-keys` are for a different cache
+   entirely -- "Space-separated Nix substituter URLs to trust in addition to
+   cache.nixos.org" and "signing public keys for the extra Nix substituters"
+   -- and the reprobuild cache is not a Nix substituter. The only reprobuild
+   cache inputs are `repro-publish-key` and `repro-publish-cert`, and their
+   own description settles the direction:
+
+   #+begin_quote
+   ECDSA-P256 signing private key (PEM) for publishing `repro build` action
+   outputs to the reprobuild binary cache (reprobuild flavor only). When
+   empty, publishing stays disabled and the build is substitute-only.
+   #+end_quote
+
+   Publishing is what a key buys. Substitution -- reading -- is the default
+   and depends on the runner trusting a producer, which is `caches.conf`, which
+   has no input. So a workflow cannot hand this runner the trust it lacks even
+   in principle.
+
    So the Windows shards' remaining blocker is an operator action on the
    runner image. What this repository can do it now does: the pin is forwarded
    and honoured (v0.2.10), the step is bounded at 30 minutes so the failure
