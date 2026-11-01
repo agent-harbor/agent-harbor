@@ -836,9 +836,10 @@ mod tests {
     /// A **sandboxed** peer cannot drive this session's background
     /// processes, and can still read them.
     ///
-    /// The peer is a real process in a new user and PID namespace — the
-    /// shape of every Agent Harbor Linux sandbox, and what the investigating
-    /// agent session of `specs/Halt-Discovery.md` § "Investigation of silent
+    /// The peer is a real sandboxed process of this platform's own shape —
+    /// on Linux a new user and PID namespace, on macOS a Seatbelt profile
+    /// (`ah_ipc::peer::sandboxed_peer`) — and what the investigating agent
+    /// session of `specs/Halt-Discovery.md` § "Investigation of silent
     /// sessions" runs in. It connects to the endpoint exactly as
     /// `ah agent send-keys` does and is refused by
     /// [`require_unsandboxed_peer`], which reads the kernel's account of it
@@ -852,7 +853,12 @@ mod tests {
     /// reads would close the evidence path the boundary exists to keep open,
     /// so "refused" and "answered" have to be proved together or the gate can
     /// drift into refusing everything and still pass.
-    #[cfg(target_os = "linux")]
+    ///
+    /// Windows has no peer attestation at all
+    /// (`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`),
+    /// which is why the cell names the two platforms that do rather than
+    /// running everywhere.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[serial_test::parallel(env)]
     fn a_sandboxed_peer_may_read_a_background_process_and_not_drive_it() {
@@ -871,8 +877,8 @@ mod tests {
             line
         };
         let from_a_sandbox = |op: ControlOp| -> ControlAnswer {
-            let mut peer = ah_ipc::peer::nested_namespace_peer::spawn(&socket, &line(op))
-                .expect("fork a peer in a new user and PID namespace");
+            let mut peer = ah_ipc::peer::sandboxed_peer::spawn(&socket, &line(op))
+                .expect("start a sandboxed peer");
             let reply = peer.read_until_closed().expect("the endpoint answers");
             assert_eq!(peer.wait().expect("reap the peer"), 0, "the peer connected");
             serde_json::from_slice::<ControlResponse>(reply.trim_ascii_end())

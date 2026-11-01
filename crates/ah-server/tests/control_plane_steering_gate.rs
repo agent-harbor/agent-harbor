@@ -13,12 +13,19 @@
 //! can report its own events and subscribe to prompts, and `StopTask`,
 //! `ClearTask` and `SendPrompt` travelled down it ungated.
 //!
-//! The peer here is a real process in a new user and PID namespace — the
-//! shape of every Agent Harbor Linux sandbox
-//! (`sandbox-core`: `NamespaceConfig { user_ns: true, pid_ns: true, .. }`) —
-//! connecting to a real Unix-domain socket served by the real
-//! `serve_daemon_control_socket` with the real `ControlPeer::new`, so the
-//! attestation under test is the kernel's own.
+//! The peer here is a real sandboxed process of this platform's own shape —
+//! on Linux a new user and PID namespace (`sandbox-core`: `NamespaceConfig {
+//! user_ns: true, pid_ns: true, .. }`), on macOS a Seatbelt profile
+//! (`ah_sandbox_macos`, which `sandbox_init`s a compiled SBPL profile) —
+//! taken from `ah_ipc::peer::sandboxed_peer`, connecting to a real
+//! Unix-domain socket served by the real `serve_daemon_control_socket` with
+//! the real `ControlPeer::new`, so the attestation under test is the
+//! kernel's own.
+//!
+//! Windows has no peer attestation at all
+//! (`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`),
+//! which is why the file names the two platforms that do rather than running
+//! everywhere.
 //!
 //! Without `authorize_session_steering` every cell here fails: the peer runs
 //! as the same user, and nothing else on this path looked at it.
@@ -26,7 +33,7 @@
 //! The reading half is asserted in the same run on purpose. A gate that
 //! refused everything would also pass a refusal-only test, and refusing
 //! reads would break the agents that depend on this socket.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -135,11 +142,12 @@ fn route_failure(result_json: &[u8]) -> String {
         .expect_err("a refused routed operation is an error")
 }
 
-/// Send `request` from a process inside a new user and PID namespace and
+/// Send `request` from a sandboxed process of this platform's shape and
 /// return the framed bytes the daemon answered with.
 ///
-/// Forking, so this runs off the runtime's worker threads; the frame is
-/// decoded by the caller with the wire's own reader.
+/// The peer is a separate process (a `fork` on Linux, a `posix_spawn` of
+/// `sandbox-exec` on macOS), so this runs off the runtime's worker threads;
+/// the frame is decoded by the caller with the wire's own reader.
 fn from_a_sandbox(socket: &Path, request: ControlRequest) -> Vec<u8> {
     // The connection loop keeps the socket open after it answers, and the
     // peer reads until EOF, so a deliberately malformed trailing frame ends
@@ -147,8 +155,8 @@ fn from_a_sandbox(socket: &Path, request: ControlRequest) -> Vec<u8> {
     // `crates/ah-cli/tests/daemon_rest.rs` does for the same reason.
     let mut opener = request.to_length_prefixed_bytes();
     opener.extend_from_slice(&[1, 0, 0, 0, 0xFF]);
-    let mut peer = ah_ipc::peer::nested_namespace_peer::spawn(socket, &opener)
-        .expect("fork a peer in a new user and PID namespace");
+    let mut peer =
+        ah_ipc::peer::sandboxed_peer::spawn(socket, &opener).expect("start a sandboxed peer");
     let reply = peer.read_until_closed().expect("the daemon answers");
     assert_eq!(peer.wait().expect("reap the peer"), 0, "the peer connected");
     assert!(
