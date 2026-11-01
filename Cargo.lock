@@ -4276,6 +4276,8 @@ version = "0.6.16"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
+ "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",

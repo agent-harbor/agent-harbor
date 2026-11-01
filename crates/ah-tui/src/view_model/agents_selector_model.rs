@@ -4105,6 +4105,8 @@ pub enum MouseAction {
     ArenaKeepLeft(usize),
     ArenaKeepRight(usize),
     OpenSettings,
+    /// The "Limits" header button: open the account limits page (AL43).
+    OpenAccountLimits,
     EditFilter(FilterControl),
     Footer(FooterAction),
     AutocompleteSelect(usize),
@@ -4729,6 +4731,18 @@ pub struct ViewModel {
     /// dashboard header action or the SessionViewer
     /// `OpenAnalyticsForSession` deep-link, and dismissed with `Esc`.
     pub analytics_screen: Option<crate::view_model::AnalyticsViewModel>,
+
+    /// Where the account limits page reads (milestone AL43): set by the
+    /// dashboard's caller when the device has a limits source (`ah tui`
+    /// always has one: the hub, or the local copy with no hub configured).
+    /// `None` shows no "Limits" button and leaves `keys:open-account-limits`
+    /// unbound.
+    pub account_limits_source: Option<crate::account_limits::page::AccountLimitsSource>,
+
+    /// The account limits page, when open: rendered full-screen over the
+    /// dashboard by `crate::view::render`, closed with
+    /// `keys:dismiss-overlay`.
+    pub account_limits_page: Option<crate::account_limits::AccountLimitsPage>,
 }
 
 impl ViewModel {
@@ -4792,6 +4806,72 @@ impl ViewModel {
             }
             _ => true, // swallow other keys while the screen is captured
         }
+    }
+
+    // ---------------------------------------------------------------
+    // Account limits page (milestone AL43; `specs/Account-Limits-Dashboard.md`
+    // § "TUI limits page"): the "Limits" header button and
+    // `keys:open-account-limits` open it, `keys:dismiss-overlay` closes it.
+    // ---------------------------------------------------------------
+
+    /// Give the dashboard its account limits source, which shows the
+    /// "Limits" header button and binds `keys:open-account-limits`.
+    pub fn set_account_limits_source(
+        &mut self,
+        source: crate::account_limits::page::AccountLimitsSource,
+    ) {
+        self.account_limits_source = Some(source);
+        self.needs_redraw = true;
+    }
+
+    /// Whether the dashboard can open the limits page (it has a source).
+    pub fn account_limits_available(&self) -> bool {
+        self.account_limits_source.is_some()
+    }
+
+    /// Open the limits page full-screen over the dashboard; it starts
+    /// reading at once. `false` when the dashboard has no source.
+    pub fn open_account_limits(&mut self) -> bool {
+        let Some(source) = self.account_limits_source.as_ref() else {
+            return false;
+        };
+        self.account_limits_page = Some(source.open());
+        self.exit_confirmation_armed = false;
+        self.needs_redraw = true;
+        self.needs_full_clear = true;
+        true
+    }
+
+    /// Close the limits page (its feed stops) and return to the task feed.
+    pub fn close_account_limits(&mut self) {
+        if self.account_limits_page.take().is_some() {
+            self.needs_redraw = true;
+            self.needs_full_clear = true;
+        }
+    }
+
+    /// Whether the limits page is open.
+    pub fn account_limits_open(&self) -> bool {
+        self.account_limits_page.is_some()
+    }
+
+    /// Handle `key` while the limits page is open: the page captures every
+    /// key, and `keys:dismiss-overlay` closes it. `false` when it is closed.
+    pub fn handle_account_limits_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(page) = self.account_limits_page.as_mut() else {
+            return false;
+        };
+        match page.handle_key(key, &self.settings) {
+            crate::account_limits::page::PageKey::Close => self.close_account_limits(),
+            crate::account_limits::page::PageKey::Handled => self.needs_redraw = true,
+        }
+        true
+    }
+
+    /// Apply what the open page's feed sent and follow the clock (the
+    /// dashboard's tick calls it). `true` when the page must be redrawn.
+    pub fn pump_account_limits(&mut self) -> bool {
+        self.account_limits_page.as_mut().is_some_and(|page| page.pump())
     }
 
     /// Consume a [`crate::view_model::session_viewer_model::SessionViewerNavIntent`]
@@ -5328,6 +5408,8 @@ impl ViewModel {
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
             analytics_screen: None,
+            account_limits_source: None,
+            account_limits_page: None,
         };
 
         for card in &mut viewmodel.draft_cards {
@@ -5572,8 +5654,10 @@ impl ViewModel {
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
+                // AL43: the limits page's feed and its one-second clock.
+                let account_limits_changed = self.pump_account_limits();
 
-                if had_activity_changes || autocomplete_changed {
+                if had_activity_changes || autocomplete_changed || account_limits_changed {
                     self.needs_redraw = true;
                 }
             }
@@ -6767,6 +6851,17 @@ impl ViewModel {
         use ratatui::crossterm::event::KeyCode;
 
         trace!("handle_key_event: received key event: {:?}", key);
+
+        // AL43: the open limits page captures every key; `keys:open-account-limits`
+        // opens it from any focus (its default, F7, types nothing in a draft).
+        if self.handle_account_limits_key(&key) {
+            return true;
+        }
+        if self.account_limits_available()
+            && self.settings.keymap().matches(KeyboardOperation::OpenAccountLimits, &key)
+        {
+            return self.open_account_limits();
+        }
 
         // NOTE: Ctrl+J → Shift+Enter normalization is handled centrally by
         // InputState::preprocess_key_event() in the dashboard event loop,
@@ -10341,6 +10436,9 @@ impl ViewModel {
                 // Open Settings modal without changing focus
                 self.open_modal(ModalState::Settings);
                 self.needs_redraw = true;
+            }
+            MouseAction::OpenAccountLimits => {
+                self.open_account_limits();
             }
             MouseAction::OpenTaskInfo(task_index) => {
                 // Ensure focus reflects the clicked task, then open the

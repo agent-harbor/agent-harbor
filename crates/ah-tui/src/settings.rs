@@ -182,6 +182,9 @@ pub enum KeyboardOperation {
     CloseSessionToDashboard,
     /// Open the Share popup for the current session (Session-Sharing M12).
     ShareSession,
+    /// Open the account limits page of the dashboard (milestone AL43;
+    /// `specs/Account-Limits-Dashboard.md` § "TUI limits page").
+    OpenAccountLimits,
 
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
@@ -331,6 +334,7 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::ShareSession => "shortcut-share-session",
+            KeyboardOperation::OpenAccountLimits => "shortcut-open-account-limits",
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
             KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
@@ -450,6 +454,7 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "Launch task",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::ShareSession => "Share session",
+            KeyboardOperation::OpenAccountLimits => "Account limits",
             KeyboardOperation::FocusDashboard => "Dashboard",
             KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
@@ -926,6 +931,7 @@ pub struct KeymapConfig {
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
     pub share_session: Option<Vec<KeyMatcher>>,
+    pub open_account_limits: Option<Vec<KeyMatcher>>,
     pub focus_dashboard: Option<Vec<KeyMatcher>>,
     pub close_session_to_dashboard: Option<Vec<KeyMatcher>>,
     // Global Navigation
@@ -1352,6 +1358,13 @@ impl KeymapConfig {
                 KeyboardOperation::ShareSession,
                 vec!["Ctrl+Alt+S".to_string()],
             ),
+            // F7: no draft text area consumes it (it types nothing), and no
+            // dashboard or session-viewer action is bound to it (F1, F2, F4,
+            // F5, F6 and F10 are), so it opens the page from any focus.
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenAccountLimits,
+                vec!["F7".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
@@ -1512,6 +1525,7 @@ impl KeymapConfig {
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
             KeyboardOperation::ShareSession => &self.share_session,
+            KeyboardOperation::OpenAccountLimits => &self.open_account_limits,
             KeyboardOperation::FocusDashboard => &self.focus_dashboard,
             KeyboardOperation::CloseSessionToDashboard => &self.close_session_to_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
@@ -1669,6 +1683,9 @@ impl KeymapConfig {
                 self.delete_current_task.clone().unwrap_or_default()
             }
             KeyboardOperation::ShareSession => self.share_session.clone().unwrap_or_default(),
+            KeyboardOperation::OpenAccountLimits => {
+                self.open_account_limits.clone().unwrap_or_default()
+            }
             KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
             KeyboardOperation::CloseSessionToDashboard => {
                 self.close_session_to_dashboard.clone().unwrap_or_default()
@@ -1965,6 +1982,7 @@ impl Default for KeymapConfig {
             activate_current_item: None,
             delete_current_task: None,
             share_session: None,
+            open_account_limits: None,
             focus_dashboard: None,
             close_session_to_dashboard: None,
             open_repository_switcher: None,
@@ -2060,6 +2078,9 @@ impl Default for KeymapConfig {
                         config.delete_current_task = Some(matchers)
                     }
                     KeyboardOperation::ShareSession => config.share_session = Some(matchers),
+                    KeyboardOperation::OpenAccountLimits => {
+                        config.open_account_limits = Some(matchers)
+                    }
                     KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
                     KeyboardOperation::CloseSessionToDashboard => {
                         config.close_session_to_dashboard = Some(matchers)

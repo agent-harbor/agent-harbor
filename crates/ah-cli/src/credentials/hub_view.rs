@@ -245,6 +245,30 @@ impl HubPlan {
     }
 }
 
+/// The reader of the `ah tui` limits page (milestone AL43;
+/// `specs/Account-Limits-Dashboard.md` § "TUI limits page", "Data"): the one
+/// `ah account-limits` reads through with no hub option, so the two surfaces
+/// read the same view. The hub `credentials.account-limits.sync-server`
+/// names, with this process's own catalog credential, falling back to the
+/// device's local copy ([`CliLocalCopy`]) marked `local_fallback`; with no hub
+/// configured, the local copy marked `local_only`. Neither starts a daemon.
+pub(crate) fn display_reader(credentials: &CredentialsConfig) -> Result<HubViewReader> {
+    match HubPlan::resolve(credentials, &HubArgs::default())? {
+        HubPlan::Reader(hub) => Ok(hub.reader),
+        HubPlan::NotConfigured => {
+            let resolution = HubResolution {
+                choice: HubChoice::NotConfigured,
+                settings: ReaderSettings::default(),
+            };
+            Ok(HubViewReader::new(
+                Arc::new(move || resolution.clone()),
+                Arc::new(CliLocalCopy::new(credentials.clone(), None)),
+                Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            ))
+        }
+    }
+}
+
 impl CliHub {
     /// The error of a read that produced no answer: an unknown account or a
     /// refused request is an error (exit status 1); neither the hub nor a
