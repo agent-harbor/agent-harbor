@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (nixos-ci-bare-004:fix-the-remote-proxy-answers-a-host-refusal)
   :recorded: 2026-10-31
   :observed_in: agent-harbor release pin 54db4b6ed on the macOS fleet host m4 (FC4, =ai --ah-lite -p hi opencode=); code read at agent-harbor @ d64b90934f8 (agents); OpenCode 1.19.4
   :area: crates/llm-api-proxy/src/remote/injection.rs (InjectionError::http_status, opencode_placeholder), crates/llm-api-proxy/src/remote/server.rs (connection_injection, Refusal::injection), crates/llm-api-proxy/src/remote/path_policy.rs (OPENCODE_GATEWAY), crates/ah-cli/src/agent/remote_llm_proxy.rs (opencode_session_provider)
