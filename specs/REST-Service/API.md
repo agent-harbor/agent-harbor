@@ -1801,6 +1801,7 @@ by the request so a replay refreshes the same entry rather than adding one.
 #### Logs and Events
 
 - `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
+- `GET /api/v1/sessions/{id}/participants` → the live roster and presence ([Session-Sharing.md § Roster, presence, and authority](../Session-Sharing.md#roster-presence-and-authority)): `{"session_id", "participants": [<RosterEntry>], "attachments": [{"attachment_id", "role": "viewer" | "driver", "relayed", "launch_terminal", "connected_at"}]}`. `participants` is folded from the recorded participant events and always holds the Owner (an active `owner` entry when none was recorded). `attachments` lists the terminals attached to the session right now — read-only ones as `viewer`, read-write ones as `driver`; `launch_terminal` marks the terminal a foreground launch runs in, `relayed` one a server relays from the session's machine — and is never recorded. A direct session's answer is its origin's, asked over the daemon reverse stream (`participants` request), `503 origin_unreachable` while it cannot be reached.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
@@ -2115,6 +2116,8 @@ them identically:
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
   - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
   - `logs`: `{"id", "kind": "logs", "sessionId", "query": {"tail"?, "level"?, "since"?}}` — the session's logs, as `GET /api/v1/sessions/{id}/logs` with that query would answer them on that machine (its terminal output among them). The server asks for them on each logs request; they are not uploaded.
+  - `participants`: `{"id", "kind": "participants", "sessionId"}` — the session's roster and live attachments, as `GET /api/v1/sessions/{id}/participants` would answer them on that machine, which serves every attachment, the ones this server relays included.
+  - `fsSnapshots`: `{"id", "kind": "fsSnapshots", "sessionId", "query": {"branchable"?, "limit"?}}` — the session's filesystem snapshots, as `GET /api/v1/sessions/{id}/fs-snapshots` with that query would answer them on that machine (`snapshotsDisabled` included).
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
 
@@ -2125,6 +2128,8 @@ them identically:
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
   `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`, and so does `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent); `ah session list` and `show` keep answering from what the daemon uploaded.
+
+  `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
 - `POST /api/v1/sessions/import`
 
@@ -4287,9 +4292,12 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "usedInBranches": ["01HVZ6K9T1N8S6M3V3Q3F0X5B8"]
       }
     ],
-    "total": 1
+    "total": 1,
+    "snapshotsDisabled": false
   }
   ```
+
+  `snapshotsDisabled` is `true` when the session runs with filesystem snapshots disabled (`--fs-snapshots disable`, recorded as `fs_snapshots` in its `session_metadata` event), so an empty list can say why it is empty; a client must not infer it. A direct session's snapshots are answered by its origin over the daemon reverse stream (`fsSnapshots` request, § Daemon channel), `503 origin_unreachable` while it cannot be reached.
 
   Query parameters:
   - `branchable`: Filter for snapshots that can be used for branching (default: true)

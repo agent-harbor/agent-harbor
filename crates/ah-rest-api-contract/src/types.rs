@@ -1280,16 +1280,70 @@ impl SessionRoster {
             .iter()
             .find(|e| e.participant.participant_id == participant_id)
     }
+
+    /// The roster with its Owner: "The Owner is always in the roster"
+    /// (`Multi-Participant-Sessions.md` § Roster lifecycle), yet a session
+    /// nobody co-drove records no participant event for them. An Owner the
+    /// events never named is put first, active; a recorded one is kept as
+    /// recorded.
+    #[must_use]
+    pub fn with_owner(mut self) -> Self {
+        if !self.participants.iter().any(|e| e.participant.kind == ParticipantKind::Owner) {
+            self.participants.insert(
+                0,
+                RosterEntry {
+                    participant: Participant::from_deliverer(SessionDeliverer::Human),
+                    state: ParticipantState::Active,
+                },
+            );
+        }
+        self
+    }
 }
 
-/// Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.
+/// What a terminal attached to a session may do
+/// (`Session-Sharing.md` § Roster, presence, and authority).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentRole {
+    /// Read-only: watches the terminal, its input is dropped.
+    Viewer,
+    /// Read-write: types into the terminal.
+    Driver,
+}
+
+/// One terminal attached to a session right now: live presence, never a
+/// recorded roster transition, so attaching announces nothing to the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAttachment {
+    /// Stable for as long as the attachment lasts.
+    pub attachment_id: String,
+    pub role: AttachmentRole,
+    /// Relayed by a server the session's machine is connected to, rather than
+    /// attached on that machine.
+    #[serde(default)]
+    pub relayed: bool,
+    /// The terminal the session was launched from, in the foreground: the
+    /// owner's own.
+    #[serde(default)]
+    pub launch_terminal: bool,
+    pub connected_at: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/v1/sessions/{id}/participants` — the live roster
+/// and who is attached.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionParticipantsResponse {
     /// The session this roster belongs to.
     pub session_id: String,
-    /// The reconstructed roster entries.
+    /// The reconstructed roster entries; the Owner is always among them.
     pub participants: Vec<RosterEntry>,
+    /// The terminals attached to the session while this was answered.
+    #[serde(default)]
+    pub attachments: Vec<SessionAttachment>,
 }
 
 /// Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`
@@ -12946,6 +13000,10 @@ pub struct ListSessionFsSnapshotsResponse {
     /// Aggregated disk footprint across the returned snapshots.
     #[serde(default)]
     pub footprint: SessionSnapshotFootprint,
+    /// The session runs with filesystem snapshots disabled
+    /// (`--fs-snapshots disable`), so it takes none: what an empty list means.
+    #[serde(default)]
+    pub snapshots_disabled: bool,
 }
 
 /// Request body for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.
@@ -14550,6 +14608,48 @@ mod participant_tests {
             ParticipantState::Active,
             "owner is always retained"
         );
+    }
+
+    #[test]
+    fn the_owner_is_always_in_the_roster_even_when_never_recorded() {
+        // A session nobody co-drove records no participant event at all.
+        let roster = SessionRoster::from_events(&[]).with_owner();
+        assert_eq!(roster.participants.len(), 1);
+        assert_eq!(roster.participants[0].participant, owner());
+        assert_eq!(roster.participants[0].state, ParticipantState::Active);
+
+        // An owner the events never named goes first.
+        let alice = collaborator("alice");
+        let roster = SessionRoster::from_events(&[SessionEvent::participant(
+            &alice,
+            ParticipantTransition::Joined,
+            1,
+        )])
+        .with_owner();
+        assert_eq!(
+            roster
+                .participants
+                .iter()
+                .map(|e| e.participant.participant_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["owner", "alice"]
+        );
+
+        // A recorded owner is kept as recorded, not duplicated.
+        let stream = vec![
+            SessionEvent::participant(&alice, ParticipantTransition::Joined, 1),
+            SessionEvent::participant(&owner(), ParticipantTransition::Idle, 2),
+        ];
+        let recorded = SessionRoster::from_events(&stream);
+        assert_eq!(recorded.clone().with_owner(), recorded);
+    }
+
+    #[test]
+    fn a_participants_response_without_attachments_still_reads() {
+        let response: SessionParticipantsResponse =
+            serde_json::from_value(serde_json::json!({"session_id": "s", "participants": []}))
+                .unwrap();
+        assert!(response.attachments.is_empty());
     }
 
     #[test]

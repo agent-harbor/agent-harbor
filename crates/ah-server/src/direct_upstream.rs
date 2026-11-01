@@ -56,8 +56,9 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration, LogQuery,
-    RecordingAppendRequest, RecordingFinalizeRequest, SessionStatus,
+    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration,
+    ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest, RecordingFinalizeRequest,
+    SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
@@ -88,6 +89,34 @@ pub trait LocalSessions: Send + Sync {
     /// interactive agent. Asked for, never uploaded.
     async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer;
 
+    /// The session's roster and live attachments: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/participants` answers. The
+    /// default serves none.
+    async fn participants(&self, _session_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// The session's filesystem snapshots for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/fs-snapshots` answers. The
+    /// default serves none.
+    async fn fs_snapshots(
+        &self,
+        _session_id: &str,
+        _query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// List an attachment a server relays among the session's attachments,
+    /// for as long as the returned guard lives. The default lists nothing.
+    fn relayed_attachment(
+        &self,
+        _session_id: &str,
+        _read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        None
+    }
+
     /// The session's terminal: its backlog and its live frames.
     async fn subscribe_pty(
         &self,
@@ -105,6 +134,14 @@ pub trait LocalSessions: Send + Sync {
 
     /// Resize the session's terminal.
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16);
+}
+
+/// The answer of a [`LocalSessions`] that does not serve a request.
+fn not_served() -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 404,
+        body: serde_json::Value::Null,
+    }
 }
 
 /// Tuning; [`Default`] is the production setting.
@@ -998,6 +1035,22 @@ fn handle_request(
                 local.logs(&session_id, &query).await
             });
         }
+        DaemonChannelRequest::Participants { id, session_id } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "participants", async move {
+                local.participants(&session_id).await
+            });
+        }
+        DaemonChannelRequest::FsSnapshots {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "snapshots", async move {
+                local.fs_snapshots(&session_id, &query).await
+            });
+        }
         DaemonChannelRequest::Attach {
             id,
             session_id,
@@ -1089,6 +1142,8 @@ async fn serve_attach(
             return;
         }
     };
+    // Listed among the session's attachments until the attachment ends.
+    let _presence = local.relayed_attachment(session_id, read_write);
     let ok = ControlMessage::AttachOk(AttachOk {
         execution_id: session_id.to_string(),
         cols: attach.cols,
@@ -1256,6 +1311,49 @@ impl LocalSessions for AppStateLocalSessions {
             .await,
         )
         .await
+    }
+
+    async fn participants(&self, session_id: &str) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_participants(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+            )
+            .await
+            .map(axum::response::IntoResponse::into_response),
+        )
+        .await
+    }
+
+    async fn fs_snapshots(
+        &self,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_fs_snapshots(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    fn relayed_attachment(
+        &self,
+        session_id: &str,
+        read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        let role = if read_write {
+            ah_rest_api_contract::AttachmentRole::Driver
+        } else {
+            ah_rest_api_contract::AttachmentRole::Viewer
+        };
+        Some(self.state.session_presence.attach(session_id, role, true))
     }
 
     async fn subscribe_pty(

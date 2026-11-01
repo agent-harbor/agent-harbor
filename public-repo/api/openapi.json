@@ -4140,6 +4140,14 @@
           "optional"
         ]
       },
+      "AttachmentRole": {
+        "type": "string",
+        "description": "What a terminal attached to a session may do\n(`Session-Sharing.md` § Roster, presence, and authority).",
+        "enum": [
+          "viewer",
+          "driver"
+        ]
+      },
       "AutoAnswerCategory": {
         "type": "string",
         "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set — with\none deliberate exception, [`SafetyPrompts`](Self::SafetyPrompts), which\n`All` does **not** include ([`safety_prompts_enabled`]).\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
@@ -10879,6 +10887,10 @@
               "$ref": "#/components/schemas/SessionFsSnapshot"
             }
           },
+          "snapshotsDisabled": {
+            "type": "boolean",
+            "description": "The session runs with filesystem snapshots disabled\n(`--fs-snapshots disable`), so it takes none: what an empty list means."
+          },
           "total": {
             "type": "integer",
             "minimum": 0
@@ -15408,6 +15420,36 @@
           }
         }
       },
+      "SessionAttachment": {
+        "type": "object",
+        "description": "One terminal attached to a session right now: live presence, never a\nrecorded roster transition, so attaching announces nothing to the agent.",
+        "required": [
+          "attachment_id",
+          "role",
+          "connected_at"
+        ],
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "description": "Stable for as long as the attachment lasts."
+          },
+          "connected_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "launch_terminal": {
+            "type": "boolean",
+            "description": "The terminal the session was launched from, in the foreground: the\nowner's own."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "Relayed by a server the session's machine is connected to, rather than\nattached on that machine."
+          },
+          "role": {
+            "$ref": "#/components/schemas/AttachmentRole"
+          }
+        }
+      },
       "SessionAwaitingInputEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the session requested input and parked, going\n`Dormant` waiting on a human/Manager reply.\n\nCarries the opening request (e.g. the feedback-request id) so consumers can\ncorrelate the wait with the request that opened it.",
@@ -18907,18 +18949,25 @@
       },
       "SessionParticipantsResponse": {
         "type": "object",
-        "description": "Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.",
+        "description": "Response body for `GET /api/v1/sessions/{id}/participants` — the live roster\nand who is attached.",
         "required": [
           "session_id",
           "participants"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAttachment"
+            },
+            "description": "The terminals attached to the session while this was answered."
+          },
           "participants": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/RosterEntry"
             },
-            "description": "The reconstructed roster entries."
+            "description": "The reconstructed roster entries; the Owner is always among them."
           },
           "session_id": {
             "type": "string",

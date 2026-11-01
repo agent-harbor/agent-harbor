@@ -35,7 +35,7 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
-use ah_rest_api_contract::{DaemonDiffAnswer, LogQuery};
+use ah_rest_api_contract::{DaemonDiffAnswer, ListSessionFsSnapshotsQuery, LogQuery};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,17 @@ pub enum DaemonChannelRequest {
         id: String,
         session_id: String,
         query: LogQuery,
+    },
+    /// The session's roster and live attachments, as its origin's own
+    /// `GET /api/v1/sessions/{id}/participants` answers them: the origin
+    /// serves every attachment, the relayed ones included.
+    Participants { id: String, session_id: String },
+    /// The session's filesystem snapshots, as its origin's own
+    /// `GET /api/v1/sessions/{id}/fs-snapshots` answers them for `query`.
+    FsSnapshots {
+        id: String,
+        session_id: String,
+        query: ListSessionFsSnapshotsQuery,
     },
 }
 
@@ -300,6 +311,36 @@ impl DaemonChannels {
         query: &LogQuery,
     ) -> Result<DaemonDiffAnswer, ChannelError> {
         self.request_json(org_id, device_id, |id| DaemonChannelRequest::Logs {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the roster and live attachments of `session_id`.
+    pub async fn request_participants(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Participants {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the filesystem snapshots of `session_id`.
+    pub async fn request_fs_snapshots(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FsSnapshots {
             id,
             session_id: session_id.to_string(),
             query: query.clone(),
@@ -596,6 +637,71 @@ mod tests {
         };
         assert!(channels.answer_json("org", "dev", &id, answer.clone()));
         assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn participants_and_snapshot_requests_name_their_session_and_get_their_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = ListSessionFsSnapshotsQuery {
+            branchable: Some(true),
+            limit: None,
+        };
+        assert_eq!(
+            channels.request_participants("org", "dev", "s").await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        assert_eq!(
+            channels.request_fs_snapshots("org", "dev", "s", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let roster = {
+            let channels = channels.clone();
+            tokio::spawn(async move { channels.request_participants("org", "dev", "s").await })
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a participants request");
+        };
+        let DaemonChannelRequest::Participants { id, session_id } = request.clone() else {
+            panic!("expected a participants request, got {request:?}");
+        };
+        assert_eq!(session_id, "s");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"kind": "participants", "id": id, "sessionId": "s"})
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"session_id": "s", "participants": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(roster.await.unwrap(), Ok(answer));
+
+        let snapshots = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(
+                async move { channels.request_fs_snapshots("org", "dev", "s", &query).await },
+            )
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a snapshots request");
+        };
+        let DaemonChannelRequest::FsSnapshots { id, .. } = request.clone() else {
+            panic!("expected a snapshots request, got {request:?}");
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "kind": "fsSnapshots", "id": id, "sessionId": "s", "query": {"branchable": true}
+            })
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"snapshots": [], "total": 0, "snapshotsDisabled": true}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(snapshots.await.unwrap(), Ok(answer));
     }
 
     #[tokio::test]

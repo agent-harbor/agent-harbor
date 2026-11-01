@@ -10,6 +10,9 @@ use std::time::Duration;
 use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
+    AttachmentRole, ListSessionFsSnapshotsResponse, SessionParticipantsResponse,
+};
+use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
     SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
@@ -1256,16 +1259,10 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for entry in &response.participants {
-                    write_stdout_line(format!(
-                        "{}\t{:?}\t{:?}\t{}",
-                        entry.participant.participant_id,
-                        entry.participant.kind,
-                        entry.state,
-                        entry.participant.display_name,
-                    ))?;
+                if response.attachments.is_empty() {
+                    crate::rest_cli::write_stderr_line(NO_ATTACHMENTS_NOTE)?;
                 }
-                Ok(())
+                write_stdout(format_session_participants(&response))
             }
         }
         SessionCommands::Share(args) => handle_session_share(config, json, args).await,
@@ -1571,6 +1568,9 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
+                if let Some(note) = empty_snapshots_note(&response, args.branchable) {
+                    crate::rest_cli::write_stderr_line(note)?;
+                }
                 for snapshot in response.snapshots {
                     write_stdout_line(format!("{}\t{}", snapshot.id, snapshot.label))?;
                 }
@@ -4020,6 +4020,61 @@ fn empty_session_logs_note(session_id: &str) -> String {
     format!("Session {session_id} has no log output yet.")
 }
 
+/// What `ah session participants` says on stderr when no terminal is
+/// attached.
+const NO_ATTACHMENTS_NOTE: &str = "no terminal is attached to this session";
+
+/// `ah session participants`: one line per roster participant, then one per
+/// live attachment (`specs/CLI/session.md` § ah session list/show/logs/prompt).
+fn format_session_participants(response: &SessionParticipantsResponse) -> String {
+    let mut out = String::new();
+    for entry in &response.participants {
+        out.push_str(&format!(
+            "{}\t{:?}\t{:?}\t{}\n",
+            entry.participant.participant_id,
+            entry.participant.kind,
+            entry.state,
+            entry.participant.display_name,
+        ));
+    }
+    for attachment in &response.attachments {
+        let role = match attachment.role {
+            AttachmentRole::Viewer => "viewer",
+            AttachmentRole::Driver => "driver",
+        };
+        let place = if attachment.launch_terminal {
+            "launch-terminal"
+        } else if attachment.relayed {
+            "through-server"
+        } else {
+            "local"
+        };
+        out.push_str(&format!(
+            "attachment\t{}\t{role}\t{place}\tsince {}\n",
+            attachment.attachment_id,
+            attachment.connected_at.to_rfc3339(),
+        ));
+    }
+    out
+}
+
+/// What `ah session snapshots` says on stderr when it lists none, and why:
+/// the server says whether the session takes snapshots at all.
+fn empty_snapshots_note(
+    response: &ListSessionFsSnapshotsResponse,
+    branchable: Option<bool>,
+) -> Option<&'static str> {
+    if !response.snapshots.is_empty() {
+        None
+    } else if response.snapshots_disabled {
+        Some("no snapshots: filesystem snapshots are disabled for this session")
+    } else if branchable == Some(true) {
+        Some("no branchable snapshots recorded yet")
+    } else {
+        Some("no snapshots recorded yet")
+    }
+}
+
 fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
     if json {
         print_json(&response)
@@ -6069,6 +6124,59 @@ mod tests {
             next_page: None,
         };
         assert!(format_session_logs(&response).is_empty());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_participants_lists_the_roster_then_each_attachment() {
+        let attachment =
+            |id: &str, role, relayed, launch_terminal| ah_rest_api_contract::SessionAttachment {
+                attachment_id: id.to_string(),
+                role,
+                relayed,
+                launch_terminal,
+                connected_at: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            };
+        let response = SessionParticipantsResponse {
+            session_id: "s".to_string(),
+            participants: ah_rest_api_contract::SessionRoster::default().with_owner().participants,
+            attachments: vec![
+                attachment("launch-terminal", AttachmentRole::Driver, false, true),
+                attachment("a1", AttachmentRole::Viewer, true, false),
+                attachment("a2", AttachmentRole::Driver, false, false),
+            ],
+        };
+        assert_eq!(
+            format_session_participants(&response),
+            "owner\tOwner\tActive\tOwner\n\
+             attachment\tlaunch-terminal\tdriver\tlaunch-terminal\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta1\tviewer\tthrough-server\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta2\tdriver\tlocal\tsince 2023-11-14T22:13:20+00:00\n"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_empty_snapshot_list_says_why_it_is_empty() {
+        let mut response = ListSessionFsSnapshotsResponse {
+            snapshots: Vec::new(),
+            total: 0,
+            footprint: Default::default(),
+            snapshots_disabled: true,
+        };
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots: filesystem snapshots are disabled for this session")
+        );
+        response.snapshots_disabled = false;
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots recorded yet")
+        );
+        assert_eq!(
+            empty_snapshots_note(&response, Some(true)),
+            Some("no branchable snapshots recorded yet")
+        );
     }
 
     /// `ah session logs --follow --json` is accepted and streams NDJSON: one

@@ -857,6 +857,11 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     {
         payload["workspace_provider"] = serde_json::json!(workspace_provider);
     }
+    if let Some(fs_snapshots) =
+        args.fs_snapshots.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        payload["fs_snapshots"] = serde_json::json!(fs_snapshots);
+    }
     if let Some(remote_starting_point) =
         args.remote_starting_point.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
     {
@@ -1589,6 +1594,7 @@ mod session_metadata_tests {
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
+            fs_snapshots: None,
             remote_starting_point: None,
             llm_proxy: None,
             rows: None,
@@ -1990,6 +1996,33 @@ mod session_metadata_tests {
             payload["workspace_provider"].as_str(),
             Some("remote-vm"),
             "payload must carry trimmed workspace_provider: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn session_metadata_event_records_the_fs_snapshots_selector() {
+        let log = write_test_log(
+            "session-metadata-fs-snapshots",
+            "verifies the launch's --fs-snapshots reaches the recorder metadata, where a session \
+             view reads whether snapshots are disabled\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        args.fs_snapshots = Some("disable".to_string());
+
+        let Some(SessionEvent::Orchestration(orchestration)) = session_metadata_event(&args) else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let payload: serde_json::Value =
+            serde_json::from_slice(&orchestration.payload.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(
+            payload["fs_snapshots"].as_str(),
+            Some("disable"),
+            "payload must carry fs_snapshots: {payload}; {}",
             log_failure_hint(&log)
         );
     }
@@ -5947,6 +5980,17 @@ pub struct RecordArgs {
         env = "AH_RECORD_WORKSPACE_PROVIDER"
     )]
     pub workspace_provider: Option<String>,
+
+    /// The `--fs-snapshots` selector the launch runs with, recorded as session
+    /// metadata so a session view can say why it has no snapshot
+    /// (`disable` takes none).
+    #[arg(
+        long = "fs-snapshots",
+        value_name = "SELECTOR",
+        hide = true,
+        env = "AH_RECORD_FS_SNAPSHOTS"
+    )]
+    pub fs_snapshots: Option<String>,
 
     /// Enable the unattended native-TUI question pipe (Agent-Question-Automation
     /// M12): when the recorded agent renders a question on its terminal, the

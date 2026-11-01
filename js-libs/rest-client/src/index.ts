@@ -661,6 +661,8 @@ export type {
   Participant,
   RosterEntry,
   SessionParticipantsResponse,
+  SessionAttachment,
+  AttachmentRole,
   DowngradeParticipantRequest,
   // EX13 — per-Extra options schema + editor surface
   ExtraOptionType,

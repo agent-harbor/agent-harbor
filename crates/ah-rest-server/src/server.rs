@@ -1669,7 +1669,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/participants",
-                get(handlers::sessions::get_session_participants),
+                get(handlers::sessions::session_participants),
             )
             // Session-Sharing M7 — Manage panel roster control: remove a
             // participant (DELETE) or downgrade their authority (PATCH).

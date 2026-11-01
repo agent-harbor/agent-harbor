@@ -1063,6 +1063,17 @@ BEHAVIOR:
 - Lists all available filesystem snapshots for the session
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
+- A session with no snapshot is not an empty, successful stdout: without
+  `--json` the command says so on stderr and exits 0 — `no snapshots:
+filesystem snapshots are disabled for this session` when the session runs
+  with snapshots disabled (`--fs-snapshots disable`), otherwise `no snapshots
+recorded yet` (`no branchable snapshots recorded yet` under `--branchable
+true`). The reason is the server's `snapshotsDisabled`
+  (REST-Service/API.md, `GET /api/v1/sessions/{id}/fs-snapshots`); the CLI
+  does not guess it. `--json` prints the server's document unchanged.
+- Through a server, a session that runs on another machine (a direct session)
+  has its snapshots asked of that machine, as its logs are; while it cannot be
+  reached the command fails with `origin_unreachable`.
 
 ### ah session import
 
@@ -1325,7 +1336,21 @@ The server authorizes the claimed identity against the caller's credential (a
 capability grant or the caller's own identity); it is the CLI form of the REST
 `from` field. Omitting it attributes the message to the caller, unchanged.
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
-agents) via `GET /api/v1/sessions/{id}/participants`.
+agents) via `GET /api/v1/sessions/{id}/participants`. It prints one line per
+roster participant (`<participant_id>\t<kind>\t<state>\t<display name>`); the
+Owner is always among them. Then one line per live **attachment** to the
+session's terminal (`attachment\t<attachment_id>\t<viewer|driver>\t<where>\tsince
+<time>`), where `<where>` is `launch-terminal` for the terminal the session was
+launched from, `through-server` for an attachment relayed by a server the
+session's machine is connected to, and `local` otherwise. An attachment is
+listed while it is connected and is never a roster participant: attaching
+announces nothing to the agent ([Session-Sharing.md § Roster, presence, and
+authority](../Session-Sharing.md#roster-presence-and-authority)). With no
+attachment the command says `no terminal is attached to this session` on
+stderr and exits 0. `--json` prints the server's document. Through a server, a
+direct session's participants are asked of the machine running it, which
+serves every attachment, relayed ones included; while it cannot be reached the
+command fails with `origin_unreachable`.
 
 ### ah session share
 

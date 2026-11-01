@@ -3399,6 +3399,8 @@ impl AgentLaunch {
                 .unwrap_or(500),
             task_prompt,
             workspace_provider,
+            // What `ah session snapshots` reads to say why a session has none.
+            fs_snapshots: Some(self.common.fs_snapshots.as_config_str().to_string()),
             // Native-TUI question pipe (Agent-Question-Automation M12):
             // unattended auto-answer is opt-in via env for background /
             // `--auto-answer` runs; otherwise the recorder still parks +

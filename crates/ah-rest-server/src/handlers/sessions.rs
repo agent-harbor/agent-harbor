@@ -5752,8 +5752,26 @@ pub async fn list_session_fs_snapshots(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFsSnapshotsQuery>,
-) -> ServerResult<Json<ListSessionFsSnapshotsResponse>> {
+) -> ServerResult<Response> {
+    // A direct session's snapshots are on the machine running it; this server
+    // has none of them, so they are asked of it, as its logs are.
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        let answer = state
+            .daemon_channels
+            .request_fs_snapshots(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await;
+        return relay_direct_session_answer::<ListSessionFsSnapshotsResponse>(answer, "snapshots");
+    }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let snapshots_disabled = fs_snapshots_disabled(&load_session_events(&state, &session_id).await);
     let mut snapshots: Vec<_> = data
         .fs_snapshots
         .into_iter()
@@ -5769,7 +5787,30 @@ pub async fn list_session_fs_snapshots(
         snapshots,
         total,
         footprint,
-    }))
+        snapshots_disabled,
+    })
+    .into_response())
+}
+
+/// Whether the session runs with filesystem snapshots disabled: its launch
+/// records the `--fs-snapshots` it ran with as `fs_snapshots` in its
+/// `session_metadata` event, and `disable` takes none.
+fn fs_snapshots_disabled(events: &[SessionEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                orchestration.payload.as_deref()
+            }
+            _ => None,
+        })
+        .filter_map(|payload| serde_json::from_slice::<serde_json::Value>(payload).ok())
+        .filter_map(|payload| payload["fs_snapshots"].as_str().map(str::to_owned))
+        .next()
+        .is_some_and(|selector| selector == "disable")
 }
 
 /// Reclaim (delete) a selection of session timeline snapshots, enforcing
@@ -9590,14 +9631,108 @@ pub async fn get_session_participants(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionParticipantsResponse>> {
     // Authorize access to the session (tenant scoping) before reading.
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
-    let roster = SessionRoster::from_events(&events);
+    let roster = SessionRoster::from_events(&events).with_owner();
+    let mut attachments: Vec<SessionAttachment> =
+        launch_terminal_attachment(&state, &tenant_ctx, &session)
+            .await
+            .into_iter()
+            .collect();
+    attachments.extend(state.session_presence.attachments(&session_id));
     Ok(Json(SessionParticipantsResponse {
         session_id,
         participants: roster.participants,
+        attachments,
     }))
 }
+
+/// `GET /api/v1/sessions/{id}/participants`: [`get_session_participants`],
+/// except that a direct session's answer is its origin's, asked over the
+/// origin's reverse stream (`specs/Auto-Daemonization.md` § Daemon as local
+/// proxy, item 6). The origin serves every attachment of the session — its
+/// launch terminal, local attaches and the ones this server relays — so it
+/// alone can list them; while it cannot be reached the answer is
+/// `503 origin_unreachable`, not a roster without them.
+pub async fn session_participants(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Response> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_participants(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await;
+        return relay_direct_session_answer::<SessionParticipantsResponse>(answer, "participants");
+    }
+    get_session_participants(Extension(tenant_ctx), State(state), Path(session_id))
+        .await
+        .map(IntoResponse::into_response)
+}
+
+/// What a direct session's origin answered over its reverse stream, relayed:
+/// its refusal as it is, its answer once it is known to be a `T`; `503` when
+/// it could not be asked.
+fn relay_direct_session_answer<T: serde::de::DeserializeOwned + serde::Serialize>(
+    answer: Result<ah_rest_api_contract::DaemonDiffAnswer, crate::daemon_channel::ChannelError>,
+    what: &str,
+) -> ServerResult<Response> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(err) => return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
+    };
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        return Ok((status, Json(answer.body)).into_response());
+    }
+    let body: T = serde_json::from_value(answer.body).map_err(|err| {
+        ServerError::Internal(format!(
+            "the session's machine answered malformed {what}: {err}"
+        ))
+    })?;
+    Ok(Json(body).into_response())
+}
+
+/// The terminal a foreground launch runs in, while the session runs: the
+/// owner's own, attached read-write on the session's machine. A launch
+/// registers its row with `role = "foreground-launch"` (`ah-cli`'s
+/// `detach::FOREGROUND_LAUNCH_ROLE`); a detached one has no such terminal.
+async fn launch_terminal_attachment(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session: &InternalSession,
+) -> Option<SessionAttachment> {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+
+    let session = &session.session;
+    if session.status.is_terminal() {
+        return None;
+    }
+    let record = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
+        .get(&session.id)
+        .await
+        .ok()
+        .flatten()?;
+    (record.role.as_deref() == Some(FOREGROUND_LAUNCH_ROLE)).then(|| SessionAttachment {
+        attachment_id: "launch-terminal".to_string(),
+        role: AttachmentRole::Driver,
+        relayed: false,
+        launch_terminal: true,
+        connected_at: session.started_at.unwrap_or(session.created_at),
+    })
+}
+
+/// The `role` of the session row a foreground direct launch registers.
+const FOREGROUND_LAUNCH_ROLE: &str = "foreground-launch";
 
 /// Remove a participant from the live roster
 /// (`DELETE /api/v1/sessions/{id}/participants/{participant_id}`,
@@ -10081,6 +10216,40 @@ fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
         if logs.len() > tail {
             logs.drain(0..logs.len() - tail);
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_snapshots_policy_tests {
+    use super::*;
+
+    fn metadata(payload: serde_json::Value) -> SessionEvent {
+        SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+            kind: b"session_metadata".to_vec(),
+            target_session_id: None,
+            description: None,
+            payload: serde_json::to_vec(&payload).ok(),
+            timestamp: 1,
+        })
+    }
+
+    #[test]
+    fn snapshots_are_disabled_only_when_the_launch_recorded_disable() {
+        assert!(fs_snapshots_disabled(&[metadata(
+            json!({"fs_snapshots": "disable"})
+        )]));
+        assert!(!fs_snapshots_disabled(&[metadata(
+            json!({"fs_snapshots": "auto"})
+        )]));
+        // A session whose launch recorded nothing is not said to be disabled:
+        // its empty list means none were taken yet.
+        assert!(!fs_snapshots_disabled(&[metadata(json!({"agent": {}}))]));
+        assert!(!fs_snapshots_disabled(&[]));
+        // The latest record wins.
+        assert!(fs_snapshots_disabled(&[
+            metadata(json!({"fs_snapshots": "zfs"})),
+            metadata(json!({"fs_snapshots": "disable"})),
+        ]));
     }
 }
 
@@ -11853,7 +12022,19 @@ pub async fn stream_session_terminal(
 
     let binary_framing = query.is_binary_framing();
 
+    // Listed among the session's attachments for as long as the socket lives.
+    let presence = state.session_presence.attach(
+        &session_id,
+        if can_inject {
+            AttachmentRole::Driver
+        } else {
+            AttachmentRole::Viewer
+        },
+        false,
+    );
+
     Ok(ws.on_upgrade(move |socket| async move {
+        let _presence = presence;
         if binary_framing {
             relay_terminal_ws_binary(
                 socket, controller, session_id, backlog, receiver, can_inject,

@@ -235,6 +235,71 @@ impl Machine {
             "ah claude --detach failed; {}",
             log.context()
         );
+        let id = self.wait_for_session_id(log)?;
+        log.record(format!("launched {id} in {took:?}"));
+        Ok((id, took))
+    }
+
+    /// `ah claude <extra>` in the foreground, its terminal a pseudo-terminal
+    /// this test holds: the owner's own terminal on the session's machine.
+    fn launch_in_terminal(&self, extra: &[&str], log: &mut TestLog) -> Result<ForegroundLaunch> {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("open a pseudo-terminal")?;
+        let mut builder = CommandBuilder::new(ah_bin());
+        builder.cwd(&self.work);
+        // The environment `ah` gets everywhere else in this suite.
+        for (name, value) in self.ah(&self.work).get_envs() {
+            match value {
+                Some(value) => builder.env(name, value),
+                None => builder.env_remove(name),
+            }
+        }
+        builder.env_remove("TMUX");
+        builder.args(["claude", "--no-viewer", "--cwd"]);
+        builder.arg(&self.work);
+        builder.args(extra);
+        log.record(format!(
+            "launching in a terminal: {:?}",
+            builder.as_unix_command_line()
+        ));
+        let child = pty.slave.spawn_command(builder).context("spawn ah claude")?;
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader()?;
+        let writer = pty.master.take_writer()?;
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let screen = screen.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+        let mut launch = ForegroundLaunch {
+            child,
+            writer,
+            screen,
+            _master: pty.master,
+            session_id: String::new(),
+        };
+        launch.session_id = self.wait_for_session_id(log)?;
+        log.record(format!("launched {} in a terminal", launch.session_id));
+        Ok(launch)
+    }
+
+    /// The id of the session the fake agent last started as.
+    fn wait_for_session_id(&self, log: &mut TestLog) -> Result<String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(id) = std::fs::read_to_string(&self.session_ids)
@@ -242,8 +307,7 @@ impl Machine {
                 .and_then(|text| text.lines().last().map(str::to_string))
                 .filter(|id| !id.is_empty())
             {
-                log.record(format!("launched {id} in {took:?}"));
-                return Ok((id, took));
+                return Ok(id);
             }
             ensure!(
                 Instant::now() < deadline,
@@ -291,6 +355,36 @@ impl Machine {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         let _ = std::fs::remove_file(self.ah_home.join("server.pid"));
+    }
+}
+
+/// A foreground `ah claude`, the terminal it runs in and its session.
+struct ForegroundLaunch {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn std::io::Write + Send>,
+    screen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    session_id: String,
+}
+
+impl ForegroundLaunch {
+    /// Type a line at the session's own terminal.
+    fn type_line(&mut self, line: &str) -> Result<()> {
+        use std::io::Write as _;
+        self.writer.write_all(format!("{line}\r").as_bytes())?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for ForegroundLaunch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -768,6 +862,162 @@ fn pty_data_records(path: &Path) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+/// A direct launch run in the foreground with filesystem snapshots disabled,
+/// watched read-only through the hub from another machine
+/// (`issues/2026-10-31-ah-session-participants-and-snapshots-print-nothing-for-an-attached-session-without-snapshots.org`):
+/// `ah session participants`, on the host and through the hub, lists the
+/// owner and both live attachments — the terminal it was launched from and
+/// the watcher — and drops the watcher once it leaves; `ah session snapshots`
+/// says on stderr that there are none because snapshots are disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn participants_and_snapshots_of_a_watched_session_without_snapshots() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "participants_and_snapshots")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20p")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let mut launch = host.launch_in_terminal(
+        &[
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+        ],
+        &mut log,
+    )?;
+    let session_id = launch.session_id.clone();
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+
+    // Watch it read-only through the hub.
+    let attach_deadline = Instant::now() + Duration::from_secs(60);
+    let watcher = loop {
+        match open_hub_terminal(&hub, &session_id, "observer").await {
+            Ok(mut watcher) => {
+                let painted =
+                    read_terminal_until(&mut watcher, READY_MARKER, Duration::from_secs(15)).await;
+                if painted.contains(READY_MARKER) {
+                    break watcher;
+                }
+                log.record(format!("attach painted: {painted:?}"));
+            }
+            Err(err) => log.record(format!("attach failed: {err:#}")),
+        }
+        ensure!(
+            Instant::now() < attach_deadline,
+            "watching through the hub must replay the agent's screen; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let has_owner = |body: &serde_json::Value| {
+        body["participants"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "owner"))
+    };
+    let has_attachment = |body: &serde_json::Value, role: &str, key: &str| {
+        body["attachments"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| entry["role"] == role && entry[key] == true)
+        })
+    };
+    for (machine, server) in [(&host, None), (&other, Some("hub"))] {
+        let mut args = vec!["--json", "session", "participants", session_id.as_str()];
+        if let Some(server) = server {
+            args.extend(["--server", server]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = machine.run(&args, &mut log)?;
+            let body: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_default();
+            if output.status.success()
+                && has_owner(&body)
+                && has_attachment(&body, "driver", "launch_terminal")
+                && has_attachment(&body, "viewer", "relayed")
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "ah {args:?} must list the owner, the terminal the session was launched from \
+                 and the read-only attachment through the hub; {}",
+                log.context()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let text = machine.run(&args[1..], &mut log)?;
+        ensure!(
+            text.status.success()
+                && stdout(&text).contains("Owner")
+                && stdout(&text).contains("\tdriver\t")
+                && stdout(&text).contains("\tviewer\t"),
+            "ah {:?} must print the owner and both attachments; {}",
+            &args[1..],
+            log.context()
+        );
+
+        let mut args = vec!["session", "snapshots", session_id.as_str()];
+        if let Some(server) = server {
+            args.extend(["--server", server]);
+        }
+        let output = machine.run(&args, &mut log)?;
+        ensure!(
+            output.status.success()
+                && stdout(&output).is_empty()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("no snapshots: filesystem snapshots are disabled for this session"),
+            "ah {args:?} must say on stderr that the session keeps no snapshots because they are \
+             disabled; {}",
+            log.context()
+        );
+    }
+
+    // The watcher leaves: it is no longer listed.
+    drop(watcher);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let output = host.run(
+            &["--json", "session", "participants", &session_id],
+            &mut log,
+        )?;
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        if output.status.success()
+            && has_owner(&body)
+            && !has_attachment(&body, "viewer", "relayed")
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "an attachment that left must not stay listed; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    launch.type_line("QUIT")?;
+    log.record(format!("the session's terminal:\n{}", launch.screen()));
+    drop(launch);
+    hub_process.stop();
+    Ok(())
 }
 
 /// Two hubs, the second down when the session starts: the launch neither

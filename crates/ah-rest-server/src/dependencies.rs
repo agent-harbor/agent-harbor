@@ -4904,6 +4904,7 @@ impl DefaultServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens,
             ui_auth: Default::default(),
             data_access,

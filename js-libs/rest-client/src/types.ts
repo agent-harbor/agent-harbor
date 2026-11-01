@@ -7340,6 +7340,8 @@ export interface ListSessionFsSnapshotsResponse {
   snapshots: SessionFsSnapshot[];
   total: number;
   footprint: SessionSnapshotFootprint;
+  /** The session runs with filesystem snapshots disabled, so it takes none. */
+  snapshotsDisabled?: boolean;
 }
 
 export interface ReclaimSessionFsSnapshotsRequest {
@@ -8190,10 +8192,27 @@ export interface RosterEntry extends Participant {
   state: ParticipantState;
 }
 
+/** What a terminal attached to a session may do. */
+export type AttachmentRole = 'viewer' | 'driver';
+
+/** One terminal attached to a session right now (live presence, never recorded). */
+export interface SessionAttachment {
+  attachment_id: string;
+  role: AttachmentRole;
+  /** Relayed by a server the session's machine is connected to. */
+  relayed: boolean;
+  /** The terminal a foreground launch runs in: the owner's own. */
+  launch_terminal: boolean;
+  connected_at: string;
+}
+
 /** Response body for `GET /api/v1/sessions/{id}/participants`. */
 export interface SessionParticipantsResponse {
   session_id: string;
+  /** The roster; the Owner is always among them. */
   participants: RosterEntry[];
+  /** The terminals attached while this was answered. */
+  attachments?: SessionAttachment[];
 }
 
 /**
