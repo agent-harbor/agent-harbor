@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress (nixos-ci-bare-001:fix-direct-upstream-reverse-stream-reconnect)
+  :status: open
   :recorded: 2026-11-01
   :observed_in: agent-harbor 0.6.16 and agents @ cb1cf9567
   :area: crates/ah-server/src/direct_upstream.rs (DirectUpstream, supervise, run_channel_worker), crates/ah-rest-server/src/daemon_channel.rs (DaemonChannels::open), crates/ah-cli/src/daemon/runtime.rs (DirectUpstream::start_resolving_device_id)
