@@ -14,6 +14,24 @@
 //! are removed.
 //!
 //! Paths stay short: the control socket must fit `SUN_LEN`.
+//!
+//! # Outliving the test
+//!
+//! The daemon a command auto-starts is detached (`setsid()`, no idle
+//! timeout), so it is neither a child nor in the process group of the test
+//! that caused it, and [`PrivateDaemon`]'s `Drop` is what stops it. A test
+//! process ended by a signal runs no destructor: cargo-nextest ends a test
+//! that overruns its `slow-timeout` with `SIGTERM` to the test's process
+//! group and `SIGKILL` after the grace period, and Ctrl-C sends `SIGINT`. One
+//! such daemon ran for a week after its test (the issue
+//! `issues/2026-11-01-a-killed-ah-cli-test-leaves-its-private-daemon-running-indefinitely.org`,
+//! closed by this watchdog). So on Unix every namespace also runs an owner watchdog
+//! ([`owner_watchdog_script`]) in a process group of its own, which the
+//! runner's group signal does not reach: once the test process is gone, it
+//! stops the daemon the namespace's pid file names. It is the pattern of
+//! `private_tmux.rs`'s owner watchdog, for a server the test cannot attach a
+//! job to. `tests/private_daemon_owner_death.rs` kills a holder of a
+//! namespace with `SIGKILL` and checks that its daemon goes too.
 
 #![allow(dead_code)] // each test binary uses the part it needs
 
@@ -39,16 +57,26 @@ pub const INHERITED_DAEMON_ENDPOINTS: &[&str] = &[
     "AH_TASK_MANAGER_SOCKET",
 ];
 
+/// The daemon's pid file, under `home` (`AH_DAEMON_PID_FILE`).
+const PID_FILE_NAME: &str = "server.pid";
+
 /// A daemon namespace rooted at `home`, whose daemon (if a run started one) is
-/// stopped when this is dropped.
+/// stopped when this is dropped, or by its owner watchdog once the test
+/// process is gone (see the module documentation).
 pub struct PrivateDaemon {
     home: PathBuf,
+    /// The owner watchdog, the leader of a process group of its own; `None`
+    /// off Unix, where only `Drop` stops the daemon.
+    watchdog: Option<std::process::Child>,
 }
 
 impl PrivateDaemon {
-    /// The namespace rooted at `home`.
+    /// The namespace rooted at `home`, watched by an owner watchdog (Unix)
+    /// until it is dropped.
     pub fn new(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        let home = home.into();
+        let watchdog = spawn_owner_watchdog(&home, &home.join(PID_FILE_NAME));
+        Self { home, watchdog }
     }
 
     /// The namespace's root (`AH_HOME`).
@@ -58,7 +86,7 @@ impl PrivateDaemon {
 
     /// Where the daemon records its pid.
     pub fn pid_file(&self) -> PathBuf {
-        self.home.join("server.pid")
+        self.home.join(PID_FILE_NAME)
     }
 
     /// The daemon's log.
@@ -132,7 +160,81 @@ impl PrivateDaemon {
 impl Drop for PrivateDaemon {
     fn drop(&mut self) {
         self.stop();
+        if let Some(mut watchdog) = self.watchdog.take() {
+            // Its whole group: the watchdog's `sleep` as well as its shell.
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", watchdog.id())])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = watchdog.kill();
+            let _ = watchdog.wait();
+        }
     }
+}
+
+/// The owner watchdog's `sh` program, run as
+/// `sh -c <script> ah-daemon-watchdog <owner pid> <AH_HOME> <pid file>`.
+///
+/// It polls the owner (the test process) once a second with `kill -0`. Once
+/// the owner is gone it reads the daemon's pid from the pid file (the pretty
+/// JSON `ah_server::pidfile::DaemonPidFile`, whose top-level `"pid"` member
+/// is on a line of its own, or a bare number) and signals that process only
+/// if it is this namespace's daemon: its environment holds
+/// `AH_HOME=<home>` (`/proc/<pid>/environ` on Linux, `ps -E` on macOS),
+/// which [`PrivateDaemon::configure`] sets and the auto-daemonization
+/// spawner passes on (`configure_detached_daemon_env` in
+/// `crates/ah-server/src/spawn.rs`), and which a reused pid does not carry.
+/// Then it stops it as [`PrivateDaemon::stop`] does: `SIGTERM`, up to five
+/// seconds, `SIGKILL`.
+pub fn owner_watchdog_script() -> &'static str {
+    r#"owner=$1 home=$2 pidfile=$3
+while kill -0 "$owner" 2>/dev/null; do sleep 1; done
+[ -r "$pidfile" ] || exit 0
+pid=$(sed -n 's/^[[:space:]]*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$pidfile" | head -n 1)
+[ -n "$pid" ] || pid=$(tr -d '[:space:]' < "$pidfile")
+case $pid in '' | *[!0-9]*) exit 0 ;; esac
+if [ -r "/proc/$pid/environ" ]; then
+  tr '\000' '\n' < "/proc/$pid/environ" | grep -qxF "AH_HOME=$home" || exit 0
+else
+  ps -E -ww -o command= -p "$pid" 2>/dev/null | grep -qF "AH_HOME=$home" || exit 0
+fi
+kill "$pid" 2>/dev/null || exit 0
+n=0
+while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+kill -9 "$pid" 2>/dev/null
+exit 0"#
+}
+
+/// Start the owner watchdog of the namespace `home` in a process group of
+/// its own (see [`owner_watchdog_script`]).
+#[cfg(unix)]
+fn spawn_owner_watchdog(home: &Path, pid_file: &Path) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt as _;
+    // A namespace whose daemon could outlive the test unwatched is refused:
+    // a host without `sh` cannot run these tests' daemons either.
+    let watchdog = Command::new("sh")
+        .arg("-c")
+        .arg(owner_watchdog_script())
+        .arg("ah-daemon-watchdog")
+        .arg(std::process::id().to_string())
+        .arg(home)
+        .arg(pid_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Out of the test's process group, so that the runner's group signal
+        // that ends the test does not end the watchdog with it.
+        .process_group(0)
+        .spawn()
+        .expect("spawn the daemon namespace's owner watchdog (sh)");
+    Some(watchdog)
+}
+
+/// No watchdog off Unix: only `Drop` stops the daemon there.
+#[cfg(not(unix))]
+fn spawn_owner_watchdog(_home: &Path, _pid_file: &Path) -> Option<std::process::Child> {
+    None
 }
 
 /// The `ah` binary a namespace runs: the one Cargo built for this test when
