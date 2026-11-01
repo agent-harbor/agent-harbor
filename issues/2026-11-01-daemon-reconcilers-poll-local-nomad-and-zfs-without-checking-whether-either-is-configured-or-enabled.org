@@ -1,0 +1,86 @@
+#+TITLE: Daemon reconcilers poll local Nomad (127.0.0.1:4646) every 60s and probe ZFS every 5m on hosts where neither is configured or enabled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor 0.6.16 and agents @ cb1cf9567
+  :area: crates/ah-cli/src/agent/reconciler.rs (resolve_reconciler_orchestrators, Reconciler::run_pass), crates/ah-cli/src/daemon/runtime.rs (spawn_local_reconciler, run_unified_server_inner), crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs (ZfsIdentityProvider::health)
+  :END:
+
+* Observed
+
+  On a Linux host that uses `ext4` (no ZFS installed) and does not run Nomad,
+  every daemon's `daemon.log` is polluted with two continuous background
+  reconciler failure loops:
+
+  1. *Every 60 seconds (`ah_cli::agent::reconciler`):*
+     #+begin_src text
+     WARN ah_cli::agent::reconciler: M3: inventory list failed; deferring this orchestrator's reconcile orchestrator=nomad-job error=operation failed: nomad list jobs: error sending request for url (http://127.0.0.1:4646/v1/jobs?meta=true)
+     #+end_src
+     In `crates/ah-cli/src/agent/reconciler.rs`,
+     `resolve_reconciler_orchestrators` iterates over `CLOUD_ORCHESTRATOR_IDS`.
+     Unlike cloud providers whose adapters require explicit credentials to
+     construct, `nomad-job` falls back to `http://127.0.0.1:4646` even when
+     `NOMAD_ADDR` is not set in the environment. `Reconciler::run_pass` then
+     polls `http://127.0.0.1:4646/v1/jobs?meta=true` on every 60-second tick
+     even when `NOMAD_ADDR` is unset and there are zero `nomad-job` rows in
+     `instance_leases`.
+
+  2. *Every 5 minutes (`ah_fs_snapshots::reconciler`):*
+     #+begin_src text
+     WARN ah_fs_snapshots::reconciler: provider degraded; escalating to recover() and skipping destruction this pass provider="zfs" reason=ZFS control-plane probe failed: failed to spawn zfs: No such file or directory (os error 2)
+     #+end_src
+     In `crates/ah-cli/src/daemon/runtime.rs`, the local filesystem snapshot
+     reconciler (`ah_fs_snapshots::reestablish::spawn_local_reconciler`) is
+     spawned unconditionally — even when `--fs-snapshots disable` was passed on
+     the command line or when the host has no `zfs` binary installed and zero
+     ZFS resource intents in the database.
+
+  3. Additionally, when the hub service is started via `ah server start` without
+     `--log-file`, `ah-logging` writes only to the standard file path
+     (`acp-access-point.log`) and emits nothing to `stderr` after `[ah-rest-server]
+     Server listening on port ...`, leaving `journalctl -u agent-harbor-hub`
+     completely blind to runtime warnings and errors unless an operator hunts
+     down the file under `XDG_DATA_HOME`.
+
+* Expected
+
+  Grounded in `specs/VM-Orchestration/Cloud-VM-Orchestration.md` (§ M3
+  Reconciler: *"Orchestrators without configured credentials are simply not
+  inventoried"*) and `specs/Task-Resource-Management.md`:
+
+  1. `nomad-job` should not be polled by the periodic reconciler when
+     `NOMAD_ADDR` is not configured *and* the lease store holds no active
+     `nomad-job` leases (or `resolve_reconciler_orchestrators` should include
+     `nomad-job` only when `NOMAD_ADDR` / explicit Nomad config is present, or
+     when the lease table references `nomad-job`).
+  2. When `--fs-snapshots disable` is set (or when `zfs` is absent from `PATH`
+     and the local resource store has no ZFS intents), the daemon must not log a
+     recurring `WARN` every 5 minutes for a missing `zfs` binary.
+
+* Evidence
+
+  - Code read on `origin/agents` @ `cb1cf9567`:
+    - `crates/ah-cli/src/agent/reconciler.rs`: `spawn_reconciler`,
+      `resolve_reconciler_orchestrators`, `Reconciler::run_pass`.
+    - `crates/ah-cli/src/daemon/runtime.rs`: `spawn_local_reconciler` call site
+      around line 725.
+    - `crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs`:
+      `ZfsIdentityProvider::health`.
+  - Observed continuously in `daemon.log` on an `ext4` Linux server running
+    `ah 0.6.16`.
+
+* Suggested direction
+
+  - In `resolve_reconciler_orchestrators` (or `Reconciler::run_pass`), skip
+    `nomad-job` when `NOMAD_ADDR` is unset and no non-terminal `nomad-job`
+    leases exist in `instance_leases`.
+  - Gate `ah_fs_snapshots::reestablish::spawn_local_reconciler` (or its ZFS
+    provider registration) on `--fs-snapshots` not being `disable` and on either
+    the `zfs` binary existing or durable ZFS intents being present in the DB.
+
+* Related
+
+  - `specs/VM-Orchestration/Cloud-VM-Orchestration.md`
+  - `specs/Task-Resource-Management.md`

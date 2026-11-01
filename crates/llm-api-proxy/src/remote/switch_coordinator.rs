@@ -275,6 +275,20 @@ impl SwitchCoordinator {
         current
     }
 
+    /// How many capture sessions have a shim attached now.
+    pub(crate) fn attached_count(&self) -> usize {
+        lock(&self.shims).len()
+    }
+
+    /// The `(agent, version)` pairs demoted to substitution because a switch
+    /// was not adopted, sorted.
+    pub(crate) fn not_adopted(&self) -> Vec<(AgentSoftware, String)> {
+        let mut pairs: Vec<(AgentSoftware, String)> =
+            lock(&self.not_adopted).iter().cloned().collect();
+        pairs.sort_by(|a, b| (a.0.cli_arg(), &a.1).cmp(&(b.0.cli_arg(), &b.1)));
+        pairs
+    }
+
     /// Whether `session` has a shim attached.
     pub(crate) fn has_shim(&self, session: &str) -> bool {
         lock(&self.shims).contains_key(session)

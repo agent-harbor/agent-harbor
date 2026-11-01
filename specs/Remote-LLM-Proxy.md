@@ -56,7 +56,12 @@
 > is listed with the credentials minted in it, so several devices, the proxy
 > host among them, use one account at once with a credential each
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2,
-> decisions Q81-Q92). Every decision is indexed
+> decisions Q81-Q92). ✓ Both `serve-remote` and `proxy` expose their inner
+> state (`/status`) and Prometheus metrics (`/metrics`) on an admin surface
+> whose authentication is disjoint from every session credential, disabled
+> unless configured (decision Q110,
+> [§ Observability: the admin surface](#observability-the-admin-surface)).
+> Every decision is indexed
 > in [§ Decisions](#decisions).
 
 ## Overview
@@ -308,6 +313,128 @@ How devices authenticate and trust the CA is in
 proxy, and what it refuses, is in
 [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md).
 
+## Observability: the admin surface
+
+An operator needs to see what a running proxy holds — its CA, its capture
+sessions and their load, every account's health and limits, the switching
+state, the server ingest — and to scrape it into Prometheus. That view is the
+**admin surface**: a fixed set of read-only routes with an authentication of
+their own (decision Q110). It is implemented by `crate::admin` (the
+authentication and the exposition writer), `crate::remote::observability`
+(`serve-remote`'s document) and `crate::proxy_admin` (`proxy`'s).
+
+### Routes
+
+| Route                                                   | Who may read it           | `serve-remote` main listener | `proxy` port, any `--admin-listen` |
+| ------------------------------------------------------- | ------------------------- | ---------------------------- | ---------------------------------- |
+| `GET /.well-known/agent-harbor/health`, `GET /health`   | anyone                    | well-known form only         | both forms                         |
+| `GET /.well-known/agent-harbor/status`, `GET /status`   | as `--admin-auth` decides | well-known form only         | both forms                         |
+| `GET /.well-known/agent-harbor/metrics`, `GET /metrics` | as `--admin-auth` decides | well-known form only         | both forms                         |
+
+- **Liveness** answers `{"status":"ok", ...}`; on `serve-remote` it also
+  carries the CA's `sha256` and `not_after`, which `proxy-ca.json` already
+  publishes. Nothing else is public.
+- **Status** answers the inner state as JSON (below).
+- **Metrics** answers the same state in the Prometheus text exposition format
+  0.0.4 (`Content-Type: text/plain; version=0.0.4; charset=utf-8`,
+  <https://prometheus.io/docs/instrumenting/exposition_formats/#text-based-format>),
+  rendered from the status document so the two cannot disagree.
+- Only `GET` is answered (`405` otherwise); a request body is never read; a
+  query string is ignored.
+- On `serve-remote` the routes are answered **before** the device-token check
+  and instead of it, inside the listener's TLS. On `proxy` they are merged
+  outside the session routes' CORS layer and traffic capture, so an admin
+  answer is never recorded in a session's AHR file.
+
+### Authentication, separate from session credentials
+
+The credentials that launch and run agent sessions never open the admin
+surface, and an admin credential never launches or carries a session:
+
+- **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`) and
+  **session API keys** (`/prepare-session`'s `api_key`) are for sessions only.
+  The admin check never consults the device verifier (so an admin token never
+  reaches the server's introspection endpoint either); a device token or a
+  session key presented on an admin route is an unknown token: `401` with a
+  `Bearer realm="agent-harbor-llm-proxy-admin"` challenge.
+- **Admin tokens** are refused on every session endpoint with `403`
+  `admin_token_not_a_session_credential`, before the device verifier or the
+  session lookup sees them: `CONNECT`, base-URL requests,
+  `/capture-sessions` and the credential-shim link on `serve-remote`;
+  `/prepare-session` (its `api_key`) and every LLM route (`Authorization`,
+  `Proxy-Authorization`, `x-api-key`) on `proxy`. This holds even when an
+  operator lists the same value in the device token file.
+
+`--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
+configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
+
+| Mode                  | Meaning                                                                                                                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`. |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                  |
+| `none`                | No authentication. Only when asked for by name; meant for a loopback `--admin-listen` scraped by a local collector. A warning is logged on a non-loopback listener.                      |
+
+The token is presented as `Authorization: Bearer <token>`, or as
+`Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
+headers, another scheme, or an empty, over-long or non-printable token are
+refused `401`. A file that does not load is a start failure, never a disabled
+or open surface; tokens are compared by SHA-256 digest and never logged.
+
+`--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
+configuration) adds a plain-HTTP socket serving the admin routes, in both
+spellings, and nothing else (`404` for every other path). It needs an enabled
+mode: `--admin-listen` with the surface disabled is a start failure. The
+routes are served on the main listener too whenever the mode is not
+`disabled`.
+
+### The `serve-remote` status document
+
+| Field       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ca`        | `sha256`, `not_after`, `rotated_at`, `key_source` (`systemd-credential`, `os-store`, `file`), `permitted_optional_hosts`                                                                                                                                                                                                                                                                                                   |
+| `traffic`   | Completed upstream exchanges (`requests_total`, by outcome), authenticated listener requests in flight (an open tunnel counts while open), summed latency, credential-rotation and rate-limit wait (ms)                                                                                                                                                                                                                    |
+| `sessions`  | Open, unexpired capture sessions; the live load per (session agent, account) within `LIVE_SESSION_WINDOW`; distinct live device tokens and the authenticated connections holding them (counted, never listed); attached credential shims                                                                                                                                                                                   |
+| `accounts`  | Per account the proxy holds state about: health (`healthy`/`suspect`/`unhealthy`, decision Q95) with the latest episode's `failure_class`, `failures` and `second_channel`; `limited_until_ms` from the `LimitBook`; live sessions (mapped to the account itself, Q39); the latest reading of each limit window (`window_kind`, `scope`, `status`, `utilization` = used share as a ratio, `reset_at_ms`, `observed_at_ms`) |
+| `switching` | Attached shims and the `(agent, version)` pairs demoted to substitution (`not_adopted`)                                                                                                                                                                                                                                                                                                                                    |
+| `ingest`    | With a server link, the limit reporter's buffer: `buffered`, `capacity`, `dropped`, `rejected`; `null` otherwise                                                                                                                                                                                                                                                                                                           |
+
+### The `proxy` status document
+
+`metrics` (the request counters: totals by outcome, active requests, summed
+response time, tokens, credential and rate-limit wait), `backends` (per
+`--backends` entry: `name`, `url` without user information or query,
+`healthy`, `available`, `circuit_state`, `active_requests`, `models`) and
+`sessions.prepared`.
+
+### Metrics
+
+Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
+names, window kinds and scopes, request outcomes and backend names; no token,
+token digest, credential, device id or capture session id is exported.
+
+| Metric                                                                                          | Type           | Served by    |
+| ----------------------------------------------------------------------------------------------- | -------------- | ------------ |
+| `requests_total{outcome}`                                                                       | counter        | both         |
+| `active_requests`                                                                               | gauge          | both         |
+| `request_duration_milliseconds_total`                                                           | counter        | both         |
+| `credential_wait_milliseconds_total`, `rate_limit_wait_milliseconds_total`                      | counter        | both         |
+| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                   | gauge          | serve-remote |
+| `account_limited{agent,account}`                                                                | gauge          | serve-remote |
+| `account_window_utilization_ratio{agent,account,window,scope}`                                  | gauge          | serve-remote |
+| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                            | gauge          | serve-remote |
+| `capture_sessions_active`, `account_live_sessions{agent,account}`                               | gauge          | serve-remote |
+| `live_tokens_active`, `open_connections`, `attached_shims`, `switch_not_adopted_versions`       | gauge          | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                        | gauge; counter | serve-remote |
+| `ca_not_after_timestamp_seconds`                                                                | gauge          | serve-remote |
+| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                           | gauge; counter | proxy        |
+| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}` | gauge          | proxy        |
+
+`account_healthy` is `1` only while the account is healthy (a suspect account
+is `0`; `account_health_state` tells suspect from unhealthy). A family with no
+sample (no server link, no window observed yet) is still described by its
+`# HELP` and `# TYPE` lines.
+
 ## Decisions
 
 Every decision taken for this specification, with the section that holds its
@@ -427,6 +554,7 @@ in the file named.
 | Q107 | macOS trust changes run `security` as the user (admin domain, login keychain), so macOS shows its own dialog; no root, no `osascript`     | [Trust](Remote-LLM-Proxy-Trust.md#trusting-a-ca-without-root)                                    |
 | Q108 | The device CA key is read by `ah` alone and piped to the proxy; an unreadable one refuses `agy`, warns others; one approval per upgrade   | [Trust](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)                              |
 | Q109 | A host-home `--account` Codex links the caller's `~/.codex` but `auth.json`; the user's hook trust is carried (Q101)                      | [Credentials](Credentials-Management.md#stored-accounts-with-the-host-home)                      |
+| Q110 | `/status` and `/metrics` form an admin surface, disabled by default, whose tokens are disjoint from device tokens and session keys        | [§ Observability: the admin surface](#observability-the-admin-surface)                           |
 
 ## Open Questions
 
@@ -444,6 +572,21 @@ and Q64.
 
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
 separate network namespaces, decision Q16):
+
+- **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
+  the real binary on both commands): with no `--admin-auth` the status and
+  metrics routes answer `404` while liveness is public; a device token (every
+  form a device sends) and a prepared session's API key are refused `401` on
+  them; an admin token is refused `403` on `/capture-sessions`, `CONNECT`,
+  base-URL requests, `/prepare-session` and `/v1/messages`, even when it is
+  also listed as a device token, and nothing reaches the provider; a valid
+  admin token reads a status and an exposition that report the capture
+  session, its live load, the exchange, the account's health and the
+  provider's limit window; `--admin-auth none --admin-listen` serves only the
+  admin routes on its socket; `--admin-listen` without a mode and a
+  group-readable admin token file refuse to start. Unit tests cover the
+  parsing, the modes and the exposition format (`crates/llm-api-proxy/src/admin.rs`,
+  `remote/observability.rs`, `proxy_admin.rs`).
 
 - **No test reaches a real provider from the proxy.** `serve-remote` calls
   providers itself (held-login and Google refreshes, issuer discovery,

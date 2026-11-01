@@ -937,7 +937,9 @@ llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     [--ca-watch-interval SECONDS] [--advertised-url URL] \
     [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
-    [--capture-sessions-per-device COUNT]
+    [--capture-sessions-per-device COUNT] \
+    [--admin-auth disabled|none|token-file:FILE|token-hashes:FILE | --admin-token-file FILE] \
+    [--admin-listen ADDR]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 ```
 
@@ -984,6 +986,13 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
   `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
   Both are served without a token. The CA key is never served or logged.
+- `GET /.well-known/agent-harbor/health` (public) and the admin routes
+  `GET /.well-known/agent-harbor/status` and `.../metrics` (gated by
+  `--admin-auth`, disabled by default; never by a device token) are the
+  proxy's admin surface; `--admin-listen` serves them alone over plain HTTP
+  ([Remote-LLM-Proxy.md § Observability: the admin surface](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  `llm-api-proxy proxy` takes the same flags for `/health`, `/status` and
+  `/metrics` on its port.
 - Every other request must carry a device token in `Proxy-Authorization`, as
   `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
   user-name part names a capture session, see below). The token is checked

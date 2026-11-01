@@ -389,6 +389,32 @@ impl LimitBook {
         observations
     }
 
+    /// What the book holds now, for the admin surface
+    /// (`crate::remote::observability`): the accounts held back at `now_ms`
+    /// with until when (Unix ms), and the latest reading of every window.
+    pub fn observed(&self, now_ms: i64) -> LimitBookSnapshot {
+        let inner = self.lock();
+        let mut limited: Vec<(String, i64)> = inner
+            .limited_until
+            .iter()
+            .filter(|(_, until)| **until > now_ms)
+            .map(|(id, until)| (id.clone(), *until))
+            .collect();
+        limited.sort();
+        let mut windows: Vec<WindowValues> =
+            inner.windows.values().flat_map(|windows| windows.values().cloned()).collect();
+        windows.sort_by(|a, b| {
+            (&a.account_id, a.window_kind, &a.scope).cmp(&(&b.account_id, b.window_kind, &b.scope))
+        });
+        LimitBookSnapshot { limited, windows }
+    }
+
+    /// The reporter's buffer counters, when the reporter buffers
+    /// (`crate::account_limits::IngestBufferSink`).
+    pub fn ingest_snapshot(&self) -> Option<crate::account_limits::IngestSnapshot> {
+        self.reporter.get().and_then(|reporter| reporter.ingest_snapshot())
+    }
+
     /// The latest windows, as the selection's and the switcher's
     /// `LimitSnapshotSource`.
     pub fn snapshots(&self) -> StoreLimitSnapshots {
@@ -401,6 +427,15 @@ impl LimitBook {
                 .collect::<Vec<_>>(),
         )
     }
+}
+
+/// What a [`LimitBook`] holds at one instant ([`LimitBook::observed`]).
+#[derive(Debug, Clone, Default)]
+pub struct LimitBookSnapshot {
+    /// `(<agent>:<name>, until Unix ms)` of the accounts held back.
+    pub limited: Vec<(String, i64)>,
+    /// The latest reading of every window of every account.
+    pub windows: Vec<WindowValues>,
 }
 
 /// Everything [`candidate_order`] decides on.

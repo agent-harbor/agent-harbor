@@ -162,6 +162,7 @@ impl MetricsCollector {
             successful_requests,
             failed_requests: self.failed_requests.load(Ordering::Relaxed),
             average_response_time_ms,
+            total_response_time_ms,
             total_prompt_tokens: self.total_prompt_tokens.load(Ordering::Relaxed),
             total_completion_tokens: self.total_completion_tokens.load(Ordering::Relaxed),
             active_requests: self.active_requests.load(Ordering::Relaxed),
@@ -188,6 +189,10 @@ pub struct MetricsSnapshot {
     pub failed_requests: u64,
     /// Average response time in milliseconds
     pub average_response_time_ms: f64,
+    /// Summed response time of every request, in milliseconds (the
+    /// Prometheus `ah_llm_proxy_request_duration_milliseconds_total`).
+    #[serde(default)]
+    pub total_response_time_ms: u64,
     /// Total prompt tokens used across all requests
     pub total_prompt_tokens: u64,
     /// Total completion tokens generated across all requests

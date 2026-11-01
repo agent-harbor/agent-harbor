@@ -59,6 +59,16 @@
   provider, a provider the policy has no model for) hits the same silent
   =502=.
 
+  Measured in production on the fleet remote proxy (`ah 0.6.16`, 2026-11-01):
+  when a session bound to a single-provider account (for example a Claude
+  account) runs inside an environment where child tools or background helpers
+  inherit `HTTPS_PROXY` and contact other provider hosts (`api.openai.com`,
+  `chatgpt.com`, `api2.cursor.sh`), the remote proxy answers every `CONNECT`
+  with `502 Bad Gateway` (`code="remote_proxy_host_not_served_by_account"`),
+  causing the client to retry in a tight loop and flooding the proxy journal
+  with hundreds of `WARN llm_api_proxy::remote::server: refused a request: no
+  upstream credential` lines per minute.
+
 ** Defect B: =opencode.ai/inference/…= is not on the allowlist
 
   =crates/llm-api-proxy/src/remote/path_policy.rs=, =OPENCODE_GATEWAY=
