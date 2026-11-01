@@ -696,6 +696,17 @@ impl CaptureSessions {
         })
     }
 
+    /// How many sessions are open at `now`: in memory, not closed and not
+    /// expired (an expired session is swept on the next issue or bind).
+    /// Sessions only on disk (issued before a restart and not bound since)
+    /// are not counted.
+    pub fn active_count(&self, now: DateTime<Utc>) -> usize {
+        self.lock()
+            .values()
+            .filter(|session| !session.is_closed() && !session.is_expired_at(now))
+            .count()
+    }
+
     /// The live sessions at `now` of every agent, per session agent and
     /// bound account name ([`Self::live_counts`] for all agents at once): an
     /// account of a login family is bound by sessions of more than one agent

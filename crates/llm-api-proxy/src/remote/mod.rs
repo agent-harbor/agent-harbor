@@ -23,6 +23,8 @@
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`observability`]: the admin surface's status document and Prometheus
+//!   exposition (`crate::admin` decides who may read them).
 //! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
 //!   (`raw-tls-mitm-launch --remote-proxy`).
 //! - [`shim_link`]: the credential shim's link from the device relay to the
@@ -42,6 +44,7 @@ pub mod credential_pipe;
 pub mod custody;
 pub mod health;
 pub mod injection;
+pub mod observability;
 pub mod path_policy;
 pub mod relay;
 pub mod relay_log;

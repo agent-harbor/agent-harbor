@@ -2306,6 +2306,9 @@ pub(crate) struct RemoteAccounts {
     /// it), else by substitution (ACS-AREQ1,
     /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
     pub(crate) coordinator: super::switch_coordinator::SwitchCoordinator,
+    /// What the admin surface reports of the exchanges served
+    /// (`super::observability`).
+    pub(crate) traffic: super::observability::TrafficCounters,
 }
 
 impl RemoteAccounts {
@@ -3364,6 +3367,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+        self.accounts.traffic.record_exchange(capture);
         self.session
             .record_exchange(capture, self.attempt_credential(detour).account_name());
     }
@@ -4085,6 +4089,7 @@ mod tests {
             sessions: sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: SwitchCoordinator::default(),
+            traffic: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(

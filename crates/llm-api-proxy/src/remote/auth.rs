@@ -177,38 +177,11 @@ impl StaticTokenVerifier {
 
     /// Parse token file contents.
     pub fn parse(text: &str) -> Result<Self, StaticTokenFileError> {
-        let mut by_digest = HashMap::new();
-        for (index, raw) in text.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let error = |reason| StaticTokenFileError::Line {
-                line: index + 1,
-                reason,
-            };
-            let mut fields = line.split_whitespace();
-            let digest = fields.next().ok_or_else(|| error("missing digest"))?;
-            let device_id = fields.next().ok_or_else(|| error("missing device id"))?;
-            if fields.next().is_some() {
-                return Err(error(
-                    "expected exactly two fields: <sha256-hex> <device-id>",
-                ));
-            }
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                return Err(error("digest is not 64 lowercase hex characters"));
-            }
-            let identity = DeviceIdentity {
-                device_id: device_id.to_string(),
-            };
-            if by_digest.insert(digest.to_string(), identity).is_some() {
-                return Err(error("duplicate digest"));
-            }
-        }
+        let by_digest = parse_digest_table(text)
+            .map_err(|(line, reason)| StaticTokenFileError::Line { line, reason })?
+            .into_iter()
+            .map(|(digest, device_id)| (digest, DeviceIdentity { device_id }))
+            .collect();
         Ok(Self { by_digest })
     }
 
@@ -258,6 +231,48 @@ impl DeviceTokenVerifier for StaticTokenVerifier {
         };
         Box::pin(async move { Ok(verdict) })
     }
+}
+
+/// Parse a table of token digests: one `<sha256-hex> <name>` per line, blank
+/// lines and `#` comments ignored. The digest is the lowercase hex SHA-256 of
+/// the token ([`DeviceToken::sha256_hex`]); the name is a device id (the
+/// device token file) or an admin label (the admin token hashes file,
+/// [`crate::admin`]). The two files are read into separate tables and are
+/// never merged.
+///
+/// A malformed line is reported as its 1-based number and the reason.
+pub(crate) fn parse_digest_table(
+    text: &str,
+) -> Result<HashMap<String, String>, (usize, &'static str)> {
+    let mut by_digest = HashMap::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let error = |reason| (index + 1, reason);
+        let mut fields = line.split_whitespace();
+        let digest = fields.next().ok_or_else(|| error("missing digest"))?;
+        let name = fields.next().ok_or_else(|| error("missing name after the digest"))?;
+        if fields.next().is_some() {
+            return Err(error("expected exactly two fields: <sha256-hex> <name>"));
+        }
+        if !is_sha256_hex(digest) {
+            return Err(error("digest is not 64 lowercase hex characters"));
+        }
+        if by_digest.insert(digest.to_string(), name.to_string()).is_some() {
+            return Err(error("duplicate digest"));
+        }
+    }
+    Ok(by_digest)
+}
+
+/// Whether `digest` is 64 lowercase hex characters (a SHA-256 as stored).
+fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Credentials parsed from a `Proxy-Authorization` header.

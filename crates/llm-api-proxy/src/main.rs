@@ -449,6 +449,70 @@ struct Cli {
     command: Commands,
 }
 
+/// The admin surface of `proxy` and `serve-remote` (`/status`, `/metrics`;
+/// `specs/Remote-LLM-Proxy.md` § Observability: the admin surface). Its
+/// authentication is separate from every session credential: device tokens
+/// and session API keys never open it, and an admin token is refused on the
+/// session endpoints.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct AdminArgs {
+    /// How the admin surface authenticates: `disabled` (the default: the
+    /// admin routes answer 404), `token-file:<PATH>` (one bearer token in an
+    /// owner-only 0600 file), `token-hashes:<PATH>` (`<sha256-hex> <label>`
+    /// lines) or `none` (no authentication; use only on a loopback
+    /// `--admin-listen` scraped by a local collector).
+    #[arg(
+        long = "admin-auth",
+        value_name = "MODE",
+        conflicts_with = "admin_token_file"
+    )]
+    admin_auth: Option<llm_api_proxy::admin::AdminAuthConfig>,
+
+    /// Same as `--admin-auth token-file:<PATH>`.
+    #[arg(long = "admin-token-file", value_name = "PATH")]
+    admin_token_file: Option<PathBuf>,
+
+    /// Also serve the admin surface (and nothing else) over plain HTTP on
+    /// this address. Needs an enabled `--admin-auth`.
+    #[arg(long = "admin-listen", value_name = "ADDR:PORT")]
+    admin_listen: Option<SocketAddr>,
+}
+
+impl AdminArgs {
+    /// The mode the flags name, if any.
+    fn auth_config(&self) -> Option<llm_api_proxy::admin::AdminAuthConfig> {
+        match (&self.admin_auth, &self.admin_token_file) {
+            (Some(config), _) => Some(config.clone()),
+            (None, Some(path)) => {
+                Some(llm_api_proxy::admin::AdminAuthConfig::TokenFile { path: path.clone() })
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+/// Load the admin authentication `config` names, refusing an
+/// `--admin-listen` the surface is disabled for.
+fn load_admin_auth(
+    config: &llm_api_proxy::admin::AdminAuthConfig,
+    admin_listen: Option<SocketAddr>,
+) -> Result<Arc<llm_api_proxy::admin::AdminAuth>, Box<dyn std::error::Error>> {
+    let auth = config.load()?;
+    if admin_listen.is_some() && !auth.is_enabled() {
+        return Err(
+            "--admin-listen needs --admin-auth (token-file:<PATH>, token-hashes:<PATH> or \
+             none): the admin surface is disabled"
+                .into(),
+        );
+    }
+    tracing::info!(
+        mode = config.mode_name(),
+        admin_listen = ?admin_listen,
+        "admin surface (/status, /metrics)"
+    );
+    Ok(Arc::new(auth))
+}
+
 // A clap `Subcommand` parsed exactly once at startup: the size spread between
 // the flag-heavy `RawTlsMitmLaunch` variant and the smaller ones is irrelevant
 // (no hot-path moves), and boxing individual variants fights the derive.
@@ -670,6 +734,9 @@ enum Commands {
 
         #[command(flatten)]
         proxy_silence: ProxySilenceArgs,
+
+        #[command(flatten)]
+        admin: AdminArgs,
     },
     /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
     RawTlsMitm {
@@ -1369,6 +1436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             overload,
             llm_traffic,
             proxy_silence,
+            admin,
         } => {
             run_proxy_server(
                 port,
@@ -1387,6 +1455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 overload.policy(),
                 llm_traffic,
                 proxy_silence,
+                admin,
             )
             .await?;
         }
@@ -1778,6 +1847,9 @@ struct ServeRemoteArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     capture_sessions_per_device: u64,
+
+    #[command(flatten)]
+    admin: AdminArgs,
 }
 
 /// Where `serve-remote` keeps its CA private key, for
@@ -1866,6 +1938,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     };
 
     let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
+    // Before anything else is read: an admin file that does not load is a
+    // start failure, never an open or silently disabled surface.
+    let admin_auth = load_admin_auth(
+        &args.admin.auth_config().unwrap_or_default(),
+        args.admin.admin_listen,
+    )?;
     let spec = match (args.token_verifier, args.device_tokens) {
         (Some(spec), None) => spec,
         (None, Some(file)) => TokenVerifierSpec::File(file),
@@ -1986,9 +2064,19 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         },
         ca_watch_interval: optional_interval(args.ca_watch_interval),
         token_revalidate_interval: optional_interval(args.token_revalidate_interval),
+        admin: admin_auth,
+        admin_listen: args.admin.admin_listen,
     })
     .await?;
     let addr = server.local_addr()?;
+    if let Some(admin_addr) = server.admin_local_addr().transpose()? {
+        tracing::info!(%admin_addr, "serve-remote admin surface listening");
+        // Before the ready line below, which harnesses wait for.
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!("[llm-api-proxy] serve-remote admin listening on {admin_addr}");
+        }
+    }
     if let Some(client) = server_client {
         let advertised = match (args.advertised_url, first_public_name) {
             (Some(url), _) => url,
@@ -4465,6 +4553,7 @@ async fn run_proxy_server(
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
     proxy_silence: ProxySilenceArgs,
+    admin: AdminArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
     // HD-AREQ5: resolved before anything binds, so a granted session that asks
@@ -4539,6 +4628,16 @@ async fn run_proxy_server(
     config.overload = overload_policy;
     config.routing.default_provider = provider.unwrap_or_else(|| "openai".to_string());
     config.scenario.minimize_logs = minimize_logs;
+    if let Some(auth) = admin.auth_config() {
+        config.admin = auth;
+    }
+    if let Some(addr) = admin.admin_listen {
+        config.server.admin_listen = Some(addr);
+    }
+    // Loaded before anything binds: an admin token file that does not load
+    // is a start failure, never an open or silently disabled surface.
+    let admin_listen = config.server.admin_listen;
+    let admin_auth = load_admin_auth(&config.admin, admin_listen)?;
 
     // Configure local inference backends.
     if let Some(backend_urls) = backends {
@@ -4787,7 +4886,7 @@ async fn run_proxy_server(
                 "/end-session",
                 post(move |body| handle_end_session(proxy_for_end_session.clone(), body)),
             )
-            .route("/health", axum::routing::get(|| async { "OK" }))
+            // `/health` is served by the admin router merged below.
             .fallback(|req: axum::http::Request<axum::body::Body>| async move {
                 tracing::warn!("Unhandled request path: {}", req.uri());
                 (axum::http::StatusCode::NOT_FOUND, "Not Found")
@@ -4839,6 +4938,20 @@ async fn run_proxy_server(
         _ => app,
     };
 
+    // The admin surface (`llm_api_proxy::proxy_admin`): an admin token is
+    // refused on every session route above, and the admin routes (with the
+    // public `/health`) are merged after that layer, outside the traffic
+    // capture and CORS, so they are judged by the admin authentication alone.
+    let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            admin_auth.clone(),
+            llm_api_proxy::proxy_admin::refuse_admin_tokens,
+        ))
+        .merge(llm_api_proxy::proxy_admin::admin_router(
+            proxy.clone(),
+            admin_auth.clone(),
+        ));
+
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -4849,6 +4962,25 @@ async fn run_proxy_server(
     let addr = SocketAddr::new(bind_host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
+    if admin_auth.is_enabled() {
+        llm_api_proxy::admin::warn_if_exposed(&admin_auth, "proxy", &addr);
+    }
+    if let Some(admin_addr) = admin_listen {
+        let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
+        let bound = admin_listener.local_addr()?;
+        llm_api_proxy::admin::warn_if_exposed(&admin_auth, "proxy --admin-listen", &bound);
+        let admin_app = llm_api_proxy::proxy_admin::admin_router(proxy.clone(), admin_auth.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(admin_listener, admin_app).await {
+                tracing::error!(%error, "the admin listener stopped");
+            }
+        });
+        tracing::info!(%bound, "admin surface listening");
+        #[allow(clippy::disallowed_methods)] // Machine-readable, like the port line below
+        {
+            println!("[llm-api-proxy] Admin listening on {bound}");
+        }
+    }
 
     tracing::info!("Server listening on {}:{}", host, actual_port);
 
@@ -11870,6 +12002,80 @@ timeline:
             ])
             .is_err()
         );
+    }
+
+    /// The admin surface's flags parse on both commands, `--admin-token-file`
+    /// is the token-file mode, and naming two modes is refused.
+    #[test]
+    fn admin_flags_parse_on_proxy_and_serve_remote() {
+        use llm_api_proxy::admin::AdminAuthConfig;
+        let serve_remote = |extra: &[&str]| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "serve-remote",
+                "--state-dir",
+                "/tmp/state",
+                "--public-name",
+                "localhost",
+                "--device-tokens",
+                "/tmp/tokens",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        let admin_of = |cli: Cli| match cli.command {
+            Commands::ServeRemote { action: None, args } => args.admin,
+            Commands::Proxy { admin, .. } => admin,
+            _ => panic!("unexpected command"),
+        };
+
+        let admin = admin_of(serve_remote(&[]).expect("no admin flags"));
+        assert_eq!(admin.auth_config(), None);
+        assert_eq!(admin.admin_listen, None);
+
+        let admin = admin_of(
+            serve_remote(&[
+                "--admin-auth",
+                "token-hashes:/etc/ah/admin",
+                "--admin-listen",
+                "127.0.0.1:9464",
+            ])
+            .expect("admin flags"),
+        );
+        assert_eq!(
+            admin.auth_config(),
+            Some(AdminAuthConfig::TokenHashes {
+                path: PathBuf::from("/etc/ah/admin")
+            })
+        );
+        assert_eq!(
+            admin.admin_listen,
+            Some("127.0.0.1:9464".parse().expect("addr"))
+        );
+
+        let admin = admin_of(
+            serve_remote(&["--admin-token-file", "/etc/ah/admin-token"]).expect("token file"),
+        );
+        assert_eq!(
+            admin.auth_config(),
+            Some(AdminAuthConfig::TokenFile {
+                path: PathBuf::from("/etc/ah/admin-token")
+            })
+        );
+        assert!(
+            serve_remote(&["--admin-auth", "none", "--admin-token-file", "/x"]).is_err(),
+            "two admin modes are refused"
+        );
+        assert!(
+            serve_remote(&["--admin-auth", "open"]).is_err(),
+            "an unknown mode is refused"
+        );
+
+        let admin = admin_of(
+            Cli::try_parse_from(["llm-api-proxy", "proxy", "--admin-auth", "none"])
+                .expect("proxy admin flags"),
+        );
+        assert_eq!(admin.auth_config(), Some(AdminAuthConfig::None));
     }
 
     #[test]

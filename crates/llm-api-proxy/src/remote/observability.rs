@@ -1,0 +1,731 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The `serve-remote` admin surface's content
+//! (`specs/Remote-LLM-Proxy.md` § Observability: the admin surface): the
+//! inner-state document of `GET /.well-known/agent-harbor/status`
+//! ([`RemoteStatus`]), the Prometheus exposition of
+//! `GET /.well-known/agent-harbor/metrics` ([`render_metrics`]), rendered
+//! from that same document so the two cannot disagree, and the public
+//! liveness answer ([`health_body`]).
+//!
+//! Who may read them is decided by [`crate::admin::AdminAuth`] in the
+//! listener (`super::server`); nothing here authenticates.
+//!
+//! # What is (and is not) in it
+//!
+//! Counts, states, timestamps, agent and account names, window kinds and
+//! scopes, and the CA's public fingerprint. Never a token (not even a
+//! digest: the live tokens are counted, not listed), a credential, a device
+//! id, a capture session id or a request body.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use ah_credentials::account_health::{HealthState, SecondChannelResult};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::account_limits::IngestSnapshot;
+use crate::admin::{MetricKind, PrometheusText, Sample, flag};
+use crate::mitm::MitmCapture;
+
+/// What the listener counts of the requests it serves.
+///
+/// - The completed upstream exchanges (every request a tunnel or a base-URL
+///   request forwarded, recorded when its capture is logged) with their
+///   outcome and the time the agent waited.
+/// - The authenticated listener requests in flight (a `CONNECT` tunnel
+///   counts for as long as it is open).
+#[derive(Debug, Default)]
+pub struct TrafficCounters {
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    duration_ms: AtomicU64,
+    credential_wait_ms: AtomicU64,
+    rate_limit_wait_ms: AtomicU64,
+    in_flight: AtomicI64,
+}
+
+/// Counts one listener request in flight until dropped.
+#[derive(Debug)]
+pub(crate) struct InFlight<'a>(&'a TrafficCounters);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl TrafficCounters {
+    /// Record one completed upstream exchange.
+    pub fn record_exchange(&self, capture: &MitmCapture) {
+        let outcome = if capture.status < 400 {
+            &self.succeeded
+        } else {
+            &self.failed
+        };
+        outcome.fetch_add(1, Ordering::Relaxed);
+        self.duration_ms.fetch_add(capture.timing.latency_ms, Ordering::Relaxed);
+        self.credential_wait_ms
+            .fetch_add(capture.timing.credential_wait_ms, Ordering::Relaxed);
+        self.rate_limit_wait_ms
+            .fetch_add(capture.timing.rate_limit_wait_ms, Ordering::Relaxed);
+    }
+
+    /// Count a listener request in flight while the guard lives.
+    pub(crate) fn in_flight(&self) -> InFlight<'_> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight(self)
+    }
+
+    /// The counters now.
+    pub fn snapshot(&self) -> TrafficStatus {
+        let succeeded = self.succeeded.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        TrafficStatus {
+            requests_total: succeeded + failed,
+            requests_succeeded: succeeded,
+            requests_failed: failed,
+            active_requests: u64::try_from(self.in_flight.load(Ordering::Acquire)).unwrap_or(0),
+            request_duration_ms_total: self.duration_ms.load(Ordering::Relaxed),
+            credential_wait_ms_total: self.credential_wait_ms.load(Ordering::Relaxed),
+            rate_limit_wait_ms_total: self.rate_limit_wait_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The traffic counters ([`TrafficCounters`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TrafficStatus {
+    /// Completed upstream exchanges.
+    pub requests_total: u64,
+    /// Of which answered below `400`.
+    pub requests_succeeded: u64,
+    /// Of which answered `400` or above.
+    pub requests_failed: u64,
+    /// Authenticated listener requests in flight (open tunnels included).
+    pub active_requests: u64,
+    /// Summed latency of the completed exchanges, ms.
+    pub request_duration_ms_total: u64,
+    /// Summed proxy-attributable credential-rotation wait, ms.
+    pub credential_wait_ms_total: u64,
+    /// Summed proxy-attributable rate-limit wait, ms.
+    pub rate_limit_wait_ms_total: u64,
+}
+
+/// The whole `serve-remote` status document.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteStatus {
+    /// Always `serve-remote`.
+    pub service: &'static str,
+    /// When the document was taken (Unix ms).
+    pub generated_at_ms: i64,
+    /// The CA in use.
+    pub ca: CaStatus,
+    /// Request counters.
+    pub traffic: TrafficStatus,
+    /// Capture sessions, live load and open connections.
+    pub sessions: SessionsStatus,
+    /// Every account the proxy holds state about, sorted by agent and name.
+    pub accounts: Vec<AccountStatus>,
+    /// Runtime switching.
+    pub switching: SwitchingStatus,
+    /// The limit reporter's buffer, when the proxy reports to a server.
+    pub ingest: Option<IngestSnapshot>,
+}
+
+/// The CA in use (all public: `proxy-ca.json` carries the same).
+#[derive(Debug, Clone, Serialize)]
+pub struct CaStatus {
+    /// Lowercase hex SHA-256 of the certificate.
+    pub sha256: String,
+    /// End of its validity.
+    pub not_after: DateTime<Utc>,
+    /// When it was generated.
+    pub rotated_at: DateTime<Utc>,
+    /// Where its key was loaded from.
+    pub key_source: super::state::KeySource,
+    /// The optional hosts (auth and identity hosts) the CA permits.
+    pub permitted_optional_hosts: Vec<&'static str>,
+}
+
+/// Capture sessions and connections.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionsStatus {
+    /// Open, unexpired capture sessions in memory.
+    pub capture_sessions_active: usize,
+    /// Sessions used within the live window
+    /// ([`super::selection::LIVE_SESSION_WINDOW`]) per (session agent,
+    /// bound account).
+    pub live_load: Vec<LiveLoad>,
+    /// The live-load window, seconds.
+    pub live_window_secs: u64,
+    /// Distinct device tokens of the authenticated connections open now.
+    pub live_tokens: usize,
+    /// Authenticated connections open now (tunnels, shim links, requests
+    /// being answered).
+    pub open_connections: usize,
+    /// Capture sessions with a credential shim attached.
+    pub attached_shims: usize,
+}
+
+/// The live load of one account under one session agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveLoad {
+    /// The sessions' agent.
+    pub agent: String,
+    /// The bound account's name.
+    pub account: String,
+    /// Live sessions.
+    pub sessions: u32,
+}
+
+/// One account's state.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountStatus {
+    /// The account's agent (`cli_arg` spelling).
+    pub agent: String,
+    /// The account's name.
+    pub account: String,
+    /// Its health now (decision Q95; a lapsed suspect episode is healthy).
+    pub state: HealthState,
+    /// The latest `401`'s class of an open or recent episode.
+    pub failure_class: Option<String>,
+    /// The `401`s of that episode.
+    pub failures: u32,
+    /// The episode's latest second-channel check.
+    pub second_channel: Option<SecondChannelResult>,
+    /// Until when (Unix ms) the account is held back from selection.
+    pub limited_until_ms: Option<i64>,
+    /// Live sessions bound to it, across session agents.
+    pub live_sessions: u32,
+    /// The latest reading of each of its limit windows.
+    pub windows: Vec<WindowStatus>,
+}
+
+/// The latest reading of one limit window.
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowStatus {
+    /// `rolling_5h`, `weekly`, … ([`ah_account_limits::WindowKind`]).
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    pub scope: String,
+    /// `ok`, `warning`, `limited`, … ([`ah_account_limits::WindowStatus`]).
+    pub status: String,
+    /// Used share as a ratio (`used_percent / 100`), when known.
+    pub utilization: Option<f64>,
+    /// When the window resets (Unix ms), when known.
+    pub reset_at_ms: Option<i64>,
+    /// When it was observed (Unix ms).
+    pub observed_at_ms: i64,
+}
+
+/// Runtime switching.
+#[derive(Debug, Clone, Serialize)]
+pub struct SwitchingStatus {
+    /// Capture sessions with a credential shim attached.
+    pub attached_shims: usize,
+    /// Agent versions demoted to substitution after a switch they did not
+    /// adopt.
+    pub not_adopted: Vec<NotAdopted>,
+}
+
+/// One demoted agent version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotAdopted {
+    /// The agent.
+    pub agent: String,
+    /// Its version.
+    pub version: String,
+}
+
+/// Everything [`RemoteStatus::collect`] reads, borrowed from the listener.
+pub(crate) struct StatusSources<'a> {
+    pub ca: &'a super::state::ProxyCa,
+    pub permitted_optional_hosts: &'a [&'static str],
+    pub accounts: &'a super::injection::RemoteAccounts,
+    /// (distinct tokens, connections) of the live tokens.
+    pub live_tokens: (usize, usize),
+}
+
+/// Split `<agent>:<name>` ([`ah_account_limits::account_id`]).
+fn split_account_id(account_id: &str) -> (String, String) {
+    match account_id.split_once(':') {
+        Some((agent, name)) => (agent.to_string(), name.to_string()),
+        None => (String::new(), account_id.to_string()),
+    }
+}
+
+/// The status of `account_id` in `by_id`, created healthy and empty.
+fn account_entry<'m>(
+    by_id: &'m mut std::collections::BTreeMap<String, AccountStatus>,
+    account_id: &str,
+) -> &'m mut AccountStatus {
+    by_id.entry(account_id.to_string()).or_insert_with(|| {
+        let (agent, account) = split_account_id(account_id);
+        AccountStatus {
+            agent,
+            account,
+            state: HealthState::Healthy,
+            failure_class: None,
+            failures: 0,
+            second_channel: None,
+            limited_until_ms: None,
+            live_sessions: 0,
+            windows: Vec::new(),
+        }
+    })
+}
+
+impl RemoteStatus {
+    /// Take the document at `now`.
+    pub(crate) async fn collect(sources: &StatusSources<'_>, now: DateTime<Utc>) -> Self {
+        use std::collections::BTreeMap;
+        let now_ms = now.timestamp_millis();
+        let accounts = sources.accounts;
+        let metadata = sources.ca.metadata();
+        let ca = CaStatus {
+            sha256: metadata.sha256.clone(),
+            not_after: metadata.not_after,
+            rotated_at: metadata.rotated_at,
+            key_source: sources.ca.key_source(),
+            permitted_optional_hosts: sources.permitted_optional_hosts.to_vec(),
+        };
+
+        let live = accounts.sessions.live_bindings(now);
+        let mut live_load: Vec<LiveLoad> = live
+            .iter()
+            .map(|((agent, account), sessions)| LiveLoad {
+                agent: agent.cli_arg().to_string(),
+                account: account.clone(),
+                sessions: *sessions,
+            })
+            .collect();
+        live_load.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
+        let attached_shims = accounts.coordinator.attached_count();
+
+        // Every account the proxy holds state about, keyed by account id.
+        let mut by_id: BTreeMap<String, AccountStatus> = BTreeMap::new();
+        for record in accounts.book.health().records() {
+            let status = account_entry(&mut by_id, &record.account_id);
+            status.state = record.state_at(now_ms);
+            // The evidence of the latest episode, open or recently ended.
+            status.failure_class = Some(record.failure_class.clone());
+            status.failures = record.failures;
+            status.second_channel = record.second_channel.clone();
+        }
+        let book = accounts.book.observed(now_ms);
+        for (account_id, until) in &book.limited {
+            account_entry(&mut by_id, account_id).limited_until_ms = Some(*until);
+        }
+        for values in &book.windows {
+            account_entry(&mut by_id, &values.account_id).windows.push(WindowStatus {
+                window_kind: values.window_kind.as_str().to_string(),
+                scope: values.scope.clone(),
+                status: values.status.as_str().to_string(),
+                utilization: values.used_percent.map(|percent| percent / 100.0),
+                reset_at_ms: values.reset_at_ms,
+                observed_at_ms: values.observed_at_ms,
+            });
+        }
+        // An account's load counts every session bound to it, whichever
+        // agent's (decision Q39: an OpenCode session on a held Codex login
+        // counts toward that login); the source maps the bindings.
+        for ((agent, name), sessions) in accounts.source.load_by_account(&live).await {
+            let account_id = ah_account_limits::account_id(agent, &name);
+            account_entry(&mut by_id, &account_id).live_sessions += sessions;
+        }
+
+        let not_adopted = accounts
+            .coordinator
+            .not_adopted()
+            .into_iter()
+            .map(|(agent, version)| NotAdopted {
+                agent: agent.cli_arg().to_string(),
+                version,
+            })
+            .collect();
+
+        Self {
+            service: "serve-remote",
+            generated_at_ms: now_ms,
+            ca,
+            traffic: accounts.traffic.snapshot(),
+            sessions: SessionsStatus {
+                capture_sessions_active: accounts.sessions.active_count(now),
+                live_load,
+                live_window_secs: super::selection::LIVE_SESSION_WINDOW.as_secs(),
+                live_tokens: sources.live_tokens.0,
+                open_connections: sources.live_tokens.1,
+                attached_shims,
+            },
+            accounts: by_id.into_values().collect(),
+            switching: SwitchingStatus {
+                attached_shims,
+                not_adopted,
+            },
+            ingest: accounts.book.ingest_snapshot(),
+        }
+    }
+}
+
+/// The body of the public liveness answer: the status and the CA's public
+/// fingerprint and expiry (already public on `proxy-ca.json`).
+pub fn health_body(ca: &super::state::CaMetadata) -> Vec<u8> {
+    serde_json::json!({
+        "status": "ok",
+        "service": "serve-remote",
+        "ca": { "sha256": ca.sha256, "not_after": ca.not_after },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Render the traffic counters (shared by `serve-remote` and `proxy`).
+pub fn render_traffic(text: &mut PrometheusText, traffic: &TrafficStatus) {
+    text.family(
+        "requests_total",
+        MetricKind::Counter,
+        "Completed proxied requests, by outcome (success: status below 400).",
+        [
+            (
+                vec![("outcome", "success".to_string())],
+                traffic.requests_succeeded as f64,
+            ),
+            (
+                vec![("outcome", "failure".to_string())],
+                traffic.requests_failed as f64,
+            ),
+        ],
+    );
+    text.single(
+        "active_requests",
+        MetricKind::Gauge,
+        "Requests in flight.",
+        traffic.active_requests as f64,
+    );
+    text.single(
+        "request_duration_milliseconds_total",
+        MetricKind::Counter,
+        "Summed latency of the completed proxied requests, in milliseconds.",
+        traffic.request_duration_ms_total as f64,
+    );
+    text.single(
+        "credential_wait_milliseconds_total",
+        MetricKind::Counter,
+        "Summed proxy-attributable credential-rotation wait, in milliseconds.",
+        traffic.credential_wait_ms_total as f64,
+    );
+    text.single(
+        "rate_limit_wait_milliseconds_total",
+        MetricKind::Counter,
+        "Summed proxy-attributable rate-limit wait, in milliseconds.",
+        traffic.rate_limit_wait_ms_total as f64,
+    );
+}
+
+/// The Prometheus exposition of `status`.
+pub fn render_metrics(status: &RemoteStatus) -> String {
+    let mut text = PrometheusText::new();
+    render_traffic(&mut text, &status.traffic);
+
+    let account_labels = |account: &AccountStatus| {
+        vec![
+            ("agent", account.agent.clone()),
+            ("account", account.account.clone()),
+        ]
+    };
+    text.family(
+        "account_healthy",
+        MetricKind::Gauge,
+        "1 when the account is healthy, 0 while it is suspect or unhealthy (decision Q95).",
+        status.accounts.iter().map(|account| {
+            (
+                account_labels(account),
+                flag(account.state == HealthState::Healthy),
+            )
+        }),
+    );
+    text.family(
+        "account_health_state",
+        MetricKind::Gauge,
+        "The account's health state, one-hot over healthy, suspect and unhealthy.",
+        status.accounts.iter().flat_map(|account| {
+            [
+                HealthState::Healthy,
+                HealthState::Suspect,
+                HealthState::Unhealthy,
+            ]
+            .into_iter()
+            .map(move |state| {
+                let mut labels = account_labels(account);
+                labels.push(("state", state.as_str().to_string()));
+                (labels, flag(account.state == state))
+            })
+        }),
+    );
+    text.family(
+        "account_limited",
+        MetricKind::Gauge,
+        "1 while the account is held back from selection after a limit or account fault.",
+        status.accounts.iter().map(|account| {
+            (
+                account_labels(account),
+                flag(account.limited_until_ms.is_some()),
+            )
+        }),
+    );
+    let window_labels = |account: &AccountStatus, window: &WindowStatus| {
+        let mut labels = account_labels(account);
+        labels.push(("window", window.window_kind.clone()));
+        labels.push(("scope", window.scope.clone()));
+        labels
+    };
+    let windows = || {
+        status
+            .accounts
+            .iter()
+            .flat_map(|account| account.windows.iter().map(move |window| (account, window)))
+    };
+    text.family(
+        "account_window_utilization_ratio",
+        MetricKind::Gauge,
+        "Used share of the account's limit window (1 = the limit; above 1 while exceeded).",
+        windows().filter_map(|(account, window)| {
+            window
+                .utilization
+                .map(|utilization| (window_labels(account, window), utilization))
+        }),
+    );
+    text.family(
+        "account_window_reset_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's limit window resets, Unix seconds.",
+        windows().filter_map(|(account, window)| {
+            window
+                .reset_at_ms
+                .map(|reset| (window_labels(account, window), reset as f64 / 1000.0))
+        }),
+    );
+
+    text.single(
+        "capture_sessions_active",
+        MetricKind::Gauge,
+        "Open, unexpired capture sessions.",
+        status.sessions.capture_sessions_active as f64,
+    );
+    text.family(
+        "account_live_sessions",
+        MetricKind::Gauge,
+        "Capture sessions bound to the account and used within the live window, per session agent.",
+        status.sessions.live_load.iter().map(|load| {
+            (
+                vec![
+                    ("agent", load.agent.clone()),
+                    ("account", load.account.clone()),
+                ],
+                f64::from(load.sessions),
+            )
+        }),
+    );
+    text.single(
+        "live_tokens_active",
+        MetricKind::Gauge,
+        "Distinct device tokens of the authenticated connections open now.",
+        status.sessions.live_tokens as f64,
+    );
+    text.single(
+        "open_connections",
+        MetricKind::Gauge,
+        "Authenticated connections open now (tunnels included).",
+        status.sessions.open_connections as f64,
+    );
+    text.single(
+        "attached_shims",
+        MetricKind::Gauge,
+        "Capture sessions with a credential shim attached.",
+        status.switching.attached_shims as f64,
+    );
+    text.single(
+        "switch_not_adopted_versions",
+        MetricKind::Gauge,
+        "Agent versions demoted to substitution after a switch they did not adopt.",
+        status.switching.not_adopted.len() as f64,
+    );
+
+    let ingest: Vec<Sample<'_>> = status
+        .ingest
+        .iter()
+        .map(|ingest| (Vec::new(), ingest.buffered as f64))
+        .collect();
+    text.family(
+        "ingest_buffer_entries",
+        MetricKind::Gauge,
+        "Limit observations waiting for the server's ingest.",
+        ingest,
+    );
+    text.family(
+        "ingest_dropped_total",
+        MetricKind::Counter,
+        "Limit observations dropped because the ingest buffer was full.",
+        status.ingest.iter().map(|ingest| (Vec::new(), ingest.dropped as f64)),
+    );
+    text.family(
+        "ingest_rejected_total",
+        MetricKind::Counter,
+        "Limit observations the server's ingest refused for good.",
+        status.ingest.iter().map(|ingest| (Vec::new(), ingest.rejected as f64)),
+    );
+
+    text.single(
+        "ca_not_after_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the proxy CA certificate expires, Unix seconds.",
+        status.ca.not_after.timestamp() as f64,
+    );
+    text.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status() -> RemoteStatus {
+        let not_after = DateTime::parse_from_rfc3339("2036-01-02T03:04:05Z")
+            .expect("date")
+            .with_timezone(&Utc);
+        RemoteStatus {
+            service: "serve-remote",
+            generated_at_ms: 1,
+            ca: CaStatus {
+                sha256: "ab".repeat(32),
+                not_after,
+                rotated_at: not_after,
+                key_source: super::super::state::KeySource::File,
+                permitted_optional_hosts: vec!["auth.openai.com"],
+            },
+            traffic: TrafficStatus {
+                requests_total: 3,
+                requests_succeeded: 2,
+                requests_failed: 1,
+                active_requests: 1,
+                request_duration_ms_total: 120,
+                credential_wait_ms_total: 5,
+                rate_limit_wait_ms_total: 7,
+            },
+            sessions: SessionsStatus {
+                capture_sessions_active: 2,
+                live_load: vec![LiveLoad {
+                    agent: "claude".to_string(),
+                    account: "work".to_string(),
+                    sessions: 2,
+                }],
+                live_window_secs: 1800,
+                live_tokens: 1,
+                open_connections: 3,
+                attached_shims: 0,
+            },
+            accounts: vec![AccountStatus {
+                agent: "claude".to_string(),
+                account: "work".to_string(),
+                state: HealthState::Suspect,
+                failure_class: Some("authentication_error".to_string()),
+                failures: 1,
+                second_channel: None,
+                limited_until_ms: Some(2_000_000_000_000),
+                live_sessions: 2,
+                windows: vec![WindowStatus {
+                    window_kind: "rolling_5h".to_string(),
+                    scope: String::new(),
+                    status: "warning".to_string(),
+                    utilization: Some(0.8),
+                    reset_at_ms: Some(1_900_000_000_500),
+                    observed_at_ms: 1,
+                }],
+            }],
+            switching: SwitchingStatus {
+                attached_shims: 0,
+                not_adopted: Vec::new(),
+            },
+            ingest: Some(IngestSnapshot {
+                buffered: 4,
+                capacity: 10,
+                dropped: 1,
+                rejected: 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_exposition_carries_every_family_from_the_status() {
+        let text = render_metrics(&status());
+        for line in [
+            "ah_llm_proxy_requests_total{outcome=\"success\"} 2",
+            "ah_llm_proxy_requests_total{outcome=\"failure\"} 1",
+            "ah_llm_proxy_active_requests 1",
+            "ah_llm_proxy_request_duration_milliseconds_total 120",
+            "ah_llm_proxy_credential_wait_milliseconds_total 5",
+            "ah_llm_proxy_rate_limit_wait_milliseconds_total 7",
+            "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
+            "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
+            "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",
+            "ah_llm_proxy_account_window_utilization_ratio{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 0.8",
+            "ah_llm_proxy_account_window_reset_timestamp_seconds{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 1900000000.5",
+            "ah_llm_proxy_capture_sessions_active 2",
+            "ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"} 2",
+            "ah_llm_proxy_live_tokens_active 1",
+            "ah_llm_proxy_attached_shims 0",
+            "ah_llm_proxy_ingest_buffer_entries 4",
+            "ah_llm_proxy_ingest_dropped_total 1",
+            "ah_llm_proxy_ingest_rejected_total 2",
+            "ah_llm_proxy_ca_not_after_timestamp_seconds 2082855845",
+        ] {
+            assert!(
+                text.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_reporter_the_ingest_families_have_no_sample() {
+        let mut status = status();
+        status.ingest = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_ingest_buffer_entries gauge"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_ingest_buffer_entries")));
+    }
+
+    #[test]
+    fn traffic_counts_exchanges_by_outcome_and_requests_in_flight() {
+        let counters = TrafficCounters::default();
+        let capture = |status: u16, latency_ms: u64| MitmCapture {
+            origin_host: "api.anthropic.com".to_string(),
+            upstream_url: String::new(),
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            status,
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+            timing: crate::mitm::RequestTiming {
+                latency_ms,
+                credential_wait_ms: 1,
+                rate_limit_wait_ms: 2,
+                ..Default::default()
+            },
+        };
+        counters.record_exchange(&capture(200, 10));
+        counters.record_exchange(&capture(429, 30));
+        let guard = counters.in_flight();
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.requests_total, 2);
+        assert_eq!(snapshot.requests_succeeded, 1);
+        assert_eq!(snapshot.requests_failed, 1);
+        assert_eq!(snapshot.request_duration_ms_total, 40);
+        assert_eq!(snapshot.credential_wait_ms_total, 2);
+        assert_eq!(snapshot.rate_limit_wait_ms_total, 4);
+        assert_eq!(snapshot.active_requests, 1);
+        drop(guard);
+        assert_eq!(counters.snapshot().active_requests, 0);
+    }
+}
