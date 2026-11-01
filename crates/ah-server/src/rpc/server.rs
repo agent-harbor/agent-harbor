@@ -1434,11 +1434,18 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // the disclosure this socket exists to provide; it is also how the
         // `CleanupWorkspace` token above was derivable, which is an argument
         // for gating the write rather than for blinding the read.
+        //
+        // `GetFleetTargets` (Self-Hosted-Fleet M14) also carries only the
+        // correlation id. It is not a pure snapshot: it asks each connected
+        // server for its executor list over the daemon's pooled connection.
+        // But it names no session, writes nothing, and answers server names,
+        // states, URLs and executor ids, never a credential.
         ControlRequest::Ping(_)
         | ControlRequest::SubscribeTaskEvents(_)
         | ControlRequest::GetInitialTasks(_)
         | ControlRequest::GetServerConnections(_)
-        | ControlRequest::GetRemoteSessions(_) => None,
+        | ControlRequest::GetRemoteSessions(_)
+        | ControlRequest::GetFleetTargets(_) => None,
         // The three routed reads are **not** pure reads, and saying so is the
         // point of this comment. With `server` empty they go through
         // `SessionRoutingTable::resolve`, which on an index miss fans an
