@@ -726,18 +726,12 @@ async fn start_session_and_configure_model(
 ) -> anyhow::Result<()> {
     session.start().await?;
 
+    // Only an explicit request selects a model; otherwise the bridge keeps the
+    // agent's own default (specs/Model-Selection.md).
     let model = config
         .model_id
         .clone()
-        .filter(|model| !model.trim().is_empty() && model != "default")
-        .or_else(|| {
-            let agent = ah_domain_types::model_defaults::acp_agent(&config.acp_command)?;
-            let home = config.session_home.clone().or_else(ah_core::resolve_real_user_home)?;
-            ah_agents::native_policy_model(
-                agent,
-                &ah_agents::AgentLaunchConfig::new(home).copy_credentials(false),
-            )
-        });
+        .filter(|model| !model.trim().is_empty() && model != "default");
     if let Some(model_id) = model {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -745,18 +739,7 @@ async fn start_session_and_configure_model(
         )
         .await
         .context("ACP model selection timed out")?;
-        if let Err(error) = result {
-            let implicit = config
-                .model_id
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty() || value == "default");
-            if implicit && format!("{error:#}").contains("-32601") {
-                tracing::warn!(%error, "ACP bridge has no model selection method; retaining native selection");
-            } else {
-                return Err(error)
-                    .with_context(|| format!("ACP model selection failed for {model_id}"));
-            }
-        }
+        result.with_context(|| format!("ACP model selection failed for {model_id}"))?;
     }
 
     Ok(())

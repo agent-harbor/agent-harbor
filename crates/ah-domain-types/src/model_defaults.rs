@@ -1,11 +1,13 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Quality-first model defaults. All launchers and orchestration fallbacks use
-//! this policy; explicit user model selections always win. Environment overrides
-//! are inherited by detached children and remote execution wrappers.
+//! Built-in model names for the places where Agent Harbor itself calls a
+//! provider or must display a name (proxy translation fallbacks, REST and voice
+//! fallbacks, catalog labels). They are never injected into a native agent
+//! launch: without a user request the agent chooses its own model. Environment
+//! overrides are inherited by detached children and remote execution wrappers.
 //!
-//! Evidence and override instructions: `specs/Configuration.md`, Model defaults.
+//! Rule and scope: `specs/Model-Selection.md`.
 
 use crate::AgentSoftware;
 
@@ -63,7 +65,8 @@ pub fn provider_model(provider: &str) -> String {
     })
 }
 
-/// The model an AH-owned launch selects when no model was explicitly requested.
+/// The built-in model name for an agent, for display and for AH-owned provider
+/// calls. Not applied to native agent launches (specs/Model-Selection.md).
 /// Unknown/custom ACP commands require their own configured model.
 pub fn agent_model(agent: AgentSoftware) -> Option<String> {
     let provider = match agent {
