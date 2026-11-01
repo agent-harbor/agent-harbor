@@ -226,6 +226,94 @@ async fn shim_disabled_dormant() {
     }
 }
 
+/// Run the test helper with no recorder socket, the state of any process that
+/// inherits the shim from an agent but not `AH_CMDTRACE_SOCKET` (a tool that
+/// scrubs `AH_*` from its children). `preload` puts the shim under test in
+/// front of it; `log` is the `AH_CMDTRACE_LOG` it is given, `None` for unset.
+#[cfg(unix)]
+fn run_helper_without_socket(preload: bool, log: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(find_test_helper_path());
+    command
+        .arg("dummy")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_LOG")
+        // The interpose-hook layer has a log switch of its own, which the
+        // test suite turns on; this is about the shim's.
+        .env_remove("STACKABLE_HOOKS_LOG")
+        .env_remove("RUST_LOG");
+    if preload {
+        let shim = ah_command_trace_e2e_tests::find_shim_path();
+        command.env("LD_PRELOAD", &shim).env("DYLD_INSERT_LIBRARIES", &shim);
+    } else {
+        command.env_remove("LD_PRELOAD").env_remove("DYLD_INSERT_LIBRARIES");
+    }
+    if let Some(log) = log {
+        command.env("AH_CMDTRACE_LOG", log);
+    }
+    command.output().expect("run the test helper")
+}
+
+/// How many lines of a process's standard error contain `marker`, and that
+/// standard error.
+#[cfg(unix)]
+fn stderr_lines_with(output: &std::process::Output, marker: &str) -> (usize, String) {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (
+        stderr.lines().filter(|line| line.contains(marker)).count(),
+        stderr,
+    )
+}
+
+/// The shim writes nothing to the standard error of a process it is loaded
+/// into unless its log was asked for: that stream belongs to the process (an
+/// agent's, and a one-shot agent's output is its caller's result).
+/// specs/Command-Execution-Tracing.md: "all instrumentation remains silent by
+/// default".
+///
+/// Each run is compared with the same run without the shim under test, so
+/// what is counted is what this shim adds; outside an agent session the
+/// baseline is empty. The control comes first and proves the shim under test
+/// is loaded in the helper and would have spoken: a test process that itself
+/// runs under a command-trace shim (an agent's, inside an Agent Harbor
+/// session) propagates that one into the helper in place of the helper's own
+/// `LD_PRELOAD`, and then nothing here would be about this shim.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[test]
+fn shim_without_socket_is_silent_unless_its_log_is_asked_for() {
+    let baseline = run_helper_without_socket(false, Some("1"));
+    let asked = run_helper_without_socket(true, Some("1"));
+    assert!(
+        baseline.status.success() && asked.status.success(),
+        "AH_CMDTRACE_LOG=1: {baseline:?} {asked:?}"
+    );
+    let (inherited, _) = stderr_lines_with(&baseline, "Socket path not set or empty");
+    let (lines, stderr) = stderr_lines_with(&asked, "Socket path not set or empty");
+    assert!(
+        lines > inherited,
+        "AH_CMDTRACE_LOG=1 asks for the shim's log, so it reports running without a \
+         socket. If it does not, the shim under test is not loaded in the helper: a \
+         command-trace shim around this test process replaces the helper's LD_PRELOAD \
+         (run it with AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 \
+         AH_CMDTRACE_HIDE_PRELOAD_ENV=1): {stderr}"
+    );
+
+    for silent in [None, Some("0")] {
+        let baseline = run_helper_without_socket(false, silent);
+        let output = run_helper_without_socket(true, silent);
+        assert!(
+            baseline.status.success() && output.status.success(),
+            "AH_CMDTRACE_LOG={silent:?}: {baseline:?} {output:?}"
+        );
+        let (inherited, _) = stderr_lines_with(&baseline, "ah_command_trace_shim");
+        let (lines, stderr) = stderr_lines_with(&output, "ah_command_trace_shim");
+        assert_eq!(
+            lines, inherited,
+            "AH_CMDTRACE_LOG={silent:?}: the shim must add nothing to the process's stderr: \
+             {stderr}"
+        );
+    }
+}
+
 /// Test that the shim tears down cleanly when the target exits immediately
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]

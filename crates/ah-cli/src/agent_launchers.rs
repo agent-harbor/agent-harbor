@@ -2202,8 +2202,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         wrapper_args.push("--shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
         // The shim is loaded into the agent and every command it runs, and
-        // by default logs to stderr. Keep it quiet there unless the operator
-        // asked for its log, as the recorder does when it injects the shim
+        // its diagnostics go to their stderr. It is silent unless its log is
+        // asked for; pin that here too unless the operator asked, as the
+        // recorder does when it injects the shim
         // (`ah_tui::record::command_trace_shim_env_vars`): capture is on by
         // default, so its log would otherwise reach every agent's output.
         for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
