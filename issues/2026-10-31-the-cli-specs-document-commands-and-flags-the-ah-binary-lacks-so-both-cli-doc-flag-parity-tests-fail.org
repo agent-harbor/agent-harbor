@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-01, on agents after f2f4660e76f)
   :recorded: 2026-10-31
   :observed_in: agent-harbor @ origin/agents (both tests failing on an unmodified tree, observed 2026-10-29); spec/clap comparison below re-done by reading d64b90934f8
   :area: crates/ah-cli/tests/cli_doc_flag_parity.rs, specs/CLI/inbox.md, specs/CLI/session.md, specs/CLI/review.md, specs/CLI/db.md, crates/ah-cli/src/lib.rs (Commands), crates/ah-cli/src/session_cmd.rs (SessionCommands), crates/ah-cli/src/review/mod.rs (ReviewMilestoneArgs)
@@ -170,3 +170,63 @@
   - Archive: =issues/2026-10-23-cli-doc-flag-parity-still-lists-ah-health-fix-proxy-trust-as-unimplemented.org=
     (deleted in =102a0db3e92=, 2026-10-24) was the opposite case, a stale
     exemption; not a duplicate.
+
+* Resolution
+
+  Confirmed on 2026-10-31 against the debug =ah= built from =origin/agents= at
+  =885960227b6= with =just test-rust-package-focused ah-cli -E
+  'binary(cli_doc_flag_parity)'=: both tests failed with exactly the messages
+  listed under Reproduction, and the binary answered =unexpected argument= to
+  =ah review milestone --diff-base= and =--shared-context-fork=.
+
+  Fixed in =f2f4660e76f=, following the resolution the Expected section gives for
+  each entry:
+
+  - =ah inbox list=, =ah inbox watch=, =ah session status=,
+    =ah session transcript= are listed in =DOCUMENTED_BUT_UNIMPLEMENTED= with
+    notes naming the spec status (=☐ Proposed=) and the milestone that builds
+    them (FM9, FM7); =ah session transcript= names its owning spec section,
+    since no milestone builds it. The test's =(true, true)= branch makes each
+    entry fail loudly the day the command ships.
+  - The =ah review milestone= block in =specs/CLI/review.md= records
+    =--diff-base <REV>= and =--shared-context-fork= as =NOT IMPLEMENTED:=
+    paragraphs, in the shape =specs/CLI/ai-workflow.md= already uses for
+    =ah implement=, each naming what builds it (FM11 for
+    =--shared-context-fork=; nothing yet for =--diff-base=, which
+    =ah milestone complete= does not accept either). Rule 3 of the flag test
+    now asserts that the binary refuses both. The =☐= marker was left as the
+    spec's planned convention; teaching the parser that =☐= exempts a flag was
+    not done, as it needs its own decision.
+  - The heading rule of the command test now expands a heading that joins
+    full commands with =/= (=## ah inbox next / ah inbox prev=,
+    =### ah server autostart / ah server remote-tasks=), so =ah inbox next=
+    and =ah inbox prev= are checked too and are exempted with the other inbox
+    verbs. The short joined form (=### ah credentials add / import=,
+    =### ah manager assign / list / retire=) is still not expanded, because
+    which words the later parts share with the first is a guess.
+
+  Mutation checks in the review: removing an exemption fails the command test
+  naming that command (including =ah inbox next= / =ah inbox prev=, which
+  proves the heading rule looks them up); re-declaring =--diff-base= as an
+  OPTIONS entry fails the flag test naming it.
+
+** Left open (product decisions and follow-ups)
+
+  - *FM7 disagrees with the spec about =ah session status=.* The spec block
+    (=specs/CLI/session.md= § Planned Changes: Manager Visibility) and
+    =specs/Manager-Agent.md= describe a per-session record
+    (=ah session status <SESSION_ID>... [--review] [--children] [--json]=);
+    FM7's deliverable in
+    =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=
+    describes a fleet-wide problem table
+    (=[--campaign] [--workspace] [--fleet] [--problems-only] [--limit]
+    [--verbose] [--json]=) that no spec specifies. Which one =ah session
+    status= is, and where the fleet-wide table belongs if it is wanted, is a
+    product decision nobody has made. Neither file was changed here; whoever
+    picks up FM7 has to reconcile them first.
+  - *Short-form slash headings hide real gaps.* Probing the same binary found
+    =ah manager assign=, =ah manager list= and =ah manager retire=
+    (=specs/CLI/manager.md= =### ah manager assign / list / retire=) refused,
+    while every other command named by a slash heading exists. Expanding the
+    short form would surface them; that is a separate change with its own
+    exemption or implementation decision.
