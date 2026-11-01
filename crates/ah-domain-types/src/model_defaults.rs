@@ -242,8 +242,28 @@ mod tests {
         /// `#[cfg(test)] mod tests;` and its `tests.rs`): test code, like the
         /// inline test items `production_items` drops, although nothing in
         /// the file itself says so.
+        /// The out-of-line test modules, and the files whose text contains
+        /// `literal` at all.
+        ///
+        /// Both come out of ONE read per file, which is the point. This used
+        /// to be two functions reading the tree independently: this one to
+        /// find the test modules, then `visit` to re-read every file and
+        /// regex it. The tree is 4946 `.rs` files and 145 MB, so the second
+        /// read was 145 MB of pure waste plus a `canonicalize` per file, and
+        /// on 2026-10-30's `Rust tests | x86_64-linux` the test went
+        /// `SLOW [> 30s]` and then out at nextest's 60s having printed
+        /// nothing. `586a77cf83` introduced that when it split the single
+        /// pass in two; the split was right (the test-module set has to be
+        /// complete before any file is judged) and doing the reading twice
+        /// was not.
+        ///
+        /// Only the paths are kept, never the sources: 145 MB of cached text
+        /// would trade the time back for memory. The few files that match
+        /// `literal` are re-read in the second pass, and there are a handful.
         fn test_module_files(
             files: &[std::path::PathBuf],
+            literal: &regex::Regex,
+            candidates: &mut Vec<std::path::PathBuf>,
         ) -> std::collections::HashSet<std::path::PathBuf> {
             // An attributed out-of-line declaration; `syn` then reads it.
             let declaration = regex::Regex::new(
@@ -253,6 +273,11 @@ mod tests {
             let mut modules = Vec::new();
             for file in files {
                 let source = std::fs::read_to_string(file).unwrap();
+                // Decided here, while the source is in hand, so the second
+                // pass reads only what it can possibly report on.
+                if literal.is_match(&source) {
+                    candidates.push(file.clone());
+                }
                 if !source.contains("cfg(") {
                     continue;
                 }
@@ -312,10 +337,9 @@ mod tests {
                 {
                     continue;
                 }
+                // Read once more, for the few files `literal` matched. The
+                // match itself was decided in `test_module_files`.
                 let source = std::fs::read_to_string(path).unwrap();
-                if !literal.is_match(&source) {
-                    continue;
-                }
                 let mut syntax = syn::parse_file(&source)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
                 production_items(&mut syntax.items);
@@ -446,9 +470,10 @@ mod tests {
         let mut violations = Vec::new();
         let mut files = Vec::new();
         source_files(root, &mut files);
-        let test_modules = test_module_files(&files);
         let literal = regex::Regex::new(r#""((?:(?:(?:openai|anthropic|google|xai|openrouter|opencode)/)?(?:gpt-|claude-|gemini-|grok-|qwen(?:[0-9]|-)|o[1-9])[a-zA-Z0-9.\-]+|fable|sonnet|haiku|opus))""#).unwrap();
-        visit(&files, &test_modules, &literal, &mut violations);
+        let mut candidates = Vec::new();
+        let test_modules = test_module_files(&files, &literal, &mut candidates);
+        visit(&candidates, &test_modules, &literal, &mut violations);
         // Reviewer templates are copied into user configurations. Omitting the
         // model there must retain this policy instead of installing a weak override.
         let template_literal = regex::Regex::new(r#"(?m)^model\s*=\s*"[^"]+""#).unwrap();
