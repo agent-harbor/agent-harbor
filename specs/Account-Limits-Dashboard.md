@@ -9,7 +9,7 @@
 > verified against `agents` @ `c7326da697` on 2026-10-21, and re-checked
 > against `agents` @ `65e7af5401` when the AL0 review was applied. The
 > hub as the source of truth (AL39-AL43, operator decision of 2026-10-30)
-> is planned; see [Hub as the source of truth](#hub-as-the-source-of-truth).
+> is implemented (⚠: the recipe legs and live checks are pending); see [Hub as the source of truth](#hub-as-the-source-of-truth).
 
 ## Overview
 
@@ -38,8 +38,8 @@ This spec defines an **account limits dashboard**:
 - **synchronization** of observations from every collection point of the
   operator (devices, executors, the remote proxy) to the **hub**, their
   self-hosted Agent Harbor server;
-- five **surfaces** over the same data: REST, the CLI, the TUI (☐ AL43),
-  the WebUI and the Electron app. ☐ From AL39-AL43 every surface pulls the fleet-wide
+- five **surfaces** over the same data: REST, the CLI, the TUI (⚠ AL43),
+  the WebUI and the Electron app. ⚠ From AL39-AL43 every surface pulls the fleet-wide
   view from the hub, which is the source of truth, and falls back to a
   marked local copy when the hub cannot be reached
   ([Hub as the source of truth](#hub-as-the-source-of-truth)).
@@ -71,9 +71,9 @@ wait-out, which today read the merged snapshot.
 - [CLI/credentials.md](CLI/credentials.md): CLI syntax for
   `ah credentials`.
 - [CLI/account-limits.md](CLI/account-limits.md): CLI syntax for
-  `ah account-limits` (AL34; ☐ from AL42 it reads the fleet view from the hub).
+  `ah account-limits` (AL34; ⚠ from AL42 it reads the fleet view from the hub).
 - [TUI-PRD.md](TUI-PRD.md): the `ah tui` dashboard, which gains a limits
-  page (started by AL35, ☐ AL43, [TUI limits page](#tui-limits-page)).
+  page (started by AL35, ⚠ AL43, [TUI limits page](#tui-limits-page)).
 - [Docs-Site-PRD.md](Docs-Site-PRD.md) (glossary, "Central Hub") and
   [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md): the hub, which this spec
   also calls "the server" (see [The hub](#the-hub)).
@@ -114,7 +114,7 @@ wait-out, which today read the merged snapshot.
 | Hub-view reader, daemon relay and the local fallback    | ⚠     | AL40 implemented: `crates/ah-account-limits-hub` (`HubViewReader` with `list`, `account`, `history` and `events`, the `LocalCopy` trait, answers that are `Viewed` values and so always carry their `view`, the per-hub outage state with a background re-probe 1 s doubling to 30 s, `hub-timeout` per request, 45 s of stream silence as a timeout, the 8 MiB answer bound, `own_device` past `fallback-max-age`); the device daemon's relay of the four read routes (`ah_rest_server::account_limits::relay`: its own catalog credential, the typed query re-encoded, `?view=local` kept local, one upstream stream per distinct query fanned out, its own refresh and sync events merged in); the `view` object on the list, the one-account and history answers and the `snapshot`, and the `view` and `refresh_pushed` events; a hub marks its own answers `{origin: hub, as_of_ms}`; `credentials.account-limits.hub-timeout` and `fallback-max-age`. The just-recipe leg and the NEEDS-LIVE steps are pending. See [As implemented (AL40)](#as-implemented-al40)                                             |
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| TUI limits page                                         | ☐      | AL43: [TUI limits page](#tui-limits-page) in `ah tui dashboard`, live from the hub's stream; AL35 started its view module                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| TUI limits page                                         | ⚠     | AL43 implemented: the page `ah_tui::account_limits` (Model, ViewModel, View) reachable from the "Limits" header button and `keys:open-account-limits` (`F7`), its `AccountLimitsApi` over the hub-view reader `ah account-limits` uses (`HubAccountLimitsApi`, `hub_view::display_reader`), the stream applied in place, the WebUI dense table with the rules shared through `ah_account_limits_hub::dense`, the view line, the sort kept in `tui-state.toml`; [As implemented (AL43)](#as-implemented-al43). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 ## Goals `[status:proposed]`
 
@@ -2916,7 +2916,7 @@ Serves: AL-AREQ5.
 This section describes the push from every collection point to the server,
 which [Hub as the source of truth](#hub-as-the-source-of-truth) calls the
 **hub**, and the device's pull of the hub's rows into its local store. Both stay.
-What changes with that section (☐ AL39-AL43) is the display: surfaces stop
+What changes with that section (⚠ AL39-AL43) is the display: surfaces stop
 reading the device's merged copy and read the hub, and the copy becomes
 selection's input and the surfaces' marked fallback. The "Offline" behaviour
 below is today's, until AL40.
@@ -3298,7 +3298,7 @@ row first.
 On reconnect it pushes from `last_acked_local_seq + 1` and pulls since its
 cursor. A device with no `sync-server` shows only local data and says so.
 
-☐ From AL40 the surfaces show this copy only as the
+⚠ From AL40 the surfaces show this copy only as the
 [local fallback](#the-local-fallback-copy): with the hub's name and the
 copy's time, `view.origin` `local_fallback`, and only this device's own rows
 once the copy is older than `fallback-max-age`.
@@ -3330,8 +3330,9 @@ records passively.
 > relayed by the subscription campaign's manager); milestones AL39-AL43. AL39
 > (the push: facts, roster, device status, push on write, the hub's listing)
 > and AL40 (the hub-view reader, the daemon's relay, the marked local
-> fallback) are implemented, and so is the WebUI's and the Electron app's use of
-> the view (AL41); the CLI's and the TUI's (AL42, AL43) are not.
+> fallback) are implemented, and so are the WebUI's and the Electron app's use
+> of the view (AL41), the CLI's (AL42) and the TUI's (AL43). The `just` recipe
+> legs and the live checks of AL39-AL43 have not run yet.
 
 Serves: AL-AREQ4, AL-AREQ5, AL-AREQ6.
 
@@ -4875,21 +4876,20 @@ daemon's GUI token; the hub's credential stays in the daemon.
 
 ### TUI limits page
 
-☐ Planned (AL43, operator decision of 2026-10-30). Serves: AL-AREQ1,
-AL-AREQ4, AL-AREQ5.
+⚠ Implemented (AL43, operator decision of 2026-10-30); the side-by-side
+check against the WebUI on the operator's terminal is pending. Serves:
+AL-AREQ1, AL-AREQ4, AL-AREQ5.
 
-The `ah tui` dashboard ([TUI-PRD.md](TUI-PRD.md)) gets a native page for
+The `ah tui` dashboard ([TUI-PRD.md](TUI-PRD.md)) has a native page for
 the account limits, with live data from the hub. It is a page of
-`ah tui dashboard`, not a separate command. AL35 started it: the view
-module `ah_tui::account_limits` (the `AccountLimitsApi` seam, the
-`AccountLimitRow` projection, `rows_of`, the key map and the pure render)
-exists, not yet reachable. AL43 makes it reachable, implements its
-`AccountLimitsApi` over the hub-view reader and adds what follows.
+`ah tui dashboard`, not a separate command. AL35 started it (the view
+module `ah_tui::account_limits` and its `AccountLimitsApi` seam); AL43 made
+it reachable, implemented its `AccountLimitsApi` over the hub-view reader
+and added what follows (see [As implemented (AL43)](#as-implemented-al43)).
 
-- **Reaching it.** A header button "Limits", next to "Analytics" and
-  "Settings", and a new action `keys:open-account-limits`
-  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md); AL43 picks its
-  default binding among keys no draft text area consumes).
+- **Reaching it.** A header button "Limits" and a new action
+  `keys:open-account-limits` ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md);
+  default `F7`, which no draft text area consumes).
   `keys:dismiss-overlay` returns to the task feed.
 - **Data.** The page reads the hub through the hub-view reader
   ([Pull](#pull-every-display-surface-from-the-hub)), directly, with the
@@ -4902,16 +4902,18 @@ exists, not yet reachable. AL43 makes it reachable, implements its
 - **Columns and order.** The WebUI dense table's columns, in its order, and
   the same rules ([WebUI dashboard](#webui-dashboard), "Dense table"):
   Account (with the agent and, when known, the plan), 5h limit, Weekly
-  limit, Resets in, Bankable, Data. The default order is the
+  limit, Resets in, Resets (the bankable resets, AL44's name), Data. The
+  default order is the
   [5-hour underutilization score](#pacing-and-the-underutilization-score)
   through the same `ah_account_limits::pacing` code the REST server uses,
   evaluated at each redraw; a sort key cycles through the WebUI's other
   orders, and the choice is kept with the TUI's other per-user state.
 - **Bars in a terminal.** A 5h or Weekly cell is a bar of eighth-block
-  characters with the ideal-burn marker drawn as `│` at `expected_pct`, the
-  percentage after it, and a word when the colors are unavailable
-  (`under`, `over`, `full`). Like the WebUI, color always comes with a word
-  or a glyph.
+  characters with the ideal-burn marker drawn as `│` at `expected_pct` and
+  a word after it (`under`, `over`, `full`), always, not only when the
+  colors are unavailable; the ETA to the limit (AL44) is under the bar. Like
+  the WebUI since AL44, no percentage is printed in a row; the row detail
+  has them. Color always comes with a word or a glyph.
 - **Narrow terminals.** The columns drop in the WebUI's collapse order,
   least important first (the Data column's source, then the Data column,
   then the provider and plan), and the bars, reset times and the bankable
@@ -4932,6 +4934,74 @@ exists, not yet reachable. AL43 makes it reachable, implements its
 - **No secret.** The page renders the contract types through a view model
   that has no field for a token, cookie or seed, and its rendered frames
   are scanned for seeded secrets in its tests.
+
+#### As implemented (AL43)
+
+The page is `ah_tui::account_limits`, in the TUI's MVVM layers
+([TUI-Testing-Architecture.md](TUI-Testing-Architecture.md)): the data seam
+`AccountLimitsApi` (the list, one account, the stream), the Model
+(`model::AccountLimitsPageModel`, changed only by messages), the ViewModel
+(`view_model::project`, every cell in words) and the View
+(`view::render_page`). The dense table's rules are shared with
+`ah account-limits` through `ah_account_limits_hub::dense` (the order, the
+bar's reading of the marker, the ETA's words, the reset, bankable-reset and
+freshness cells), so the two terminal surfaces cannot disagree about one
+account. Where the text above left a choice open, it was made so:
+
+- **The reader.** `ah tui` builds the reader `ah account-limits` uses with
+  no option (`ah_cli::credentials::hub_view::display_reader`): the hub with
+  the process's own catalog credential, the CLI's local copy as the marked
+  fallback (a running daemon's `?view=local`, else the database read-only;
+  never a daemon started), and with no hub configured the local copy marked
+  `local_only`. The dashboard holds it as an `AccountLimitsSource`; a
+  configuration that cannot be read leaves the dashboard without one (no
+  button, the key unbound; logged).
+- **The header button.** The dashboard has no header row beyond the logo,
+  so "Limits F7" sits in its top-right corner, on the row of the draft
+  card's tab, and is drawn only when the dashboard has a source.
+  `keys:open-account-limits` (default `F7`) opens the page from any focus;
+  while it is open the page takes every key: `keys:dismiss-overlay` (or `q`)
+  closes it and stops its feed.
+- **Data.** The page's feed reads the list once, then follows the reader's
+  stream; a `device_status_updated` re-reads the accounts it names (more
+  than eight, or a failed re-read, re-reads the list), and an event naming
+  an account the page does not hold re-reads the list, as the WebUI does.
+  The header says "· connecting" until the stream's first frame, then
+  "· live". The page has no refresh key (AL35's `R` is gone).
+- **Columns.** Each account is two lines, as the WebUI's row: the account
+  id, the bars with their words, the 5-hour reset (`5h 2h14m`), the
+  bankable resets and Data on the first; the provider and plan
+  (`anthropic · max`), the ETA under each bar (`limit in ~1h40m`,
+  `ok until reset`, `limited`, `idle`) and the weekly reset (`wk 3d6h`) on the
+  second. A rolled-over window reads `reset` beside an empty bar (its
+  presumed 0 % is in the detail; Open Question 23 holds the element), a
+  share the provider did not state `?`, an account with no reading yet `—`.
+- **Narrow terminals.** After Data's source, Data, and the provider and
+  plan line, the bars shorten to six cells and the ETAs take their compact
+  form (`limit ~1h40m`, `ok`); an account id that still does not fit is cut
+  with `…`. At 70 columns every row keeps its account, both bars with their
+  words, both resets and the bankable count.
+- **Sort.** `s` cycles the WebUI's six orders (5h underutilization,
+  nearest reset, alphabetical, account age, soonest available, by
+  provider), each evaluated at the page's clock. The choice is kept in
+  `tui-state.toml` in the Agent Harbor configuration directory (`$AH_HOME`
+  first), `[account-limits] sort = "<the WebUI's value>"`, a file the TUI
+  owns and rewrites whole; an unknown value reads as the default.
+- **Row detail.** Every window (account-wide first) with its share, status,
+  raw numbers, absolute reset and countdown, freshness, source and device;
+  the 5-hour pace; the banked resets; the availability; the signed-in
+  state; every device's collector, the refresh in flight and the last
+  refresh with their devices; and the credential badges.
+- **Credential badges.** Built from fixed vocabularies only: the agent
+  credential's kind through `agent_credential_label` (not the served
+  label), the soft session's presence and expiry, and the factor kinds
+  (`TOTP`, `passkey`, `email`, any other kind `other`). A vault
+  credential's id, label or holder, a factor's label and a fact's source
+  are never shown.
+- **Clock and times.** The page evaluates the rules at the source's time
+  (the local clock plus the offset of the last event's `now_ms`, the
+  WebUI's `clockOffsetMs`) and redraws once a second from the dashboard's
+  tick; clock times are AL44's friendly forms in the terminal's time zone.
 
 ### Tests and fixtures
 
@@ -5498,15 +5568,20 @@ Opt-in breakage telemetry (milestone AL22):
 The hub as the source of truth (milestones AL39-AL43; operator decision of 2026-10-30, see
 [Hub as the source of truth](#hub-as-the-source-of-truth)):
 
-- ☐ **Hub view completeness (AL39).** Devices push credential facts, their registry roster and
-  their device status with their windows, executors push facts, a local write wakes the push, and
-  the hub lists the roster union with every device's state.
-- ☐ **Hub-view reader, relay and fallback (AL40).** One reader for every surface, the daemon's
-  read-through relay, the `view` object and the marked local fallback with its staleness bound.
-- ☐ **WebUI and Electron on the hub view (AL41).** The view line and fallback banner, every
+- ⚠ **Hub view completeness (AL39).** Implemented (2026-10-31); the `just` recipe leg and the
+  live steps are pending. Devices push credential facts, their registry roster and their device
+  status with their windows, executors push facts, a local write wakes the push, and the hub lists
+  the roster union with every device's state.
+- ⚠ **Hub-view reader, relay and fallback (AL40).** Implemented (2026-10-31); the `just` recipe
+  legs and the live steps are pending. One reader for every surface, the daemon's read-through
+  relay, the `view` object and the marked local fallback with its staleness bound.
+- ⚠ **WebUI and Electron on the hub view (AL41).** Implemented (2026-10-31); the
+  `start-servers.sh` leg and the live steps are pending. The view line and fallback banner, every
   device's refresh state, and notifications from the fleet stream.
-- ☐ **`ah account-limits` (AL42).** The dashboard on the command line, from the hub, and
-  `ah credentials status` on the same reader.
-- ☐ **The TUI limits page (AL43).** The dense table in `ah tui dashboard`, live from the hub.
+- ⚠ **`ah account-limits` (AL42).** Implemented (2026-10-31); the `just` recipe leg and the live
+  steps are pending. The dashboard on the command line, from the hub, and `ah credentials status`
+  on the same reader.
+- ⚠ **The TUI limits page (AL43).** Implemented (2026-11-01); the `just` recipe leg and the live
+  step are pending. The dense table in `ah tui dashboard`, live from the hub.
 
 AL41, AL42 and AL43 depend on AL40, which depends on AL39, and can run in parallel.

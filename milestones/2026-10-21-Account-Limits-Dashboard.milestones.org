@@ -7747,6 +7747,14 @@
     page has the first and not the second, so the view module is at parity
     with it today.
 
+    Note (2026-11-01, account-limits campaign): the page is reachable since
+    AL43, which opens it from the dashboard's "Limits" header button and
+    =keys:open-account-limits= (=F7=) as a full-screen page rather than a
+    modal, implements =AccountLimitsApi= over the hub-view reader, and
+    rewrote =tests/account_limits_view_tests.rs= for the WebUI dense table
+    (see AL43). This campaign leaves AL35's status to the subscription
+    campaign.
+
 *** Coordination
     As AL34: implemented against the current daemon REST, behind the seam
     AL33 replaces. The page names no transport, URL or daemon, so the
@@ -8859,7 +8867,7 @@
 
 ** AL43: The ah tui limits page, live from the hub
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL35
    :complexity: medium
    :END:
@@ -8872,39 +8880,161 @@
     the fallback in its header.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-11-01). Every deliverable is implemented and
+    every verification test passes under =cargo nextest=
+    (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=); each
+    falsifying mutation below was applied, turned its test red, and was
+    reverted. Outstanding: the just-recipe leg (snapshot daemon restart
+    pending operator sudo) and the NEEDS-LIVE step.
+
+    *Design decisions* (recorded in spec § "TUI limits page", "As
+    implemented (AL43)"):
+    - *Shared rules, not a second copy.* The dense table's rules that
+      =ah account-limits= (AL42) had in =ah_cli::credentials::dense_table=
+      and =status= (the six orders, the bar's reading of the ideal-burn
+      marker, the reset, bankable-reset and freshness cells, the durations)
+      moved to =ah_account_limits_hub::dense=, beside the reader both
+      surfaces already depend on (=ah-tui= cannot depend on =ah-cli=, which
+      depends on it). The CLI keeps its text layout over them, its output
+      unchanged (its unit tests unchanged and green). Added there: the ETA's
+      words (AL44's =toLimitEtaModel=), =friendly_clock= (AL44's
+      =formatClockTime=), the availability and provider orders evaluated at
+      the clock (the CLI keeps the server's for those two).
+    - *The reader is the CLI's.* =CliLocalCopy= stays private to =ah-cli=:
+      =hub_view::display_reader= returns the reader =ah account-limits=
+      builds with no option (the hub and the CLI's local copy; with no hub
+      the local copy marked =local_only=), and =ah tui= hands it to the
+      dashboard as an =AccountLimitsSource= (=TuiDependencies.account_limits=).
+    - *A page like Analytics, not a modal.* The page takes over the
+      viewport as the Analytics screen does (=ViewModel.account_limits_page=,
+      drawn first by =dashboard_view::render=) rather than a new
+      =ModalType= in both view models (=dashboard_model.rs= is the legacy
+      copy): it has a live feed, a clock and its own key map, and the
+      modal plumbing would have added an exhaustive arm to every modal
+      match for none of them. =keys:dismiss-overlay= closes it.
+    - *The header button.* The dashboard draws no header row beyond the
+      logo, and no Settings or Analytics button exists in the code
+      (Analytics is Ctrl+G only), so "Limits F7" sits in the top-right
+      corner on the row of the draft card's tab, drawn only when the
+      dashboard has a source (so no golden of a source-less dashboard
+      changed). =keys:open-account-limits= defaults to F7: no draft text
+      area consumes it, and no dashboard or session-viewer action is bound
+      to it.
+    - *No percentage in a row* (AL44, which the spec's TUI text predated:
+      it said "the percentage after it" and "Bankable"); the word after the
+      bar is always printed. Each account is two lines, as the WebUI's row:
+      the provider and plan, the ETAs and the weekly reset under the
+      account, the bars and the 5-hour reset.
+    - *Narrow terminals*: after Data's source, Data and the plan line, the
+      bars shorten to six cells and the ETAs take their compact form; at 70
+      columns every row keeps its account, both bars and words, both resets
+      and the bankable count.
+    - *Sort persistence*: =tui-state.toml= in the Agent Harbor
+      configuration directory (=$AH_HOME= first), =[account-limits] sort=,
+      the WebUI's spelling; the TUI had no per-user state file before.
+    - *No refresh key*: AL35's =R= (a re-read) is gone; the page never
+      asks for a refresh and follows the stream.
+    - *Credential badges from fixed vocabularies only* (the agent
+      credential through =agent_credential_label=, factor kinds mapped to
+      TOTP/passkey/email/other), so no served free-text credential field
+      reaches a frame.
+
+    Changes to earlier tests, each for the spec'd behaviour change, none
+    weakened: AL35's =tests/account_limits_view_tests.rs= rewritten for the
+    AL43 forms (its percentages-in-the-row and AL16 source-note assertions
+    contradict AL44 and the view line), keeping each of its intents (the
+    account-wide windows, an unstated share unknown, a no-source account
+    saying so, where the rows come from, the key map, an unreadable source
+    reported, the render) and adding the stream, the feed and the dashboard
+    plumbing; =ah-cli='s fleet harness (=tests/common/account_limits_fleet.rs=,
+    =private_daemon.rs=) names =ah= through =ah_binary()= (=CARGO_BIN_EXE_ah=
+    when the includer is =ah-cli=, else =AH_TEST_AH_BINARY=) and parses the
+    pid file through =ah_server::pidfile::DaemonPidFile= (the type
+    =ah_cli::daemon= re-exports), so =ah-tui= can include it; the nextest
+    setup script =build-ah-for-account-limits-tests= builds =ah= for it;
+    =mock-tui-dashboard= passes =account_limits: None=.
 
 *** Deliverables
-    - [ ] AL35's page (=ah_tui::account_limits=) made reachable (Model,
+    - [X] AL35's page (=ah_tui::account_limits=) made reachable (Model,
       ViewModel, View per =TUI-Testing-Architecture.md=, the modal plumbing
       AL35 names): the header button "Limits",
       =keys:open-account-limits= with its default binding recorded in
       =TUI-Keyboard-Shortcuts.md=, =keys:dismiss-overlay= back.
-    - [ ] AL35's =AccountLimitsApi= implemented over =HubViewReader= (the
+      As built: =account_limits::{model, view_model, view, page, prefs}=;
+      =KeyboardOperation::OpenAccountLimits= (F7, =[tui.keymap]
+      open-account-limits=); =ViewModel::{set_account_limits_source,
+      open_account_limits, close_account_limits, handle_account_limits_key,
+      pump_account_limits}= (pumped from =Msg::Tick=);
+      =MouseAction::OpenAccountLimits= and =dashboard_view::render_limits_button=;
+      a full-screen page rather than a =ModalType= (Status, design
+      decisions).
+    - [X] AL35's =AccountLimitsApi= implemented over =HubViewReader= (the
       =sync-server= hub; the local copy as for the CLI), the hub's stream
       applied in place, the reader's reconnect backoff.
-    - [ ] The columns, the bars with the =│= ideal-burn marker and the
+      As built: =AccountLimitsApi= gains =account= and =events=
+      (=FeedEvent=); =HubAccountLimitsApi=; =ah_cli::credentials::hub_view::display_reader=
+      and =tui::account_limits_source=; the page's feed (=page::feed=: the
+      list once, the stream, =device_status_updated= re-reads up to 8
+      accounts, an unknown account re-reads the list); reconnects are the
+      reader's.
+    - [X] The columns, the bars with the =│= ideal-burn marker and the
       =under= / =over= / =full= words, the collapse order, the one-open row
       detail, the sort key cycling the WebUI's orders (persisted with the
       TUI's per-user state), the one-second tick.
-    - [ ] The view line in the page's header, warning style plus words for
+      As built: =ah_account_limits_hub::dense= (shared with the CLI);
+      =view::LAYOUTS=; =s= cycles =DenseOrder::ALL=, kept in
+      =tui-state.toml= (=prefs::TuiStateFile=); the page redraws when the
+      second changes.
+    - [X] The view line in the page's header, warning style plus words for
       the fallback.
+      As built: =view_model::view_line= (the WebUI's =toViewLine= wording;
+      =⚠= and the warning color for every origin but =hub= and
+      =local_only=; "· connecting" until the stream's first frame, then
+      "· live").
+    - [ ] Run =just test-rust-package ah-tui account_limits= once this
+      worktree's ah-fs-snapshots daemon runs.
+    - [ ] The NEEDS-LIVE step below.
 
 *** Verification
     - test_name: tui_al43_limits_page_renders_the_dense_table_in_pacing_order
       file: crates/ah-tui/tests/account_limits_page.rs
       description: Golden =TestBackend= frames at 160, 100 and 70 columns from a scenario of contract-typed list and events: the columns, the pacing order of the shared vectors, the marker and words, and the collapse order.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs of the binary; insta goldens =tests/snapshots/account_limits_page__al43_dense_table_{160,100,70}.snap=; the scenario's list is one account per shared pacing vector (14, listed in reverse) plus MiniMax with no stated share, a no-limit-source account, one with no reading, Codex with banked resets and a plan, a stale reading; its events (a =window_updated= that moves =claude:v03= from the top, a =credentials_updated= changing the plan) are applied in place; the vector accounts' order asserted against the vectors' own states and scores; the layouts asserted (160 all columns, 100 without Data's source, 70 without Data and plan, shortened bars); every frame's table, its border cut off, holds =│=, =under=, =over=, =full=, =reset=, both resets and =3 banked=, and no =%=; fake time (the vectors' clock), UTC)
       allowed_mocks: the scenario-driven REST client of =TUI-Testing-Architecture.md= for rendering only (fake time makes the countdown frames deterministic); the data path is tested against a real hub below
+      falsifying_mutation: added: the underutilization order replaced by account id (=dense::sort_accounts=): red at the order assertion; Data's source not the first column to go (=LAYOUTS[0].source= false): red at "160: every column"; no marker (=marker: None=): red, no =│= in the table; no word beside the bars: red, no =under= (each verified 2026-11-01)
+    - test_name: tui_al43_the_fallback_header_and_the_open_detail_render
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Added. The stream's =view= to =local_fallback= and the copy's snapshot: the header line "⚠ Hub hub-al43 unreachable since 11:59; showing this device's local copy as of 11:56" in the warning color, never the hub's words; the Codex row's detail open (percentages, absolute resets, the plan, the banked resets, the availability); golden =account_limits_page__al43_fallback_detail_100.snap=.
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs)
+      allowed_mocks: as above
+      falsifying_mutation: added: the =local_fallback= line in the quiet style (=warning: false=): red here, in =the_view_line_says_where_the_rows_come_from= and in the e2e test below (verified 2026-11-01)
     - test_name: e2e_al43_limits_page_follows_the_hub_and_marks_the_fallback
       file: crates/ah-tui/tests/account_limits_page_hub.rs
       description: The page's model fed by a real =HubViewReader= against a real hub process and a real daemon: a reading recorded on another daemon appears within 3 s; stopping the hub puts the fallback line, with the hub's name and the copy's time, in the header; restarting it removes it.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 runs, about 10 s each; A's reading on the page after 1.0 s; the hub and workstations A and B are real =ah= processes (=ah-cli='s fleet harness, included by path), the =ah= binary built with =account-limits-test-support= by the new nextest setup script =build-ah-for-account-limits-tests=; the page is =AccountLimitsPage= with its feed task over =HubAccountLimitsApi=, the reader assembled as =display_reader= assembles it (the hub's catalog entry with B's own key, B's local copy through =StoreLocalCopy= over B's database read-only); the fallback line asserted against the view's =hub_unreachable_since_ms= and =as_of_ms= and drawn with the =⚠=; after the restart the hub's quiet line and A's reading again)
       allowed_mocks: none (real processes)
+      falsifying_mutation: added: =window_updated= dropped from the page's stream (=HubAccountLimitsApi::events=): red, "timed out after 2.97 s waiting until A's reading is on the page within 3 s"; the stream ended at once: red, never live; the fallback line quiet: red (each verified 2026-11-01)
     - test_name: tui_al43_limits_page_frames_carry_no_secret
       file: crates/ah-tui/tests/account_limits_page.rs
       description: Seeded secrets in the scenario's credential fields never reach a rendered frame.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs; ten invented secret strings (each carrying =AL43SEED=) seeded in every free-text credential field of two accounts: the facts' kind, source, verification result, urgency, factor kinds and labels, the summary's served label and kind and plan source, the vault credential's id, label, kinds, minting, holder, local copy and conflict; scanned: 6 orders × the hub's view and a refused own-device fallback × every row's detail open and none × 160/100/70 columns, 720 frames, every account's detail drawn; vacuity guard: every secret asserted in the scenario JSON and in the decoded list, the seeded accounts' details asserted drawn, and their credential line asserted drawn from the fixed vocabulary)
+      falsifying_mutation: added: the credential line printing the served =agent_credential.label=: red; factor kinds printed raw: red (each verified 2026-11-01)
+    - test_name: account_limits_view_tests (AL35's binary, rewritten for AL43)
+      file: crates/ah-tui/tests/account_limits_view_tests.rs
+      description: Added/rewritten. The row reads the account-wide windows and the detail the rest; an unstated share stays unknown (=?=, no fill); a no-source account says so; the view line of every origin and reason; the stream applied in place (an unknown account and an un-reread device status not applied); an unreadable source reported; the page's feed (the list, then the stream: a =device_status_updated= re-read, an unknown account re-reading the list, the one-second redraw); the dashboard plumbing (F7 opens, the page takes the keys, =s= cycles and keeps the order, Esc closes, the reopened page keeps it, the header button's action opens it).
+      status: passing (2026-11-01, 8/8, and 5 of 5 repeated runs)
+      allowed_mocks: =MockAccountLimitsApi= and =ScenarioAccountLimitsApi= (justified in the file header: the page's own logic; the data path is the e2e test's)
+      falsifying_mutation: added: =keys:open-account-limits= not handled: red, "F7 opens the page" (verified 2026-11-01)
+    - test_name: dense rules and the state file (unit tests)
+      file: crates/ah-account-limits-hub/src/dense.rs, crates/ah-tui/src/account_limits/prefs.rs
+      description: Added. The order cycle and spellings; the bar against the marker, depleted, rolled over and an unstated share; the ETA's words; friendly clock times (today, a weekday, a date, another year, an offset); the availability and provider orders at the clock; the sort order in =tui-state.toml= (survives a new reader, keeps the file's other keys, an unknown or unreadable value reads as none).
+      status: passing (2026-11-01, 5/5 and 1/1)
+    - test_name: regression runs of the packages AL43 touches
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. ah-tui and ah-account-limits-hub, every test: 2182/2193; the 11 failures are outside AL43's code: 8 read the agent catalog (=arena_opponent_defaults_tests= ×3, =dashboard_defaults_tests::test_default_fallback_labels_include_claude_opus=, =event_loop_harness_tests::ds030_claude_opus_in_model_list=, =model_viewmodel_tests= ×2, =prd_input_tests::mouse::deselect_agent_enter_preserves_remaining_selection=: "Opus should be in catalog"; the catalog now lists "Claude Fable", not Opus) and 3 are =snapshot_indicator_integration= real-agent captures (two timed out at 250 s, =snapshot_indicator_goose= failed at 40 s); not re-run on =origin/agents= (none touches the page, the keymap path it adds, or the dense rules). The AL43 set (the two render/plumbing binaries, the state-file and dense unit tests) 5 times, 17/17 each; the e2e 5 times, 1/1 each. ah-cli with =account-limits-test-support=: the AL42, AL40/AL39, AL16 and AL4-AL44 binaries =account_limits_cli_hub=, =account_limits_hub_view=, =account_limits_sync=, =credentials_status= (over the changed shared harness) and the lib tests of =account_limits=, =credentials::status=, =dense_table=, =hub_view=, =completions=, =server_access= and =tui::=: 152/152. =cargo clippy --all-targets -D warnings= clean for ah-account-limits-hub, ah-tui and ah-cli (=account-limits-test-support=); =rustfmt --check= clean on every touched Rust file (no untouched file reformatted).
+      status: passing (2026-11-01; the failures named are outside AL43's code)
+    - test_name: just test-rust-package ah-tui account_limits
+      description: The recipe leg of the AL43 tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
 
 *** Manual steps required
     NEEDS-LIVE: in =ah tui= on the workstation, open the limits page, compare
