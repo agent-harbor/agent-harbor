@@ -28,8 +28,9 @@ use std::time::Duration;
 
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
-    DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER,
-    DaemonDiffAnswer, DirectSessionRegistered, DirectSessionRegistration, SessionStatus,
+    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT,
+    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistered,
+    DirectSessionRegistration, SessionStatus,
 };
 use axum::{
     Extension, Json,
@@ -438,7 +439,7 @@ pub async fn daemon_channel_answer(
         let _ = finished.await;
         return Ok(StatusCode::OK.into_response());
     }
-    let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(body, DAEMON_ANSWER_MAX_BYTES)
         .await
         .map_err(|_| ServerError::BadRequest("unreadable answer".to_string()).into_response())?;
     let answer: DaemonDiffAnswer = serde_json::from_slice(&bytes).map_err(|err| {

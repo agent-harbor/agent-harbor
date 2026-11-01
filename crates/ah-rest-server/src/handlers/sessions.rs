@@ -6612,31 +6612,20 @@ async fn get_session_diff_scoped(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
     {
-        let answer = match state
+        let answer = state
             .daemon_channels
             .request_diff(
                 tenant_ctx.org_id().as_str(),
                 &direct.origin_device_id,
                 &session_id,
             )
-            .await
-        {
-            Ok(answer) => answer,
-            Err(err) => {
-                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
-            }
-        };
-        let status = axum::http::StatusCode::from_u16(answer.status)
-            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-        if !status.is_success() {
-            return Ok((status, Json(answer.body)).into_response());
-        }
-        let diff: SessionDiffResponse = serde_json::from_value(answer.body).map_err(|err| {
-            ServerError::Internal(format!(
-                "the session's machine answered a malformed diff: {err}"
-            ))
-        })?;
-        return Ok(redacted_json_response(diff, policy));
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionDiffResponse>(answer, "diff")? {
+                Ok(diff) => redacted_json_response(diff, policy),
+                Err(relayed) => relayed,
+            },
+        );
     }
 
     // M15 executor-routing path. The router returning `None` (no opinion)
@@ -7079,6 +7068,32 @@ async fn list_session_files_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: a direct session's workspace, and the Git launch
+    // baseline its changes are measured from, are on the machine that
+    // registered it; that machine's daemon answers over its reverse stream,
+    // for the client's query, as it answers the diff (Auto-Daemonization.md
+    // § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_files(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<ListSessionFilesResponse>(answer, "file list")? {
+                Ok(files) => redacted_json_response(files, policy),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
             if let Some(response) = try_dispatch_session_files(
@@ -7604,9 +7619,33 @@ pub async fn get_session_file_metadata(
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileQuery>,
-) -> ServerResult<Json<SessionFileMetadata>> {
+) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_metadata(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionFileMetadata>(answer, "file metadata")? {
+                Ok(metadata) => Json(metadata).into_response(),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
             if let Some(metadata) = try_dispatch_session_file_metadata(
@@ -7621,7 +7660,7 @@ pub async fn get_session_file_metadata(
             )
             .await?
             {
-                return Ok(Json(metadata));
+                return Ok(Json(metadata).into_response());
             }
         }
     }
@@ -7644,7 +7683,8 @@ pub async fn get_session_file_metadata(
                     ))
                 })?
                 .stat();
-            durable_session_file_metadata(&session_id, &inspection, stat).map(Json)
+            durable_session_file_metadata(&session_id, &inspection, stat)
+                .map(|metadata| Json(metadata).into_response())
         })
         .await;
     }
@@ -7676,7 +7716,7 @@ pub async fn get_session_file_metadata(
                     &internal_session.session,
                     &requested_path,
                 )
-                .map(Json)
+                .map(|metadata| Json(metadata).into_response())
             })
             .await;
         }
@@ -7692,7 +7732,7 @@ pub async fn get_session_file_metadata(
         ))
     })?;
 
-    Ok(Json(session_file_metadata(&state, &context, stat)?))
+    Ok(Json(session_file_metadata(&state, &context, stat)?).into_response())
 }
 
 /// Read raw file content from a session's selected/head snapshot.
@@ -7775,6 +7815,53 @@ async fn read_session_file_content_scoped(
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`). The bytes cross the JSON reverse
+    // stream base64-encoded; this server decodes them, so the redaction below
+    // and the `Range` handling of `raw_file_response` apply to them as to any
+    // file it serves.
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_content(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        let file = match direct_session_answer::<ah_rest_api_contract::DaemonFileContent>(
+            answer,
+            "file content",
+        )? {
+            Ok(file) => file,
+            Err(relayed) => return Ok(relayed),
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let bytes = B64.decode(&file.bytes_b64).map_err(|err| {
+            ServerError::Internal(format!(
+                "the session's machine answered non-base64 file content: {err}"
+            ))
+        })?;
+        let bytes = maybe_redact_file_bytes(bytes, policy);
+        let size_bytes = bytes.len() as u64;
+        return raw_file_response(
+            &headers,
+            bytes,
+            &file.content_type,
+            size_bytes,
+            &[
+                ("x-ah-session-id", session_id),
+                ("x-ah-snapshot-id", file.snapshot_id),
+                ("x-ah-file-path", file.path),
+            ],
+        );
+    }
+
     // A5 fail-closed: the executor-dispatched raw body is an opaque `Response`
     // that is NOT redaction-aware, so it is only taken on the owner path
     // (`None`). An external (redacting) policy skips it and falls through to the
@@ -7944,6 +8031,30 @@ async fn get_session_file_diff_scoped(
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionFileDiffResponse>(answer, "file diff")? {
+                Ok(diff) => redacted_json_response(diff, policy),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
             if let Some(diff) = try_dispatch_session_file_diff(
@@ -9685,21 +9796,10 @@ fn relay_direct_session_answer<T: serde::de::DeserializeOwned + serde::Serialize
     answer: Result<ah_rest_api_contract::DaemonDiffAnswer, crate::daemon_channel::ChannelError>,
     what: &str,
 ) -> ServerResult<Response> {
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(err) => return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
-    };
-    let status = axum::http::StatusCode::from_u16(answer.status)
-        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-    if !status.is_success() {
-        return Ok((status, Json(answer.body)).into_response());
-    }
-    let body: T = serde_json::from_value(answer.body).map_err(|err| {
-        ServerError::Internal(format!(
-            "the session's machine answered malformed {what}: {err}"
-        ))
-    })?;
-    Ok(Json(body).into_response())
+    Ok(match direct_session_answer::<T>(answer, what)? {
+        Ok(body) => Json(body).into_response(),
+        Err(response) => response,
+    })
 }
 
 /// The terminal a foreground launch runs in, while the session runs: the
@@ -9892,7 +9992,7 @@ pub async fn get_session_logs(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
-        return match state
+        let answer = state
             .daemon_channels
             .request_logs(
                 tenant_ctx.org_id().as_str(),
@@ -9900,11 +10000,13 @@ pub async fn get_session_logs(
                 &session_id,
                 &query,
             )
-            .await
-        {
-            Ok(answer) => relay_direct_session_logs(answer),
-            Err(err) => Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err)),
-        };
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionLogsResponse>(answer, "log list")? {
+                Ok(logs) => Json(logs).into_response(),
+                Err(relayed) => relayed,
+            },
+        );
     }
 
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
@@ -9948,22 +10050,36 @@ pub async fn get_session_logs(
     .into_response())
 }
 
-/// The answer a direct session's origin gave to a logs request, relayed: its
-/// refusal as it is, its logs once they are known to be logs.
-fn relay_direct_session_logs(
-    answer: ah_rest_api_contract::DaemonDiffAnswer,
-) -> ServerResult<Response> {
+/// What a direct session's origin answered over its reverse stream
+/// (Self-Hosted-Fleet M20; Auto-Daemonization.md § Daemon as local proxy,
+/// item 6): `Ok(body)` for a success, once it is known to be a `T`, and
+/// `Err(response)` for an answer the client gets as it is — the origin's own
+/// refusal, or `503 origin_unreachable` (`origin_no_answer`) when the origin
+/// could not be asked. Nothing falls back to what this server holds: for a
+/// workspace on another machine that is wrong, not merely stale. A success
+/// that is not a `T` is a `500`.
+fn direct_session_answer<T: serde::de::DeserializeOwned>(
+    answer: Result<ah_rest_api_contract::DaemonDiffAnswer, crate::daemon_channel::ChannelError>,
+    what: &str,
+) -> ServerResult<Result<T, Response>> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(err) => {
+            return Ok(Err(
+                crate::handlers::direct_sessions::origin_unreachable_response(&err),
+            ));
+        }
+    };
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
     if !status.is_success() {
-        return Ok((status, Json(answer.body)).into_response());
+        return Ok(Err((status, Json(answer.body)).into_response()));
     }
-    let logs: SessionLogsResponse = serde_json::from_value(answer.body).map_err(|err| {
+    serde_json::from_value(answer.body).map(Ok).map_err(|err| {
         ServerError::Internal(format!(
-            "the session's machine answered malformed logs: {err}"
+            "the session's machine answered a malformed {what}: {err}"
         ))
-    })?;
-    Ok(Json(logs).into_response())
+    })
 }
 
 /// A session's terminal output as log lines
@@ -15736,6 +15852,184 @@ mod tests {
         // Owner path: bytes returned unchanged (same allocation content).
         let owner = maybe_redact_file_bytes(body.clone(), RedactionPolicy::None);
         assert_eq!(owner, body, "None must return the file bytes unchanged");
+    }
+
+    // ── Self-Hosted-Fleet M20 — a direct session's relayed files ─────────────
+
+    /// Play a direct session's origin: take the next request off its reverse
+    /// stream and answer it `status` with `body`.
+    async fn answer_next_origin_request(
+        state: &AppState,
+        opened: &mut crate::daemon_channel::OpenedChannel,
+        origin: &str,
+        status: u16,
+        body: serde_json::Value,
+    ) {
+        use crate::daemon_channel::DaemonChannelRequest;
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(10), opened.requests.recv())
+                .await
+                .expect("the server asks the origin")
+                .expect("the stream stays open");
+        let id = match &request {
+            DaemonChannelRequest::FileContent { id, .. }
+            | DaemonChannelRequest::FileDiff { id, .. } => id.clone(),
+            other => panic!("unexpected request {other:?}"),
+        };
+        assert!(state.daemon_channels.answer_json(
+            TenantContext::default().org_id().as_str(),
+            origin,
+            &id,
+            ah_rest_api_contract::DaemonDiffAnswer { status, body },
+        ));
+    }
+
+    /// A direct session's raw content and per-file diff come from its origin
+    /// over the reverse stream, and an external share's redaction applies to
+    /// them on this server exactly as to a file it reads itself: the planted
+    /// secret is scrubbed, and a `Range` is cut from the scrubbed bytes. The
+    /// owner path relays them byte for byte.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_direct_sessions_relayed_file_is_redacted_for_an_external_share() {
+        use ah_rest_api_contract::{
+            DIRECT_SESSION_ORIGIN_HEADER, DaemonFileContent, DirectSessionRegistration,
+        };
+        use base64::Engine as _;
+
+        const SESSION: &str = "direct-redaction-session";
+        const ORIGIN: &str = "origin-device";
+        let log = create_test_log("direct_session_relayed_file_redaction");
+        let _failure_log = FailureLog(log.clone());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(dir.path().join("recordings")),
+            ..Default::default()
+        };
+        let (state, _abort) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("server state")
+            .into_state_with_abort_handles();
+        let tenant = TenantContext::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            DIRECT_SESSION_ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static(ORIGIN),
+        );
+        let registered = crate::handlers::direct_sessions::register_direct_session(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Path(SESSION.to_string()),
+            headers,
+            Json(DirectSessionRegistration {
+                agent: Some("claude-code".to_string()),
+                status: ah_rest_api_contract::SessionStatus::Running,
+                started_at: None,
+                ended_at: None,
+            }),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("registration refused: {}", refusal.status()));
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let mut opened = state.daemon_channels.open(tenant.org_id().as_str(), ORIGIN);
+
+        let body = format!("TOKEN={S2_GITHUB_TOKEN}\nbenign\n");
+        let content = serde_json::to_value(DaemonFileContent {
+            path: "deploy.env".to_string(),
+            snapshot_id: "head".to_string(),
+            content_type: "text/plain".to_string(),
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&body),
+        })
+        .unwrap();
+        let read = |headers: HeaderMap, policy: RedactionPolicy| {
+            read_session_file_content_scoped(
+                &tenant,
+                &state,
+                SESSION.to_string(),
+                "deploy.env".to_string(),
+                SessionFileQuery::default(),
+                headers,
+                policy,
+            )
+        };
+
+        // External share: the whole file, scrubbed.
+        let (response, ()) = tokio::join!(
+            read(HeaderMap::new(), RedactionPolicy::SecretsOnly),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content.clone()),
+        );
+        let response = response.expect("relayed content");
+        assert_eq!(response.status(), StatusCode::OK);
+        let redacted = response_body_string(response).await;
+        std::fs::write(&log, format!("redacted: {redacted:?}\n")).unwrap();
+        assert!(
+            !redacted.contains(S2_GITHUB_TOKEN) && redacted.contains("benign"),
+            "an external share must get the relayed file scrubbed; body={redacted:?}"
+        );
+
+        // External share with a `Range`: cut from the scrubbed bytes, never
+        // from the origin's, so no slice of the secret survives.
+        let mut range = HeaderMap::new();
+        range.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=0-9"),
+        );
+        let (response, ()) = tokio::join!(
+            read(range, RedactionPolicy::SecretsOnly),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content.clone()),
+        );
+        let response = response.expect("relayed range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_RANGE],
+            format!("bytes 0-9/{}", redacted.len()).as_str(),
+            "the range is measured against the scrubbed file"
+        );
+        let slice = response_body_string(response).await;
+        assert_eq!(slice.as_bytes(), &redacted.as_bytes()[..10]);
+
+        // Owner: byte for byte.
+        let (response, ()) = tokio::join!(
+            read(HeaderMap::new(), RedactionPolicy::None),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content),
+        );
+        assert_eq!(
+            response_body_string(response.expect("relayed content")).await,
+            body
+        );
+
+        // The per-file diff is scrubbed for an external share too.
+        let diff = serde_json::json!({
+            "path": "deploy.env",
+            "status": "modified",
+            "diff": format!("@@ -1 +1 @@\n-old\n+TOKEN={S2_GITHUB_TOKEN}\n"),
+            "linesAdded": 1,
+            "linesRemoved": 1,
+            "binary": false,
+            "contextLines": 3,
+            "sessionId": SESSION,
+            "baseSnapshot": {"kind": "snapshot", "id": "base", "contentId": "ah1s:base"},
+            "snapshot": {"kind": "snapshot", "id": "head", "contentId": "ah1s:head"},
+        });
+        let (response, ()) = tokio::join!(
+            get_session_file_diff_scoped(
+                &tenant,
+                &state,
+                SESSION.to_string(),
+                "deploy.env".to_string(),
+                SessionFileDiffQuery::default(),
+                RedactionPolicy::SecretsOnly,
+            ),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, diff),
+        );
+        let response = response.expect("relayed diff");
+        assert_eq!(response.status(), StatusCode::OK);
+        let scrubbed = response_body_string(response).await;
+        assert!(
+            !scrubbed.contains(S2_GITHUB_TOKEN) && scrubbed.contains("deploy.env"),
+            "an external share must get the relayed diff scrubbed; body={scrubbed}"
+        );
     }
 
     #[test]

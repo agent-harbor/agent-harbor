@@ -79,6 +79,13 @@ impl Drop for TestLog {
 /// A session that is always running, with no terminal and no diff.
 struct RunningSessions;
 
+fn not_found() -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 404,
+        body: serde_json::Value::Null,
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalSessions for RunningSessions {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
@@ -104,6 +111,37 @@ impl LocalSessions for RunningSessions {
             status: 404,
             body: serde_json::Value::Null,
         }
+    }
+    async fn files(
+        &self,
+        _session_id: &str,
+        _query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_metadata(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_content(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_diff(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
     }
     async fn subscribe_pty(
         &self,

@@ -1514,6 +1514,16 @@ exactly as a local one, a session on an offline server fails with that server's
 connection state, and everything else takes the path described here
 ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
+**Direct sessions through a server.** A session launched directly on a machine
+and registered with a server by that machine's daemon has its workspace, and
+its Git launch baseline, on that machine only. The server asks the machine for
+all three commands' answers over the daemon's reverse stream
+([Auto-Daemonization.md § Daemon as local proxy](../Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+item 6), so `ah session files|file|diff <id> --server <name>` from another
+machine print what the same command prints on the session's machine, filters
+included. While that machine's daemon is not connected they fail with `503
+origin_unreachable`.
+
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
 created during the session contribute all their files as additions. A terminal
