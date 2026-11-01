@@ -1,0 +1,79 @@
+#+TITLE: The command-trace shim logs into an agent's output unless told not to, and a launch from inside a session is told to log
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress branch ux-hunt (UX hunt, 2026-10-31)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee
+  :area: crates/ah-command-trace-shim/src/lib.rs (initialize_shim_state), crates/ah-tui/src/record.rs (command_trace_shim_env_vars), crates/ah-recorder/src/pty.rs (ambient_command_trace_env_keys)
+  :END:
+
+* Observed
+
+  An =ai --ah-lite=-shaped one-shot launch, run from inside another Agent
+  Harbor session (as a fleet agent spawning a sub-agent does):
+
+  : ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
+  :   --home-isolation host -- -p 'Reply with exactly: hi' </dev/null >out 2>err
+
+  =out= — the caller's result — held 3443 bytes: the answer =hi= surrounded by
+  21 lines of the shim's own tracing, for example
+
+  : INFO ah_command_trace_shim::core: Socket path configured socket_path=…/cmdtrace.sock
+  : INFO ah_command_trace_shim::core: Shim logging configuration resolved log_enabled=true
+  : INFO ah_command_trace_shim::core: Shim Ready state established
+  : INFO ah_command_trace_shim::core: shim log message Command trace client initialized (self-reported)
+
+  The caller's environment had =AH_CMDTRACE_LOG=0= (as every agent inside an
+  Agent Harbor session does: the launcher sets it). The same launch with
+  =AH_CMDTRACE_LOG= unset printed only =hi=.
+
+  Separately, any process that inherits the shim (=LD_PRELOAD=) without
+  =AH_CMDTRACE_SOCKET= — a tool that scrubs =AH_*= from its children, as test
+  harnesses do — prints two INFO lines on stderr at every exec:
+
+  : INFO ah_command_trace_shim::core: Socket path not set or empty - disabling shim (safe default)
+  : INFO ah_command_trace_shim::platform::linux: Shim in propagation-only mode (no socket configured)
+
+  =unset LD_PRELOAD= does not stop them: the shim propagates itself to children.
+
+* Expected
+
+  The shim is silent unless its log is asked for:
+
+  #+begin_quote
+  For the same reason the command-trace shim that the wrapper loads into the agent
+  does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
+  `STACKABLE_HOOKS_LOG`) is set.
+  #+end_quote
+  — specs/LLM-Request-Capture.md (body text after "A captured launch must look
+  the same to its caller as an uncaptured one")
+
+  #+begin_quote
+  - **Logging**: Controlled by `AH_CMDTRACE_LOG`. When enabled, the shim logs
+    connection events and self-report failures to stderr, but all instrumentation
+    remains silent by default.
+  #+end_quote
+  — specs/Command-Execution-Tracing.md § Operational Considerations
+
+  And a one-shot answer carries nothing Agent Harbor adds
+  (specs/CLI/direct-launchers.md § "One-shot launches end after the answer":
+  "Nothing Agent Harbor adds may start another turn or add text to the answer,
+  which is the caller's result").
+
+* Evidence
+
+  - =initialize_shim_state= installs a stderr subscriber whenever
+    =AH_CMDTRACE_LOG= is not ="0"=/="false"= — unset included
+    (=.unwrap_or(true)=).
+  - =command_trace_shim_env_vars= adds =AH_CMDTRACE_LOG=0= for the agent only
+    when the recorder's own environment has no =AH_CMDTRACE_LOG=, relying on
+    inheritance otherwise; but the PTY spawn
+    (=ah_recorder::pty=, =ambient_command_trace_env_keys=) removes an inherited
+    =AH_CMDTRACE_LOG= that the recording did not set explicitly. A caller's
+    =AH_CMDTRACE_LOG=0= therefore reaches the agent as unset, and unset means
+    "log".
+
+* Related
+
+  - specs/LLM-Request-Capture.md, specs/Command-Execution-Tracing.md.
