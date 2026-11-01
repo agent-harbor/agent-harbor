@@ -26,12 +26,13 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_api_contract::{
     DaemonDiffAnswer, DirectSessionRegistration, SessionEvent, SessionStatus,
 };
+use ah_rest_server::daemon_channel::DaemonChannels;
 use ah_server::direct_upstream::{
     DirectUpstream, DirectUpstreamConfig, LocalSessions, outbox_path, read_outbox,
 };
 use ah_server::server_pool::{CatalogOnlyResolver, ServerConnectionPool, ServerPoolConfig};
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post, put};
@@ -132,10 +133,6 @@ struct Counts {
 async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String {
     let registrations = counts.clone();
     let appends = counts;
-    let idle_sse = || async {
-        let stream = futures_util::stream::pending::<Result<Event, Infallible>>();
-        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
-    };
     let app = Router::new()
         .route(
             "/api/v1/healthz",
@@ -174,27 +171,40 @@ async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String 
     url
 }
 
+/// A reverse stream or a pool stream that never sends anything.
+async fn idle_sse() -> impl IntoResponse {
+    let stream = futures_util::stream::pending::<Result<Event, Infallible>>();
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+}
+
 fn pool_for(url: Option<&str>) -> ServerConnectionPool {
+    pool_with_servers(&url.map(|url| vec![("hub", url)]).unwrap_or_default())
+}
+
+/// A pool whose catalog names each `(name, url)` server.
+fn pool_with_servers(servers: &[(&str, &str)]) -> ServerConnectionPool {
     let config = ServerPoolConfig {
         probe_interval: Duration::from_millis(200),
         stability_window: Duration::from_millis(100),
         ..ServerPoolConfig::default()
     };
     let pool = ServerConnectionPool::new(config, Arc::new(CatalogOnlyResolver));
-    let mut catalog = BTreeMap::new();
-    if let Some(url) = url {
-        catalog.insert(
-            "hub".to_string(),
-            ServerEntry {
-                url: url.to_string(),
-                auth_mode: ServerAuthMode::Header,
-                api_key: None,
-                api_key_file: None,
-                user_id: None,
-                enabled: true,
-            },
-        );
-    }
+    let catalog: BTreeMap<String, ServerEntry> = servers
+        .iter()
+        .map(|(name, url)| {
+            (
+                name.to_string(),
+                ServerEntry {
+                    url: url.to_string(),
+                    auth_mode: ServerAuthMode::Header,
+                    api_key: None,
+                    api_key_file: None,
+                    user_id: None,
+                    enabled: true,
+                },
+            )
+        })
+        .collect();
     pool.reconcile(&catalog);
     pool
 }
@@ -331,6 +341,242 @@ async fn a_daemon_without_servers_owes_nothing() {
         !outbox_path(tmp.path(), "s-local", "hub").parent().unwrap().exists(),
         "no upstream state is written for a daemon with no server"
     );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// How the stand-in hub answers a daemon's reverse stream.
+#[derive(Clone, Copy)]
+enum ChannelBehaviour {
+    /// The real registry: a newer stream of the origin replaces the older one,
+    /// which then ends with EOF, as `DaemonChannels::open` makes it.
+    Registry,
+    /// Ends the response as soon as it starts, with nothing sent.
+    ClosesAtOnce,
+    /// Sends one event after this long, then ends the response.
+    ClosesAfter(Duration),
+}
+
+fn channel_response(
+    behaviour: ChannelBehaviour,
+    channels: &Arc<DaemonChannels>,
+) -> axum::response::Response {
+    match behaviour {
+        ChannelBehaviour::Registry => {
+            let opened = channels.open("org", "device-a");
+            // Nothing is sent down the stream here, so it only ends when a newer
+            // stream of the origin replaces it.
+            let requests = futures_util::stream::unfold(opened, |mut opened| async move {
+                let _request = opened.requests.recv().await?;
+                Some((Ok::<Event, Infallible>(Event::default()), opened))
+            });
+            Sse::new(requests)
+                .keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+                .into_response()
+        }
+        ChannelBehaviour::ClosesAtOnce => {
+            ([(header::CONTENT_TYPE, "text/event-stream")], "").into_response()
+        }
+        ChannelBehaviour::ClosesAfter(after) => {
+            let once = futures_util::stream::once(async move {
+                tokio::time::sleep(after).await;
+                Ok::<Event, Infallible>(Event::default().data("end"))
+            });
+            Sse::new(once).into_response()
+        }
+    }
+}
+
+/// A stand-in hub: healthy, accepting registrations and appends, and serving
+/// the reverse stream as `behaviour` says. It counts the reverse streams opened.
+struct Hub {
+    url: String,
+    channel_opens: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
+}
+
+impl Hub {
+    async fn start(behaviour: ChannelBehaviour) -> Self {
+        let channels = Arc::new(DaemonChannels::default());
+        let channel_opens = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::new(Counts::default());
+        let opens = channel_opens.clone();
+        let registrations = counts.clone();
+        let appends = counts.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/healthz",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+            )
+            .route("/api/v1/metrics/tokens", get(idle_sse))
+            .route(
+                "/api/v1/daemon-channel",
+                get(move || {
+                    let channels = channels.clone();
+                    let opens = opens.clone();
+                    async move {
+                        opens.fetch_add(1, Ordering::SeqCst);
+                        channel_response(behaviour, &channels)
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sessions/:id/direct",
+                put(move || {
+                    let counts = registrations.clone();
+                    async move {
+                        counts.registrations.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sessions/:id/recording/append",
+                post(move || {
+                    let counts = appends.clone();
+                    async move {
+                        counts.appends.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url,
+            channel_opens,
+            counts,
+        }
+    }
+
+    fn opens(&self) -> usize {
+        self.channel_opens.load(Ordering::SeqCst)
+    }
+
+    fn registrations(&self) -> usize {
+        self.counts.registrations.load(Ordering::SeqCst)
+    }
+}
+
+/// A reverse stream the server closes as soon as it opens is reopened after a
+/// growing delay, not at wire speed. `fast_config` waits 100 ms, 200 ms, then
+/// 200 ms per reopening, so 1.5 s sees about eight opens; reopened at once it
+/// sees hundreds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reverse_stream_closed_at_once_is_reopened_after_a_growing_backoff() {
+    let _log = TestLog::new("channel-closes-at-once");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::ClosesAtOnce).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let opens = hub.opens();
+    assert!(
+        (2..=12).contains(&opens),
+        "the reverse stream was opened {opens} times in 1.5 s"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A reverse stream that lived past its stability window (a third of the idle
+/// timeout) is healthy, so the daemon reopens it at once rather than after a
+/// backoff: a stream that ends after 300 ms is reopened about every 300 ms.
+#[tokio::test(flavor = "current_thread")]
+async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
+    let _log = TestLog::new("channel-healthy-then-ends");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::ClosesAfter(Duration::from_millis(300))).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    // The stability window is channel_idle_timeout / 3: 200 ms here.
+    let config = DirectUpstreamConfig {
+        channel_idle_timeout: Duration::from_millis(600),
+        ..fast_config()
+    };
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        config,
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+    // About nine opens in 2.7 s. A backoff applied to every end would leave
+    // about five.
+    let opens = hub.opens();
+    assert!(
+        opens >= 8,
+        "healthy reverse streams were reopened only {opens} times in 2.7 s"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// Two catalog entries that name one server (here the same URL under two
+/// names) hold one reverse stream to it. Two would replace each other, each
+/// eviction ending the other stream, so the daemon would reconnect endlessly.
+#[tokio::test(flavor = "current_thread")]
+async fn two_catalog_entries_for_one_server_hold_one_reverse_stream() {
+    let _log = TestLog::new("channel-two-entries-one-server");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let pool = pool_with_servers(&[("hub", hub.url.as_str()), ("hub-alias", hub.url.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Nothing replaces the one stream, so exactly one was opened.
+    assert_eq!(hub.opens(), 1, "one server, one reverse stream");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A daemon that does not hold the machine's reverse stream (a secondary daemon
+/// on a custom ACP socket) opens none, and still uploads what it owes: its
+/// sessions reach the server, and the stream the primary daemon holds is not
+/// replaced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
+    let _log = TestLog::new("no-reverse-stream");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    let config = DirectUpstreamConfig {
+        reverse_stream: false,
+        ..fast_config()
+    };
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        config,
+    );
+    write_events(tmp.path(), "s-secondary", 2);
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-secondary");
+    assert!(wait_until(Duration::from_secs(10), || hub.registrations() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(hub.opens(), 0, "no reverse stream is opened");
     upstream.shutdown();
     pool.shutdown();
 }

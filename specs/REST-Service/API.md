@@ -2119,7 +2119,7 @@ them identically:
   - `participants`: `{"id", "kind": "participants", "sessionId"}` — the session's roster and live attachments, as `GET /api/v1/sessions/{id}/participants` would answer them on that machine, which serves every attachment, the ones this server relays included.
   - `fsSnapshots`: `{"id", "kind": "fsSnapshots", "sessionId", "query": {"branchable"?, "limit"?}}` — the session's filesystem snapshots, as `GET /api/v1/sessions/{id}/fs-snapshots` with that query would answer them on that machine (`snapshotsDisabled` included).
 
-  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
+  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 
 - `POST /api/v1/daemon-channel/{requestId}`
 

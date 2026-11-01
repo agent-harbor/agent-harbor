@@ -49,7 +49,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -160,6 +160,11 @@ pub struct DirectUpstreamConfig {
     pub channel_idle_timeout: Duration,
     /// The longest the delay between failed passes grows to.
     pub max_backoff: Duration,
+    /// Whether this daemon holds the machine's reverse stream on each server.
+    /// A server keeps one reverse stream per device, a newer one replacing the
+    /// older, so only the machine's primary daemon may hold it (see the
+    /// runtime's `holds_reverse_stream`).
+    pub reverse_stream: bool,
 }
 
 impl Default for DirectUpstreamConfig {
@@ -171,6 +176,7 @@ impl Default for DirectUpstreamConfig {
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
             max_backoff: Duration::from_secs(30),
+            reverse_stream: true,
         }
     }
 }
@@ -311,17 +317,23 @@ struct Inner {
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
     live: Mutex<HashSet<String>>,
-    workers: Mutex<BTreeMap<String, Vec<JoinHandle<()>>>>,
+    /// One upload worker per catalog name.
+    workers: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    /// One reverse-stream worker per server, held by the server's first name
+    /// (see [`reverse_stream_names`]).
+    channels: Mutex<BTreeMap<String, JoinHandle<()>>>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         let workers = self.workers.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, handles) in std::mem::take(workers) {
-            for handle in handles {
-                handle.abort();
-            }
+        for (_, handle) in std::mem::take(workers) {
+            handle.abort();
+        }
+        let channels = self.channels.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in std::mem::take(channels) {
+            handle.abort();
         }
         if let Some(handle) = self
             .supervisor
@@ -416,6 +428,7 @@ impl DirectUpstream {
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
+                channels: Mutex::new(BTreeMap::new()),
                 supervisor: Mutex::new(None),
             }),
         };
@@ -469,10 +482,11 @@ impl DirectUpstream {
 
     /// Stop every worker.
     pub fn shutdown(&self) {
-        for (_, handles) in std::mem::take(&mut *lock(&self.inner.workers)) {
-            for handle in handles {
-                handle.abort();
-            }
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.workers)) {
+            handle.abort();
+        }
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.channels)) {
+            handle.abort();
         }
         if let Some(handle) = lock(&self.inner.supervisor).take() {
             handle.abort();
@@ -480,21 +494,27 @@ impl DirectUpstream {
     }
 }
 
-/// Keep one upload worker and one reverse-stream worker per server of the
-/// pool, in step with its catalog.
+/// Keep one upload worker per catalog name, and one reverse-stream worker per
+/// distinct server, of the pool, in step with its catalog.
 async fn supervise(weak: std::sync::Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
-        let names: BTreeSet<String> =
-            inner.pool.status().into_iter().map(|status| status.name).collect();
+        let mut statuses = inner.pool.status();
+        statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: BTreeSet<String> = statuses.iter().map(|status| status.name.clone()).collect();
+        let channel_names = if inner.config.reverse_stream {
+            reverse_stream_names(
+                statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
+            )
+        } else {
+            BTreeSet::new()
+        };
         {
             let mut workers = lock(&inner.workers);
-            workers.retain(|name, handles| {
+            workers.retain(|name, handle| {
                 let keep = names.contains(name);
                 if !keep {
-                    for handle in handles.iter() {
-                        handle.abort();
-                    }
+                    handle.abort();
                 }
                 keep
             });
@@ -502,9 +522,24 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
                 if !workers.contains_key(name) {
                     let upload =
                         tokio::spawn(run_upload_worker(Arc::downgrade(&inner), name.clone()));
+                    workers.insert(name.clone(), upload);
+                }
+            }
+        }
+        {
+            let mut channels = lock(&inner.channels);
+            channels.retain(|name, handle| {
+                let keep = channel_names.contains(name);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for name in &channel_names {
+                if !channels.contains_key(name) {
                     let channel =
                         tokio::spawn(run_channel_worker(Arc::downgrade(&inner), name.clone()));
-                    workers.insert(name.clone(), vec![upload, channel]);
+                    channels.insert(name.clone(), channel);
                 }
             }
         }
@@ -512,6 +547,40 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
         drop(inner);
         tokio::time::sleep(interval).await;
     }
+}
+
+/// The catalog names that hold a reverse stream: the first name of each
+/// distinct server. Two entries that name one server share its single stream;
+/// were both to hold one, each would replace the other's.
+///
+/// `servers` are the `(name, url)` pairs of the catalog, in name order.
+fn reverse_stream_names<'a>(
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeSet<String> {
+    let mut first_name_of_server = BTreeMap::new();
+    for (name, url) in servers {
+        first_name_of_server
+            .entry(canonical_server_url(url))
+            .or_insert_with(|| name.to_string());
+    }
+    first_name_of_server.into_values().collect()
+}
+
+/// The key two catalog URLs share when they name the same server: the parsed
+/// form, with the scheme and host lower-cased, the default port dropped and
+/// `/` for an empty path. A URL that does not parse is its own key.
+///
+/// Two URLs that reach one server by different addresses (a LAN and a VPN name,
+/// say) have different keys: the server reports no identity to compare.
+fn canonical_server_url(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_string(), |parsed| parsed.to_string())
+}
+
+/// The wait after the next failed or rapidly ended reverse stream: the poll
+/// interval (at least 100 ms) at first, doubling, up to `max_backoff`.
+fn next_channel_backoff(current: Duration, config: &DirectUpstreamConfig) -> Duration {
+    let first = config.poll_interval.max(Duration::from_millis(100));
+    (current * 2).max(first).min(config.max_backoff)
 }
 
 /// How one pass of a worker for one session ended.
@@ -946,6 +1015,13 @@ pub fn upstream_record(record: &Record) -> Record {
 type AttachInputs = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>>;
 
 async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
+    // The wait before the next attempt. It grows while the server refuses the
+    // stream or ends it soon after opening, so a stream that keeps being
+    // replaced is not reopened at wire speed.
+    let mut backoff = Duration::ZERO;
+    // Whether the next open is news: the first one, or one after a healthy
+    // stream ended or an open failed. Any other reopening is routine: debug.
+    let mut announce = true;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let Some(status) = inner.pool.status_of(&server) else {
@@ -977,19 +1053,28 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             Ok(stream) => stream,
             Err(err) => {
                 debug!(server = %server, error = %err, "cannot open the reverse stream; retrying");
-                let wait = inner.config.poll_interval * 4;
+                backoff = next_channel_backoff(backoff, &inner.config);
+                announce = true;
+                let wait = backoff;
                 drop(inner);
                 tokio::time::sleep(wait).await;
                 continue;
             }
         };
-        info!(server = %server, "reverse stream open");
-        let idle = inner.config.channel_idle_timeout;
+        if announce {
+            info!(server = %server, "reverse stream open");
+        } else {
+            debug!(server = %server, "reverse stream reopened");
+        }
+        announce = false;
+        let opened_at = Instant::now();
+        let config = inner.config.clone();
         let inputs: AttachInputs = Arc::default();
         let local = inner.local.clone();
         drop(inner);
         loop {
-            let item = match tokio::time::timeout(idle, stream.next()).await {
+            let item = match tokio::time::timeout(config.channel_idle_timeout, stream.next()).await
+            {
                 Ok(Some(Ok(item))) => item,
                 Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
             };
@@ -1007,7 +1092,22 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
         }
         // Every attachment of this stream ends with it.
         lock(&inputs).clear();
-        debug!(server = %server, "reverse stream closed; reopening");
+        // A stream that lived a third of the idle timeout (one keep-alive
+        // interval, 15 s, by default) was healthy: reopen it at once. One that
+        // ended sooner is retried after a growing backoff.
+        if opened_at.elapsed() >= config.channel_idle_timeout / 3 {
+            backoff = Duration::ZERO;
+            announce = true;
+            debug!(server = %server, "reverse stream closed; reopening");
+        } else {
+            backoff = next_channel_backoff(backoff, &config);
+            debug!(
+                server = %server,
+                backoff = ?backoff,
+                "reverse stream closed soon after opening; reopening after a backoff"
+            );
+            tokio::time::sleep(backoff).await;
+        }
     }
 }
 
@@ -1457,6 +1557,62 @@ mod tests {
             assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || "-_%".contains(c)));
             assert_eq!(decode_server_name(&encoded).as_deref(), Some(name));
         }
+    }
+
+    #[test]
+    fn two_urls_for_one_server_in_different_spellings_share_one_key() {
+        assert_eq!(
+            canonical_server_url("HTTPS://Hub.Example:443"),
+            canonical_server_url("https://hub.example/")
+        );
+        assert_ne!(
+            canonical_server_url("http://hub.example"),
+            canonical_server_url("https://hub.example")
+        );
+        // A URL that does not parse is its own key, and matches only itself.
+        assert_eq!(canonical_server_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn the_first_name_of_each_server_holds_its_reverse_stream() {
+        let names = reverse_stream_names([
+            ("hub", "https://hub.example"),
+            ("hub-alias", "https://HUB.example:443/"),
+            ("lan", "http://10.0.0.5:8080"),
+        ]);
+        assert_eq!(
+            names,
+            BTreeSet::from(["hub".to_string(), "lan".to_string()])
+        );
+        assert!(reverse_stream_names(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn the_backoff_starts_at_the_poll_interval_doubles_and_stops_at_the_maximum() {
+        let config = DirectUpstreamConfig {
+            poll_interval: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(2),
+            ..DirectUpstreamConfig::default()
+        };
+        let mut backoff = Duration::ZERO;
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            backoff = next_channel_backoff(backoff, &config);
+            steps.push(backoff);
+        }
+        assert_eq!(
+            steps,
+            [500, 1000, 2000, 2000, 2000].map(Duration::from_millis)
+        );
+        // A poll interval of zero still backs off: the first step is 100 ms.
+        let zero = DirectUpstreamConfig {
+            poll_interval: Duration::ZERO,
+            ..config
+        };
+        assert_eq!(
+            next_channel_backoff(Duration::ZERO, &zero),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]
