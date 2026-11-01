@@ -613,3 +613,183 @@ async fn the_page_opens_from_the_dashboard_and_keeps_its_order() {
     .expect("a click");
     assert!(vm.account_limits_open(), "the Limits button opens the page");
 }
+
+/// AL35's availability intent, in the AL43 row detail: an account available
+/// now says so, one that waits says for how long and until when, and one
+/// whose availability is unknown gives the stated reason.
+#[test]
+fn availability_reads_as_now_a_wait_or_a_stated_reason() {
+    let mut waiting = list();
+    waiting.accounts[0].availability = AccountAvailability {
+        state: "at".to_string(),
+        available_at_ms: Some(NOW_MS + 22 * MINUTE_MS),
+        reason: None,
+        stale: false,
+    };
+    waiting.accounts[1].availability = AccountAvailability {
+        state: "unknown".to_string(),
+        available_at_ms: None,
+        reason: Some("signed_out".to_string()),
+        stale: false,
+    };
+    let availability_of = |list: AccountLimitsList, account_id: &str| {
+        let mut model = model_of(list);
+        let index = project(&model, NOW_MS, UTC)
+            .rows
+            .iter()
+            .position(|row| row.account_id == account_id)
+            .expect("listed");
+        for _ in 0..index {
+            model.move_selection(1, NOW_MS);
+        }
+        model.toggle_detail(NOW_MS);
+        let detail = project(&model, NOW_MS, UTC).detail.expect("open").1;
+        detail
+            .into_iter()
+            .map(|line| line.text)
+            .find(|text| text.starts_with("Availability: "))
+            .unwrap_or_else(|| panic!("{account_id}: no availability line"))
+    };
+    assert_eq!(
+        availability_of(list(), "claude:work"),
+        "Availability: available now"
+    );
+    // 1_800_000_000_000 is 2027-01-15 08:00 UTC.
+    assert_eq!(
+        availability_of(waiting.clone(), "claude:work"),
+        "Availability: available in 22m (08:22)"
+    );
+    assert_eq!(
+        availability_of(waiting, "opencode:mm"),
+        "Availability: unknown (signed out)"
+    );
+}
+
+/// The dashboard draws its "Limits" header button, with the key that opens
+/// the page, only when it has a source, and a click on the drawn button is
+/// the action that opens the page.
+#[test]
+fn the_limits_button_is_drawn_only_with_a_source() {
+    use ah_tui::theme::Theme;
+    use ah_tui::view::{HitTestRegistry, ViewCache, render};
+    use ah_tui::view_model::MouseAction;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn draw(vm: &mut ah_tui::view_model::ViewModel) -> (Vec<String>, HitTestRegistry<MouseAction>) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("a terminal");
+        let mut cache = ViewCache::default();
+        let mut hits = HitTestRegistry::new();
+        terminal
+            .draw(|frame| render(frame, vm, &mut cache, &mut hits, &Theme::default()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let lines = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        (lines, hits)
+    }
+
+    let mut vm = common::build_view_model();
+    let (lines, hits) = draw(&mut vm);
+    assert!(
+        !lines.iter().any(|line| line.contains("Limits")),
+        "no source, no button:\n{}",
+        lines.join("\n")
+    );
+    assert!(!hits.zones().iter().any(|zone| zone.action == MouseAction::OpenAccountLimits));
+
+    let now = Arc::new(AtomicI64::new(NOW_MS));
+    vm.set_account_limits_source(AccountLimitsSource {
+        api: Arc::new(MockAccountLimitsApi::new(list())),
+        prefs: Arc::new(MemoryOrder::default()),
+        zone: UTC,
+        clock: fixed_clock(&now),
+    });
+    let (lines, hits) = draw(&mut vm);
+    let (row, line) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.contains(" Limits F7 "))
+        .unwrap_or_else(|| panic!("the button:\n{}", lines.join("\n")));
+    assert_eq!(row, 0, "on the top row");
+    let column = line.find(" Limits F7 ").expect("drawn");
+    // The button is in the right-hand half (its column counted in cells:
+    // the row before it may hold multi-byte box-drawing characters).
+    let cell = line[..column].chars().count() as u16;
+    assert!(cell > 60, "top-right: column {cell}");
+    let hit = hits.hit_test(cell + 2, row as u16).expect("the button is clickable");
+    assert_eq!(hit.action, MouseAction::OpenAccountLimits);
+}
+
+/// Closing the page stops its feed: the stream it was following is dropped,
+/// so a closed page no longer reads the hub.
+#[tokio::test]
+async fn closing_the_page_stops_its_feed() {
+    use std::sync::atomic::AtomicBool;
+
+    /// Sets its flag when dropped, which happens when the feed's stream is.
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A list and a stream that never yields, holding the guard.
+    struct Following {
+        followed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl AccountLimitsApi for Following {
+        async fn list(&self) -> Result<AccountLimitsList, String> {
+            Ok(list())
+        }
+        async fn account(&self, _account_id: &str) -> Result<AccountLimits, String> {
+            Err("no such account".to_string())
+        }
+        fn events(&self) -> futures::stream::BoxStream<'static, FeedEvent> {
+            self.followed.store(true, Ordering::SeqCst);
+            let guard = Dropped(Arc::clone(&self.dropped));
+            Box::pin(futures::stream::unfold(guard, |guard| async move {
+                std::future::pending::<()>().await;
+                Some((FeedEvent::View(hub(NOW_MS)), guard))
+            }))
+        }
+    }
+
+    let followed = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut vm = common::build_view_model();
+    let now = Arc::new(AtomicI64::new(NOW_MS));
+    vm.set_account_limits_source(AccountLimitsSource {
+        api: Arc::new(Following {
+            followed: Arc::clone(&followed),
+            dropped: Arc::clone(&dropped),
+        }),
+        prefs: Arc::new(MemoryOrder::default()),
+        zone: UTC,
+        clock: fixed_clock(&now),
+    });
+    vm.update(Msg::Key(key(KeyCode::F(7)))).expect("a key");
+    let wait = |flag: Arc<AtomicBool>| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !flag.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        flag.load(Ordering::SeqCst)
+    };
+    assert!(
+        wait(Arc::clone(&followed)).await,
+        "the open page follows the stream"
+    );
+    assert!(!dropped.load(Ordering::SeqCst), "and keeps following it");
+
+    vm.update(Msg::Key(key(KeyCode::Esc))).expect("a key");
+    assert!(!vm.account_limits_open());
+    assert!(wait(dropped).await, "the closed page's stream is dropped");
+}
