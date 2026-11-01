@@ -343,8 +343,11 @@ child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
 exits with the agent's code. A session stop, a closed terminal or a killed
 launcher therefore ends the agent as it did before capture was on by default.
 For the same reason the command-trace shim that the wrapper loads into the agent
-does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
-`STACKABLE_HOOKS_LOG`) is set.
+does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
+set to `1`, `true`, `yes` or `on` turns on the shim's own diagnostics, and
+`STACKABLE_HOOKS_LOG=1` those of its interpose-hook layer. Unset, `0` or any
+other value is silence, and a recorder passes its caller's value (or `0`) to the
+agent explicitly rather than leaving it to inheritance.
 
 A default that cannot be met fails open, as described under
 [Current Implementation Status](#current-implementation-status): the agent

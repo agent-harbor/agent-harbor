@@ -7885,16 +7885,20 @@ pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>
 /// it, and the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
 /// `LD_PRELOAD`. Without a built shim library the socket is still exported
 /// and nothing is preloaded (logged).
+///
+/// The log switches are always passed explicitly, as this recorder's own
+/// value or `0`, never left to inheritance: the PTY spawn
+/// (`ah_recorder::pty`) withholds an inherited `AH_CMDTRACE_LOG` the
+/// recording did not name, so a caller's `0` (every agent in an Agent Harbor
+/// session has it) would reach the agent as unset.
 fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
     let mut env_vars = vec![(
         "AH_CMDTRACE_SOCKET".to_string(),
         socket_path.to_string_lossy().into_owned(),
     )];
-    if env::var_os("AH_CMDTRACE_LOG").is_none() {
-        env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
-    }
-    if env::var_os("STACKABLE_HOOKS_LOG").is_none() {
-        env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+    for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+        let value = env::var(key).unwrap_or_else(|_| "0".into());
+        env_vars.push((key.into(), value));
     }
 
     // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
@@ -7929,6 +7933,67 @@ fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
         shim.into_owned()
     } else {
         format!("{shim}:{existing}")
+    }
+}
+
+#[cfg(test)]
+mod command_trace_shim_env_tests {
+    use super::command_trace_shim_env_vars;
+    use std::path::Path;
+
+    /// Sets (`Some`) or removes (`None`) an environment variable for the
+    /// duration of a test and restores what was there before.
+    struct EnvGuard {
+        key: &'static str,
+        old_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(key: &'static str, value: Option<&str>) -> Self {
+            let old_value = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, old_value }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.old_value.as_ref() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn passed(env_vars: &[(String, String)], key: &str) -> Option<String> {
+        env_vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// The shim log switches reach the recorded agent as explicit entries:
+    /// the PTY spawn (`ah_recorder::pty`) withholds an inherited
+    /// `AH_CMDTRACE_LOG` the recording did not name, which would leave the
+    /// agent to the shim's default instead of the caller's choice (and that
+    /// default was once "log"). A caller inside an Agent Harbor session
+    /// has `AH_CMDTRACE_LOG=0`, and its sub-agent's one-shot answer — the
+    /// caller's result — must not fill with the shim's log; an operator who
+    /// asked for the log with `1` gets it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_shim_log_switches_reach_the_agent_as_the_caller_set_them() {
+        let socket = Path::new("/nonexistent/cmdtrace.sock");
+        for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+            for (caller, agent) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
+                let _guard = EnvGuard::new(key, caller);
+                assert_eq!(
+                    passed(&command_trace_shim_env_vars(socket), key).as_deref(),
+                    Some(agent),
+                    "{key} set to {caller:?} by the caller"
+                );
+            }
+        }
     }
 }
 
