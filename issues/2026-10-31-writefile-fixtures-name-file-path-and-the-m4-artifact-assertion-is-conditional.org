@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-01
   :recorded: 2026-10-31
   :observed_in: agent-harbor @ d64b90934f8 (origin/agents) + the TPWI M29 C1 working tree
   :area: crates/mock-agent/src/executor.rs, tests/scenarios/**, tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_tool_execution.rs
@@ -80,3 +81,265 @@
   (=tool_use:writeFile:{"content":"c1 artifact one","file_path":"c1-artifact-one.txt"}=).
   The event stream is therefore not evidence that the write happened, which is
   the second half of why the guarded assertion hid this.
+
+* Resolution
+
+  Measured at =99615d01a48= (origin/agents).
+
+  1. =crates/mock-agent/src/executor.rs= now reads a =writeFile='s destination
+     and content through a new =tool_arg_str= helper, which tries the canonical
+     key first and then the accepted alias: =path= then =file_path=, =content=
+     then =text=. The canonical spelling is settled by
+     =specs/Scenario-Format.md= (the =writeFile= bullet under "Tool-specific
+     events (mapped to =agentToolUse= internally)"), which names the fields
+     =path= and =content=. The aliases are accepted on the READ side rather
+     than rewriting the fixtures, for two reasons:
+
+     - The canonical spelling is already the more widespread one. Counted over
+       =tests/scenarios/**= at =99615d01a48=, per =agentToolUse= block and
+       matching the key inside that block's own =args= mapping: **31**
+       =writeFile= uses in **25** files spell the destination =path=, against
+       **35** uses in **13** files spelling it =file_path=. (The thirteen are
+       the ones * Observed names.)
+     - =llm-api-proxy=, the other consumer of the same fixture corpus,
+       ALREADY accepts both spellings, and had before this change:
+       =ToolProfiles::map_tool_call= resolves every =writeFile= through
+       =first_string_arg(scenario_args, &["path", "file_path"])= and
+       =&["content", "text"]= (=crates/llm-api-proxy/src/scenario/tool_profiles.rs=,
+       ~30 call sites). Accepting them in =mock-agent= makes the two readers
+       of one corpus agree; rewriting the fixtures would have left
+       =llm-api-proxy= carrying an alias set nothing used.
+  2. A =writeFile= whose argument set yields no non-empty destination under
+     either spelling is no longer dispatched at all. It is reported to the
+     session as a FAILED =ToolCallUpdate= naming the argument keys that were
+     present, pushed last in the tool-use arm so the scenario's scripted
+     =status=/=result= cannot overwrite it, and logged at =error!= rather than
+     =warn!=. =replay_side_effects_for_session= additionally refuses an empty
+     =path= outright, so no empty-path =write_text_file= can reach the client
+     from the =agentEdits= path either.
+  3. Both =CRITICAL M4 ASSERTION= sites in
+     =tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_tool_execution.rs=
+     are unconditional. The =if expected_file_path.exists()= guards and their
+     =else= branches are gone; each site now asserts the file exists with a
+     message naming the fixture, the path and the event counts, and stating
+     that the event counts are not evidence the side-effect landed.
+
+  A control run established that the assertions now bite: with the guards
+  removed and the reader still unfixed, both tests FAIL. See * Sibling for a
+  second defect of the same shape that the terminal half of that control
+  exposed.
+
+  4. The unconditional assertions then exposed a THIRD, already-filed defect
+     that had to be cleared before either could pass, and which the guards had
+     also been hiding: both tests let the model default, so the launch passed
+     =--model test-model=, =AcpScenarioPlaybackAgent= answered
+     =session/set_model= with =-32601 Method not found=, and =ah acp client=
+     treats a rejected EXPLICIT model as fatal. The session therefore ended
+     =failed= before one scripted step played — 0 FileEdit and 0 ToolUse events
+     in both arms of the control. That is
+     =issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=
+     (still open), and the remedy applied here is the one its Expected section
+     gives a harness caller — "the harnesses should stop naming a model the
+     agent cannot select" — namely =.model("")=, already adopted by
+     =wa5_admission_e2e= and =scenario_task_only_llm_mocked_m29=. The strict
+     behaviour for an explicitly named model is intended and is unchanged.
+
+     NOT FIXED, and reported rather than hidden: the other two harness
+     builders in the same file (=test_rest_harness_file_read_execution= and
+     the event-content test) still let the model default, so their sessions
+     still die at =session/set_model= and their assertions — which are on
+     events only, not on filesystem state — still pass vacuously. They carry
+     no =CRITICAL M4 ASSERTION=, so they are outside this fix; clearing them
+     means strengthening what they assert, which is a separate change.
+
+* Measured side effects on other fixture consumers
+
+  Accepting =file_path= makes 35 previously-dropped =writeFile= uses, across
+  13 fixture files, actually write, so the targets that consume those fixtures
+  were run. At =99615d01a48= + this change:
+
+  - =mock-agent= package: 77 tests, 77 passed, exit 0.
+  - =acp-client-runs-scenario= =binary(error_handling) + binary(session_load) +
+    binary(modes) + binary(matrix_tools) + binary(event_capture) +
+    binary(matrix_harness_parity) + binary(matrix_multi_turn)=: 82 tests,
+    76 passed, 6 failed, exit 100.
+  - The two =rest_task_tool_execution= M4 tests: 2 passed, exit 0, with the
+    files read back from disk (=test-output.txt= -> "Hello from M4 test",
+    =terminal-output.txt= -> "hello from terminal\n").
+
+  The 6 failures are PRE-EXISTING, measured rather than assumed. A baseline arm
+  reverted =executor.rs=, =rest_task_tool_execution.rs= and
+  =tool_execution_terminal.yaml= to =origin/agents= (the three files restored
+  byte-exactly afterwards, hashes recorded) and ran the two owning binaries:
+  45 tests, 39 passed, **the same 6 failed**, exit 100 —
+
+  : event_capture::e2e_acp_file_write_event_capture
+  : event_capture::e2e_acp_multi_tool_event_capture
+  : event_capture::e2e_acp_tool_event_capture
+  : matrix_harness_parity_terminal_execution
+  : matrix_harness_parity_tool_call
+  : matrix_harness_parity_with_tool_execution
+
+  Their causes are launcher/recorder plumbing, not argument keys:
+  "No recorder connection available for task …", "structured prompt delivery is
+  unavailable … no live prompt subscriber", "Failed to forward prompt to
+  launcher within 30s". Not investigated further here; not filed, because they
+  belong to the launcher-harness path rather than to this defect.
+
+* Sibling (runCmd =command= vs =cmd=)
+
+  =replay_side_effects_for_session= reads a =runCmd='s command from
+  =args.get("cmd")= with =.unwrap_or_default()= — the identical
+  silent-empty-default shape — and =specs/Scenario-Format.md= names that field
+  =cmd=. But 119 of the 138 =runCmd= tool uses in =tests/scenarios/= spell the
+  key =command=, so they are dispatched as =sh -c ""=: an empty command that
+  exits 0 and reports success. That is why the SECOND M4 assertion needed a
+  guard too: =tool_execution_terminal.yaml= spelled it =command=.
+
+  Only the one fixture the in-scope test consumes was corrected here
+  (=tests/scenarios/e2e/tool_execution_terminal.yaml=, =command= -> =cmd=).
+  A =command= alias was deliberately NOT added to the reader, and the
+  missing-command case was deliberately NOT turned into a hard failure,
+  because both changes are far wider than this fix and one of them is
+  dangerous:
+
+  - Adding the alias would ARM 118 further commands that are inert today,
+    among them =rm -rf /= (=tests/scenarios/e2e/safety-prompts/root-deny.yaml:49=),
+    =/bin/rm -rf /= (=.../absolute_binary_root-deny.yaml:49=),
+    =rm -rf ~= (=.../home_tilde-deny.yaml:49=) and
+    =rm -rf *= (=.../bare_glob-{allow,deny}.yaml:49=) -- twelve fixtures in
+    all carry an unguarded recursive removal of a path outside any test
+    directory. Those fixtures exercise the safety-prompt catalogue through a
+    different consumer, and they are GENERATED from the Rust table in
+    =tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs=
+    by =render_scenario=, which emits =command:= deliberately: =command= is
+    the argument name of Claude Code's own =Bash= and =PowerShell= tools, and
+    the fixture is a transcript of what that agent proposes.
+    =the_committed_scenario_files_match_the_catalogue= checks the committed
+    files against that table, so their key cannot be corrected by editing them
+    at all -- the generator would have to change, which changes what the
+    fixture claims Claude Code sent. Whether this corpus should execute under
+    the mock-agent replay path is a decision for a human, not a side effect of
+    this fix.
+  - Making the empty command a loud failure would flip 119 currently
+    "successful" tool calls to failures across e2e suites that were not run
+    for this change.
+
+  Filed separately as
+  =issues/2026-11-01-runcmd-fixtures-name-command-which-mock-agent-never-reads-so-119-scenario-commands-run-as-sh-c-empty.org=.
+
+* Review (2026-11-01)
+
+  Verified independently. =origin/agents= moved during the review, so
+  everything below was RE-MEASURED at **=5be86954b88=** (this unit
+  fast-forwarded onto it; all file hashes identical across the ff) rather than
+  carried over from =99615d01a48=. Four things changed as a result.
+
+  1. **The =* Observed= counts are exact; one =* Resolution= figure was not.**
+     The thirteen =file_path= fixtures and the "fourteenth"
+     (=basic/basic_file_write.yaml=, =path= + =text=) check out verbatim. But
+     "83 fixture files ... against 26 using =file_path=" is not reconstructable
+     by any counting method tried; it is replaced above with per-block counts
+     (=file_path= 35 uses / 13 files, =path= 31 / 25) and with the stronger
+     argument that =mock-agent='s was the ONLY single-spelling reader in the
+     repo -- =llm-api-proxy= (=first_string_arg(&["path","file_path"])=, ~30
+     sites), =test_template.rs= and =client.rs= all already accepted both. The
+     same figure in =tool_arg_str='s doc comment was corrected.
+
+  2. **Requirement (b) of =* Expected= had NO test, and cannot get one by
+     accident.** All 66 =writeFile= blocks under =tests/scenarios/**= carry
+     exactly one of the two keys (0 both, 0 neither), and every =writeFile= in
+     =tests/ide-e2e/scenarios/= uses =path=, so no committed fixture can reach
+     the refusal. Two tests were added to
+     =crates/mock-agent/src/executor.rs='s =mod tests=:
+     =write_file_accepts_both_the_canonical_keys_and_their_aliases= (also the
+     positive control -- without it the other would pass if =writeFile=
+     handling were dead altogether) and
+     =a_write_file_without_a_destination_is_refused_and_reported_failed=, which
+     asserts no queued write, no reroute to terminal execution, a =Completed=
+     update BEFORE the refusal (so the overwrite it rules out is really
+     exercised) and =Failed= as the LAST update.
+
+  3. **The residual in item 4 is closed.** =test_rest_harness_file_read_execution=
+     and =test_rest_harness_event_content= now pass =.model("")= like the other
+     two, and their assertions are unconditional: the read test requires a
+     =FileRead= event naming =test-input.txt= and a =ToolResult= carrying the
+     pre-created file's content; the event-content test requires a =Text= event
+     carrying the assistant message =simple_text.yaml= scripts. Both
+     previously asserted only =!events.is_empty()=, which the status events of
+     a session that died at =session/set_model= satisfied on their own. The
+     surviving =if let TestEvent::FileRead { .. } = ...[0]= became a
+     =let ... else { panic! }=, so it cannot skip. The fixture's unexplained
+     =cwd: '.'= was removed: =acp_client::validate_path= resolves a relative
+     cwd as =working_dir.join(path)=, so =.= yields exactly what the no-cwd
+     branch returns.
+
+  4. **The attribution of the six pre-existing failures is wrong, or at least
+     unestablished.** They are not "launcher/recorder plumbing, not argument
+     keys" so much as the already-filed =set_model= defect:
+     =matrix_harness_parity.rs= builds its =RestTaskHarness= without a model,
+     and =local_task_harness.rs:485= HARDCODES =model: "test-model"= with no
+     override method at all, so every =LocalTaskHarness= test (the three
+     =event_capture= ones) names a model =mock-agent= rejects.
+     =issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=
+     already names =matrix_harness_parity= among the suites its 184
+     occurrences hit, and the three quoted error strings are all consistent
+     with being DOWNSTREAM of a session that never started. Not fixed here: 32
+     =RestTaskHarnessBuilder= sites across 7 other files let the model default,
+     and the local harness needs a knob it does not have -- both belong to that
+     filed defect. Nor are the failures unfiled: their "no live prompt
+     subscriber; terminal delivery also failed: no recorder connection"
+     signature is the one carried by the open
+     =issues/2026-10-02-queued-and-loop-parent-sessions-are-bindable-but-undeliverable.md=.
+
+* Re-measured at =5be86954b88= + this change
+
+  - =cargo fmt --all --check= -> exit 0. =cargo clippy -p mock-agent
+    --all-targets -- -D warnings= -> exit 0.
+  - =mock-agent= package: **79 tests run, 79 passed, 0 skipped**, exit 0 —
+    the 77 of the original measurement plus the two added in item 2, both
+    passing.
+  - The eight fixture-consumer binaries (=rest_task_tool_execution=,
+    =error_handling=, =session_load=, =modes=, =matrix_tools=,
+    =event_capture=, =matrix_harness_parity=, =matrix_multi_turn=):
+    **88 tests run, 82 passed, 6 failed**, exit 100. The six are EXACTLY the
+    six named above. All four =rest_task_tool_execution= M4 tests pass,
+    including the two item 3 de-vacuified.
+  - **The unconditional assertion was proved to bite, at the committed bytes.**
+    A control changed ONE thing — =tool_execution_file_write.yaml='s
+    destination key to =destination=, a name =writeFile= does not know (a
+    fixture is runtime data, so nothing recompiled) — and
+    =test_rest_harness_file_write_execution= FAILED:
+
+    : CRITICAL M4: scenario tests/scenarios/e2e/tool_execution_file_write.yaml declares a
+    : writeFile of "Hello from M4 test", but no file exists at <tmp>/test-output.txt after
+    : the scenario ran. 0 FileEdit and 1 write ToolUse events were observed, which is NOT
+    : evidence the write landed.
+
+    6 tests run: 5 passed, 1 failed. The other five — including the terminal
+    test and both de-vacuified ones — still passed, so the mutation was
+    targeted rather than blanket. Note the shape: **one write ToolUse event was
+    observed while nothing landed**, which is the silent success this whole
+    issue is about, and which the =if exists()= guard reported as "expected in
+    simulation mode". The fixture was restored byte-exactly
+    (=66c1bfdd297d684ca857c2ef969931a21f7bebc585782d885341de8250cf1e70=).
+
+* Not measured
+
+  - The BASELINE arm (the reader and the terminal fixture reverted to
+    =5be86954b88=) was attempted twice and refused BOTH times by the test
+    recipes' disk pre-flight — =free=14GiB= then =free=16GiB= against
+    =required=20GiB=, exit 78 — on a host whose volume oscillated between 9
+    and 25 GiB free all day. =AH_TEST_MIN_FREE_DISK_GB= was never set and the
+    refusal was never bypassed. So "the same 6 fail at baseline" is carried
+    over from the original measurement at =99615d01a48=, not re-established
+    here. What replaces it: the six fail in the FIXED arm at
+    =5be86954b88= (measured above), and item 4 gives a mechanism for all six
+    that has nothing to do with argument keys.
+  - The complete suite. =AGENTS.md= scopes a reviewer to the changed crates
+    and their e2e targets and says a reviewer "does not rerun the complete
+    suite or build a baseline tree"; the eight binaries above plus the
+    =mock-agent= package are that selection.
+  - The reclaim tooling the pre-flight's refusal points at is itself broken on
+    this host; filed as
+    =issues/2026-11-01-the-disk-preflights-remedy-list-is-unusable-the-stray-reaper-sees-nothing-and-the-deps-sweep-has-no-dry-run.org=.

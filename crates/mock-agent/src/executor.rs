@@ -1717,20 +1717,52 @@ fn actions_to_notifications(
                 // Route writeFile tool uses to file_writes so they are
                 // executed via conn.write_text_file() in replay_side_effects.
                 // Other tools (e.g. runCmd) go to tool_runs for terminal execution.
+                // `writeFile` with no resolvable destination: refused here rather
+                // than dispatched. Reported to the session as a failed tool call
+                // once the standard notifications for this tool use have been
+                // emitted (see the push at the end of this arm).
+                let mut write_dest_error: Option<String> = None;
                 if tool.tool_name == "writeFile" {
+                    // Canonical keys per `specs/Scenario-Format.md`; the aliases are
+                    // accepted for the reasons documented on `tool_arg_str`.
+                    // The destination must be a NON-EMPTY string: an empty one
+                    // cannot be resolved by the client and is the silent failure
+                    // this guard exists to stop. `content` carries no such
+                    // requirement — an empty one writes an empty file.
                     let path =
-                        tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        tool_arg_str(&tool.args, "path", &["file_path"]).filter(|p| !p.is_empty());
                     let content =
-                        tool.args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let line_count =
-                        content.as_deref().map(|c| c.lines().count() as u32).unwrap_or(0);
-                    file_writes.push(FileEditSpec {
-                        path,
-                        content,
-                        mode: Some("create".to_string()),
-                        lines_added: line_count,
-                        lines_removed: 0,
-                    });
+                        tool_arg_str(&tool.args, "content", &["text"]).map(|s| s.to_string());
+                    match path {
+                        Some(path) => {
+                            let line_count =
+                                content.as_deref().map(|c| c.lines().count() as u32).unwrap_or(0);
+                            file_writes.push(FileEditSpec {
+                                path: path.to_string(),
+                                content,
+                                mode: Some("create".to_string()),
+                                lines_added: line_count,
+                                lines_removed: 0,
+                            });
+                        }
+                        None => {
+                            // Do NOT queue a write with an empty path. That is the
+                            // defect this guard removes: the empty path failed inside
+                            // the ACP client, was only `warn!`-logged, and left the
+                            // session reporting success for a write that never
+                            // happened. An unusable argument set is a tool error.
+                            let mut keys: Vec<&str> =
+                                tool.args.keys().map(|k| k.as_str()).collect();
+                            keys.sort_unstable();
+                            write_dest_error = Some(format!(
+                                "writeFile has no usable destination: expected a non-empty \
+                                 string under `path` (or its accepted alias `file_path`), \
+                                 but the argument set is [{}]. See \
+                                 specs/Scenario-Format.md for writeFile's fields.",
+                                keys.join(", ")
+                            ));
+                        }
+                    }
                 } else {
                     tool_runs.push(ToolReplay {
                         id: id.0.to_string(),
@@ -1884,6 +1916,46 @@ fn actions_to_notifications(
                             meta: action.meta.as_ref().map(yaml_to_json),
                         });
                     }
+                }
+
+                // A `writeFile` we could not dispatch is surfaced as a FAILED tool
+                // call, last, so it is not overwritten by the scenario's scripted
+                // `status`/`result` above. It must reach the session rather than
+                // only the log: the previous behaviour (an empty-path write that
+                // `replay_side_effects` `warn!`-logged) left both the event stream
+                // and the session status claiming success, which is precisely how a
+                // mis-keyed fixture went unnoticed.
+                if let Some(message) = write_dest_error {
+                    tracing::error!(
+                        tool_call_id = %id.0,
+                        tool = %tool.tool_name,
+                        "{}",
+                        message
+                    );
+                    notifications.push(SessionNotification {
+                        session_id: session_id.clone(),
+                        update: SessionUpdate::ToolCallUpdate(
+                            agent_client_protocol_schema::ToolCallUpdate {
+                                id: id.clone(),
+                                fields: agent_client_protocol_schema::ToolCallUpdateFields {
+                                    status: Some(
+                                        agent_client_protocol_schema::ToolCallStatus::Failed,
+                                    ),
+                                    content: Some(vec![ToolCallContent::Content {
+                                        content: ContentBlock::Text(TextContent {
+                                            annotations: None,
+                                            text: message.clone(),
+                                            meta: None,
+                                        }),
+                                    }]),
+                                    raw_output: Some(serde_json::json!({ "error": message })),
+                                    ..Default::default()
+                                },
+                                meta: action.meta.as_ref().map(yaml_to_json),
+                            },
+                        ),
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    });
                 }
 
                 None
@@ -2225,6 +2297,54 @@ fn extract_tool_call_key(tool: &ToolUseData, seq: usize) -> String {
         return id.to_string();
     }
     format!("{}-{}", tool.tool_name, seq)
+}
+
+/// Read a string tool argument, accepting the canonical key first and then the
+/// documented aliases, in order.
+///
+/// # Why two spellings are accepted
+///
+/// `specs/Scenario-Format.md` is the governing spec for the scenario format,
+/// and its `writeFile` bullet (§ "Tool-specific events (mapped to
+/// `agentToolUse` internally)") names the fields as `path` and `content`.
+/// Those are therefore the canonical keys, and this helper prefers them.
+///
+/// Many checked-in fixtures nevertheless spell them `file_path` and `text` —
+/// the names Anthropic's `Write` tool uses — because scenario authors
+/// transcribed real agent traffic. `mock-agent` read only the canonical keys
+/// and fell back to the empty string, so those writes were dispatched with no
+/// destination, rejected inside the ACP client, and only `warn!`-logged. The
+/// fix is on the read side rather than in the fixtures, for two reasons.
+/// The canonical spelling is already the more widespread one: counted over
+/// `tests/scenarios/**` at `99615d01a48`, per `agentToolUse` block, 31
+/// `writeFile` uses in 25 files spell the destination `path` against 35 uses
+/// in 13 files spelling it `file_path`. And `llm-api-proxy` — the other
+/// consumer of the same fixtures — already accepts both spellings, through
+/// `ToolProfiles::first_string_arg(scenario_args, &["path", "file_path"])`
+/// and `&["content", "text"]` (`crates/llm-api-proxy/src/scenario/
+/// tool_profiles.rs`), so accepting them here makes the two readers agree
+/// rather than inventing a new rule. See
+/// `issues/2026-10-31-writefile-fixtures-name-file-path-and-the-m4-artifact-assertion-is-conditional.org`.
+///
+/// Returning `None` — rather than defaulting to `""` — is the other half of
+/// the fix: a caller that needs a destination can then refuse loudly instead
+/// of dispatching an unusable one. A non-string value (for example
+/// `file_path: 12345`) is also `None`, because it is no more usable than an
+/// absent key.
+///
+/// An EMPTY string is returned as `Some("")`, because emptiness means
+/// different things per argument: `content: ''` is a legitimate request to
+/// write an empty file, while an empty destination is not usable at all. The
+/// destination's caller therefore adds its own non-empty requirement rather
+/// than this helper imposing one on every argument.
+fn tool_arg_str<'a>(
+    args: &'a HashMap<String, serde_yaml::Value>,
+    canonical: &str,
+    aliases: &[&str],
+) -> Option<&'a str> {
+    std::iter::once(canonical)
+        .chain(aliases.iter().copied())
+        .find_map(|key| args.get(key).and_then(|v| v.as_str()))
 }
 
 fn map_tool_status(status: Option<&str>, default: ToolCallStatus) -> ToolCallStatus {
@@ -2621,6 +2741,19 @@ impl ScenarioAgent {
 
         // File writes (send write_text_file for agent edits)
         for edit in &transcript.file_writes {
+            // Defence in depth. `actions_to_notifications` now refuses to queue a
+            // destination-less `writeFile`, but `agentEdits` also feeds this list
+            // from a typed `path` that a fixture could still leave empty. An
+            // empty path cannot be resolved by the client's `validate_path`, so
+            // dispatching it would only produce the silent `warn!` below. Refuse
+            // at `error!` instead of sending a request that cannot succeed.
+            if edit.path.is_empty() {
+                tracing::error!(
+                    "refusing a file write with an empty destination path; \
+                     the scenario's file-edit entry has no `path`"
+                );
+                continue;
+            }
             // Use content from scenario if available, otherwise generate default content
             let content = edit.content.clone().unwrap_or_else(|| {
                 format!(
@@ -3099,5 +3232,133 @@ mod tests {
             "assistant output must remain after terminal execution; log={} ({log_size} bytes)",
             log_path.display()
         );
+    }
+
+    /// Build one scheduled `agentToolUse` from the YAML an `args:` mapping
+    /// would hold, scripting `status: ok` and a `result` so the tests below
+    /// prove the refusal survives a fixture that claims success.
+    fn scheduled_write_file(args_yaml: &str) -> ScheduledAcpAction {
+        ScheduledAcpAction {
+            at_ms: 0,
+            action: AcpAction::UpdateToolUse {
+                tool: ToolUseData {
+                    tool_name: "writeFile".to_string(),
+                    args: serde_yaml::from_str(args_yaml).expect("parse writeFile args"),
+                    tool_call_id: Some("wf-1".to_string()),
+                    progress: None,
+                    result: Some(serde_yaml::Value::String("File created".to_string())),
+                    status: Some("ok".to_string()),
+                    tool_execution: None,
+                    meta: None,
+                },
+            },
+            meta: None,
+        }
+    }
+
+    /// The canonical spelling and the accepted aliases must reach the same
+    /// queued write.
+    ///
+    /// This is the positive control for
+    /// `a_write_file_without_a_destination_is_refused_and_reported_failed`
+    /// below: without it, that test would also pass if `writeFile` handling
+    /// were dead altogether and nothing were ever queued. See
+    /// `issues/2026-10-31-writefile-fixtures-name-file-path-and-the-m4-artifact-assertion-is-conditional.org`.
+    #[test]
+    fn write_file_accepts_both_the_canonical_keys_and_their_aliases() {
+        let session_id = SessionId(Arc::from("write-keys"));
+
+        for (label, args_yaml) in [
+            ("canonical", "path: out.txt\ncontent: hello"),
+            ("aliases", "file_path: out.txt\ntext: hello"),
+            ("mixed", "file_path: out.txt\ncontent: hello"),
+        ] {
+            let result = actions_to_notifications(&session_id, &[scheduled_write_file(args_yaml)]);
+
+            assert_eq!(
+                result.file_writes.len(),
+                1,
+                "{label}: one writeFile must queue exactly one write, got {:?}",
+                result.file_writes
+            );
+            assert_eq!(
+                result.file_writes[0].path, "out.txt",
+                "{label}: the destination must be read from either spelling"
+            );
+            assert_eq!(
+                result.file_writes[0].content.as_deref(),
+                Some("hello"),
+                "{label}: the content must be read from either spelling; reading \
+                 neither is how a fixture's write landed with mock-agent's \
+                 generated placeholder instead of the scripted text"
+            );
+        }
+    }
+
+    /// A `writeFile` with no usable destination must not be dispatched, and
+    /// must be reported to the session as a FAILED tool call.
+    ///
+    /// Both halves matter, and the previous behaviour had neither: the write
+    /// was queued with an empty path, failed inside the ACP client, was only
+    /// `warn!`-logged, and left the event stream and the session status both
+    /// claiming success. That is exactly how 13 mis-keyed fixtures went
+    /// unnoticed.
+    ///
+    /// The ordering assertion is the subtle half. The scenario here scripts
+    /// `status: ok` and a `result`, which the tool-use arm emits as a
+    /// `Completed` `ToolCallUpdate`. The refusal is pushed AFTER those, so a
+    /// client that applies updates in order ends on `Failed`. If the refusal
+    /// were pushed earlier, a fixture claiming success would overwrite it and
+    /// the defect would be silent again.
+    #[test]
+    fn a_write_file_without_a_destination_is_refused_and_reported_failed() {
+        let session_id = SessionId(Arc::from("write-no-dest"));
+
+        // `destination` is not a key `writeFile` knows; an empty `path` and a
+        // non-string `path` are the other two ways a fixture reaches this arm.
+        for args_yaml in [
+            "destination: out.txt\ncontent: hello",
+            "path: ''\ncontent: hello",
+            "path: 12345\ncontent: hello",
+        ] {
+            let result = actions_to_notifications(&session_id, &[scheduled_write_file(args_yaml)]);
+
+            assert!(
+                result.file_writes.is_empty(),
+                "args {args_yaml:?}: no write may be queued without a destination, \
+                 got {:?}",
+                result.file_writes
+            );
+            assert!(
+                result.tool_runs.is_empty(),
+                "args {args_yaml:?}: a writeFile must never be rerouted to terminal \
+                 execution, got {:?}",
+                result.tool_runs.iter().map(|run| &run.tool.tool_name).collect::<Vec<_>>()
+            );
+
+            let statuses: Vec<Option<ToolCallStatus>> = result
+                .notifications
+                .iter()
+                .filter_map(|notification| match &notification.update {
+                    SessionUpdate::ToolCallUpdate(update) => Some(update.fields.status),
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(
+                statuses.last().copied().flatten(),
+                Some(ToolCallStatus::Failed),
+                "args {args_yaml:?}: the LAST ToolCallUpdate must be Failed so the \
+                 fixture's scripted `status: ok` cannot overwrite the refusal; \
+                 the sequence was {statuses:?}"
+            );
+            assert!(
+                statuses.contains(&Some(ToolCallStatus::Completed)),
+                "args {args_yaml:?}: this fixture scripts `status: ok`, so a \
+                 Completed update must precede the refusal — otherwise this test \
+                 is not exercising the overwrite it exists to rule out; the \
+                 sequence was {statuses:?}"
+            );
+        }
     }
 }
