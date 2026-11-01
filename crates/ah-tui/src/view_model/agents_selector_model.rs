@@ -2130,7 +2130,57 @@ impl ViewModel {
                 let task_id_for_sessions = task_id.clone();
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
+                // Self-Hosted-Fleet M14: a Fleet choice naming a connected
+                // server is created on that server by the daemon
+                // (`LaunchTask`), with no local workspace or multiplexer
+                // pane: the session runs on the fleet.
+                let launches_on_fleet =
+                    params.fleet().and_then(ah_core::fleet_target::FleetTarget::parse).is_some();
+
                 tokio::spawn(async move {
+                    if launches_on_fleet {
+                        let launch_result = task_manager_for_events.launch_task(params).await;
+                        match &launch_result {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                ..
+                            } => {
+                                debug!("Task launched on the fleet: {:?}", session_ids);
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.set_arena_session_ids(session_ids);
+                                    for sid in session_ids {
+                                        task_card.process_task_event_for_session(
+                                            sid,
+                                            SessionEvent::Status {
+                                                status: TaskState::Running,
+                                                ts: chrono::Utc::now(),
+                                            },
+                                            &settings_for_events,
+                                        );
+                                    }
+                                }
+                                let _ = ui_tx.send(Msg::TaskSessionsUpdated {
+                                    task_id: task_id_for_sessions.clone(),
+                                    session_ids: session_ids.clone(),
+                                });
+                            }
+                            ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                                tracing::warn!(%error, "the fleet launch failed");
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.process_task_event_for_session(
+                                        &task_id_for_sessions,
+                                        SessionEvent::Status {
+                                            status: TaskState::Failed,
+                                            ts: chrono::Utc::now(),
+                                        },
+                                        &settings_for_events,
+                                    );
+                                }
+                            }
+                        }
+                        broadcast_dirty_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
                     // M13d (N4d): drive the daemon's `PrepareWorkspace`
                     // RPC ahead of the launcher so the daemon owns the
                     // workspace contract. The returned `cleanup_token`
@@ -4719,6 +4769,11 @@ pub struct ViewModel {
     /// from the broadcast channel would not trigger a redraw until the next
     /// user interaction.
     broadcast_events_dirty: Arc<AtomicBool>,
+    /// The launch options' Fleet choices (Self-Hosted-Fleet M14,
+    /// `ah_core::fleet_target`): `default` (this machine), then each
+    /// connected server of the daemon and each of its executors. Read from the
+    /// task manager when the dashboard loads.
+    pub fleet_choices: Vec<String>,
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
@@ -5404,6 +5459,7 @@ impl ViewModel {
             needs_full_clear: false,
             task_events_dirty: false,
             broadcast_events_dirty: Arc::new(AtomicBool::new(false)),
+            fleet_choices: vec![ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string()],
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
@@ -6396,11 +6452,19 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 27 is "Fleet"
+                                    // Index 27 is "Fleet": this machine, or a
+                                    // connected server (and one of its
+                                    // executors) the daemon creates the task
+                                    // on (Self-Hosted-Fleet M14).
                                     27 => {
+                                        let options = self.fleet_choices.clone();
+                                        let selected_index = options
+                                            .iter()
+                                            .position(|choice| *choice == view_model.config.fleet)
+                                            .unwrap_or(0);
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
-                                            options: vec!["default".to_string()], // TODO: add actual fleet options
-                                            selected_index: 0,
+                                            options,
+                                            selected_index,
                                             option_index: view_model.selected_option_index,
                                         });
                                         self.exit_confirmation_armed = false;
@@ -11740,6 +11804,14 @@ impl ViewModel {
 
     /// Load initial tasks from the TaskManager
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
+        // Self-Hosted-Fleet M14: the Fleet choices the launch options offer.
+        let mut fleet_choices = self.task_manager.fleet_target_choices().await;
+        if fleet_choices.first().map(String::as_str)
+            != Some(ah_core::fleet_target::LOCAL_FLEET_CHOICE)
+        {
+            fleet_choices.insert(0, ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string());
+        }
+        self.fleet_choices = fleet_choices;
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
         // Get set of known repository IDs from catalog for missing repo detection

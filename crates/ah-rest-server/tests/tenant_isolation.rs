@@ -5591,6 +5591,125 @@ async fn test_executor_inventory_reports_the_session_root_label() {
     handle.abort();
 }
 
+/// Self-Hosted-Fleet M14: the executor summary of a single-user server with
+/// BYO executors enabled counts a live enrolled executor its in-memory host
+/// registry does not hold — the gateway lease and issued SVID an enrollment
+/// leaves in the database when the fleet gateway is another process (or the
+/// registry has not caught up) — under the OS its `os.*` feature advertises,
+/// as the inventory lists it. Before M14 the fold-in ran only on a
+/// multi-tenant platform, so this executor was listed and never counted.
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_summary_counts_gateway_leased_executor_in_single_user_mode() {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    use ah_rest_server::fleet_assignment::HostRegistry as _;
+
+    let mut log = TestLog::new("single-user-executor-summary");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let summary = |label: &'static str| {
+        let base_url = base_url.clone();
+        async move {
+            let response = Client::new()
+                .get(format!("{base_url}/api/v1/executors/summary"))
+                .bearer_auth(create_jwt_token(Some(DEFAULT_TENANT_ID)))
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("{label} summary: {error}"));
+            assert_eq!(response.status().as_u16(), 200, "{label}");
+            response.json::<serde_json::Value>().await.expect("summary json")
+        }
+    };
+    let before = summary("before").await;
+    log.record(format!("before: {before}"));
+
+    let executor_id = "m14-single-user-enrolled";
+    let now = chrono::Utc::now().timestamp();
+    ServerNodeStore::new(state.db.pool())
+        .register("gateway-m14", "test", "internal-gateway-m14")
+        .await
+        .expect("register gateway node");
+    IssuedSvidStore::new(state.db.pool())
+        .record_issued(&IssuedSvidRow {
+            serial_hex: "m14a".to_string(),
+            tenant: DEFAULT_TENANT_ID.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+        })
+        .await
+        .expect("record active executor SVID");
+    ExecutorGatewayStore::new(state.db.pool())
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            executor_id,
+            DEFAULT_TENANT_ID,
+            "gateway-m14",
+            300,
+            "m14a",
+        )
+        .await
+        .expect("claim authorized executor gateway");
+    let os_feature = FeatureDescriptor {
+        name: FeatureName::new("os.linux").expect("feature name"),
+        version: "1.0.0".to_string(),
+        attributes: std::collections::BTreeMap::from([
+            ("family".to_string(), serde_json::json!("linux")),
+            ("arch".to_string(), serde_json::json!("x86_64")),
+        ]),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    };
+    ah_local_db::ExecutorFeaturesStore::new(state.db.pool())
+        .replace_features_for_org(executor_id, DEFAULT_TENANT_ID, &[os_feature])
+        .await
+        .expect("record the Hello's feature inventory");
+    assert!(
+        state.host_registry.get_host(executor_id).is_none(),
+        "the executor is known only from its lease"
+    );
+
+    let after = summary("after").await;
+    log.record(format!("after: {after}"));
+    let count = |value: &serde_json::Value, pointer: &str| {
+        value.pointer(pointer).and_then(serde_json::Value::as_u64).unwrap_or(0)
+    };
+    assert_eq!(
+        count(&after, "/total"),
+        count(&before, "/total") + 1,
+        "{before} -> {after}"
+    );
+    assert_eq!(
+        count(&after, "/available"),
+        count(&before, "/available") + 1,
+        "{before} -> {after}"
+    );
+    assert_eq!(
+        count(&after, "/byOs/linux/total"),
+        count(&before, "/byOs/linux/total") + 1,
+        "counted under the OS it advertises: {before} -> {after}"
+    );
+
+    handle.abort();
+}
+
 /// Verifies that task creation cannot assign an executor owned by another tenant.
 ///
 /// The task creation endpoint is the authorization boundary that feeds the fleet

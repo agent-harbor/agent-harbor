@@ -89,6 +89,8 @@ import type {
   DraftTask,
   DraftUpdate,
   ExecutorSummaryResponse,
+  FleetExecutorsResponse,
+  FleetServersResponse,
   ExecutorUsageData,
   ExtraInfo,
   ExtrasListResponse,
@@ -3016,6 +3018,23 @@ export class ApiClient {
    */
   async getExecutorSummary(): Promise<ExecutorSummaryResponse> {
     return this.request('/executors/summary');
+  }
+
+  /**
+   * Lists the local daemon's connected servers (Self-Hosted-Fleet M14): the
+   * fleet targets a new task may name. Empty on a server connected to no
+   * other.
+   */
+  async listFleetServers(): Promise<FleetServersResponse> {
+    return this.request('/fleet/servers');
+  }
+
+  /**
+   * Lists the executors of the connected server `name`, read by the local
+   * daemon over its connection (Self-Hosted-Fleet M14).
+   */
+  async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
+    return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
   }
 
   /**

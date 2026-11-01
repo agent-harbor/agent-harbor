@@ -807,6 +807,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // the device daemon's sync worker (started beside the scheduler) and
     // served by the REST list and stream as `sync_status`. Empty in a server.
     let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
+    // Self-Hosted-Fleet M14: the REST API's view of the connected servers
+    // (the local WebUI's fleet target and executor picker, and a task
+    // created on a server through this daemon). The upstream broker starts
+    // after the REST server and is installed into this shared handle then.
+    let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -1351,6 +1356,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             account_limits_hub: account_limits_scheduler
                 .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
+            fleet_upstream: fleet_upstream.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2542,6 +2548,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // `ah session attach` with no `--server`, through the same transport an
     // attach with `--server` uses, with the server's pooled credential.
     upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
+    // so the local WebUI launches on the fleet through this daemon.
+    fleet_upstream.install(Arc::new(upstream.clone()));
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -3114,6 +3123,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             "background credential sync driver stopped on daemon exit"
         );
     }
+    fleet_upstream.uninstall();
     if let Some(handle) = account_limits_sync_handle {
         handle.shutdown().await;
         debug!("account limits sync worker stopped on daemon exit");

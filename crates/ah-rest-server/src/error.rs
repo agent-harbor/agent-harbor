@@ -255,6 +255,21 @@ pub enum ServerError {
         /// Why it cannot serve the request now.
         detail: String,
     },
+
+    /// A connected server refused what the daemon relayed to it
+    /// (Self-Hosted-Fleet M14, [`crate::fleet_upstream`]): its status and
+    /// problem document are relayed, the detail prefixed with the server's
+    /// catalog name, so a placement refusal (`409`, with its
+    /// `connectedExecutors`) reaches the local WebUI as the server said it.
+    #[error("the connected server '{server}' answered {status}: {}", problem.detail)]
+    UpstreamRefused {
+        /// The catalog name.
+        server: String,
+        /// The server's HTTP status.
+        status: u16,
+        /// The server's problem document.
+        problem: Box<ah_rest_api_contract::ProblemDetails>,
+    },
 }
 
 /// The `422` body for [`ServerError::AdmissionRefused`].
@@ -644,6 +659,23 @@ impl ServerError {
                 .filter(|(_, values)| !values.is_empty())
                 .map(|(key, values)| (key.to_string(), values.clone()))
                 .collect(),
+            },
+            ServerError::UpstreamRefused {
+                server,
+                status,
+                problem,
+            } => ProblemDetails {
+                problem_type: problem.problem_type.clone(),
+                title: problem.title.clone(),
+                // A status outside the error range is not relayed as-is: the
+                // daemon's request failed whatever the server sent.
+                status: Some(if (400..=599).contains(status) {
+                    *status
+                } else {
+                    StatusCode::BAD_GATEWAY.as_u16()
+                }),
+                detail: format!("{server}: {}", problem.detail),
+                errors: problem.errors.clone(),
             },
             // The real body is rendered by `IntoResponse` below, which carries
             // the unmet list as data rather than as prose.

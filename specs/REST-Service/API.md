@@ -3423,6 +3423,30 @@ Endpoints for querying registered executor hosts and fleet availability.
   - `status`: Filter by status (`available`, `busy`, `offline`)
 
 - `GET /api/v1/executors/summary` → Per-OS executor counts for dashboard display.
+  Wherever BYO executors are enabled (a hosted deployment, a single-user
+  `ah server start` hub) it also counts each live enrolled executor (an active
+  gateway lease) not already in the host registry, as available, under the OS
+  its `os.*` feature advertises (`unknown` without one) — the executors
+  `GET /api/v1/executors` lists (Self-Hosted-Fleet M14).
+
+- `GET /api/v1/fleet/servers` → The local daemon's connected servers
+  (Self-Hosted-Fleet M14): `{"servers": [{"name", "url", "state"}]}`, `state`
+  one of `connecting`, `online`, `offline`. Empty on a server connected to no
+  other.
+
+- `GET /api/v1/fleet/servers/{name}/executors` → The connected server
+  `name`'s `GET /api/v1/executors` response, read by the daemon over its
+  connection with the catalog entry's credential. `404` for an unknown name,
+  `503` while the server is not reachable, otherwise the server's own error.
+
+  A task created with the label `agentHarbor.server: <name>`
+  (`POST /api/v1/tasks`) is created on that connected server instead of here:
+  the label is removed, the rest of the request (including
+  `agentHarbor.executorId` and `requires`) is sent as is, and the server's
+  answer is returned with `origins: [{"sessionId", "server", "executorId"}]`.
+  A server holding no connections refuses such a task with `400`. A task that
+  names no repository, no `workspace_path` and no starting point runs in a
+  scratch workspace created for it.
 
   Response `200 OK`:
 

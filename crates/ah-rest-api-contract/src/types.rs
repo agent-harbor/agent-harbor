@@ -2984,6 +2984,12 @@ pub struct CreateTaskResponse {
     /// `None` when the creation time is not available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// Where each session runs, for a task a daemon created on one of its
+    /// connected servers (Self-Hosted-Fleet M14): that server's catalog name
+    /// and the executor it placed the session on. Empty for a task this
+    /// server runs or places itself, whose clients already know the server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<crate::fleet_servers::SessionOrigin>,
 }
 
 /// Links for task/session resources

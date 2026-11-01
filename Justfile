@@ -2472,6 +2472,26 @@ test-tpwi-m22-browser-e2e:
     "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=tpwi-m22/playwright.config.ts
 
+# Self-Hosted-Fleet M14: the local WebUI's fleet launch
+# (test_workstation_launches_on_chosen_fleet_executor) and the OSS guard on
+# hosted-only routes (test_oss_hides_hosted_routes), in a real browser against
+# real `ah` binaries — an `ah server start` hub, `ah server enrollment-agent`
+# executors and a workstation `ah daemon serve` serving the CSR WebUI build
+# (shf-m14/fleet-harness.ts). No mock server and no dev server. Builds the
+# `ah` binary, the WebUI libraries and the CSR WebUI first, so the run never
+# exercises stale artifacts. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:

@@ -2607,6 +2607,120 @@ const INVALID_SESSION_ID_PLACEHOLDER: &str = "__invalid_session_id__";
 /// Kept as a local helper (rather than importing the equivalent from
 /// `ah_rest_server::ahr_events`) so the in-VM daemon does not have to pull
 /// the REST server crate into its runtime graph solely for a validator.
+/// Create the scratch workspace of a session the hub names no working
+/// directory for ([`ah_core::scratch_workspace`]): `<scratch root>/<session>`
+/// owned by this daemon's account, or, for a session that drops to another
+/// account, under that account's own data directory
+/// (`~/.local/share/agent-harbor/scratch-workspaces/<session>`), created
+/// through the same drop-privs wrapper the agent runs under so the agent
+/// owns it.
+async fn create_executor_scratch_workspace(
+    session_id: &str,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<PathBuf, PullRpcError> {
+    let Some(target) = drop_target else {
+        let root = ah_core::scratch_workspace::scratch_workspaces_root();
+        return ah_core::scratch_workspace::create_scratch_workspace(&root, session_id).map_err(
+            |err| {
+                PullRpcError::internal(format!(
+                    "create a scratch workspace for session '{session_id}' under {}: {err}",
+                    root.display()
+                ))
+            },
+        );
+    };
+    if !is_safe_session_id_component(session_id) {
+        return Err(PullRpcError::bad_request(format!(
+            "session id '{session_id}' is not a safe path component"
+        )));
+    }
+    let home = match target {
+        AgentPrivilegeWrapper::DirectDrop { home, .. }
+        | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+    };
+    let path = home.join(".local/share/agent-harbor/scratch-workspaces").join(session_id);
+    let child_command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "umask 077; mkdir -p -- \"$1\"".to_string(),
+        "ah-create-scratch-workspace".to_string(),
+        path.display().to_string(),
+    ];
+    let (program, args) = drop_privs_command_for(target, child_command);
+    let output = tokio::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "spawn the scratch workspace creation through drop-privs-exec: {err}"
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(PullRpcError::internal(format!(
+            "create the scratch workspace {} as the session account failed ({}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(path)
+}
+
+/// The recorder socket a session this executor runs listens on, so the
+/// terminal attach the daemon serves on its fleet connection reaches it
+/// (`crate::agent::enroll::executor_session_socket_path`, the path the attach
+/// stream looks up).
+///
+/// `None` — the session runs without an attach socket, and an attach is
+/// answered "no session here" — when no socket directory is known, when the
+/// directory cannot be created owner-only, or when the path would not fit a
+/// Unix socket address (`sun_path`, 104 bytes on macOS, 108 on Linux): a
+/// socket the recorder could not bind would fail the whole session, and
+/// attach is not worth that.
+fn attachable_session_socket(session_id: &str) -> Option<PathBuf> {
+    /// The smaller of the platforms' `sun_path` sizes, less its terminator.
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+    let path = crate::agent::enroll::executor_session_socket_path(session_id)?;
+    if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            path = %path.display(),
+            "the session's attach socket path is too long for a Unix socket; \
+             the session runs without one and cannot be attached to"
+        );
+        return None;
+    }
+    let dir = path.parent()?;
+    let created = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)
+        }
+    };
+    if let Err(error) = created {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            dir = %dir.display(),
+            error = %error,
+            "cannot create the session socket directory; the session runs without an \
+             attach socket"
+        );
+        return None;
+    }
+    Some(path)
+}
+
 fn is_safe_session_id_component(session_id: &str) -> bool {
     if session_id.is_empty() {
         return false;
@@ -5430,6 +5544,25 @@ impl LocalServices for InVmLocalServices {
             env_vars.push(("LOGNAME".to_string(), user.clone()));
         }
 
+        // Self-Hosted-Fleet M14: a session the hub names no working directory
+        // for (a task without a repository) and that this executor has no
+        // default checkout for runs in a scratch workspace of its own,
+        // created now as the identity the session runs as, rather than in
+        // whatever directory this daemon happens to run in.
+        if cwd_override.is_none() {
+            let scratch =
+                create_executor_scratch_workspace(&session_id, drop_target.as_ref()).await?;
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                workspace = %scratch.display(),
+                "the session names no working directory; it runs in a scratch workspace"
+            );
+            env_vars.push(("PWD".to_string(), scratch.display().to_string()));
+            self.session_workdirs.write().await.insert(session_id.clone(), scratch.clone());
+            cwd_override = Some(scratch);
+        }
+
         let agent_home = agent_home_for_credentials(drop_target.as_ref());
         if !request.credential_files.is_empty() {
             install_remote_credential_files(
@@ -5852,6 +5985,10 @@ impl LocalServices for InVmLocalServices {
         };
 
         let output_buffer: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        // Self-Hosted-Fleet M14: the session's recorder listens where the
+        // attach stream this daemon serves on its fleet connection looks for
+        // it, so `ah session attach` through the hub reaches the session's PTY.
+        let session_socket_path = attachable_session_socket(&session_id);
         let config = PassthroughRecorderConfig {
             command: spawn_command,
             args: spawn_args,
@@ -5865,7 +6002,15 @@ impl LocalServices for InVmLocalServices {
             // rather than going through `ah agent record`, so it carries the
             // request's own answer.
             non_interactive: request.non_interactive,
-            session_socket_path: None,
+            // The agent starts in its working directory. A session that drops
+            // to another account is moved there by the drop-privs wrapper,
+            // which this daemon's own account may not be able to enter.
+            cwd: if drop_target.is_none() {
+                cwd_override.clone()
+            } else {
+                None
+            },
+            session_socket_path,
             pty_cols: cols,
             pty_rows: rows,
             out_file: Some(ahr_path.clone()),

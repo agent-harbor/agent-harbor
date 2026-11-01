@@ -604,6 +604,57 @@ feed, and follows status changes as the hub records them. `ah session attach`,
 terminal WebSocket itself and hands the CLI the terminal over its control socket
 ([Remote-Mode.md §3.2, §3.5](Remote-Mode.md#35-transparent-cli-brokering)).
 
+As implemented (M14): launching on the fleet.
+
+- **The local daemon creates the task on the hub.** Its REST API (the one the
+  local WebUI talks to) lists the connected servers
+  (`GET /api/v1/fleet/servers`) and each one's executors
+  (`GET /api/v1/fleet/servers/{name}/executors`, the server's own
+  `GET /api/v1/executors` read over the daemon's pooled connection). A task
+  whose labels name a connected server (`agentHarbor.server`) is created on
+  that server over the same connection, with the catalog entry's credential,
+  before anything is admitted or prepared locally; the label is removed, the
+  executor label (`agentHarbor.executorId`) and `requires` are kept, and the
+  server places the task (§3.4). The response lists each session's origin
+  (`origins`: server and executor). A server with no connections refuses such
+  a task (`400`) instead of running it itself. The TUI's launch options
+  **Fleet** choice (`default`, `<server>`, `<server>/<executor>`, offered from
+  the daemon's `GetFleetTargets`) is carried by `LaunchTask`, which the daemon
+  creates on the server the same way.
+- **The local WebUI new-task form** (Advanced Launch Options) offers _Run on_
+  (this machine or a connected server), _Executor_ (the server's choice or one
+  of its executors) and _Required features_; a session launched there is
+  reported with its server and executor. Listing fleet sessions in the local
+  session list is M15.
+- **Per-agent launchers and `ah session new`** take `--server <NAME|URL>` with
+  `--executor` / `--requires` (the shared `CommonAgentFlags`), resolved by
+  `server_access::resolve_server_access` exactly as `ah agent start --server`:
+  the launch is one REST call to the server, with nothing recorded, detached or
+  provisioned locally.
+- **The executor summary** of any server with BYO executors enabled counts its
+  live enrolled executors (gateway leases), by the OS their `os.*` feature
+  advertises, as the inventory lists them.
+- **A task without a repository** (no `repo.url`, no `workspacePath`, no
+  starting point) runs in a scratch workspace created for it:
+  `<root>/<task id>` on a server that runs it itself, `<root>/<session id>` on
+  the enrolled executor it is placed on (as the session's account, under its
+  data directory, when the session drops privileges). The root is
+  `AH_SCRATCH_WORKSPACES_DIR`, else `AH_HOME/scratch-workspaces`, else
+  `<data dir>/agent-harbor/scratch-workspaces`; the directory is owner-only and
+  kept after the session.
+- **Hosted-only WebUI routes** (the admin plane, the tenant portal's hosted
+  pages) render a "not available on this server" page outside a hosted
+  deployment.
+- **The enrollment daemon serves the terminal attach.** Its fleet connection
+  carries pull-RPC frames (length-prefixed JSON) and, now, the hub's bare-JSON
+  `AttachSessionTerminal` stream; the first four bytes tell them apart (a JSON
+  object's read as a length exceeds the 8 MiB frame limit). The attach stream
+  is served by the code `ah agent enroll` executors use, and a placed session's
+  recorder listens where it looks (`AH_SOCKET_DIR`, else
+  `$XDG_RUNTIME_DIR/agent-harbor`, `<session id>.sock`). The hub routes the
+  terminal WebSocket of a placed session to the executor its placement names,
+  so `ah session attach` (plain, `--split`, `--running`) reaches it.
+
 Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
 work requested for an enrolled executor runs on the hub because the
 enrolled-executor placement is hosted-only (`handlers/tasks.rs`); the executor

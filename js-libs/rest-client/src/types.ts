@@ -302,6 +302,14 @@ export interface CreateTaskRequest {
   /** Fleet assignment requirements for executor selection. */
   fleet?: FleetConfig;
   /**
+   * Capabilities the executor running this task must advertise
+   * (`specs/Self-Hosted-Fleet.md` §3.4): each entry an executor-feature
+   * catalog name (`os.linux`, `gpu.cuda`) with an optional semver
+   * requirement. A server with enrolled executors places the task on one that
+   * meets them all, or refuses it naming what is unmet.
+   */
+  requires?: RequiredFeatureRequest[];
+  /**
    * LLM provider configuration (API URL, key, style).
    *
    * When specified, spawned agents will use this provider instead of defaults.
@@ -507,6 +515,74 @@ export interface CreateTaskResponse {
    * Undefined when the creation time is not available.
    */
   elapsed_ms?: number;
+  /**
+   * Where each session runs, for a task the local daemon created on one of
+   * its connected servers (Self-Hosted-Fleet M14). Absent otherwise.
+   */
+  origins?: SessionOrigin[];
+}
+
+/**
+ * One required executor feature of a task (`CreateTaskRequest.requires`).
+ */
+export interface RequiredFeatureRequest {
+  /** The executor-feature catalog name, e.g. `os.linux`. */
+  feature: string;
+  /** An optional semver requirement on the advertised version. */
+  versionReq?: string;
+}
+
+/**
+ * The task label naming the connected server (a `[servers.<name>]` catalog
+ * entry of the local daemon) to create the task on (Self-Hosted-Fleet M14).
+ */
+export const TASK_SERVER_LABEL = 'agentHarbor.server';
+
+/**
+ * The task label naming the enrolled executor the server places the task on
+ * (Self-Hosted-Fleet M4).
+ */
+export const TASK_EXECUTOR_LABEL = 'agentHarbor.executorId';
+
+/**
+ * One connected server of the local daemon (`GET /api/v1/fleet/servers`).
+ */
+export interface FleetServer {
+  /** The `[servers.<name>]` catalog name. */
+  name: string;
+  /** The server's base URL. */
+  url: string;
+  /** `connecting`, `online` or `offline`. */
+  state: string;
+}
+
+/** `GET /api/v1/fleet/servers`. */
+export interface FleetServersResponse {
+  servers: FleetServer[];
+}
+
+/** One executor of a connected server (`GET /api/v1/fleet/servers/{name}/executors`). */
+export interface FleetExecutor {
+  id: string;
+  os?: string;
+  health?: string;
+  capabilities?: { os?: string; arch?: string; entitled?: boolean };
+}
+
+/** `GET /api/v1/fleet/servers/{name}/executors`: the server's executor inventory. */
+export interface FleetExecutorsResponse {
+  items: FleetExecutor[];
+  total: number;
+}
+
+/**
+ * Where a session created through the local daemon runs: the connected
+ * server and the executor it placed the session on.
+ */
+export interface SessionOrigin {
+  sessionId: string;
+  server: string;
+  executorId?: string;
 }
 
 /**

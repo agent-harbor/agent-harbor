@@ -6913,6 +6913,13 @@
           "links": {
             "$ref": "#/components/schemas/TaskLinks"
           },
+          "origins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionOrigin"
+            },
+            "description": "Where each session runs, for a task a daemon created on one of its\nconnected servers (Self-Hosted-Fleet M14): that server's catalog name\nand the executor it placed the session on. Empty for a task this\nserver runs or places itself, whose clients already know the server."
+          },
           "phase": {
             "type": [
               "string",
@@ -18772,6 +18779,31 @@
             "format": "int64",
             "description": "Unix timestamp",
             "minimum": 0
+          }
+        }
+      },
+      "SessionOrigin": {
+        "type": "object",
+        "description": "Where a session created through the daemon runs: the connected server it\nwas created on and the executor that server placed it on\n(`CreateTaskResponse::origins`). The same origin the daemon's index of\nremote sessions reports once the server's lifecycle feed lists the session\n(Self-Hosted-Fleet M13).",
+        "required": [
+          "sessionId",
+          "server"
+        ],
+        "properties": {
+          "executorId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled executor it runs on; `None` while the server has not\nplaced it, or when it runs on the server itself."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` catalog name."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session's id on that server."
           }
         }
       },

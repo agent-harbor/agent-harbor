@@ -215,6 +215,7 @@ impl Stub {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
         async fn healthz() -> &'static str {

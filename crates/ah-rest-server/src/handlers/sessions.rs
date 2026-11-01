@@ -1894,6 +1894,23 @@ pub(crate) async fn session_executor_id(
     {
         return Some(executor_id);
     }
+    placed_executor_id(state, tenant_ctx, session_id).await
+}
+
+/// The executor placement assigned `session_id` to
+/// (`hosted_executor_assignments`), read in `tenant_ctx`'s scope; `None` for
+/// a session that was never placed or whose assignment cannot be read.
+///
+/// A placed session is not in the request router (its executor never
+/// registered it there), so every route that has to reach the executor a
+/// session runs on — the `/info` and lifecycle-feed origin
+/// ([`session_executor_id`]) and the terminal attach (`open_remote_attach`,
+/// Self-Hosted-Fleet M14) — falls back to this one read.
+async fn placed_executor_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
     match ah_local_db::HostedExecutorAssignmentStore::for_database(&state.db, tenant_ctx)
         .get(session_id)
         .await
@@ -12207,17 +12224,25 @@ async fn open_remote_attach(
 ) -> Result<Option<ah_connectivity::attach_client::AttachedStream>, Response> {
     use crate::executor_routing::{ExecutorRoute, current_presence, ensure_executor_available};
 
-    let Some(route) = route_verified_session(state, tenant_ctx, session_id).await else {
-        return Ok(None);
-    };
-    let ExecutorRoute::Executor {
-        executor_id,
-        executor_session_id,
-        ..
-    } = route
-    else {
-        return Ok(None);
-    };
+    // The executor the request router routes the session to; else, for a
+    // session placed on an enrolled executor (hosted placement, and placement
+    // on a single-user hub's daemon-enrolled executors, Self-Hosted-Fleet M4),
+    // the executor its placement assigned it to, which knows the session by
+    // the same id (Self-Hosted-Fleet M14: the enrollment daemon serves the
+    // attach stream on its fleet connection).
+    let (executor_id, executor_session_id) =
+        match route_verified_session(state, tenant_ctx, session_id).await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => (executor_id, executor_session_id),
+            Some(_) => return Ok(None),
+            None => match placed_executor_id(state, tenant_ctx, session_id).await {
+                Some(executor_id) => (executor_id, session_id.to_string()),
+                None => return Ok(None),
+            },
+        };
 
     // Same activation-then-presence gate the pull-RPC handlers use, so an
     // executor that is enrolled but asleep is woken rather than reported

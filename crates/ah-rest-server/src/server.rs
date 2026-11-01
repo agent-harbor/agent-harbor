@@ -1874,6 +1874,16 @@ impl Server {
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
             )
+            // Self-Hosted-Fleet M14: the daemon's connected servers and their
+            // executors, for launching on the fleet from the local WebUI.
+            .route(
+                "/fleet/servers",
+                get(handlers::fleet_servers::list_fleet_servers),
+            )
+            .route(
+                "/fleet/servers/:name/executors",
+                get(handlers::fleet_servers::list_fleet_server_executors),
+            )
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
             // `handlers::executor_enrollment` and `crate::enrollment`.

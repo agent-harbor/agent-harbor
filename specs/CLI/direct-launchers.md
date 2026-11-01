@@ -117,6 +117,21 @@ COMMON OPTIONS
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
+  --server <NAME|URL>     Start the session on this server instead of on this
+                           machine: a `[servers.<name>]` catalog name or a URL,
+                           resolved and authenticated exactly as for
+                           `ah agent start --server` (stored `ah login`
+                           session, else the catalog entry's API key). With
+                           `--executor <ID>` or `--requires <FEATURE>` the
+                           server places it on an enrolled executor
+                           (Self-Hosted-Fleet.md §3.4). The launch is one REST
+                           call: nothing is recorded, detached or provisioned
+                           here, and arguments after `--` are refused.
+                           `--api-base-url` wins when both are given. `ah
+                           session new` takes the same flag.
+  --executor <ID>         Run on this executor (as `ah executor list` names it)
+  --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
+                           repeatable; needs a server
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is

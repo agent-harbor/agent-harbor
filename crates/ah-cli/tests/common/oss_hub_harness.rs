@@ -3,7 +3,8 @@
 
 //! A real self-hosted OSS hub and real daemon-enrolled executors, for the
 //! Self-Hosted-Fleet suites (`oss_hub_durable_identity_m3.rs`,
-//! `single_user_executor_placement_m4.rs`).
+//! `single_user_executor_placement_m4.rs`, `workstation_daemon_fleet_m13.rs`,
+//! `fleet_launch_m14.rs`).
 //!
 //! Nothing is faked. The hub is a real single-user `ah server start`
 //! **process**: REST and fleet QUIC over one SVID CA, `AH_API_KEY`
@@ -221,6 +222,20 @@ impl Hub {
         log: &mut TestLog,
         phase: &str,
     ) -> Result<ChildGuard> {
+        self.start_with_env(global_args, identity_args, &[], log, phase).await
+    }
+
+    /// [`Self::start_with_global_args`] with `extra_env` applied last, so a
+    /// test can steer what the hub's own sessions run (`PATH`) or where it
+    /// keeps their scratch workspaces (`AH_SCRATCH_WORKSPACES_DIR`).
+    pub async fn start_with_env(
+        &self,
+        global_args: &[String],
+        identity_args: &[String],
+        extra_env: &[(&str, OsString)],
+        log: &mut TestLog,
+        phase: &str,
+    ) -> Result<ChildGuard> {
         let pid_file = self.ah_home.join("daemon.pid");
         let _ = std::fs::remove_file(&pid_file);
         log.record(format!(
@@ -269,6 +284,9 @@ impl Hub {
             .stdin(Stdio::null())
             .stdout(log.stdio()?)
             .stderr(log.stdio()?);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         let mut guard =
             ChildGuard(Some(command.spawn().with_context(|| {
                 format!("spawn ah server start; {}", log.context())

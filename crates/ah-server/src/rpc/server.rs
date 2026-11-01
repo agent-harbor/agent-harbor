@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
+    ControlResponse, GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
     GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
     MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
     MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
@@ -1161,6 +1161,37 @@ async fn attach_session_terminal(
     }
 }
 
+/// Create a launch whose Fleet choice names a connected server on that
+/// server (Self-Hosted-Fleet M14): the request a REST launch would send
+/// ([`ah_core::rest_task_manager::create_task_request_for_launch`]), with the
+/// target's executor placement label, over the daemon's pooled connection.
+async fn launch_on_fleet(
+    upstream: Option<&UpstreamBroker>,
+    target: &ah_core::fleet_target::FleetTarget,
+    params: &TaskLaunchParams,
+) -> TaskLaunchResult {
+    let Some(upstream) = upstream else {
+        return TaskLaunchResult::Failure {
+            error: format!(
+                "the launch names the connected server '{}', but this daemon keeps no \
+                 connections to servers",
+                target.server
+            ),
+        };
+    };
+    let mut request = ah_core::rest_task_manager::create_task_request_for_launch(params);
+    target.apply_placement_labels(&mut request.labels);
+    match upstream.create_fleet_task(&target.server, &request).await {
+        Ok(response) => TaskLaunchResult::Success {
+            session_ids: response.session_ids,
+            working_dirs: Vec::new(),
+        },
+        Err(error) => TaskLaunchResult::Failure {
+            error: ah_rest_server::error::ServerError::from(error).to_string(),
+        },
+    }
+}
+
 async fn read_request<R>(reader: &mut R) -> std::io::Result<ControlRequest>
 where
     R: AsyncReadExt + Unpin,
@@ -1598,7 +1629,15 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     return;
                 }
             };
-            let result: TaskLaunchResult = tm.launch_task(params).await;
+            // Self-Hosted-Fleet M14: a launch whose Fleet choice names a
+            // connected server is created there, through the daemon's pooled
+            // connection, and placed by that server; every other launch runs
+            // here as before.
+            let result: TaskLaunchResult =
+                match params.fleet().and_then(ah_core::fleet_target::FleetTarget::parse) {
+                    Some(target) => launch_on_fleet(upstream, &target, &params).await,
+                    None => tm.launch_task(params).await,
+                };
             let result_json = match serde_json::to_vec(&result) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2159,6 +2198,38 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                         ControlResponse::internal(
                             id,
                             &format!("encode GetServerConnections result: {e}"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        ControlRequest::GetFleetTargets(r) => {
+            // Self-Hosted-Fleet M14: server names, states, URLs and executor
+            // ids only; never a credential.
+            let id = r.request_id;
+            let result: Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> = match upstream
+            {
+                Some(upstream) => Ok(upstream.fleet_targets().await),
+                None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+            };
+            match serde_json::to_vec(&result) {
+                Ok(result_json) => {
+                    send(
+                        &writer,
+                        ControlResponse::GetFleetTargets(GetFleetTargetsResponse {
+                            request_id: id,
+                            result_json,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode GetFleetTargets result: {e}"),
                         ),
                     )
                     .await;

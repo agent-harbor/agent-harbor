@@ -45,13 +45,16 @@ describe('getPortalNavSections', () => {
 
     // Core section should not contain items that require platform features
     const itemNames = sections[0]!.items.map(i => i.name);
-    expect(itemNames).toContain('Dashboard');
-    expect(itemNames).toContain('API Keys');
-    expect(itemNames).toContain('Usage');
+    // Self-Hosted-Fleet M14: the hosted-only pages are hidden outside a
+    // hosted deployment (their routes show the not-available page).
+    expect(itemNames).not.toContain('Dashboard');
+    expect(itemNames).not.toContain('API Keys');
+    expect(itemNames).not.toContain('Usage');
+    expect(itemNames).not.toContain('Support');
     // AL5: the account limits dashboard is served by the local daemon.
     expect(itemNames).toContain('Account limits');
+    expect(itemNames).toContain('Credentials');
     expect(itemNames).toContain('Documentation');
-    expect(itemNames).toContain('Support');
 
     // Billing item in core section requires 'billing', so it should be filtered out
     expect(itemNames).not.toContain('Billing');

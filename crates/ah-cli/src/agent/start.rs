@@ -7414,7 +7414,13 @@ impl AgentStartArgs {
         // policy. Omitting explicitly requested controls would run untrusted
         // agent work with the remote host's authority instead. Refuse before
         // creating any task until these settings can be faithfully forwarded.
+        // `--read-only-workspace` and a non-default `--sandbox-mode` are
+        // listed too: a per-agent launcher with a server target drops its
+        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandbox`
+        // alone no longer catches them there.
         if self.sandbox
+            || self.read_only_workspace
+            || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
             || self.allow_containers.is_some()

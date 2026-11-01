@@ -2820,7 +2820,18 @@ impl AgentLaunch {
         // of parsing it out of "Task … created on … (sessions: …)". The local
         // path is deliberately untouched: there `--json` is consumed by the
         // detach branch, because what a launcher prints is the agent's.
-        if json && crate::common_agent_flags::rest_base_url_is_configured() {
+        let server_target = self.common.server_target();
+        // A launcher turns this machine's own sandbox on by default (it is
+        // not opt-in as for `ah agent start`). That default protects a local
+        // agent run and is not a request about another machine: the session
+        // runs under the executor's own isolation, as one `ah agent start
+        // --server` creates. Isolation the caller asked for explicitly
+        // (`--allow-network`, `--sandbox-type vm`, …) is still sent, and
+        // refused by the Direct API dispatch while it cannot be forwarded.
+        if server_target.is_some() {
+            self.common.no_sandbox = true;
+        }
+        if json && server_target.is_some() {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
         }
 
@@ -2842,7 +2853,7 @@ impl AgentLaunch {
             )?
             .config;
             crate::executor::discovery::resolve_executor_target(
-                &crate::rest_cli::RestTargetArgs::default(),
+                &self.common.rest_target(),
                 &config,
                 &executor_id,
                 &ah_executor_features::manifest::RequestedCapabilities {
@@ -2875,6 +2886,16 @@ impl AgentLaunch {
             )?;
         let priority = resolved_priority.level;
         self.common.priority = Some(priority);
+
+        // Self-Hosted-Fleet M14: a launch with a server target (`--server`,
+        // `--api-base-url`) creates its session on that server, exactly as
+        // `ah agent start --server` does: one REST call through the shared
+        // resolver, placed there by `--executor` / `--requires`. There is no
+        // local agent to record or to detach from, so neither the recorder
+        // nor the detach decision below applies.
+        if let Some(server) = server_target {
+            return self.run_on_server(&server).await;
+        }
 
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
@@ -3035,6 +3056,38 @@ impl AgentLaunch {
         result
     }
 
+    /// Create this launch's session on `server` (Self-Hosted-Fleet M14): the
+    /// same [`crate::agent::start::AgentStartArgs`] `ah agent start --server`
+    /// runs, whose Direct API dispatch resolves `server` through
+    /// `server_access::resolve_server_access` and authenticates with the
+    /// stored `ah login` session or the catalog entry's API key.
+    async fn run_on_server(self, server: &str) -> anyhow::Result<()> {
+        let agent = self.agent;
+        let prompt = self.resolve_prompt()?;
+        tracing::info!(
+            agent = agent.cli_arg(),
+            server,
+            executor = ?self.common.executor,
+            requires = ?self.common.requires,
+            "creating the session on a server"
+        );
+        let mut common = self.common;
+        let presets = crate::config::load_config(None, None, None)
+            .map(|r| r.config.llm_provider().to_vec())
+            .unwrap_or_default();
+        common.resolve_llm_api_alias(&presets)?;
+        let mut args = common.into_agent_start_args(agent)?;
+        if let Some(p) = prompt {
+            args.prompt = Some(p);
+        }
+        // Refused above (`passthrough_args_refusal`): a server's task
+        // contract has no field for arguments after `--`.
+        args.passthrough_args = self.extra_args;
+        // Boxed, as everywhere `AgentStartArgs::run` is awaited from a
+        // launcher (see `run_in_this_process`).
+        Box::pin(args.run()).await
+    }
+
     /// Whether this is an **empty start**, refusing the combinations
     /// that cannot wait for a prompt.
     ///
@@ -3057,7 +3110,7 @@ impl AgentLaunch {
             non_interactive: self.common.non_interactive,
             has_prompt,
             cloud: self.common.cloud,
-            remote: crate::common_agent_flags::rest_base_url_is_configured(),
+            remote: self.common.server_target().is_some(),
             no_monitoring: self.common.no_monitoring,
             agent_supports_acp: self.agent.supports_acp(),
         };

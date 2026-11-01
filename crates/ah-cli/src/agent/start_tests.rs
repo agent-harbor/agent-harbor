@@ -11850,6 +11850,14 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     let mut named_vm = vm_orch_test_args("local", "auto", "auto");
     named_vm.vm_name = Some("review-vm".to_string());
     cases.push(named_vm);
+    // Self-Hosted-Fleet M14 review: a launcher with `--server` drops its
+    // implicit local sandbox, so these must be refused on their own.
+    let mut read_only = vm_orch_test_args("local", "auto", "auto");
+    read_only.read_only_workspace = true;
+    cases.push(read_only);
+    let mut static_mode = vm_orch_test_args("local", "auto", "auto");
+    static_mode.sandbox_mode = crate::sandbox::SandboxModeArg::Static;
+    cases.push(static_mode);
 
     let mut rejected = 0;
     for args in cases {
@@ -11872,7 +11880,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
         0,
         "no task may be created after dropping isolation policy"
     );
-    assert_eq!(rejected, 8);
+    assert_eq!(rejected, 10);
 }
 
 /// Omitting this field lets the remote executor default to in-place writes

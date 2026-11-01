@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod login_mailboxes;
@@ -50,6 +51,7 @@ pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
+pub use fleet_servers::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,

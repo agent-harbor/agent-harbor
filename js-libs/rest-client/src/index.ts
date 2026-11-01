@@ -759,6 +759,17 @@ export type {
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 
+// Self-Hosted-Fleet M14 — launching on a connected server through the daemon
+export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from './types.js';
+export type {
+  FleetExecutor,
+  FleetExecutorsResponse,
+  FleetServer,
+  FleetServersResponse,
+  RequiredFeatureRequest,
+  SessionOrigin,
+} from './types.js';
+
 // Re-export type guards for session events
 export {
   isStatusEvent,

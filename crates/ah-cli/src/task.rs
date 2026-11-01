@@ -5500,6 +5500,7 @@ kind = "fixture"
             phase: Some("startup".to_string()),
             executive_summary: None,
             elapsed_ms: Some(12),
+            origins: Vec::new(),
         };
 
         let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)

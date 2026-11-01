@@ -2225,6 +2225,16 @@ filter = 'package(=ah-cli) & binary(=workstation_daemon_fleet_m13)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
+# Self-Hosted-Fleet M14: each test starts a real `ah server start` hub, one or
+# two `ah server enrollment-agent` executors and (two tests) an in-process
+# workstation daemon, and waits for placed sessions to run (240 s deadlines)
+# and attaches to repaint (120 s); serialised by `#[serial]` and capped with the
+# other daemon-spawning suites.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=fleet_launch_m14)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "180s", terminate-after = 6, grace-period = "15s" }
+
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
 # Native TUI tests spawn an LLM API Proxy and an agent process, then wait for session

@@ -593,6 +593,16 @@ pub struct ServerConfig {
     /// `hub`.
     pub account_limits_hub: Option<crate::account_limits::relay::HubRelaySetup>,
 
+    /// The device daemon's connections to its `[servers.<name>]` entries
+    /// (Self-Hosted-Fleet M14): `GET /api/v1/fleet/servers`,
+    /// `GET /api/v1/fleet/servers/{name}/executors`, and a task labelled
+    /// `agentHarbor.server` created on that server, are served through what
+    /// the daemon runtime installs here once its connection pool runs. A
+    /// shared handle, like [`Self::account_limits_manual_refresh`]. Empty by
+    /// default: a server connected to no other lists none and refuses a task
+    /// that names one.
+    pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1211,6 +1221,7 @@ impl Default for ServerConfig {
             account_limits_manual_refresh: Default::default(),
             account_limits_sync: Default::default(),
             account_limits_hub: None,
+            fleet_upstream: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

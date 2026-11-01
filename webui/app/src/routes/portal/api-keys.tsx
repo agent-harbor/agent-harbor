@@ -12,20 +12,23 @@
 
 import { Title } from '@solidjs/meta';
 import { PortalApiKeyManager } from '~/components/portal';
+import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
 
 export default function PortalApiKeysPage() {
   return (
-    <>
-      <Title>API Keys - Agent Harbor Portal</Title>
-      <div class="space-y-6">
-        <div>
-          <h1 class="text-2xl font-bold text-heading">API Keys</h1>
-          <p class="mt-1 text-sm text-secondary">
-            Manage your API keys for programmatic access to Agent Harbor.
-          </p>
+    <HostedOnlyRoute areaLabel="API key management">
+      <>
+        <Title>API Keys - Agent Harbor Portal</Title>
+        <div class="space-y-6">
+          <div>
+            <h1 class="text-2xl font-bold text-heading">API Keys</h1>
+            <p class="mt-1 text-sm text-secondary">
+              Manage your API keys for programmatic access to Agent Harbor.
+            </p>
+          </div>
+          <PortalApiKeyManager />
         </div>
-        <PortalApiKeyManager />
-      </div>
-    </>
+      </>
+    </HostedOnlyRoute>
   );
 }
