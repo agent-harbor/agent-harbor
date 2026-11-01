@@ -107,6 +107,7 @@ pub mod classification;
 pub mod engine;
 pub mod error;
 pub mod evidence;
+pub mod halt_mechanisms;
 pub mod interactive;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -140,7 +141,8 @@ pub use evidence::{
     StallReminder, StallSubject, ThreadStackSummary, redact_evidence_bundle,
     redact_evidence_bundle_with, redact_string,
 };
-pub use interactive::InteractivePatternMatcher;
+pub use halt_mechanisms::{HALT_MECHANISMS, HaltMechanism, is_catalogued, mechanism};
+pub use interactive::{InteractivePatternMatcher, PromptFamily};
 #[cfg(target_os = "linux")]
 pub use linux::LinuxClassifier;
 #[cfg(target_os = "macos")]

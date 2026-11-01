@@ -253,6 +253,17 @@ pub mod silence_states {
     pub const CLOSED: u8 = 1;
 }
 
+/// [`ProxySilenceData::on_silence`] values, the actions of
+/// `specs/Halt-Discovery.md` § "Session silence detection" → Configuration.
+/// Mirrors the proxy side.
+pub mod silence_actions {
+    /// Record the incident and deliver it, and nothing more.
+    pub const NOTIFY: u8 = 0;
+    /// Also launch an investigating agent session (HD-AREQ3). The recorder
+    /// owns that launch; see `ah_tui::silence_investigation`.
+    pub const INVESTIGATE: u8 = 1;
+}
+
 /// [`ProxySilenceData::class`] values, the four classes of
 /// `specs/Halt-Discovery.md` § "Session silence detection". Mirrors the proxy
 /// side.

@@ -53,6 +53,9 @@ pub mod request_sudo;
 pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
+/// `ah agent silence-verdict`: how an investigating agent session ends
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+pub mod silence_verdict;
 pub mod start;
 pub mod static_hybrid;
 pub mod static_supervise;

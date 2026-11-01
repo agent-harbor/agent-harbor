@@ -1617,6 +1617,7 @@ mod session_metadata_tests {
             auto_answer: None,
             safety_prompt_notifier: None,
             proxy_silence_notifier: None,
+            silence_investigator: None,
             unattended_launch: false,
             one_shot_agent: None,
         }
@@ -2829,6 +2830,21 @@ struct RecordedSilence {
     incident_id: String,
     /// What to do on the notification channel.
     channel: SilenceChannelAction,
+    /// Whether this incident asks for an investigating session (HD-AREQ3):
+    /// the proxy carried `on_silence = "investigate"` and this is a period
+    /// the rule did not suppress.
+    ///
+    /// A **linked** incident asks for one too, although it publishes
+    /// nothing: the monitor's open incident says a command stalled, not why
+    /// the session stopped, and that is the question the investigation
+    /// answers. What linking suppresses is a second alarm, not the
+    /// investigation.
+    investigate: bool,
+    /// The silence class, in the spelling the AHR event uses.
+    class: &'static str,
+    /// The `interventionId` of the open Anti-Halting Monitor incident this
+    /// silence was linked to, empty when none explains it.
+    linked_intervention_id: String,
 }
 
 /// The notification-channel half of a [`RecordedSilence`].
@@ -3002,6 +3018,15 @@ impl RecorderSilencePolicy {
                     channel != SilenceChannelAction::Silent,
                 );
                 Some(RecordedSilence {
+                    // HD-AREQ3. The proxy carried the floored `on_silence`
+                    // with the incident, so the decision to investigate was
+                    // made (and clamped) by the launcher before this
+                    // process saw it. Only an `opened` period that reached
+                    // here asks for one: a suppressed period returned above.
+                    investigate: data.on_silence
+                        == ah_core::expected_events_client::silence_actions::INVESTIGATE,
+                    class,
+                    linked_intervention_id: linked_id.clone(),
                     event: SessionEvent::proxy_silence(
                         incident_id.clone(),
                         ah_rest_api_contract::PROXY_SILENCE_STATE_OPENED,
@@ -3023,6 +3048,11 @@ impl RecorderSilencePolicy {
                 // the rule suppressed left nothing standing to close.
                 let published = self.raised.remove(&data.incident_id)?;
                 Some(RecordedSilence {
+                    // A period that ended starts nothing: the session is
+                    // talking again, and there is no halt left to explain.
+                    investigate: false,
+                    class,
+                    linked_intervention_id: String::new(),
                     event: SessionEvent::proxy_silence(
                         incident_id.clone(),
                         ah_rest_api_contract::PROXY_SILENCE_STATE_CLOSED,
@@ -3045,6 +3075,185 @@ impl RecorderSilencePolicy {
             _ => None,
         }
     }
+}
+
+/// `[anti_halting.proxy_silence.investigator]` as the launcher passed it, or
+/// the spec's defaults when it passed nothing or something unreadable
+/// (HD-AREQ3).
+///
+/// Unreadable rather than refused: a silence worth investigating is not
+/// worth declining to record over a configuration key, and the defaults
+/// investigate and file no issue, which is the conservative half of what
+/// the key chooses.
+fn investigator_settings_from(
+    json: Option<&str>,
+) -> ah_command_trace_server::anti_halting::InvestigatorSettings {
+    let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) else {
+        return Default::default();
+    };
+    serde_json::from_str(json).unwrap_or_else(|error| {
+        warn!(
+            %error,
+            "Could not read [anti_halting.proxy_silence.investigator]; its defaults are used"
+        );
+        Default::default()
+    })
+}
+
+/// The most characters of a substituted verdict's reason that are logged.
+///
+/// The reason can quote the agent's own refused value, and nothing else
+/// bounds its length: the value never reaches a recorded event, so the log
+/// line is the only place it appears, and an unbounded one is a log flood a
+/// runaway agent produces as easily as a hostile one.
+const MAX_SUBSTITUTION_REASON_CHARS: usize = 512;
+
+/// Start the investigating session a silence incident asks for, and record
+/// its verdict when it ends (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §
+/// "Investigation of silent sessions").
+///
+/// Detached: the recorder's job is the session it is recording, and an
+/// investigation that takes its whole budget must not hold up the
+/// notification listener for a session that is, by construction, still
+/// running. The per-session budget is taken **inside** the task and
+/// released when it ends, so `max_concurrent` counts investigations that
+/// are actually running rather than ones that were queued.
+///
+/// An incident the budget refuses is logged and recorded as the incident it
+/// already is: a silence nobody investigated is still a silence the reader
+/// was told about.
+fn spawn_silence_investigation(
+    budget: Arc<tokio::sync::Mutex<crate::silence_investigation::SilenceInvestigations>>,
+    brief: crate::silence_investigation::InvestigationBrief,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    notifier: Option<Arc<dyn ah_notification_routing::ProxySilenceNotifier>>,
+) {
+    tokio::spawn(async move {
+        let settings = {
+            let mut budget = budget.lock().await;
+            if let Err(refused) = budget.admit(std::time::Instant::now()) {
+                info!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    incident_id = %brief.incident_id,
+                    "a silent session is not investigated: {refused}"
+                );
+                return;
+            }
+            budget.settings().clone()
+        };
+        let Some(scratch) = crate::silence_investigation::investigation_scratch_dir(
+            &brief.session_id,
+            &brief.incident_id,
+        ) else {
+            warn!(
+                component = "ah-tui",
+                operation = "silence_investigation",
+                incident_id = %brief.incident_id,
+                "no runtime-state directory for this session's investigation; nothing is started"
+            );
+            budget.lock().await.finished();
+            return;
+        };
+        // This build, not whatever `ah` the stalled session's PATH names.
+        let ah_bin = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                warn!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    %error,
+                    "cannot resolve this executable, so no investigation can be launched"
+                );
+                budget.lock().await.finished();
+                return;
+            }
+        };
+
+        let prompt = crate::silence_investigation::investigation_prompt(&brief, &settings);
+        info!(
+            component = "ah-tui",
+            operation = "silence_investigation",
+            incident_id = %brief.incident_id,
+            agent = %settings.agent,
+            scratch = %scratch.display(),
+            "investigating a silent session"
+        );
+        let outcome =
+            crate::silence_investigation::run_investigation(&ah_bin, &settings, &scratch, &prompt)
+                .await;
+        // The slot is released as soon as the investigation ends, before
+        // its verdict is recorded: `max_concurrent` counts investigations
+        // that are running, not bookkeeping that follows one.
+        budget.lock().await.finished();
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    incident_id = %brief.incident_id,
+                    %error,
+                    "could not prepare the investigation's scratch directory"
+                );
+                return;
+            }
+        };
+        if let Some(substituted) = &outcome.substituted {
+            // Truncated and `Debug`-escaped. On a validation failure this
+            // reason quotes the agent's own value: `{:?}` escapes control
+            // characters so it cannot drive the reader's terminal, and the
+            // truncation keeps a runaway agent from flooding the log of the
+            // session it was investigating. The full value is never recorded
+            // anywhere else, which is the point of refusing it.
+            // By `char`, not by byte: a byte slice could land mid-character
+            // and `str::get` would then quietly hand back the whole value,
+            // which is the opposite of a bound.
+            let reason: String = substituted.chars().take(MAX_SUBSTITUTION_REASON_CHARS).collect();
+            warn!(
+                component = "ah-tui",
+                operation = "silence_investigation",
+                incident_id = %brief.incident_id,
+                reason = ?reason,
+                truncated = reason.len() < substituted.len(),
+                "the investigation reached no usable verdict, so the incident is recorded as \
+                 inconclusive"
+            );
+        }
+
+        let verdict = &outcome.verdict;
+        let _ = events.send(SessionEvent::investigation_verdict(
+            brief.incident_id.clone(),
+            verdict.verdict.clone(),
+            verdict.mechanism.clone(),
+            verdict.detector.clone(),
+            verdict.missing_evidence.clone(),
+            verdict.issue.clone(),
+            verdict.session.clone(),
+            u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX),
+            ah_recorder::now_ns() / 1_000_000_000,
+        ));
+        if let Some(notifier) = notifier {
+            if let Err(error) = notifier
+                .publish_verdict(&ah_notification_routing::InvestigationVerdict {
+                    incident_id: brief.incident_id.clone(),
+                    verdict: verdict.verdict.clone(),
+                    mechanism: verdict.mechanism.clone(),
+                    detector: verdict.detector.clone(),
+                    missing_evidence: verdict.missing_evidence.clone(),
+                })
+                .await
+            {
+                warn!(
+                    incident_id = %brief.incident_id,
+                    %error,
+                    "Could not deliver a silence investigation's verdict on the notification \
+                     channel"
+                );
+            }
+        }
+    });
 }
 
 /// What the recorder does with the proxy's LLM traffic notifications
@@ -3656,6 +3865,117 @@ mod request_capture_record_tests {
             unattended_only,
             on_silence: 0,
             received_at_ns: 42_000_000_000,
+        }
+    }
+
+    /// HD-AREQ3: an incident asks for an investigating session exactly when
+    /// the proxy carried `on_silence = "investigate"` and the period was
+    /// recorded.
+    ///
+    /// The decision is the launcher's — it is the layer that floors
+    /// `on_silence` — and travels with the incident, so this process only
+    /// reads it. A period the attended rule suppressed never reaches here,
+    /// which is the point: a session a person is sitting at must not spawn
+    /// an agent to explain why it is quiet.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_an_investigate_incident_starts_an_investigation() {
+        use ah_core::expected_events_client::{silence_actions, silence_classes, silence_states};
+
+        let decide = |on_silence: u8, class: u8, unattended: Option<&'static str>| {
+            let mut policy = RecorderSilencePolicy::new(
+                Arc::new(AtomicU64::new(0)),
+                unattended,
+                Default::default(),
+            );
+            let mut opened = silence_notification(silence_states::OPENED, class, 0, true);
+            opened.on_silence = on_silence;
+            let recorded = policy.decide(&opened);
+            // Close the same period, to see what a `closed` notification
+            // asks for.
+            let closed = recorded.as_ref().map(|_| {
+                let mut closed = silence_notification(silence_states::CLOSED, class, 0, true);
+                closed.on_silence = on_silence;
+                policy.decide(&closed)
+            });
+            (recorded, closed)
+        };
+
+        let (opened, closed) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::AWAITING_TOOL,
+            None,
+        );
+        let opened = opened.expect("an awaiting_tool silence is a halt whoever is watching");
+        assert!(opened.investigate, "the proxy asked for an investigation");
+        assert_eq!(opened.class, "awaiting_tool", "the brief carries the class");
+        assert!(
+            !closed.expect("the period closes").expect("it was raised").investigate,
+            "a period that ended starts nothing: the session is talking again"
+        );
+
+        let (notify, _) = decide(
+            silence_actions::NOTIFY,
+            silence_classes::AWAITING_TOOL,
+            None,
+        );
+        assert!(
+            !notify.expect("still recorded").investigate,
+            "`notify` records and delivers the incident and starts nothing"
+        );
+
+        // The attended rule runs first: an attended `turn_ended` period is
+        // not a halt, so there is nothing to investigate.
+        let (suppressed, _) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::TURN_ENDED,
+            None,
+        );
+        assert!(
+            suppressed.is_none(),
+            "an attended session's wait is not a halt, whatever on_silence says"
+        );
+        let (unattended, _) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::TURN_ENDED,
+            Some("the launch was non-interactive"),
+        );
+        assert!(
+            unattended.expect("an unattended wait is a halt").investigate,
+            "and an unattended one does start an investigation"
+        );
+    }
+
+    /// `[anti_halting.proxy_silence.investigator]` reaches the recorder as
+    /// the launcher's JSON, and anything unreadable falls back to the
+    /// spec's defaults rather than refusing to record the silence.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_investigator_settings_survive_the_trip_or_fall_back() {
+        let configured = ah_command_trace_server::anti_halting::InvestigatorSettings {
+            agent: "codex".to_string(),
+            model: "gpt-5".to_string(),
+            max_concurrent: 3,
+            cooldown: Duration::from_secs(60),
+            time_budget: Duration::from_secs(120),
+            issue_repository: "/srv/agent-harbor".to_string(),
+        };
+        let json = serde_json::to_string(&configured).expect("serialize");
+        assert_eq!(investigator_settings_from(Some(&json)), configured);
+
+        let default = ah_command_trace_server::anti_halting::InvestigatorSettings::default();
+        for unusable in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("{"),
+            Some("{\"agent\": 7}"),
+        ] {
+            assert_eq!(
+                investigator_settings_from(unusable),
+                default,
+                "{unusable:?} must fall back rather than refuse the incident"
+            );
         }
     }
 
@@ -5757,6 +6077,30 @@ pub struct RecordArgs {
     /// reads it there — it just reaches no reader's queue.
     #[arg(skip)]
     pub proxy_silence_notifier: Option<ProxySilenceNotifierHandle>,
+
+    /// `[anti_halting.proxy_silence.investigator]` as JSON, for the launch a
+    /// silence incident starts under `on_silence = "investigate"`
+    /// (HD-AREQ3, `specs/Halt-Discovery.md` § "Investigation of silent
+    /// sessions").
+    ///
+    /// Resolved by the **launcher**, which is the layer that loads the
+    /// configuration and applies the monotonic policy floor to
+    /// `on_silence`; by the time the setting reaches this process the
+    /// decision to investigate has already been made and floored, and these
+    /// keys only shape the launch it asked for. Absent means the spec's
+    /// defaults, which investigate and file nothing, because
+    /// `issue_repository` is then empty.
+    ///
+    /// A value that does not parse is reported and the defaults are used:
+    /// a silence that is worth investigating is not worth refusing to
+    /// record over a configuration key.
+    #[arg(
+        long = "silence-investigator",
+        value_name = "JSON",
+        hide = true,
+        env = "AH_RECORD_SILENCE_INVESTIGATOR"
+    )]
+    pub silence_investigator: Option<String>,
 
     /// The agent of a one-shot launch, whose output the recorder watches
     /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast",
@@ -9989,6 +10333,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .proxy_silence_notifier
             .as_ref()
             .map(crate::record::ProxySilenceNotifierHandle::notifier);
+        // HD-AREQ3: what an `investigate` incident launches, and the budget
+        // that admits it. One budget per recorder is one per stalled
+        // session, which is the scope `max_concurrent` and `cooldown` are
+        // specified in.
+        let investigations = Arc::new(tokio::sync::Mutex::new(
+            crate::silence_investigation::SilenceInvestigations::new(investigator_settings_from(
+                args.silence_investigator.as_deref(),
+            )),
+        ));
+        // Everything the investigation is told about this session, resolved
+        // once: the recording it reads the screen and the traffic from, the
+        // workspace it may read and not write, and the hang diagnoses of
+        // its commands.
+        let investigation_session = args.session_id.clone().unwrap_or_default();
+        let investigation_ahr = args.out_file.clone();
+        let investigation_workspace = args.repo.clone().map(std::path::PathBuf::from);
+        let investigation_evidence_dir = investigation_workspace
+            .as_ref()
+            .map(|repo| repo.join(ah_command_trace_server::anti_halting::DEFAULT_EVIDENCE_DIR));
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let notification_capture_attached = notification_capture_attached.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
@@ -10250,6 +10613,30 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // the link to an incident that already explains
                             // it, are this process's to apply.
                             if let Some(recorded) = silence_policy.decide(&data) {
+                                // HD-AREQ3: `on_silence = "investigate"`.
+                                // Detached, so the listener keeps serving
+                                // the session that is still running.
+                                if recorded.investigate {
+                                    spawn_silence_investigation(
+                                        Arc::clone(&investigations),
+                                        crate::silence_investigation::InvestigationBrief {
+                                            session_id: investigation_session.clone(),
+                                            incident_id: recorded.incident_id.clone(),
+                                            class: recorded.class.to_string(),
+                                            detail: String::from_utf8_lossy(&data.detail)
+                                                .into_owned(),
+                                            silent: Duration::from_millis(data.silent_ms),
+                                            linked_intervention_id: recorded
+                                                .linked_intervention_id
+                                                .clone(),
+                                            ahr_path: investigation_ahr.clone(),
+                                            evidence_dir: investigation_evidence_dir.clone(),
+                                            workspace: investigation_workspace.clone(),
+                                        },
+                                        silence_event_tx.clone(),
+                                        silence_notifier.clone(),
+                                    );
+                                }
                                 let _ = silence_event_tx.send(recorded.event);
                                 let delivered = match (&silence_notifier, &recorded.channel) {
                                     (Some(notifier), SilenceChannelAction::Publish(silence)) => {

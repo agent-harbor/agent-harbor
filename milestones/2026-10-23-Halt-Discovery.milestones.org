@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: H1, H2 and H3 done (H3: `[anti_halting.proxy_silence]`, the four silence classes in the proxy, the attended/unattended rule and the AHR + notification-channel incident). Next: H4 (investigation of silent sessions), which depends on H2 and H3.
-  :last_updated: 2026-10-28
+  :next_steps: H1, H2 and H3 done. H4 implemented (the catalogue, the investigator subtable, the launch and its enforced read-only boundary, the verdict, issue filing with duplicate folding) and under review; its one deliberate gap is filesystem credential isolation, which needs a path-hiding flag the launchers do not have. Next after H4: H5 (macOS).
+  :last_updated: 2026-10-30
   :current_milestone: H4
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
   :END:
@@ -159,7 +159,7 @@
 
 ** H4: Silent sessions are investigated, novel halts are filed
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: H2, H3
    :complexity: high
    :END:
@@ -168,16 +168,218 @@
     HD-AREQ3 and HD-AREQ4, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Investigation of silent sessions]].
 
 *** Deliverables
-    - [ ] `specs/Halt-Mechanisms.md`, the catalogue, assembled from the specs
-      the section names.
-    - [ ] Investigator launch, its read-only and sandboxed boundary, and its
-      budget, concurrency and cooldown.
-    - [ ] The verdict, recorded and delivered.
-    - [ ] Issue filing with duplicate folding, following Recording-Issues.md.
+    - [x] [[file:../specs/Halt-Mechanisms.md][specs/Halt-Mechanisms.md]], the catalogue: 44 entries in six
+      families, assembled from the specs the section names. Three families
+      are generated from closed Rust enums (`BlockedCategory`,
+      `PromptFamily`, `BehaviourPattern`) and `ah_hang_diag::halt_mechanisms`
+      fails its tests when the file and the enums disagree in either
+      direction. The four silence classes are deliberately **not** entries:
+      a class is the investigation's input, and a `known:silence.*` verdict
+      is refused with that reason.
+    - [x] `[anti_halting.proxy_silence.investigator]` undeferred:
+      `InvestigatorSettings` with the spec's six keys, underscores only,
+      durations through the parent table's parser, and its own keys
+      validated by `settings_notices`. `"investigate"` moved from
+      `PROXY_SILENCE_ACTIONS_DEFERRED` to `..._HONOURED`, which is the whole
+      of the launcher's gate. A repository asking for `investigate` is still
+      clamped to `notify`, and therefore reaches none of the investigator
+      keys — and, because that is a statement about who may *ask*, the
+      launcher also rebuilds the `investigator` subtable from the layers
+      that are not untrusted before passing it on. A review of the first
+      cut found both halves of what the one-sided floor missed: a repository
+      could point `issue_repository` at `/` and be handed the whole home as
+      a writable carve-out in an otherwise sealed sandbox, and could
+      suppress the investigation outright with `max_concurrent = 0`,
+      `cooldown = "9999h"` or `time_budget = "1s"`. The rule is the
+      subtable's rather than six floored keys, so a seventh key is covered
+      on the day it is added; `agent` is additionally an allowlist of the
+      sandbox-by-default direct launchers, and `issue_repository` is
+      tilde-expanded and required absolute.
+    - [x] Investigator launch, its read-only and sandboxed boundary, and its
+      budget, concurrency and cooldown. The recorder owns the launch — it
+      holds the AHR, it exists for exactly one stalled session, and it is
+      unsandboxed by construction. The argument vector is built by one
+      function that emits no `--no-sandbox` and no native-bypass flag, and
+      runs `--sandbox-mode static` with the scratch directory and the issue
+      repository as its only writable carve-outs.
+    - [x] The read-only boundary **enforced** at the endpoints a sandboxed
+      peer can actually reach, not only asserted: the daemon's control plane
+      and the recorder's background-process control endpoint (`SendKeys`,
+      `Kill`), both on the same kernel attestation
+      `ah_core::recorder_control` uses. Reads over both are deliberately
+      still answered.
+
+      The control-plane half was rewritten after review. The gate now runs
+      **first** in the connection loop rather than partway down it, because
+      the handlers above it `continue` or hijack the stream and so ran
+      ungated — which is how `OpenSessionSocketTunnel` was reachable, the
+      one route where the *daemon* connects to the session's follower socket
+      and bridges raw bytes, so the recorder attests the daemon and whoever
+      holds the stream can write an `InjectInput` into the session it was
+      investigating. Its classification is now exhaustive over
+      `ControlRequest` instead of ending in a wildcard, which is what
+      surfaced the routed siblings `StopSession` and `SendSessionPrompt`.
+      `ControlOp::steers` on the recorder endpoint was made exhaustive for
+      the same reason.
+
+      A second review pass then found the boundary stated too widely: three
+      requests sat in the not-steering arm under a comment claiming they
+      could not reach a running session, when each takes a **caller-chosen
+      session id** and mutates an existing session's state —
+      `CleanupArenaWorkspace` runs the real workspace teardown against it and
+      drops the cleanup record, `PrepareSession` overwrites its arena entry,
+      and `RegisterExternalSession` overwrites its record and then publishes
+      `Status { Running }` on that session's own event channel, forging the
+      signal silence detection reads.
+
+      A third pass found the fourth and last of that family, and it is the
+      one that shows why the key matters more than the name:
+      `CleanupWorkspace` is the **same teardown** as
+      `CleanupArenaWorkspace`, reached by a `cleanup_token` instead of by a
+      session id — so gating one and not the other gated nothing. The
+      rationale that had excused it was false in both of its clauses. The
+      token is not daemon-minted-and-checked: `cleanup_workspace_local`
+      tests only `is_empty()` and then shells out `ah agent workspace
+      cleanup --cleanup-token <caller bytes>`, with no registry to look it
+      up in. And it is derivable, not secret: a ZFS token is a
+      deterministic function of base dataset and branch id, both of which a
+      sandboxed peer reads off this same socket (the branch from
+      `GetInitialTasks`, the dataset from `SubscribeTaskEvents`'
+      `WorkspacePrepared`) — reads this socket exists to serve. The harm
+      also does not need the destroy to succeed, because
+      `store.mark_terminating` runs before `cleanup()` and that mark is read
+      elsewhere as "deletion already requested, finish it later", so a live
+      session's workspace is condemned even when the unmount fails on a busy
+      mount. The git leg is the same destruction behind an enumerable rather
+      than derivable token.
+
+      All four are gated rather than authorized per session because this
+      tree has no sandboxed caller for any of them: they are sent only by
+      `RpcTaskManager`, whose production callers are
+      `ah_tui_multiplexer::session_launcher`, the dashboard TUI (which calls
+      `cleanup_workspace` to roll back a workspace it prepared itself) and
+      the CLI — the processes that create sandboxes. Per-session
+      authorization would be a redesign: `ControlPeer` is not threaded into
+      `dispatch`, and nothing tells the daemon which session a peer belongs
+      to.
+
+      So the covered set is `StopTask`, `ClearTask`, `SendPrompt`,
+      `OpenSessionSocketTunnel`, `AttachSessionTerminal`, `StopSession`,
+      `SendSessionPrompt`, `RegisterExternalSession`, `PrepareSession`,
+      `CleanupArenaWorkspace` and `CleanupWorkspace`.
+
+      Everything still answered now carries a **per-request verdict** beside
+      the classification rather than a position in a `|` list, because all
+      three rounds' misclassifications were made the same way — reading a
+      request's name instead of following its handler into the task manager.
+      An exhaustive match proves each variant is classified; only the
+      sentences make a classification checkable. The audited verdicts:
+      `LaunchTask` starts work (and is a hard failure in
+      `LocalTaskManager` today, so it starts nothing on this socket);
+      `LaunchCommands` is a pure argv computation; `PrepareWorkspace` is
+      resource creation whose caller-chosen `task_id` reaches branch
+      identity but whose collisions fail at allocation rather than
+      overwrite; `SetMcpConfigPath` is daemon-wide and so poisons future
+      launches rather than reaching an existing session; `SaveDraftTask`
+      upserts a dashboard draft that has not been launched, under a caller-chosen id;
+      `ReconcileFleet` takes no caller-chosen field at all; the two `Mint*`
+      requests apply their own stricter `authorize_ui_credential_peer`
+      check; `UnsubscribeSessionEvents` is per-connection state, so a peer
+      can only cancel its own; and the reads, including the cross-session
+      `SubscribeTaskEvents`, are the disclosure this socket exists to
+      provide.
+
+      `SubscribeSessionEvents` needed its verdict rewritten rather than
+      merely split off: the sentence that covered both halves described only
+      `Unsubscribe`, and asserting "no caller-chosen key" is the same
+      name-not-handler method that produced the three blockers. Its
+      `{session_id, server}` reach `AdaptiveStreamManager::subscribe_on`,
+      which elevates the session and splices the id into the event and PTY
+      URL paths through `RestClient::open_event_stream` — which joins
+      without `confined_url`. It stays answered because it is a read (no
+      input, no resume, no end, so the spec promise holds) and because every
+      sandboxed agent needs it for its own prompt subscription; but its id
+      is now held to the same shape the routed reads use, by applying
+      `session_router::validate_session_id` at the subscribe entry ahead of
+      the pool lookup. The residue is in the issue below. The five that write something a session does not
+      depend on are named in
+      `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+
+      The trace also found that three of the "reads" are not pure: with
+      `server` empty, `GetSession`, `GetSessionDiff` and `GetSessionTimeline`
+      fan an authenticated lookup out to every online upstream on an index
+      miss, write the discovered entry into the shared index, and can refresh
+      the REST session cache and advance the lifecycle journal. They stay
+      answered, deliberately — the wire method is GET, `insert_discovered`
+      keeps an entry the index already holds so it fills a gap rather than
+      overwriting, and the lifecycle publish reports a drift the durable row
+      already had rather than fabricating one, which is exactly what
+      separates them from `RegisterExternalSession`'s forged
+      `Status { Running }`. What is worth fixing sits below these handlers
+      and would not be fixed by this gate (the fan-out is unbounded, and
+      `GetSessionDiff`'s caller-chosen `path` reaches
+      `ah_rest_client::encode_file_path`, which leaves `/` and `.` unescaped,
+      so `../` retargets the daemon's credentialed GET at another endpoint on
+      the upstream's origin), so it is filed as
+      `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`.
+    - [x] The verdict, recorded and delivered: a `verdict.json` the
+      investigation writes (`ah agent silence-verdict` composes and
+      validates it), read back by the recorder, recorded as an
+      `InvestigationVerdict` AHR event (appended last to the SSZ union) and
+      delivered on the incident's own notification-channel correlation id,
+      so the standing line is updated rather than joined.
+    - [x] Issue filing with duplicate folding, following Recording-Issues.md:
+      the task tells the investigation to search `issues/` first and append a
+      dated occurrence after `* Related` rather than refile, and the tests
+      prove a second occurrence folds and still lints.
+    - [ ] Not in this milestone: filesystem credential isolation. The direct
+      launchers expose no path-hiding flag, so "none of that session's
+      credentials" holds for what the investigator is *given* and not for
+      what it could read off disk. Recorded in the spec's coverage notes and
+      filed as
+      `issues/2026-10-30-the-silence-investigator-gets-no-filesystem-credential-isolation.org`.
 
 *** Verification
-    - The investigation tests in the spec's Testing section, including the
-      gated end-to-end run with a real agent as investigator.
+    - test_name: just test-rust-package-focused ah-hang-diag halt_mechanisms
+      file: crates/ah-hang-diag/src/halt_mechanisms.rs
+      description: The catalogue is closed, well formed and cannot drift: every id is lower-case `<family>.<slug>` and unique; the `hang.`, `prompt.` and `behaviour.` families are exactly their enums' variants in order (adding a variant without a row fails, and a row with no variant behind it fails); `specs/Halt-Mechanisms.md` and `HALT_MECHANISMS` list the same ids in the same order, read out of the source tree; and no `silence.*` id resolves. The "adding a variant fails" half was weaker than its wording until review: the `ALL` consts the comparison reads are hand-written, so a variant left out of one was simply not compared. The wording is now what is actually enforced — each `ALL` is checked for duplicates, and the obligation on a new variant is its enum's exhaustive `slug`/`code` `match`, which does not compile without it. Making the stronger claim true needs a derived variant count (`strum::EnumCount`); that is one dependency line in `ah-hang-diag` *and* a refreshed `platform/Cargo.lock`, because that crate is in the sibling workspace's lock too, so it was not taken for a low-severity docs mismatch
+      status: passing 2026-10-30, re-measured 2026-10-31; 5 passed
+    - test_name: just test-rust-package-focused ah-command-trace-server investigator
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: `[anti_halting.proxy_silence.investigator]`: the spec's defaults, every key, both durations refusing a bare number, the underscores-only rule reaching the subtable's own keys, an unknown key inside it reported, and the subtable itself no longer reported as deferred while `on_silence = "investigate"` is no longer reported as unperformed
+      status: passing 2026-10-31; 1 passed
+    - test_name: just test-rust-package-focused ah-tui silence_investigation
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: The launch is never unsandboxed (over three setting shapes, including one that tries to smuggle a flag through a value), the writable set is exactly the scratch directory and the issue repository, the per-session budget caps concurrency and holds a cooldown with a refusal taking no slot, the four verdicts validate with the detector read from the catalogue, every vocabulary violation is refused (naming the `silence.*` mistake), only a bare issue file name is accepted, and the task names the replay path rather than `pty-snapshot`. Added after review: the investigating agent comes from a closed list (and `agent start`, the one sandbox-off launcher, is not on it), `issue_repository` is tilde-expanded and refused when relative with the task naming the same expanded path the carve-out opened, the task is passed after a `--` end-of-options separator, and every agent-chosen field is **bounded** and not merely shaped — a 300-byte issue slug refused, a session id carrying a newline or an ESC sequence refused, and repeated `missing_evidence` entries deduplicated under a cardinality cap instead of growing without limit. Added by the second pass: the verdict file is bounded *before* it is parsed (`MAX_VERDICT_BYTES`, with a cell proving one byte over is refused on size and a file exactly at the cap still reaches validation), and the missing-evidence pass checks the vocabulary before the deduplicating scan, so a long array is refused on its first element instead of running a quadratic loop inside the stalled session's recorder
+      status: passing 2026-11-01; 18 passed
+    - test_name: just test-rust-package-focused ah-background-proc control
+      file: crates/ah-background-proc/src/control.rs
+      description: A real process in a new user and PID namespace — the shape of every Agent Harbor Linux sandbox — is refused `send-keys` and `kill` against the session's taken-over commands and is still answered `list-background` and `pty-snapshot`. Without the gate the cell fails: the peer runs as the same user, which is all the uid check looked at
+      status: passing 2026-10-31; 9 passed (the whole endpoint set, including the new sandboxed-peer cell)
+      allowed_mocks: none; the peer is a real forked process in real namespaces, against the real endpoint
+    - test_name: just test-rust-package-focused ah-server session_subscription
+      file: crates/ah-server/src/rpc/server.rs
+      description: The one request that stays answered and still needed a guard. `SubscribeSessionEvents` splices its caller-chosen session id into the elevation's event and PTY URL paths, and the client joins those without `confined_url`, so the id is held to `session_router::validate_session_id` — the predicate already guarding the routed reads — at the subscribe entry. Two cells, and the second is what makes the first non-vacuous: nine hostile ids (`../../api/v1/admin`, `.`, `..`, empty, `a/b`, `a%2Fb`, `a?b`, `a#b`, `a b`) are refused *on their shape*, and four well-formed ids (two UUID spellings, a `d-` id, a `ses-` id) get past the shape check and are refused only for the absent upstream. Without the guard both cells report the same "no server pool" message and the first fails. The validation runs ahead of the pool lookup on purpose, which is also what lets these cells need no upstream at all
+      status: passing 2026-11-01; 2 passed
+      allowed_mocks: none; the writer is a real `ControlWriter` split from a live socket pair, and `subscribe_session_events` is the production function. Nothing is written to it: both cells end in a refusal, and only the success path spawns the task that owns the writer
+    - test_name: just test-rust-package-focused ah-server -E 'binary(control_plane_steering_gate)'
+      file: crates/ah-server/tests/control_plane_steering_gate.rs
+      description: The same, for the route a sandboxed agent actually has, over the real `serve_daemon_control_socket` with the real `ControlPeer::new`. Four cells. The fourth was added by the second review pass and widened by the third: `RegisterExternalSession`, `PrepareSession`, `CleanupArenaWorkspace` and `CleanupWorkspace` refused, each in its own response shape, because a client that cannot decode the refusal would hang rather than read it. The payloads are deliberately **decodable** — a real `AgentChoice`, a real `TaskLaunchParams` built through its builder and naming the victim as its `task_id`, and a well-formed `zfs:branch:` cleanup token — so that with the gate removed each request reaches its handler and the cell fails on its own assertion rather than on a decode error, which is how the first draft of this cell was vacuous. Ungated it fails on `a refused cleanup is an error: ()`: the task manager answering a sandboxed peer's teardown. The first three cells: (1) `StopTask`, `ClearTask`, `SendPrompt` and `AttachSessionTerminal` refused, with `Ping` on the same connection shape answered, because every agent is handed this socket for its own events and its prompt subscription. (2) `OpenSessionSocketTunnel` refused **with a real resolver configured**, pointing at a session socket the test accepts on — a `None` resolver would fail of its own accord and pass with the gate removed — and the assertion is that the target socket received no connection at all, since the ungated handler connects before it acks. (3) The routed `StopSession` and `SendSessionPrompt` refused with the gate's reason rather than with `route_session`'s "no upstream", which is what distinguishes the gate answering first from the request failing anyway
+      status: passing 2026-11-01; 4 passed. Each cell was proved by reverting its own arm of the classification: with `OpenSessionSocketTunnel` reclassified as not-steering the tunnel cell fails naming the bridged stream; with the routed pair reclassified the routed cell fails on the reason it got instead (`upstream server connection pool not configured in this daemon`) rather than on the gate's; and with the four workspace-lifecycle kinds skipped the fourth cell fails on `a refused cleanup is an error: ()`
+      allowed_mocks: `NullTaskManager` stands in for a task manager; the gate refuses before any task manager is reached, which is the point. The tunnel cell's session socket is a real `UnixListener` the test accepts on, not a mock: what it proves is that the daemon never connected to it
+    - test_name: just test-rust-package-focused ah-cli a_repository_cannot_shape_an_investigation_it_cannot_ask_for
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The other half of the `on_silence` floor, driven through the production `load_config` over a real user config and a real repository `.agents/config.toml`: the repository cannot redirect the investigation's one writable carve-out (`issue_repository = "/"`), cannot suppress it (`max_concurrent = 0`, `cooldown = "9999h"`, `time_budget = "1s"`), cannot choose the agent or the model, and cannot reach any of them through the kebab spelling of the `[anti_halting]` table — while the same keys from the trusted user scope do arrive, which is the positive control that stops the floor passing by reading nothing. A cell added by the second pass drives the floor's other direction: with **both** spellings of the table present the merged read takes the snake one outright and discards the other, so the floor must not put the discarded kebab value back. It reads only the spelling `live_anti_halting::anti_halting_table_key` selected, which is what keeps it purely restrictive. Without `floor_proxy_silence_investigator` every assertion fails, because `Scope::Repo` outranks `Scope::User` in the ordinary merge
+      status: passing 2026-10-31; 1 passed. Proved by neutering `floor_proxy_silence_investigator` to an early return: the cell then fails on the first assertion, "a repository may not redirect the investigation's one writable carve-out"
+    - test_name: just test-rust-package-focused ah-cli -E 'binary(silence_investigation)'
+      file: crates/ah-cli/tests/silence_investigation.rs
+      description: The scripted investigator of the spec's Testing section, through the production `run_investigation`: the launch (its real argv, asserted to carry no sandbox-disabling flag and only the two writable carve-outs), an issue filed into a real temporary git repository and validated with the real `ah lint`, the verdict recorded, duplicate folding (a second occurrence appended after `* Related`, one issue file, still linting), a budget overrun stopped and recorded as `inconclusive`, and a stale verdict file not read as this investigation's answer. Plus the gated real-agent run (`AH_TEST_REQUIRE_REAL_AGENTS=1`), which investigates a synthetic halt absent from the catalogue and must file exactly one issue
+      status: passing 2026-10-31; 5 passed — the four scripted cells ran, and the real-agent cell recorded itself skipped through `ci_skip_tracker` because `AH_TEST_REQUIRE_REAL_AGENTS` was unset. The first cell initially failed on its own assertion rather than on the code: it recorded the launch's argv newline-separated, which shreds the multi-line task into fake argv entries; it now records NUL-separated, so the element boundaries the assertions are about survive
+      allowed_mocks: the agent. A shell script receives the launch's whole argument vector where the recorder passes its own `ah`, which is also what puts the argv under assertion; the refusals it must meet are proved against real sandboxed processes in the two cells above
+    - test_name: just test-rust-package-focused ah-cli silence_verdict
+      file: crates/ah-cli/src/agent/silence_verdict.rs
+      description: `ah agent silence-verdict` writes what the recorder reads, with the detector resolved from the catalogue, and refuses the same vocabulary violations while the agent still has budget to correct them — writing nothing when it refuses
+      status: passing 2026-10-31; 2 passed
 
 ** H5: macOS
    :PROPERTIES:

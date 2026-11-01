@@ -586,6 +586,34 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.detail)
                 );
             }
+            SessionEvent::InvestigationVerdict(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let verdict = String::from_utf8_lossy(&e.verdict);
+                let mechanism = String::from_utf8_lossy(&e.mechanism);
+                let detector = String::from_utf8_lossy(&e.detector);
+                let missing = String::from_utf8_lossy(&e.missing_evidence);
+                let issue = String::from_utf8_lossy(&e.issue);
+                // Only the fields that carry something are printed: a
+                // `novel` verdict has no mechanism, and a verdict that filed
+                // nothing has no issue. Every one of them is from a closed
+                // vocabulary or a validated file name, so none needs
+                // `inert_text` framing.
+                let mut line = format!("[{timestamp}] INVESTIGATION_VERDICT {verdict}");
+                if !mechanism.is_empty() {
+                    line.push_str(&format!(":{mechanism}"));
+                }
+                if !detector.is_empty() {
+                    line.push_str(&format!(" (detector: {detector})"));
+                }
+                if !missing.is_empty() {
+                    line.push_str(&format!(" (missing: {missing})"));
+                }
+                if !issue.is_empty() {
+                    line.push_str(&format!(" (issue: {issue})"));
+                }
+                line.push_str(&format!(" after {} ms", e.duration_ms));
+                println!("{line}");
+            }
         }
     }
 }

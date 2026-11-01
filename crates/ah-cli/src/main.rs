@@ -835,6 +835,7 @@ async fn run() -> Result<()> {
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
+            AgentCommands::SilenceVerdict(ref args) => args.run(),
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),

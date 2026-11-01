@@ -159,6 +159,41 @@ impl ControlRequest {
     }
 }
 
+impl ControlOp {
+    /// Whether this operation **drives** a background process rather than
+    /// reading it: `SendKeys` types into its terminal, `Kill` ends its tree.
+    ///
+    /// Only these two are refused to a sandboxed peer
+    /// ([`require_unsandboxed_peer`]). Reading — listing the session's
+    /// background processes, or snapshotting one's screen — is what an
+    /// investigating agent is *for*
+    /// (`specs/Halt-Discovery.md` § "Investigation of silent sessions"), and
+    /// refusing it would close the evidence path the read-only boundary
+    /// exists to keep open.
+    /// The `match` is **exhaustive** rather than a `matches!`: with a
+    /// wildcard, an operation added later that drives a process would
+    /// default to *not* steering and be answered to a sandboxed peer. This
+    /// way it does not compile until somebody classifies it.
+    #[must_use]
+    pub fn steers(&self) -> bool {
+        match self {
+            ControlOp::SendKeys { .. } | ControlOp::Kill { .. } => true,
+            ControlOp::ListBackground {} | ControlOp::PtySnapshot { .. } => false,
+        }
+    }
+
+    /// What the operation is called in a refusal.
+    #[must_use]
+    fn name(&self) -> &'static str {
+        match self {
+            ControlOp::ListBackground {} => "list-background",
+            ControlOp::PtySnapshot { .. } => "pty-snapshot",
+            ControlOp::SendKeys { .. } => "send-keys",
+            ControlOp::Kill { .. } => "kill",
+        }
+    }
+}
+
 /// One background process as the endpoint describes it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundEntry {
@@ -561,6 +596,45 @@ fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn Backg
     }
 }
 
+/// Whether a peer the kernel attests to run **inside** a sandbox may steer
+/// this session's background processes: it may not.
+///
+/// The directory's `0700` mode and the uid peer check below are a boundary
+/// against *other accounts*, and they are the whole boundary this endpoint
+/// had. That is enough while every peer holds the user's own authority
+/// anyway — an unsandboxed process can debug the recorder itself
+/// (`ah_core::recorder_control`, threat model) — and it stopped being
+/// enough when Agent Harbor began launching agents of its own that run as
+/// this user and must *not* hold it. The investigating agent a silence
+/// incident starts (`specs/Halt-Discovery.md` § "Investigation of silent
+/// sessions") reads the stalled session's evidence and "cannot send input
+/// to the stalled session, resume it or end it"; without this check,
+/// `SendKeys` and `Kill` against the session's taken-over commands were
+/// exactly that, and the uid check waved them through because the uid is
+/// the same.
+///
+/// The attestation is the kernel's, not the peer's word: on Linux, whether
+/// the peer runs in this process's PID namespace, which every Agent Harbor
+/// sandbox leaves and no process can re-enter
+/// ([`ah_ipc::PeerProcess::sandbox_attestation`]). A peer that cannot be
+/// attested is refused on Unix for the same reason the recorder's own
+/// steering socket refuses it: "could not tell" is not "is allowed".
+fn require_unsandboxed_peer(stream: &UnixStream, op: &ControlOp) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    match ah_ipc::PeerProcess::of_unix_fd(stream.as_raw_fd()).sandbox_attestation() {
+        ah_ipc::SandboxAttestation::Unsandboxed => Ok(()),
+        ah_ipc::SandboxAttestation::Sandboxed(reason) => Err(format!(
+            "a sandboxed process cannot {} a background process of this session: {reason}",
+            op.name()
+        )),
+        ah_ipc::SandboxAttestation::Unknown(reason) => Err(format!(
+            "the connecting process could not be attested to run outside every sandbox, so it \
+             cannot {}: {reason}",
+            op.name()
+        )),
+    }
+}
+
 /// Read one request, answer it, close.
 fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
     let response = match read_request(&stream) {
@@ -569,7 +643,20 @@ fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
              is version {}",
             request.version
         )),
-        Ok(request) => ControlResponse::new(handler.answer(request.op)),
+        Ok(request) => match request.op.steers() {
+            true => match require_unsandboxed_peer(&stream, &request.op) {
+                Ok(()) => ControlResponse::new(handler.answer(request.op)),
+                Err(refusal) => {
+                    tracing::warn!(
+                        component = "ah-background-proc",
+                        operation = "control_endpoint",
+                        "refusing a background-control request: {refusal}"
+                    );
+                    ControlResponse::refused(refusal)
+                }
+            },
+            false => ControlResponse::new(handler.answer(request.op)),
+        },
         Err(message) => ControlResponse::refused(message),
     };
     let mut stream = stream;
@@ -744,6 +831,103 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// A **sandboxed** peer cannot drive this session's background
+    /// processes, and can still read them.
+    ///
+    /// The peer is a real process in a new user and PID namespace — the
+    /// shape of every Agent Harbor Linux sandbox, and what the investigating
+    /// agent session of `specs/Halt-Discovery.md` § "Investigation of silent
+    /// sessions" runs in. It connects to the endpoint exactly as
+    /// `ah agent send-keys` does and is refused by
+    /// [`require_unsandboxed_peer`], which reads the kernel's account of it
+    /// rather than anything it says.
+    ///
+    /// Without that check this cell fails: the peer runs as the same user,
+    /// so the uid check that was the endpoint's whole boundary admits it,
+    /// and `SendKeys` reaches the handler.
+    ///
+    /// The reading half is asserted in the same cell on purpose. Refusing
+    /// reads would close the evidence path the boundary exists to keep open,
+    /// so "refused" and "answered" have to be proved together or the gate can
+    /// drift into refusing everything and still pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_sandboxed_peer_may_read_a_background_process_and_not_drive_it() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let handler = Arc::new(Recorded {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_sandboxed", handler.clone()).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // One request line, exactly as the client writes it.
+        let line = |op: ControlOp| {
+            let mut line = serde_json::to_vec(&ControlRequest::new(op)).expect("encode");
+            line.push(b'\n');
+            line
+        };
+        let from_a_sandbox = |op: ControlOp| -> ControlAnswer {
+            let mut peer = ah_ipc::peer::nested_namespace_peer::spawn(&socket, &line(op))
+                .expect("fork a peer in a new user and PID namespace");
+            let reply = peer.read_until_closed().expect("the endpoint answers");
+            assert_eq!(peer.wait().expect("reap the peer"), 0, "the peer connected");
+            serde_json::from_slice::<ControlResponse>(reply.trim_ascii_end())
+                .expect("a background-control response")
+                .answer
+        };
+
+        for steering in [
+            ControlOp::SendKeys {
+                id: "cmd-abc".to_string(),
+                keys: KeySequence::from_text("y"),
+            },
+            ControlOp::Kill {
+                id: "cmd-abc".to_string(),
+            },
+        ] {
+            let name = match steering {
+                ControlOp::SendKeys { .. } => "send-keys",
+                _ => "kill",
+            };
+            match from_a_sandbox(steering) {
+                ControlAnswer::Refused { message } => {
+                    assert!(
+                        message.contains("a sandboxed process cannot") && message.contains(name),
+                        "the refusal must name what was refused: {message}"
+                    );
+                }
+                other => panic!("a sandboxed peer must not {name}: {other:?}"),
+            }
+        }
+
+        assert!(
+            matches!(
+                from_a_sandbox(ControlOp::ListBackground {}),
+                ControlAnswer::Background { .. }
+            ),
+            "reading is evidence, not steering, and is answered"
+        );
+        assert!(
+            matches!(
+                from_a_sandbox(ControlOp::PtySnapshot {
+                    id: "cmd-abc".to_string(),
+                    max_lines: 24,
+                }),
+                ControlAnswer::Snapshot { .. }
+            ),
+            "a backgrounded command's screen is evidence too"
+        );
+
+        let seen = handler.seen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        assert!(
+            seen.iter().all(|op| !op.steers()),
+            "no steering request reached the handler: {seen:?}"
+        );
+        assert_eq!(seen.len(), 2, "both reads did: {seen:?}");
     }
 
     /// The whole round trip over a real socket: every operation reaches the

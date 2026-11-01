@@ -216,21 +216,70 @@ agent session:
 
 ```toml
 [anti_halting.proxy_silence.investigator]
-agent = "claude"              # any agent `ah agent start` can launch
+agent = "claude"              # any agent a direct launcher can start
 model = ""                    # empty: the agent's default
-max_concurrent = 1
+max_concurrent = 1            # per stalled session, like `cooldown`
 cooldown = "1h"               # per stalled session
 time_budget = "30m"
-issue_repository = "~/ah/dev/agent-harbor"   # where bug reports are filed
+issue_repository = ""         # where bug reports are filed; empty files none
 ```
+
+The table is read by the **recorder**, which owns the launch, and is passed to
+it by the launcher — the layer that applies the policy floor.
+
+**A scope that may not ask for an investigation may not shape one either.**
+Two rules, and the guarantee needs both:
+
+1. `on_silence` is a security-critical key on the lattice
+   `investigate → notify`. A repository that asks for `investigate` is
+   clamped to `notify`, and therefore gets no investigator settings at all.
+2. The `investigator` subsection is rebuilt from the layers that are **not**
+   untrusted — the `repo`, `repo-user` and un-enrolled workspace-file layers
+   are dropped — before it is passed on. The rule is the subsection's rather
+   than any single key's, so a key added to it later is covered on the day it
+   is added.
+
+The second rule is not a refinement of the first; without it the first is a
+statement about who may ask that says nothing about who may answer. Every key
+here decides something the floor exists to bound: `issue_repository` becomes a
+writable carve-out in an otherwise sealed static sandbox, `agent` decides what
+runs, and `max_concurrent = 0`, `cooldown = "9999h"` or `time_budget = "1s"`
+each **suppress** the investigation — the monotonic floor stops a repository
+turning protection up, and these turn it off.
+
+There is no clamping vocabulary for these keys because there is nothing to
+clamp _to_: repository paths and agent names carry no order. The honest
+lattice answer is the one `Configuration.md` already names for the
+routing-rule attributes — an untrusted scope's value is not read.
+
+`agent` is additionally an allowlist of the direct launchers, each of which is
+sandboxed by default; `ah agent start`, whose default is the opposite, is not
+on it.
+
+Both limits are the stalled session's. The recorder is the only process that
+exists for exactly one stalled session and for the whole of its life, which is
+what makes them enforceable at all; a fleet-wide cap would need a registry
+Agent Harbor does not keep, and a limit nothing enforces is worse than one
+whose scope is written down.
+
+`issue_repository` has no default path. An unset repository files no bug
+report — the verdict is still recorded and delivered — rather than guessing a
+repository to write into. A leading `~` is expanded, and a value that is not
+absolute after expansion is refused rather than resolved against the
+investigation's scratch directory: the task names the same path the sandbox
+opened for writing, or it names none.
 
 ### What it can see
 
 The investigator gets read access to:
 
 - the stalled session's AHR file, including captured LLM traffic when
-  [capture](#llm-traffic-capture-in-ahr) is on;
-- a snapshot of its terminal screen (`ah agent pty-snapshot`);
+  [capture](#llm-traffic-capture-in-ahr) is on
+  (`ah agent replay <file.ahr> --print-llm-traffic`);
+- a snapshot of its terminal screen, **rendered from that recording**
+  (`ah agent replay <file.ahr> --fast`), not read from the live session: the
+  AHR file is already in this list, so the screen costs no new read path into
+  a session the investigator must not reach;
 - its process tree and the hang diagnosis
   ([Agent-Anti-Halting.md § Hang diagnosis](Agent-Anti-Halting.md));
 - the silence incident and its class;
@@ -241,10 +290,121 @@ It runs sandboxed. It has no write access to the stalled session's workspace,
 and none of that session's credentials. It cannot send input to the stalled
 session, resume it or end it.
 
+That last sentence is **enforced, not asserted**, in three independent places:
+
+- the launch is built by one function that emits no `--no-sandbox` and no
+  native-bypass flag, so an unsandboxed investigator has no code path — which
+  matters because an unsandboxed process running as this user holds the user's
+  own authority and no endpoint can refuse it
+  ([recorder_control's threat model](Sandboxing/Local-Sandboxing-on-Linux.md));
+- every endpoint that acts on a session that **already exists** refuses a peer
+  the **kernel** attests to be sandboxed: the recorder's follower socket
+  (`InjectInput`, `Signal`, `PtyResize`, `DeliverQuestionAnswer`), the
+  daemon's control plane (`StopTask`, `ClearTask`, `SendPrompt`,
+  `OpenSessionSocketTunnel`, `AttachSessionTerminal`, the routed `StopSession`
+  and `SendSessionPrompt`, and the workspace-lifecycle
+  `RegisterExternalSession`, `PrepareSession`, `CleanupArenaWorkspace` and
+  `CleanupWorkspace`) and the recorder's background-process control endpoint
+  (`SendKeys`, `Kill`). Reading over those endpoints is not refused:
+  `list-background` and `pty-snapshot` of a backgrounded command are
+  evidence, and the boundary is about acting.
+
+  The last four of those do not type into a session, which is why successive
+  readings of the boundary missed them. Each takes a **caller-chosen key**
+  and mutates state belonging to an existing session:
+  `CleanupArenaWorkspace` runs the real workspace teardown against it (a
+  running session's clone, overlay or worktree, removed underneath the agent,
+  and the cleanup record lost with it), `PrepareSession` overwrites its arena
+  entry, and `RegisterExternalSession` overwrites its record and then
+  publishes `Status { Running }` on that session's own event channel — a
+  forged signal to exactly the readers silence detection consumes.
+
+  `CleanupWorkspace` is the same teardown as the first of those, reached by a
+  different key, and it is the reason the key matters more than the name. Its
+  `cleanup_token` is **not** a secret the daemon issued and checks: nothing
+  verifies it beyond "not empty", and a ZFS token is a deterministic function
+  of the base dataset and the branch id — both of which a sandboxed peer can
+  read off this same socket, which it is meant to be able to do. Worse, the
+  harm does not need the destroy to succeed, because the resource intent is
+  marked `terminating` _before_ the teardown runs and that mark is read
+  elsewhere as "deletion already requested, finish it later". So a live
+  session's workspace is condemned even when the unmount fails.
+
+  All four are gated rather than authorized per session, because no sandboxed
+  caller needs any of them: they are sent by the launcher, the dashboard and
+  the CLI — the processes that _create_ sandboxes. Authorizing per session
+  would be a redesign rather than a gate; nothing tells the daemon which
+  session a peer belongs to.
+
+  What a sandboxed agent is handed this socket for — its own events, its
+  prompt subscription, and the reads — is untouched. Requests that **start**
+  work, or write state no session depends on, are a separate boundary which
+  this one does not claim to own: `LaunchTask`, `LaunchCommands`,
+  `PrepareWorkspace` (resource creation at a caller-chosen path),
+  `SetMcpConfigPath` (daemon-wide, and so a poisoning primitive for every
+  future launch) and `SaveDraftTask` (a dashboard composition nobody has
+  launched, under a caller-chosen id). See
+  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+
+  Each of those verdicts is written out per request beside the gate's own
+  classification, rather than implied by a request's position in a list.
+  Three review rounds each found one misclassification here, and every one
+  was made by reading a request's name instead of following its handler into
+  the task manager; an exhaustive match proves each variant is classified, not
+  that any classification is right.
+
+  The tunnel belongs on that list for a reason worth stating, because it is
+  the one route that defeats the attestation everywhere else: the **daemon**
+  connects to the session's follower socket and bridges raw bytes, so the
+  recorder attests the daemon rather than the caller, and whoever holds the
+  bridged stream can write an `InjectInput` down it. It also survives
+  `--home-isolation isolated` remapping the sandbox's `XDG_RUNTIME_DIR`,
+  because the daemon resolves the socket with its own environment. The gate
+  is therefore the **first** thing in the daemon's connection loop, ahead of
+  every handler, and its classification is exhaustive over the request union
+  — a request type added later does not compile until somebody states
+  whether it can reach a session;
+
+- the sandbox runs in static mode, which seals the mount tree read-only and
+  re-opens only the investigation's own scratch directory and the issue
+  repository. The stalled session's workspace is in neither.
+
 ### Verdict
 
-The investigator ends with one verdict, recorded in the stalled session's AHR
-and delivered with the incident:
+The investigator ends with one verdict, written as a single file —
+`verdict.json` in its scratch directory, which is its working directory and
+the only place it may write — and recorded by the recorder in the stalled
+session's AHR and delivered with the incident. `ah agent silence-verdict`
+composes and validates that file.
+
+A file rather than a channel for the same reason as everything above: the
+investigator must hold no connection into the stalled session, and a verdict
+written just after the time budget expired is still readable. An investigation
+that leaves no usable verdict is recorded as `inconclusive`, because a silence
+that was investigated must reach an answer rather than leave a standing
+incident with nothing after it.
+
+The verdict is delivered on the **same** notification-channel correlation id
+as the incident it answers, so the reader's standing line is updated rather
+than joined by a second one.
+
+Everything recorded is from a closed vocabulary or a **bounded** shape. The
+verdict word, the mechanism id (checked against the catalogue) and what an
+`inconclusive` verdict was missing are closed vocabularies; the last is also
+deduplicated and capped at the vocabulary's own size, because a per-element
+check with no cardinality bound is not a bound. Two fields are chosen by the
+agent — it owns its scratch directory and can write `verdict.json` itself —
+and each is bounded rather than trusted: the issue it filed, as a bare
+`YYYY-MM-DD-<slug>.org` name of limited length and never a path; and the
+investigating session's own id, as at most 128 bytes of lower-case ASCII,
+digits, `-` and `_`. Neither can carry a path, prose or a control sequence.
+
+The investigator's reasoning is deliberately not among them: it is an agent's
+prose, assembled from the stalled session's own content, and it belongs in the
+issue file and in the investigating session's own recording rather than in a
+field the channel labels `trust: substrate`.
+
+The four verdicts:
 
 - `known:<mechanism-id>`: a catalogued mechanism. It names the detector that
   should have caught it and says why that detector did not.
@@ -271,8 +431,27 @@ Harbor covers. Each entry has an ID, a one-line signature, and a link to the
 spec section of the detector that covers it. The list is assembled from
 [Agent-Anti-Halting.md § Detection Mechanisms](Agent-Anti-Halting.md),
 [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) and its prompt catalogue,
-and this spec. It lives in `specs/Halt-Mechanisms.md`, and an accepted
-`novel` issue adds an entry when its fix lands.
+and this spec. It lives in [Halt-Mechanisms.md](Halt-Mechanisms.md), and an
+accepted `novel` issue adds an entry when its fix lands.
+
+The four silence classes above are **not** entries: a class is what the
+cause-agnostic detector could see before anyone knew the cause — the
+investigation's input — and every entry can present as more than one class.
+`Halt-Mechanisms.md` says so, and a verdict naming a `silence.*` id is
+refused with that reason rather than as an unknown id.
+
+### Coverage notes
+
+- **Credential isolation is by provisioning, not by the filesystem.** The
+  investigation gets its own managed home and its own credential selection,
+  and inherits none of the stalled session's credential environment. It does
+  **not** have the stalled session's credential files hidden from it: the
+  direct launchers expose no path-hiding flag, and a static-mode sandbox seals
+  the tree read-only rather than removing it. "None of that session's
+  credentials" therefore holds for what the investigating agent is _given_ and
+  not for what a determined one could read off disk. Closing that needs a
+  launcher flag for the sandbox's existing blacklist, which is its own change.
+- The investigation tests run on Linux. macOS is H5's.
 
 ## LLM traffic capture in AHR
 
@@ -381,6 +560,21 @@ uses.
   tests prove that launch, the read-only boundary (an attempt to send input to
   the stalled session is refused), verdict recording, issue filing into a
   temporary git repository, and duplicate folding all work.
+  - The **refusals** are proved where they live, against a real process in a
+    new user and PID namespace rather than a stand-in: `send-keys` and `kill`
+    at the recorder's background-process control endpoint, and `StopTask`,
+    `ClearTask` and `SendPrompt` at the daemon's control plane. Each cell
+    also proves that a **read** over the same connection is still answered,
+    so a gate that refused everything could not pass.
+  - The **launch** is proved by its argument vector: no shape of the
+    investigator settings — including one that tries to smuggle a flag
+    through a value — produces a launch carrying `--no-sandbox` or a
+    native-bypass flag, and the writable carve-outs are exactly the scratch
+    directory and the issue repository.
+  - The **catalogue** cannot drift from the detectors: the `hang.`, `prompt.`
+    and `behaviour.` families are generated from the closed Rust enums that
+    produce them, and `specs/Halt-Mechanisms.md` is read out of the source
+    tree and compared with the list in the binary, in both directions.
   - One gated end-to-end run uses a real agent as the investigator. It
     investigates a synthetic halt that is not in the catalogue and must file
     one issue.

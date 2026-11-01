@@ -128,6 +128,42 @@ pub enum BlockedCategory {
 }
 
 impl BlockedCategory {
+    /// Every category, in declaration order.
+    ///
+    /// The halt mechanism catalogue ([`crate::halt_mechanisms`]) keys one
+    /// `hang.*` entry per variant and proves the two agree. A variant added
+    /// here must be added to this list: `slug` is an exhaustive `match`, so
+    /// it does not compile without one, and the catalogue test then requires
+    /// its entry.
+    pub const ALL: &'static [BlockedCategory] = &[
+        BlockedCategory::Interactive,
+        BlockedCategory::DeadlockOrContention,
+        BlockedCategory::Network,
+        BlockedCategory::WaitingForEvent,
+        BlockedCategory::FileIO,
+        BlockedCategory::ResourceWait,
+        BlockedCategory::BusyLoop,
+        BlockedCategory::Unknown,
+    ];
+
+    /// The snake_case spelling of the variant: the second half of its
+    /// catalogue id (`hang.<slug>`).
+    ///
+    /// Distinct from [`Self::code`], which is the four-letter log tag.
+    #[must_use]
+    pub fn slug(&self) -> &'static str {
+        match self {
+            BlockedCategory::Interactive => "interactive",
+            BlockedCategory::DeadlockOrContention => "deadlock_or_contention",
+            BlockedCategory::Network => "network",
+            BlockedCategory::WaitingForEvent => "waiting_for_event",
+            BlockedCategory::FileIO => "file_io",
+            BlockedCategory::ResourceWait => "resource_wait",
+            BlockedCategory::BusyLoop => "busy_loop",
+            BlockedCategory::Unknown => "unknown",
+        }
+    }
+
     /// Returns a human-readable description of the category.
     pub fn description(&self) -> &'static str {
         match self {

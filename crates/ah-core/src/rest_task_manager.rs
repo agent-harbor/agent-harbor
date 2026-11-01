@@ -783,6 +783,22 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // The verdict an investigation reached (HD-AREQ3): the answer to
+        // the line above, so it is hydrated beside it. Every field is from
+        // a closed vocabulary.
+        ah_rest_api_contract::SessionEvent::InvestigationVerdict(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "silence-investigation({}{})",
+                String::from_utf8_lossy(&event.verdict),
+                match String::from_utf8_lossy(&event.mechanism) {
+                    mechanism if mechanism.is_empty() => String::new(),
+                    mechanism => format!(":{mechanism}"),
+                }
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

@@ -777,6 +777,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::evidence::EvidenceCommands,
     },
+    /// Record this investigation's verdict on a silent session.
+    ///
+    /// Run by the investigating agent session a silence incident starts
+    /// under `[anti_halting.proxy_silence] on_silence = "investigate"`
+    /// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    SilenceVerdict(agent::silence_verdict::SilenceVerdictArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),

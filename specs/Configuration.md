@@ -2469,18 +2469,17 @@ HD-AREQ2), typed by `ProxySilenceSettings` in
 `[anti_halting]` (which
 [Agent-Anti-Halting.md § Configuration](Agent-Anti-Halting.md) documents).
 
-| Key                                          | Type                                        | Purpose                                                                           | Default    |
-| -------------------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------- | ---------- |
-| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                              | `false`    |
-| `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent               | `"10m"`    |
-| `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session (H4) | `"notify"` |
-| `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching                 | `true`     |
+| Key                                          | Type                                        | Purpose                                                                      | Default    |
+| -------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                         | `false`    |
+| `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent          | `"10m"`    |
+| `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session | `"notify"` |
+| `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching            | `true`     |
 
 `threshold` **requires a unit**, like every other `[anti_halting]` duration: a
 bare number is refused. An `on_silence` this build cannot act on is reported
-through `settings_notices` (with every other unsupported key under the
-subsection, the H4-owned `[anti_halting.proxy_silence.investigator]` table
-included) and the incident is only notified.
+through `settings_notices`, with every other unsupported key under the
+subsection, and the incident is only notified.
 
 `on_silence` is a **security-critical** key
 ([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
@@ -2502,9 +2501,62 @@ reported through `settings_notices` and ignored.
 
 The launcher passes the resolved settings — `on_silence` read through the
 floor — to the capture proxy as `--proxy-silence-threshold`,
-`--proxy-silence-on` and `--proxy-silence-unattended-only`. `investigate` is
-not passed at all while it is unimplemented (H4), and `settings_notices`
-says so rather than letting it silently do nothing.
+`--proxy-silence-on` and `--proxy-silence-unattended-only`. Only an action
+this build performs is passed: a spelling it does not perform is reported by
+`settings_notices` rather than travelling to a proxy and a recorder that
+cannot act on it.
+
+### `[anti_halting.proxy_silence.investigator]` Section
+
+What `on_silence = "investigate"` launches
+([Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions),
+HD-AREQ3), typed by `InvestigatorSettings` beside `ProxySilenceSettings`.
+
+| Key                                                        | Type          | Purpose                                                  | Default    |
+| ---------------------------------------------------------- | ------------- | -------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.investigator.agent`            | string        | The agent that investigates; one of the direct launchers | `"claude"` |
+| `anti_halting.proxy_silence.investigator.model`            | string        | The model it runs; empty leaves the agent's own          | `""`       |
+| `anti_halting.proxy_silence.investigator.max_concurrent`   | integer       | Investigations of **one** stalled session at once        | `1`        |
+| `anti_halting.proxy_silence.investigator.cooldown`         | duration text | How soon this session may be investigated again          | `"1h"`     |
+| `anti_halting.proxy_silence.investigator.time_budget`      | duration text | How long one investigation may run                       | `"30m"`    |
+| `anti_halting.proxy_silence.investigator.issue_repository` | string        | Where bug reports are filed; empty files none            | `""`       |
+
+Both durations require a unit, like `threshold`. The table takes the
+**underscore spelling only**, for the same reason the parent does, and a key
+it does not know is reported through `settings_notices`.
+
+`agent` is an allowlist of the direct launchers (`claude`, `codex`, `goose`,
+`grok`, `muse`, `opencode`), every one of which sandboxes by default. A value
+outside it falls back to the default; `ah agent start`, whose sandbox default
+is the opposite, is deliberately not on the list.
+
+`issue_repository` is tilde-expanded (`~/ah/dev/agent-harbor` works) and must
+be absolute after expansion. A relative value files no bug report rather than
+resolving against the investigation's scratch directory, because the value
+becomes a writable carve-out in an otherwise sealed sandbox and the task must
+name the same path the sandbox opened.
+
+**The whole table is read from trusted scopes only.** It is not a set of
+individually floored keys: the `repo`, `repo-user` and un-enrolled
+workspace-file layers are dropped from this subsection before it is read, so a
+key added to it later is covered on the day it is added rather than defaulting
+to having no floor at all. The rule is the subsection's because every key in it
+shapes something `on_silence`'s own floor exists to bound — `issue_repository`
+becomes a writable mount, `agent` decides what runs, and `max_concurrent = 0`,
+`cooldown = "9999h"` or `time_budget = "1s"` each **suppress** the
+investigation, which the `investigate → notify` lattice does not stop because
+it is monotonic in the other direction. There is no order over repository
+paths or agent names to clamp to, so the verdict is the one
+§ "Security-critical keys and the monotonic policy floor" already names for
+the routing-rule attributes: an untrusted scope's value is not read.
+
+They do not travel through the proxy, which carries only the `on_silence`
+choice. The launcher resolves and floors them and hands them to the recorder
+(`ah agent record --silence-investigator <json>`), which owns the launch
+because it holds the session's AHR file and is the only process that exists
+for exactly one stalled session and for the whole of its life — which is also
+what makes `max_concurrent` and `cooldown`, both per stalled session,
+enforceable.
 
 ### `[breakage-reports]` Section
 

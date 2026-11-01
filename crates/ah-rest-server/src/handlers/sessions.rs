@@ -1241,6 +1241,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTraffic(_) => "llm_traffic",
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
         SessionEvent::ProxySilence(_) => "proxy_silence",
+        SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
     }
 }
 
@@ -1415,6 +1416,14 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.state),
             String::from_utf8_lossy(&event.class),
             event.silent_ms
+        ),
+        SessionEvent::InvestigationVerdict(event) => format!(
+            "Silence investigation: {}{}",
+            String::from_utf8_lossy(&event.verdict),
+            match String::from_utf8_lossy(&event.mechanism) {
+                mechanism if mechanism.is_empty() => String::new(),
+                mechanism => format!(":{mechanism}"),
+            }
         ),
     }
 }

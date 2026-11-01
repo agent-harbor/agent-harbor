@@ -71,10 +71,11 @@ pub use agent_injection::{
     SessionQueueError, SessionQueueLookup, open_session_queue,
 };
 pub use agent_session_anti_halting::{
-    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, LOOP_DETECTED, LadderOutcome,
-    PROCESS_TIMEOUT, PROXY_SILENCE, ProductionProxySilenceNotifier, ProxySilence,
-    ProxySilenceNotifier, ReminderPublished, STALL_CONCLUDED, SilencePublished, THINKING_STALL,
-    behaviour_correlation_id, behaviour_event, behaviour_summary, evidence_follow_up,
+    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, InvestigationVerdict,
+    LOOP_DETECTED, LadderOutcome, PROCESS_TIMEOUT, PROXY_SILENCE, ProductionProxySilenceNotifier,
+    ProxySilence, ProxySilenceNotifier, ReminderPublished, STALL_CONCLUDED, SilencePublished,
+    THINKING_STALL, behaviour_correlation_id, behaviour_event, behaviour_summary,
+    evidence_follow_up, investigation_verdict_event, investigation_verdict_summary,
     loop_detected_kind, process_timeout_event, process_timeout_kind, process_timeout_summary,
     proxy_silence_correlation_id, proxy_silence_event, proxy_silence_kind, proxy_silence_summary,
     register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,

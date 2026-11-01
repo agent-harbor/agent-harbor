@@ -4554,7 +4554,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionAccountSwitched(_)
         | RestSessionEvent::PriorityChanged(_)
         | RestSessionEvent::LlmTrafficCapReached(_)
-        | RestSessionEvent::ProxySilence(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::ProxySilence(_)
+        | RestSessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,

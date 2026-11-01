@@ -17357,6 +17357,29 @@
               }
             ],
             "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionInvestigationVerdictEvent",
+                "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "investigation_verdict"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
           }
         ]
       },
@@ -18012,6 +18035,98 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "SessionInvestigationVerdictEvent": {
+        "type": "object",
+        "description": "An investigating agent's verdict on a silent session (HD-AREQ3,\n`specs/Halt-Discovery.md` § \"Investigation of silent sessions\" →\nVerdict), recorded in the **stalled** session's AHR file and delivered\nwith its incident.\n\nEvery field is from a closed vocabulary or is substrate-computed. The\ninvestigator's reasoning is deliberately absent: it is an agent's prose,\nassembled from the stalled session's own content, and belongs in the\nissue file and in the investigating session's own recording — not in a\nfield the notification channel labels `trust: substrate`. `issue` is the\none agent-chosen string here, and it is the **file name only**, accepted\nonly in the `YYYY-MM-DD-<kebab-slug>.org` shape\n(`ah-lib/specs/Issue-Files.md`), so it carries no path and no prose.",
+        "required": [
+          "incidentId",
+          "verdict",
+          "mechanism",
+          "detector",
+          "missingEvidence",
+          "issue",
+          "investigationSessionId",
+          "durationMs",
+          "timestamp"
+        ],
+        "properties": {
+          "detector": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The detector that should have caught `mechanism`, read from the\ncatalogue rather than from the investigator. Empty otherwise. UTF-8."
+          },
+          "durationMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the investigation ran, ms.",
+            "minimum": 0
+          },
+          "incidentId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The silence incident this verdict answers: the same id its\n[`SessionProxySilenceEvent`] carries, so the two join. UTF-8."
+          },
+          "investigationSessionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The investigating session's own id, so a reader can open its\nrecording and see how it reached this. UTF-8.\n\nRead by `ah agent silence-verdict` from its own `AH_SESSION_ID`. It\nis therefore the investigation's **claim** about itself rather than a\nfact the substrate measured — the launcher mints the id inside the\nlaunch and the recorder never sees it — and an agent that writes\n`verdict.json` itself chooses it outright.\n\nThe bound shape is what makes that harmless, and the bound is the\n*recorded* one, not merely \"a safe path component\": the recorder\naccepts at most 128 bytes of lower-case ASCII, digits, `-` and `_`\n(`ah_tui::silence_investigation::is_investigation_session_id`). So it\ncan carry neither a path, nor prose, nor a control sequence, and the\nworst a wrong value can do is point at another recording the same\nreader may already open."
+          },
+          "issue": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The issue file the investigation filed or appended to, as a bare\n`YYYY-MM-DD-<slug>.org` name; empty when none was. UTF-8."
+          },
+          "mechanism": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The catalogued mechanism id (`specs/Halt-Mechanisms.md`), empty\nunless the verdict is `known`. UTF-8."
+          },
+          "missingEvidence": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "What an `inconclusive` verdict was missing: values of\n[`INVESTIGATION_MISSING_EVIDENCE`], comma-separated. Empty\notherwise. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "verdict": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "One of [`INVESTIGATION_VERDICTS`]. UTF-8."
           }
         }
       },

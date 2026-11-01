@@ -4710,6 +4710,132 @@ pub struct SessionLlmTrafficCapReachedEvent {
     pub timestamp: u64,
 }
 
+/// The verdicts an investigation can reach
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions" →
+/// Verdict). A closed vocabulary: anything else is a malformed verdict, not
+/// an unrecognised one.
+pub const INVESTIGATION_VERDICTS: &[&str] = &["known", "novel", "not_a_stall", "inconclusive"];
+
+/// A catalogued halting mechanism explains the silence. The event's
+/// `mechanism` names the entry of `specs/Halt-Mechanisms.md`, and
+/// `detector` the detector that should have caught it.
+pub const INVESTIGATION_VERDICT_KNOWN: &str = "known";
+/// No catalogued mechanism explains the evidence.
+pub const INVESTIGATION_VERDICT_NOVEL: &str = "novel";
+/// The session was legitimately idle; nothing halted.
+pub const INVESTIGATION_VERDICT_NOT_A_STALL: &str = "not_a_stall";
+/// The evidence does not settle it; `missing_evidence` says what was
+/// missing.
+pub const INVESTIGATION_VERDICT_INCONCLUSIVE: &str = "inconclusive";
+
+/// What an `inconclusive` verdict may name as missing, a closed vocabulary.
+///
+/// Closed because this value is written by an agent and read from a
+/// `trust: substrate` field: the investigator says *which* evidence it did
+/// not have, not what it thinks about it.
+pub const INVESTIGATION_MISSING_EVIDENCE: &[&str] = &[
+    "ahr",
+    "screen",
+    "llm_traffic",
+    "hang_diagnosis",
+    "process_tree",
+    "incident",
+    "catalogue",
+    "issues",
+    "other",
+];
+
+/// An investigating agent's verdict on a silent session (HD-AREQ3,
+/// `specs/Halt-Discovery.md` § "Investigation of silent sessions" →
+/// Verdict), recorded in the **stalled** session's AHR file and delivered
+/// with its incident.
+///
+/// Every field is from a closed vocabulary or is substrate-computed. The
+/// investigator's reasoning is deliberately absent: it is an agent's prose,
+/// assembled from the stalled session's own content, and belongs in the
+/// issue file and in the investigating session's own recording — not in a
+/// field the notification channel labels `trust: substrate`. `issue` is the
+/// one agent-chosen string here, and it is the **file name only**, accepted
+/// only in the `YYYY-MM-DD-<kebab-slug>.org` shape
+/// (`ah-lib/specs/Issue-Files.md`), so it carries no path and no prose.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionInvestigationVerdictEvent {
+    /// The silence incident this verdict answers: the same id its
+    /// [`SessionProxySilenceEvent`] carries, so the two join. UTF-8.
+    #[serde(
+        rename = "incidentId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub incident_id: Vec<u8>,
+    /// One of [`INVESTIGATION_VERDICTS`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub verdict: Vec<u8>,
+    /// The catalogued mechanism id (`specs/Halt-Mechanisms.md`), empty
+    /// unless the verdict is `known`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub mechanism: Vec<u8>,
+    /// The detector that should have caught `mechanism`, read from the
+    /// catalogue rather than from the investigator. Empty otherwise. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub detector: Vec<u8>,
+    /// What an `inconclusive` verdict was missing: values of
+    /// [`INVESTIGATION_MISSING_EVIDENCE`], comma-separated. Empty
+    /// otherwise. UTF-8.
+    #[serde(
+        rename = "missingEvidence",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub missing_evidence: Vec<u8>,
+    /// The issue file the investigation filed or appended to, as a bare
+    /// `YYYY-MM-DD-<slug>.org` name; empty when none was. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub issue: Vec<u8>,
+    /// The investigating session's own id, so a reader can open its
+    /// recording and see how it reached this. UTF-8.
+    ///
+    /// Read by `ah agent silence-verdict` from its own `AH_SESSION_ID`. It
+    /// is therefore the investigation's **claim** about itself rather than a
+    /// fact the substrate measured — the launcher mints the id inside the
+    /// launch and the recorder never sees it — and an agent that writes
+    /// `verdict.json` itself chooses it outright.
+    ///
+    /// The bound shape is what makes that harmless, and the bound is the
+    /// *recorded* one, not merely "a safe path component": the recorder
+    /// accepts at most 128 bytes of lower-case ASCII, digits, `-` and `_`
+    /// (`ah_tui::silence_investigation::is_investigation_session_id`). So it
+    /// can carry neither a path, nor prose, nor a control sequence, and the
+    /// worst a wrong value can do is point at another recording the same
+    /// reader may already open.
+    #[serde(
+        rename = "investigationSessionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub investigation_session_id: Vec<u8>,
+    /// How long the investigation ran, ms.
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// The states a [`SessionProxySilenceEvent`] can be in.
 pub const PROXY_SILENCE_STATE_OPENED: &str = "opened";
 /// New LLM traffic arrived and closed the incident.
@@ -5839,6 +5965,11 @@ pub enum SessionEvent {
     /// Appended after every earlier variant so their SSZ union indices are
     /// unchanged.
     ProxySilence(SessionProxySilenceEvent),
+    /// An investigating agent session reached its verdict on why this
+    /// session went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §
+    /// "Investigation of silent sessions"). Appended after every earlier
+    /// variant so their SSZ union indices are unchanged.
+    InvestigationVerdict(SessionInvestigationVerdictEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5954,6 +6085,7 @@ impl SessionEvent {
             SessionEvent::LlmTraffic(event) => event.timestamp,
             SessionEvent::LlmTrafficCapReached(event) => event.timestamp,
             SessionEvent::ProxySilence(event) => event.timestamp,
+            SessionEvent::InvestigationVerdict(event) => event.timestamp,
         }
     }
 
@@ -6730,6 +6862,36 @@ impl SessionEvent {
             silent_ms,
             threshold_ms,
             unattended,
+            timestamp,
+        })
+    }
+
+    /// An investigating agent's verdict on a silent session (HD-AREQ3,
+    /// `specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    ///
+    /// The caller has already validated every field against its closed
+    /// vocabulary; this constructor only moves the bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn investigation_verdict(
+        incident_id: impl Into<String>,
+        verdict: impl Into<String>,
+        mechanism: impl Into<String>,
+        detector: impl Into<String>,
+        missing_evidence: impl Into<String>,
+        issue: impl Into<String>,
+        investigation_session_id: impl Into<String>,
+        duration_ms: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::InvestigationVerdict(SessionInvestigationVerdictEvent {
+            incident_id: incident_id.into().into_bytes(),
+            verdict: verdict.into().into_bytes(),
+            mechanism: mechanism.into().into_bytes(),
+            detector: detector.into().into_bytes(),
+            missing_evidence: missing_evidence.into().into_bytes(),
+            issue: issue.into().into_bytes(),
+            investigation_session_id: investigation_session_id.into().into_bytes(),
+            duration_ms,
             timestamp,
         })
     }

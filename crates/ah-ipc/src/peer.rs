@@ -132,6 +132,38 @@ impl PeerProcess {
         }
     }
 
+    /// The peer of a connected Unix-domain socket named by its descriptor.
+    ///
+    /// The same account as [`Self::of_unix_stream`], for the endpoints that
+    /// are built on `std::os::unix::net::UnixStream` and a thread rather
+    /// than on Tokio — `ah_background_proc::control` is one. The credentials
+    /// are read from the kernel exactly as Tokio reads them, because
+    /// `std`'s own `peer_cred` is still unstable.
+    ///
+    /// `fd` must be a connected socket this process owns for the duration of
+    /// the call; nothing is taken over, and the descriptor stays the
+    /// caller's.
+    #[cfg(unix)]
+    pub fn of_unix_fd(fd: std::os::fd::RawFd) -> Self {
+        let Some((uid, pid)) = unix_peer_credentials(fd) else {
+            return Self::unknown();
+        };
+        #[cfg(target_os = "linux")]
+        let pidfd = linux::peer_pidfd(fd, pid);
+        #[cfg(target_os = "macos")]
+        let audit_token = crate::codesign::macos::peer_audit_token(fd);
+        Self {
+            inner: Inner::Unix {
+                uid,
+                pid,
+                #[cfg(target_os = "macos")]
+                audit_token,
+                #[cfg(target_os = "linux")]
+                pidfd,
+            },
+        }
+    }
+
     /// Whether the peer is signed like this process (SDS5). On macOS this is
     /// the audit-token code-signature check of [`crate::codesign`]; Linux and
     /// Windows have no code signature to check and answer
@@ -229,6 +261,71 @@ impl PeerProcess {
                 "peer sandbox attestation is not implemented on this platform".to_string(),
             ),
         }
+    }
+}
+
+/// The connected peer's uid and pid, as the kernel recorded them at
+/// `connect(2)`. `None` when the descriptor is not a connected Unix-domain
+/// socket, which [`PeerProcess::of_unix_fd`] reads as "nothing is known".
+#[cfg(unix)]
+fn unix_peer_credentials(fd: std::os::fd::RawFd) -> Option<(u32, Option<i32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut length = u32::try_from(std::mem::size_of::<libc::ucred>()).ok()?;
+        // SAFETY: the buffer is valid for `length` bytes, which the kernel
+        // updates to what it wrote.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        (read == 0).then_some((credentials.uid, Some(credentials.pid)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: two valid out-pointers, and a descriptor the caller owns.
+        let read = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if read != 0 {
+            return None;
+        }
+        Some((uid, peer_pid(fd)))
+    }
+}
+
+/// The connected peer's pid, where the platform reports one beside its uid.
+/// macOS has `LOCAL_PEERPID`; elsewhere `getpeereid` gives only credentials,
+/// and `None` leaves [`PeerProcess::sandbox_attestation`] to say it cannot
+/// tell.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_pid(fd: std::os::fd::RawFd) -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut length = u32::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+        // SAFETY: a valid out-pointer for `length` bytes, which the kernel
+        // updates to what it wrote; `LOCAL_PEERPID` writes one pid_t.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut length,
+            )
+        };
+        (read == 0).then_some(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
     }
 }
 
