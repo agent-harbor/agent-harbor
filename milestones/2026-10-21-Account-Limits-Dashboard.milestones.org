@@ -8439,16 +8439,16 @@
     below). Every deliverable is implemented and
     every verification test passes, the Playwright and Electron ones too; the
     falsifying mutations listed with each test were applied, turned their
-    tests red, and were reverted. Outstanding: the =start-servers.sh= leg
-    (not run: disk below 60 GB) and the NEEDS-LIVE steps.
+    tests red, and were reverted. Outstanding: the NEEDS-LIVE steps.
 
-    The WebUI Playwright test ran outside =start-servers.sh=: that harness
-    re-executes itself under =scripts/with-ephemeral-postgres.sh= for the
-    breakage stack whenever the platform submodule is present, and the disk
-    was below 60 GB (45-47 GB), so the run used the same pieces directly (the
-    =mock_server= daemon with =--account-limits-hub-config=, the SSR dev
+    The WebUI Playwright test first ran outside =start-servers.sh=: that
+    harness re-executes itself under =scripts/with-ephemeral-postgres.sh= for
+    the breakage stack whenever the platform submodule is present, and the
+    disk was below 60 GB (45-47 GB), so the run used the same pieces directly
+    (the =mock_server= daemon with =--account-limits-hub-config=, the SSR dev
     server proxying to it, the spec's own hub process); the runner script is
-    described with the test. The =start-servers.sh= leg is pending.
+    described with the test. The =start-servers.sh= leg ran on 2026-11-01
+    (548 GB free): the spec file 7/7, the hub-view test among them.
 
     Spec changes made with it: the Implementation Status row, § "Hub as the
     source of truth" (status), § "The local fallback copy" (the WebUI names
@@ -8606,7 +8606,7 @@
       status: passing (2026-10-31)
     - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: The harness leg of the Playwright test (=start-servers.sh=, which needs the ephemeral PostgreSQL of the breakage stack).
-      status: pending (not run: disk below 60 GB)
+      status: passing (2026-11-01, 7/7 at 98a48bc0b9: the six AL5–AL44 tests and "account limits page follows the hub and its fallback". Run inside =scripts/nix-env.sh= with 548 GB free on =/home=; =just webui-test= rebuilt =mock_server=, =ah-admin-api= and =ah-breakage-ingest=, and =start-servers.sh= re-executed itself under =scripts/with-ephemeral-postgres.sh= (database =breakage_e2e=), migrated and seeded the breakage stack, and ran the spec with the harness's =mock_server= daemon, its hub file and the spec's own hub process. The harness touches no AgentHarborFS store, snapshot or branch. No server or PostgreSQL process was left running)
 
 *** Manual steps required
     NEEDS-LIVE (the operator, hub and workstation on the new build; reported

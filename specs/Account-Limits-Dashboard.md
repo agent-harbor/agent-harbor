@@ -5575,9 +5575,9 @@ The hub as the source of truth (milestones AL39-AL43; operator decision of 2026-
 - ⚠ **Hub-view reader, relay and fallback (AL40).** Implemented (2026-10-31); the `just` recipe
   legs and the live steps are pending. One reader for every surface, the daemon's read-through
   relay, the `view` object and the marked local fallback with its staleness bound.
-- ⚠ **WebUI and Electron on the hub view (AL41).** Implemented (2026-10-31); the
-  `start-servers.sh` leg and the live steps are pending. The view line and fallback banner, every
-  device's refresh state, and notifications from the fleet stream.
+- ⚠ **WebUI and Electron on the hub view (AL41).** Implemented (2026-10-31; the
+  `start-servers.sh` leg passed 2026-11-01); the live steps are pending. The view line and
+  fallback banner, every device's refresh state, and notifications from the fleet stream.
 - ⚠ **`ah account-limits` (AL42).** Implemented (2026-10-31); the `just` recipe leg and the live
   steps are pending. The dashboard on the command line, from the hub, and `ah credentials status`
   on the same reader.
