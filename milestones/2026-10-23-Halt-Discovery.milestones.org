@@ -159,7 +159,7 @@
 
 ** H4: Silent sessions are investigated, novel halts are filed
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: H2, H3
    :complexity: high
    :END:
