@@ -14225,7 +14225,7 @@ pub struct EditorStashResponse {
 }
 
 /// Query parameters for `GET /api/v1/sessions/{id}/files`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionFilesQuery {
@@ -14248,7 +14248,7 @@ pub struct ListSessionFilesQuery {
 }
 
 /// Query parameters for session file metadata, content, and per-path diff endpoints.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFileQuery {
@@ -14258,7 +14258,7 @@ pub struct SessionFileQuery {
 }
 
 /// Query parameters for `GET /api/v1/sessions/{id}/diff/{path}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFileDiffQuery {

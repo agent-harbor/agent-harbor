@@ -42,9 +42,10 @@
 //! `5xx` are retried.
 //!
 //! The same workers also hold each server's **reverse stream**
-//! (`GET /api/v1/daemon-channel`): the server sends attach, diff and logs requests
-//! for this machine's sessions down it, and the daemon serves them from its
-//! own copy of the session ([`LocalSessions`]), enforcing read-only itself.
+//! (`GET /api/v1/daemon-channel`): the server sends attach, diff, logs and
+//! file requests for this machine's sessions down it, and the daemon serves
+//! them from its own copy of the session ([`LocalSessions`]), enforcing
+//! read-only itself.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -56,9 +57,10 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration,
+    DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
+    DaemonFileContent, DirectSessionRegistration, ListSessionFilesQuery,
     ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest, RecordingFinalizeRequest,
-    SessionStatus,
+    SessionFileDiffQuery, SessionFileQuery, SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
@@ -116,6 +118,39 @@ pub trait LocalSessions: Send + Sync {
     ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
         None
     }
+
+    /// The session's changed files for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/files` answers. Like the diff,
+    /// measured from the launch baseline only this machine holds.
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer;
+
+    /// One changed file's metadata: what `GET /api/v1/sessions/{id}/files/{path}`
+    /// answers here.
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's raw content: what `GET
+    /// /api/v1/sessions/{id}/files/content/{path}` serves here, as a
+    /// [`DaemonFileContent`] (base64) when it succeeds.
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's diff: what `GET /api/v1/sessions/{id}/diff/{path}` answers
+    /// here.
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer;
 
     /// The session's terminal: its backlog and its live frames.
     async fn subscribe_pty(
@@ -1051,6 +1086,49 @@ fn handle_request(
                 local.fs_snapshots(&session_id, &query).await
             });
         }
+        DaemonChannelRequest::Files {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "files", async move {
+                local.files(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::FileMetadata {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file metadata", async move {
+                local.file_metadata(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileContent {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file content", async move {
+                local.file_content(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileDiff {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file diff", async move {
+                local.file_diff(&session_id, &path, &query).await
+            });
+        }
         DaemonChannelRequest::Attach {
             id,
             session_id,
@@ -1251,10 +1329,63 @@ async fn json_answer(
     DaemonDiffAnswer { status, body }
 }
 
+/// The daemon's own raw file answer as a `fileContent` answer: the bytes,
+/// base64-encoded so they survive the JSON answer, beside the content type,
+/// snapshot and path it served them with ([`DaemonFileContent`]). A refusal is
+/// relayed as [`json_answer`] relays it. A file larger than
+/// [`DAEMON_FILE_CONTENT_MAX_BYTES`] is answered `413
+/// file_too_large_for_relay` rather than as an answer the server would refuse
+/// for its size, which would leave the client waiting for the server's
+/// timeout.
+async fn file_content_answer(
+    response: Result<axum::response::Response, ah_rest_server::error::ServerError>,
+) -> DaemonDiffAnswer {
+    use axum::response::IntoResponse as _;
+    use base64::Engine as _;
+    let response = response.unwrap_or_else(|err| err.into_response());
+    if !response.status().is_success() {
+        return json_answer(Ok(response)).await;
+    }
+    let (parts, body) = response.into_parts();
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let content_type = header("content-type");
+    let snapshot_id = header("x-ah-snapshot-id");
+    let path = header("x-ah-file-path");
+    let Ok(bytes) = axum::body::to_bytes(body, DAEMON_FILE_CONTENT_MAX_BYTES).await else {
+        return DaemonDiffAnswer {
+            status: 413,
+            body: serde_json::json!({
+                "code": "file_too_large_for_relay",
+                "message": format!(
+                    "the file is larger than the {} MiB this machine relays through a server",
+                    DAEMON_FILE_CONTENT_MAX_BYTES / (1024 * 1024)
+                ),
+            }),
+        };
+    };
+    let content = DaemonFileContent {
+        path,
+        snapshot_id,
+        content_type,
+        bytes_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    };
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::to_value(content).unwrap_or(serde_json::Value::Null),
+    }
+}
+
 /// [`LocalSessions`] over the daemon's own REST state: the same answers its
 /// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff`,
-/// `GET /api/v1/sessions/{id}/logs` and terminal WebSocket give a local
-/// client.
+/// `GET /api/v1/sessions/{id}/logs`, file and per-file diff endpoints and
+/// terminal WebSocket give a local client.
 pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
 }
@@ -1354,6 +1485,78 @@ impl LocalSessions for AppStateLocalSessions {
             ah_rest_api_contract::AttachmentRole::Viewer
         };
         Some(self.state.session_presence.attach(session_id, role, true))
+    }
+
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_files(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_metadata(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        // The whole file, with no `Range`: the server serves ranges itself.
+        file_content_answer(
+            ah_rest_server::handlers::sessions::read_session_file_content(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+                axum::http::HeaderMap::new(),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_diff(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
     }
 
     async fn subscribe_pty(
@@ -1481,5 +1684,64 @@ mod tests {
             vec![("s-1".to_string(), "hub".to_string())]
         );
         assert_eq!(read_outbox(dir.path(), "s-2", "hub").unwrap().acked, 3);
+    }
+
+    /// A raw file served by the daemon's own handler, as `raw_file_response`
+    /// shapes it.
+    fn raw_file(bytes: Vec<u8>) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .header("x-ah-snapshot-id", "head")
+            .header("x-ah-file-path", "blob.bin")
+            .body(axum::body::Body::from(bytes))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_answer_carries_binary_bytes_base64_encoded() {
+        use base64::Engine as _;
+        let bytes = b"\x00\xff\xfe\x80not-utf8\xc3\x28".to_vec();
+        let answer = file_content_answer(Ok(raw_file(bytes.clone()))).await;
+        assert_eq!(answer.status, 200);
+        let content: DaemonFileContent = serde_json::from_value(answer.body).unwrap();
+        assert_eq!(
+            (
+                content.path.as_str(),
+                content.snapshot_id.as_str(),
+                content.content_type.as_str()
+            ),
+            ("blob.bin", "head", "application/octet-stream")
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(content.bytes_b64).unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_is_relayed_as_its_refusal() {
+        let answer = file_content_answer(Err(ah_rest_server::error::ServerError::NotFound(
+            "not modified".to_string(),
+        )))
+        .await;
+        assert_eq!(answer.status, 404);
+        assert!(answer.body.to_string().contains("not modified"));
+    }
+
+    #[tokio::test]
+    async fn a_file_too_large_to_relay_is_answered_413() {
+        let answer =
+            file_content_answer(Ok(raw_file(vec![b'x'; DAEMON_FILE_CONTENT_MAX_BYTES + 1]))).await;
+        assert_eq!(answer.status, 413);
+        assert_eq!(answer.body["code"], "file_too_large_for_relay");
+        // The largest file that is relayed fits the answer a server accepts.
+        let answer =
+            file_content_answer(Ok(raw_file(vec![0xff; DAEMON_FILE_CONTENT_MAX_BYTES]))).await;
+        assert_eq!(answer.status, 200);
+        assert!(
+            serde_json::to_vec(&answer).unwrap().len()
+                < ah_rest_api_contract::DAEMON_ANSWER_MAX_BYTES
+        );
     }
 }
