@@ -454,8 +454,11 @@ threads-required = "num-test-threads"
 # the first e2e target in the list: it serves the production REST server from a
 # real PostgreSQL database the designated migrator prepared with
 # `platform_names`, so it installs the same layer and takes the same slot.
+# `scenario_session_through_the_real_relay_m29` is TPWI M29 C2 and prepares its
+# database the same way, so it joins for the same reason.
 filter = '''
-  package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
+  package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
+  | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
@@ -1732,7 +1735,8 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
+  package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
+  | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)

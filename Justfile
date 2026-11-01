@@ -6443,6 +6443,55 @@ test-tpwi-m29-c1: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_task_only_llm_mocked_m29 --profile single'
 
 # ----------------------------------------------------------------------------
+# TPWI M29 C2: a session through the real relay
+# ----------------------------------------------------------------------------
+# Drives C1's vehicle — the production REST server on a per-run PostgreSQL
+# database carrying the platform's security layer, real tools on a real
+# filesystem — at the **API** LLM boundary rather than C1's agent boundary: the
+# real `opencode-local acp` process issues real HTTP requests and
+# `llm-api-proxy test-server` answers them from the scenario file. The facts of
+# that real exchange are then carried through a real relay attach and a real
+# relay frame: `RelaySessionSupervisor::attach` and `accept_frame`, which are
+# the production entry points `Plane::exercise` declares for the two
+# already-`Covered` planes `relay_attach` and `relay_frames`.
+#
+# The figure that separates this recipe from `test-tpwi-m29-c1` is
+# `llm_request_records`. C1 asserts it is ZERO in every arm, because a playback
+# agent displaces the LLM at the agent boundary and the endpoint has nothing
+# left to serve; C2's vehicle arm asserts it is NON-ZERO, because the plan's
+# Phase C preamble requires this row's relay frames to originate from a real
+# request/response exchange. Both readings are in this one command: arm 2 drives
+# the identical stack and the identical scenario file with the
+# AcpScenarioPlaybackAgent and requires the zero, so the non-zero figure is
+# discriminated rather than merely observed. Arms 3 and 4 are the controls for
+# the attach and the frame — a foreign key is refused, and a body changed after
+# signing is refused — so a green cannot be reported for a relay that admits
+# anything.
+#
+# Four things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a SUPERUSER `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping, for C1's reason: a skip is
+#    indistinguishable from a pass. The designated migrator needs a superuser to
+#    create the platform's schemas and roles; the test provisions its own
+#    database inside that cluster and releases both the database and the
+#    cluster-global roles through `HostedFixture`'s `Drop` guard.
+#  - the two workspace binaries the stack spawns are built first: `llm-api-proxy`
+#    (the one permitted mock) and `mock-agent` (the AcpScenarioPlaybackAgent arm
+#    2 drives). The test fails rather than skips when either is missing.
+#  - the real agent, `opencode-local`, comes from the dev shell rather than from
+#    this recipe — it is not a workspace binary. A MISSING `opencode-local`
+#    fails the run; only the runner's own CPU-compatibility pre-flight
+#    (`AH_TEST_OPENCODE_INCOMPATIBLE`, set by `run-test-suite.sh`) produces a
+#    tracked skip, because that is the one condition no assertion can fix.
+#  - `--test scenario_session_through_the_real_relay_m29` narrows the build to
+#    this ONE target instead of this package's ~110 test binaries.
+test-tpwi-m29-c2: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_session_through_the_real_relay_m29 --profile single'
+
+# ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
 # ----------------------------------------------------------------------------
 # Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test

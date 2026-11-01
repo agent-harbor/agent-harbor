@@ -556,6 +556,17 @@ ah-safety-harness = { workspace = true }
 # server's in-process cancel).
 ah-scheduled-tasks-runtime = { workspace = true }
 mock-agent = { workspace = true }
+# TPWI M29 unit C2
+# (`tests/scenario_session_through_the_real_relay_m29.rs`) drives the two
+# already-`Covered` relay planes through their declared production entry points,
+# `RelaySessionSupervisor::{attach, accept_frame}`. Every privileged frame
+# carries an ES256 DPoP proof over its body (the TPWI M1 contract), so the test
+# has to sign one: the same `p256` / `rand` pair `ah-platform-api` itself uses
+# (`platform/crates/ah-platform-api/Cargo.toml:95-96`), at the same versions, so
+# the `SigningKey` and `Signature` types are the platform's own rather than a
+# second, incompatible copy.
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
 # Additional test dependencies if needed
 serial_test = { workspace = true }
 # `any` + `postgres`: TPWI M29 unit C1
@@ -701,6 +712,16 @@ harness = true
 [[test]]
 name = "scenario_task_only_llm_mocked_m29"
 path = "tests/scenario_task_only_llm_mocked_m29.rs"
+harness = true
+
+# TPWI M29 unit C2: the same vehicle at the API LLM boundary (a real
+# `opencode-local acp` agent issuing real HTTP requests to
+# `llm-api-proxy test-server`), extended to a real relay attach and a real relay
+# frame, plus the three controls those readings need. Named explicitly for the
+# same reason C1 is: so `just test-tpwi-m29-c2` builds this ONE target.
+[[test]]
+name = "scenario_session_through_the_real_relay_m29"
+path = "tests/scenario_session_through_the_real_relay_m29.rs"
 harness = true
 
 # Milestone S4 measurement: whether Claude Code consults

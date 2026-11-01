@@ -155,6 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
+    "package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)",
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
@@ -352,6 +353,23 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "acp-client-runs-scenario",
         cargo_target_args: &["--test", "scenario_task_only_llm_mocked_m29"],
         nextest_target: "acp-client-runs-scenario::scenario_task_only_llm_mocked_m29",
+    },
+    PgcryptoMutationTarget {
+        // TPWI M29 C2. It prepares its per-run database exactly as C1 does --
+        // `run_migration` with `PgNames::with_suffix`, so the designated
+        // migrator installs the platform security layer -- which creates the
+        // same cluster-global `ah_crypto_executor` membership edge. That edge
+        // is the whole reason this group exists, so C2 takes the same slot.
+        //
+        // What C2 adds over C1 is upstream of the database: its session is
+        // driven at the API LLM boundary by a real `opencode-local acp` agent
+        // against `llm-api-proxy test-server`, and the facts of that real
+        // exchange are carried through a real relay attach and frame. None of
+        // that changes why it belongs here.
+        source: "tests/e2e-tests/acp-client-runs-scenario/tests/scenario_session_through_the_real_relay_m29.rs",
+        package: "acp-client-runs-scenario",
+        cargo_target_args: &["--test", "scenario_session_through_the_real_relay_m29"],
+        nextest_target: "acp-client-runs-scenario::scenario_session_through_the_real_relay_m29",
     },
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
