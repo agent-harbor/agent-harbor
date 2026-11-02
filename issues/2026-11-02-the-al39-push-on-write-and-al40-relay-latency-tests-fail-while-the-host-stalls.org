@@ -1,0 +1,83 @@
+#+TITLE: The AL39 push-on-write (2 s) and AL40 relay (3 s) latency tests of =account_limits_hub_view= fail while the host stalls the daemons
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 62202d3c0c5 (origin/agents), Linux, =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --features account-limits-test-support --test account_limits_hub_view=
+  :area: crates/ah-cli/tests/account_limits_hub_view.rs, crates/ah-rest-server/src/account_limits/sync.rs, crates/ah-account-limits-hub
+  :END:
+
+  Split from the closed
+  =2026-11-02-the-al40-relay-secret-test-fails-on-agents-and-an-al39-hub-push-test-is-flaky.org=,
+  whose two other failures had test defects and are fixed. These two
+  remain:
+
+  - =e2e_al39_a_reading_reaches_the_hub_on_write_not_on_the_round=: a
+    reading recorded on daemon A is on the hub within 2 s;
+  - =e2e_al40_the_daemon_list_is_the_hubs_view=: A's new reading is in
+    daemon B's relayed list, and on B's stream as =window_updated=, within
+    3 s (a =wait_until_within= timeout in
+    =tests/common/account_limits_fleet.rs=: "B's answer holds A's new
+    reading").
+
+* Observed
+
+  Both fail only in bursts. On 2026-11-02, with one build, each of the five
+  runs of the binary that ended between 13:55 and 14:07 failed (the relay
+  test of the closed issue in all five, =the_daemon_list= in two). Neither
+  test failed again in more than 60 runs over the next three hours,
+  including runs under induced load: a second copy of the binary at once,
+  =account_limits_sync=, =_cli_hub= and =credentials_status= at once, 28
+  CPU-bound spinners, and fsync-heavy writers that raised =fsync= latency
+  on the tests' ZFS =/tmp= to 65-240 ms. The AL45 review saw the 2 s test
+  fail in three of four runs and the 3 s test in one.
+
+  Measured on a quiet host (five runs each), the budgets have margin:
+  push on write 0.58-1.29 s of 2 s; B's list holding A's reading
+  0.86-1.37 s of 3 s, the =window_updated= arriving within a millisecond
+  of it.
+
+  In the failing runs of the relay test, B's first hub read hit the 3 s
+  =hub-timeout=, and the outage it started (=hub_unreachable_since_ms=)
+  began in the same millisecond as B's sync worker's first exchange with
+  the hub ended (=as_of_ms=). Both finishing together after 3 s suggests
+  that the hub, or B, stopped running for about that long, rather than a
+  slow handler. A 3.5 s =SIGSTOP= of the hub reproduces that relay
+  failure exactly. The daemons' own logs of the failing runs were not
+  kept: =Node::logs= read only stderr, while the daemons log to
+  =$AH_HOME/daemon.log= (fixed with this split, so the next failure prints
+  them).
+
+  Not bisected to a commit: the failures follow the time of the run, not
+  the revision. =d0d20848ee= (AL40 landed) passed 6/6 and the head every
+  run in the quiet hours, so no run outside such a burst tells a good
+  revision from a bad one.
+
+* Expected
+
+  [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  § "Push on write" and § "Expected latency": a reading recorded on any
+  collection point reaches the hub, and every relayed surface, in about
+  2 s. Each test passes on every run.
+
+* To find out
+
+  - What stalls the daemons for seconds during such a burst: the next
+    failure prints both daemons' logs, whose timestamps around the
+    =wait_until= deadline show which process stopped (gaps in its
+    periodic loops) or which step was slow.
+  - Whether a product path waits on the host there (a blocking call on
+    the runtime, a lock held across an =fsync=), which would make the
+    expected latency depend on the host's I/O and so be a defect, or
+    whether the host itself stalled every process, which no budget
+    shorter than the stall can absorb.
+
+* Reproduction
+
+  #+begin_src sh
+  ./scripts/nix-env.sh -c 'AH_TEST_RESOURCE_GUARD=1 cargo nextest run --no-fail-fast \
+    -p ah-cli --features account-limits-test-support --test account_limits_hub_view'
+  #+end_src
+
+  Repeat it; on a quiet host every run passes.

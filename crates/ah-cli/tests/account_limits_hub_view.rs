@@ -1361,10 +1361,19 @@ async fn e2e_al40_relayed_and_fallback_answers_carry_no_secret() {
         now_ms(),
     )
     .await;
+    // The hub's view, not only the reading: B's own copy lists the reading
+    // too, so a first read that hit the hub's `hub-timeout` (an outage that
+    // the background probe ends a second later) would otherwise end the wait
+    // in the fallback, and the relayed reads and the stream below would all
+    // be served from it.
     wait_until(
         "B relays the hub's view of its reading",
         &[&hub.node, &b],
-        || async { lists_device_reading(&api.list().await, DEVICE_B, "claude:work-b", 27.0) },
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && lists_device_reading(&list, DEVICE_B, "claude:work-b", 27.0)
+        },
     )
     .await;
     let markers = [AL40_ACCESS, AL40_REFRESH, KEY_A, KEY_B, api.token()];
