@@ -5010,6 +5010,13 @@ sign-macos-cli source *args:
 test-sign-macos-cli:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_sign_macos_cli
 
+# The release check that the macOS app and DMG carry the Background Process
+# bundle with its entitlements (scripts/check-macos-background-process.py), and
+# the staging of a loadable ah-background (scripts/stage-darwin-cli-binaries.sh).
+# Layout tests run on any host; the signature, DMG and staging tests need macOS.
+test-check-macos-background-process:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts/test_check_macos_background_process.py
+
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
 # ensuring identical behaviour on CI. Called from the release workflow's
