@@ -1,0 +1,113 @@
+#+TITLE: An agent session keeps calling the ah it was launched with after the host upgrades, so its ah calls fail on the migrated database and replace the host's current daemon with the old build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: released ah 0.6.16 on nixos-ci-bare-003: a session launched under store path sqy7kb6w… (dotfiles pin 4ee2688b) and still running after home-manager generations 39 (9n2pyy40…, pin fd8227b9), 40 and 41 (03fbvq7y…, pin 7521d7f3)
+  :area: crates/ah-cli/src/agent/start.rs (PATH prepend before the agent launch), ah_server::client (daemon version policy)
+  :END:
+
+* Observed
+
+  =ah agent start= prepends the directory of the running =ah= to =PATH= for
+  the agent (start.rs, "Prepend the directory containing the current =ah=
+  binary to PATH so agent child processes … can invoke =ah= subcommands").
+  The entry points at the exact store path of the =ah= that launched the
+  session. A Claude session launched this morning, before the host's
+  home-manager switch, still has it third on =PATH= hours later:
+
+  #+begin_example
+  $ echo $PATH | tr : '\n' | sed -n 3p
+  /nix/store/sqy7kb6wkx7lwq8g1x02ixh6rymvmlhk-agent-harbor-cli-0.6.16/bin
+  $ readlink -f ~/.nix-profile/bin/ah
+  /nix/store/03fbvq7y0pg04155zkjp86z5sa1khram-agent-harbor-cli-0.6.16/bin/ah
+  #+end_example
+
+  At 07:59:57 UTC a launch through generation 39's =ah= forward-migrated
+  =~/.local/share/agent-harbor/daemon.sqlite= (20261030000300,
+  20261031000100). It also replaced the session-era daemon:
+
+  #+begin_example
+  07:59:57.934Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261030000300 description=gw4 workflow runs
+  07:59:57.939Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261031000100 description=account limit hub view
+  07:59:58.005Z WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=188509 pid_version=…sqy7kb6w… expected_version=…9n2pyy40…
+  #+end_example
+
+  From then on, every =ah= call made inside the old session ran the old
+  build. Each one ended the host's daemon of the current build, because the
+  version policy replaces a daemon of any other build. The old build then
+  could not start a daemon on the migrated database. At 17:05 local time,
+  with the pin already at 7521d7f3 and no daemon running, the same launch
+  gave opposite results:
+
+  #+begin_example
+  # inside the old session (old ah first on PATH)
+  $ ai --ah-lite claude -p "Reply with only the single word: hi"
+  ah review: could not open the session database at sqlite:/home/zahary/.local/share/agent-harbor/daemon.sqlite, so this run registers no session …: Database error: Migration error: migration 20261030000300 was previously applied but is missing in the resolved migrations
+  hi
+  $ ah daemon status
+  not running
+
+  # a fresh login shell on the same host, same minute
+  $ env -i HOME=$HOME … bash -lc 'ai --ah-lite claude -p "…"; ah daemon status'
+  hi
+  running pid=1100923 …
+  #+end_example
+
+  The same thing happened earlier in the day. A per-user daemon of a
+  newer build, started by hand at 13:35:52 local time, ended 30 s later
+  (=journalctl --user -u ah-agents-daemon=: started 13:35:52, stopped
+  13:36:22), and an =ah login= from inside the session left the host with
+  no daemon at all. Any long-lived agent session on a host that upgrades
+  does this: each =ah= call it makes (=ah agent monitor=, =ah session
+  prompt=, a nested =ai=) takes the host's daemon down.
+
+* Expected
+
+  - Local-State-Channels.md § Runtime endpoints and the handshake describes
+    replacement as an upgrade ("as an upgrade replaces a daemon of an older
+    version today"). Nothing in the specs lets an older build of the same
+    channel replace a newer daemon that is serving the user's database.
+  - The same spec's pin switch (§ step 2, "Switching the pin does not
+    replace a running daemon") hands the host over to the new package. Its
+    =ah= is the one a user or an agent reaches after the switch.
+  - Auto-Daemonization.md: a launch never fails on daemon state. Local work
+    does not depend on it.
+
+  The =PATH= entry exists so that agents can call =ah=. It should resolve to
+  the host's current =ah=, through a stable path such as the profile link,
+  not to the store path of the build that happened to launch the session.
+  Independently, a client that cannot open the database (a schema newer than
+  it knows) should not stop a daemon that can.
+
+* Evidence
+
+  nixos-ci-bare-003, 2026-11-02:
+  - =~/.local/share/agent-harbor/agent-harbor.log= lines 2123–2280: the
+    07:59:57 migration and replacement, and session ab425d6e, a
+    =foreground-launch= of =claude= in =/tmp=.
+  - =~/.local/state/nix/profiles/home-manager-{39,40,41}-link= (activated
+    09:36:46, 11:59:05 and 16:55:14 local time) and
+    =~/dotfiles/flake.lock= history (02ef269 → fd8227b9, dcf82dd → 145d4316,
+    b693fde → 7521d7f3).
+  - The commands and output above.
+
+* Suggested direction
+
+  Prepend a stable directory for =ah= (the user profile's =bin=, or a
+  per-user shim directory that the activation step repoints) rather than
+  =current_exe().parent()=, and keep the store path only where an exact build
+  is required, as with the recorder's own helpers. Make the client's
+  replace-on-mismatch decision refuse to replace a daemon whose database
+  schema is newer than the client knows, and say why instead.
+
+* Related
+
+  issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org
+  (the general class. Here the "newer ah" is the host's legitimate current
+  release, and the lock-out comes from the session's stale one.)
+  The 2026-10-24 precedent on this host is
+  =~/.local/share/agent-harbor/daemon.sqlite.bad-migrations-20261024-0812=,
+  a database set aside by hand. Its newest migration is 20261015000002,
+  applied 2026-10-15. Nothing on disk records which build applied it.
