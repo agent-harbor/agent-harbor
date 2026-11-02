@@ -983,11 +983,15 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     let codex = get_json(&http, &server.url("?agent=codex&sort=provider"), &auth).await;
     assert_eq!(account_ids(&codex), ["codex:quiet", "codex:work-b"]);
     let by_provider = get_json(&http, &server.url("?sort=provider"), &auth).await;
+    // AL45: within a provider the weekly-depleted claude:work-a (its weekly
+    // window held until tomorrow) comes first, and claude:idle, with no
+    // weekly reading, last; the two Codex accounts have no weekly reading
+    // and so tie, by id.
     assert_eq!(
         account_ids(&by_provider),
         [
-            "claude:idle",
             "claude:work-a",
+            "claude:idle",
             "gemini:api-key",
             "codex:quiet",
             "codex:work-b"

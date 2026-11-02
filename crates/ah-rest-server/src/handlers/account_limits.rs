@@ -866,7 +866,7 @@ fn list_view(
     query: &AccountLimitsQuery,
     now_ms: i64,
 ) -> AccountLimitsList {
-    let mut selected: Vec<(&String, &AccountRows)> = accounts
+    let selected: Vec<(&String, &AccountRows)> = accounts
         .iter()
         .filter(|(_, rows)| matches_filters(query, rows))
         .filter(|(_, rows)| {
@@ -904,18 +904,23 @@ fn list_view(
             }
         }
         AccountLimitsSort::Provider => {
-            selected.sort_by(|(a_id, a), (b_id, b)| {
-                a.limit_provider()
-                    .as_str()
-                    .cmp(b.limit_provider().as_str())
-                    .then_with(|| a_id.cmp(b_id))
-            });
+            // By limit provider; within one, the depleted groups by their
+            // reset, then the weekly remaining share (milestone AL45). The
+            // order is the terminal surfaces' (`dense::sort_accounts`), over
+            // the accounts as served at `now_ms`, so the list and every
+            // client that re-sorts it agree.
+            let mut accounts: Vec<AccountLimits> = selected
+                .into_iter()
+                .map(|(account_id, rows)| account_view(account_id, rows, now_ms))
+                .collect();
+            ah_account_limits_hub::dense::sort_accounts(
+                &mut accounts,
+                ah_account_limits_hub::dense::DenseOrder::Provider,
+                now_ms,
+            );
             AccountLimitsList {
                 now_ms,
-                accounts: selected
-                    .into_iter()
-                    .map(|(account_id, rows)| account_view(account_id, rows, now_ms))
-                    .collect(),
+                accounts,
                 sync_status: None,
                 view: None,
             }

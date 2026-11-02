@@ -55,13 +55,17 @@ impl From<LimitsSort> for DenseOrder {
     }
 }
 
-/// Put `list`'s accounts in `sort`'s order at `now_ms`. `availability` and
-/// `provider` are the server's orders and are kept as served; the others
-/// are evaluated here ([`dense::sort_accounts`]). Ties fall to the account
-/// id in every order.
+/// Put `list`'s accounts in `sort`'s order at `now_ms`. `availability` is
+/// the server's order and is kept as served; the others are evaluated here
+/// ([`dense::sort_accounts`]). `provider` is asked of the server too, and
+/// evaluated again here since milestone AL45: its order within a provider
+/// reads the windows (the depleted groups by their reset, then the weekly
+/// remaining share), so a watched table re-orders as windows change, and a
+/// hub that predates AL45 (by provider, then id) reads as a current one
+/// does. Ties fall to the account id in every order.
 pub fn sort_accounts(list: &mut AccountLimitsList, sort: LimitsSort, now_ms: i64) {
     match sort {
-        LimitsSort::Availability | LimitsSort::Provider => {}
+        LimitsSort::Availability => {}
         evaluated => dense::sort_accounts(&mut list.accounts, evaluated.into(), now_ms),
     }
 }
@@ -333,10 +337,16 @@ mod tests {
         let mut expected: Vec<(u8, f64, String)> = Vec::new();
         for (index, vector) in vectors.iter().enumerate() {
             let id = format!("claude:vector-{index:02}");
-            let rank = match vector["expected"]["state"].as_str().expect("state") {
-                "paced" => 0,
-                "unknown" => 1,
-                _ => 2,
+            // Since AL45 weekly-depleted before 5-hour-depleted: each vector
+            // has one depleted window, so `depleted_window` names the group.
+            let rank = match (
+                vector["expected"]["state"].as_str().expect("state"),
+                vector["expected"]["depleted_window"].as_str(),
+            ) {
+                ("paced", _) => 0,
+                ("unknown", _) => 1,
+                (_, Some("weekly")) => 2,
+                _ => 3,
             };
             let score = vector["expected"]["score"].as_f64().unwrap_or(0.0);
             expected.push((rank, score, id.clone()));
@@ -477,5 +487,53 @@ mod tests {
         assert_eq!(ids(&by_reset), ["amp:c", "claude:a", "codex:b"]);
         sort_accounts(&mut by_reset, LimitsSort::Age, NOW);
         assert_eq!(ids(&by_reset), ["amp:c", "claude:a", "codex:b"]);
+    }
+
+    /// AL45: `provider` is evaluated here too, so a list a hub served by
+    /// provider and then id (before AL45) prints with each provider's
+    /// weekly-depleted accounts first, by their weekly reset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al45_the_provider_order_is_evaluated_at_the_commands_clock() {
+        let weekly_out = |reset| vec![window("weekly", Some(100.0), "limited", Some(reset))];
+        // As an older hub serves them: by provider, then id.
+        let mut listed = list(vec![
+            account("claude:a-late", "anthropic", weekly_out(NOW + 50 * HOUR)),
+            account(
+                "claude:b-fresh",
+                "anthropic",
+                vec![window("weekly", Some(10.0), "ok", Some(NOW + 9 * HOUR))],
+            ),
+            account("claude:c-soon", "anthropic", weekly_out(NOW + 2 * HOUR)),
+            account(
+                "codex:a",
+                "openai-chatgpt",
+                vec![window("weekly", Some(60.0), "ok", None)],
+            ),
+            account(
+                "codex:b",
+                "openai-chatgpt",
+                vec![window("weekly", Some(20.0), "ok", None)],
+            ),
+        ]);
+        sort_accounts(&mut listed, LimitsSort::Provider, NOW);
+        let ids: Vec<&str> = listed.accounts.iter().map(|a| a.account_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude:c-soon",
+                "claude:a-late",
+                "claude:b-fresh",
+                "codex:b",
+                "codex:a"
+            ]
+        );
+        // `availability` stays the server's order.
+        let mut served = list(vec![
+            account("codex:z", "openai-chatgpt", Vec::new()),
+            account("claude:a", "anthropic", Vec::new()),
+        ]);
+        sort_accounts(&mut served, LimitsSort::Availability, NOW);
+        assert_eq!(served.accounts[0].account_id, "codex:z");
     }
 }

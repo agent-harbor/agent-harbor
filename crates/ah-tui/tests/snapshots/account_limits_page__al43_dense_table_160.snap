@@ -39,10 +39,10 @@ expression: text
 │  kimi-code                                                                                                                                                   │
 │  opencode:mm            ░░░░░░│░░░ ?      -                 5h 2h      -         fresh · 2m · api                                                            │
 │  minimax                                                    wk -                                                                                             │
-│  claude:v06             ████████│█ full   -                 5h 1h      —         held · 2m · proxy                                                           │
-│  anthropic              limited                             wk -                                                                                             │
 │  claude:v07             █░░░░░░░│░ under  ███████│██ full   5h 1h      —         held · 2m · proxy                                                           │
 │  anthropic              ok until reset    limited           wk 2d                                                                                            │
+│  claude:v06             ████████│█ full   -                 5h 1h      —         held · 2m · proxy                                                           │
+│  anthropic              limited                             wk -                                                                                             │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │

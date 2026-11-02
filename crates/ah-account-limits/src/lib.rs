@@ -17,8 +17,9 @@
 //! * [`freshness`]: staleness, presumed resets ([`classify_freshness`]),
 //!   [`availability`] and the availability sort;
 //! * [`pacing`]: the 5-hour underutilization score, the ideal-burn marker
-//!   and the nearest reset, the dashboard's default order (AL28), and the
-//!   ETA to a limit at the current burn rate (AL44);
+//!   and the nearest reset, the dashboard's default order (AL28), the ETA
+//!   to a limit at the current burn rate (AL44), and the depleted groups
+//!   and the by-provider order (AL45);
 //! * [`headers`]: the provider limit-header table ([`parse_limit_headers`]),
 //!   shared by the proxy's passive recorder and the credential switcher's
 //!   fault classifier (milestone AL2);
@@ -142,7 +143,8 @@ pub use model::{
     is_reset_credits_window, limit_provider_for,
 };
 pub use pacing::{
-    LimitEta, LimitEtaState, LimitEtas, MIN_PACING_ELAPSED_MS, Pacing, PacingState, PacingWindow,
-    expected_fraction, is_depleted, limit_eta, limit_etas, nearest_reset_at_ms, pacing,
-    pacing_order, window_length_ms,
+    DepletedGroup, DepletionKey, LimitEta, LimitEtaState, LimitEtas, MIN_PACING_ELAPSED_MS, Pacing,
+    PacingState, PacingWindow, depleted_order, depletion_key, expected_fraction, is_depleted,
+    limit_eta, limit_etas, nearest_reset_at_ms, pacing, pacing_order, provider_member_order,
+    window_length_ms,
 };

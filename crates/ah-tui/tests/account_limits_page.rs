@@ -319,17 +319,25 @@ fn table_lines(text: &str) -> Vec<String> {
 }
 
 /// The expected order of the vector accounts: the vectors' own states and
-/// scores (paced ascending, unknown, depleted), ties by id, with
+/// scores (paced ascending, unknown, depleted: since AL45 weekly-depleted
+/// before 5-hour-depleted, each vector with one depleted window and one
+/// such account per group, so `depleted_window` names the group), ties by
+/// id, with
 /// `claude:v03` moved by the scenario's reading (95 % an hour in: over pace).
 fn expected_vector_order(now: i64, vectors: &[serde_json::Value]) -> Vec<String> {
     let mut expected: Vec<(u8, f64, String)> = vectors
         .iter()
         .enumerate()
         .map(|(index, vector)| {
-            let rank = match vector["expected"]["state"].as_str().expect("state") {
-                "paced" => 0,
-                "unknown" => 1,
-                _ => 2,
+            let expected = &vector["expected"];
+            let rank = match (
+                expected["state"].as_str().expect("state"),
+                expected["depleted_window"].as_str(),
+            ) {
+                ("paced", _) => 0,
+                ("unknown", _) => 1,
+                (_, Some("weekly")) => 2,
+                _ => 3,
             };
             (
                 rank,

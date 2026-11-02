@@ -26,7 +26,8 @@
 use std::cmp::Ordering;
 
 use ah_account_limits::{
-    LimitEta, LimitEtaState, Pacing, PacingState, PacingWindow, WindowKind, WindowStatus,
+    DepletionKey, LimitEta, LimitEtaState, Pacing, PacingState, PacingWindow, WindowKind,
+    WindowStatus,
 };
 use ah_rest_api_contract::{
     AccountAvailability, AccountLimitWindow, AccountLimits, AccountResetCredits,
@@ -56,7 +57,9 @@ pub const NO_LIMIT_SOURCE: &str = "no limit source";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DenseOrder {
     /// The 5-hour underutilization score: the most slowly used first, then
-    /// accounts with no 5-hour reading, then depleted ones (the default).
+    /// accounts with no 5-hour reading, then depleted ones (the default):
+    /// weekly-depleted by the weekly reset, then 5-hour-depleted by the
+    /// 5-hour reset (AL45).
     #[default]
     Underutilization,
     /// The nearest reset of any window first; none ahead last.
@@ -67,7 +70,9 @@ pub enum DenseOrder {
     Age,
     /// Soonest availability first (spec § Availability).
     Availability,
-    /// By limit provider, then account id.
+    /// By limit provider; within one, weekly-depleted accounts by the weekly
+    /// reset, then 5-hour-depleted by the 5-hour reset, then the rest by the
+    /// weekly remaining share, most first (AL45); then account id.
     Provider,
 }
 
@@ -124,11 +129,25 @@ impl DenseOrder {
 /// Put `accounts` in `order` at `now_ms`, evaluated here as the WebUI
 /// evaluates it at its render time (`compareAccounts`). Ties fall to the
 /// account id in every order, so every order is total.
+///
+/// The depleted accounts of the underutilization order, and each provider's
+/// accounts in the by-provider order, are ordered by their depleted group
+/// and its reset (milestone AL45; [`ah_account_limits::depleted_order`],
+/// [`ah_account_limits::provider_member_order`]). The server's
+/// `sort=provider` orders through here too, so `ah credentials status`, `ah
+/// account-limits`, the `ah tui` limits page and the REST list agree.
 pub fn sort_accounts(accounts: &mut [AccountLimits], order: DenseOrder, now_ms: i64) {
     match order {
         DenseOrder::Underutilization => accounts.sort_by(|a, b| {
             let (pa, pb) = (pacing_at(a, now_ms), pacing_at(b, now_ms));
-            ah_account_limits::pacing_order(&pa, &pb).then_with(|| a.account_id.cmp(&b.account_id))
+            ah_account_limits::pacing_order(&pa, &pb)
+                .then_with(|| {
+                    ah_account_limits::depleted_order(
+                        &depletion_key_at(a, now_ms),
+                        &depletion_key_at(b, now_ms),
+                    )
+                })
+                .then_with(|| a.account_id.cmp(&b.account_id))
         }),
         DenseOrder::NearestReset => accounts.sort_by(|a, b| {
             let (ra, rb) = (
@@ -148,6 +167,12 @@ pub fn sort_accounts(accounts: &mut [AccountLimits], order: DenseOrder, now_ms: 
         DenseOrder::Provider => accounts.sort_by(|a, b| {
             a.limit_provider
                 .cmp(&b.limit_provider)
+                .then_with(|| {
+                    ah_account_limits::provider_member_order(
+                        &depletion_key_at(a, now_ms),
+                        &depletion_key_at(b, now_ms),
+                    )
+                })
                 .then_with(|| a.account_id.cmp(&b.account_id))
         }),
     }
@@ -290,6 +315,18 @@ pub fn pacing_at(account: &AccountLimits, now_ms: i64) -> Pacing {
         .filter_map(|window| pacing_window(window, now_ms))
         .collect();
     ah_account_limits::pacing(&windows, now_ms)
+}
+
+/// `account`'s depleted group, its reset and its weekly remaining share at
+/// `now_ms` (`ah_account_limits::depletion_key`, milestone AL45), over its
+/// windows as shown at that time: a rolled-over window is not depleted.
+pub fn depletion_key_at(account: &AccountLimits, now_ms: i64) -> DepletionKey {
+    let windows: Vec<PacingWindow<'_>> = account
+        .windows
+        .iter()
+        .filter_map(|window| pacing_window(window, now_ms))
+        .collect();
+    ah_account_limits::depletion_key(&windows)
 }
 
 /// The row detail's 5-hour pace (spec § WebUI dashboard, "Row detail"):
@@ -907,5 +944,135 @@ mod tests {
         sort_accounts(&mut accounts, DenseOrder::Provider, NOW);
         assert_eq!(accounts[0].limit_provider, "anthropic");
         assert_eq!(accounts[4].account_id, "codex:unknown");
+    }
+
+    /// The order vectors the WebUI view model is checked against too
+    /// (`webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts`;
+    /// milestone AL45).
+    const ORDER_VECTORS: &str =
+        include_str!("../../ah-account-limits/tests/fixtures/pacing/order_vectors.json");
+
+    /// A served window from one of the order vectors' rows.
+    fn vector_window(row: &serde_json::Value) -> AccountLimitWindow {
+        AccountLimitWindow {
+            window_kind: row["window_kind"].as_str().expect("kind").into(),
+            scope: row["scope"].as_str().expect("scope").into(),
+            used_percent: row["used_percent"].as_f64(),
+            status: row["status"].as_str().expect("status").into(),
+            reset_at_ms: row["reset_at_ms"].as_i64(),
+            window_seconds: row["window_seconds"].as_i64(),
+            observed_at_ms: row["observed_at_ms"].as_i64().expect("observed_at_ms"),
+            freshness: row["freshness"].as_str().expect("freshness").into(),
+            ..window("rolling_5h", None, "ok", None)
+        }
+    }
+
+    /// AL45: the underutilization order's depleted tail and the by-provider
+    /// order agree with the shared vectors: weekly-depleted accounts by the
+    /// weekly reset (none last), then 5-hour-depleted by the 5-hour reset,
+    /// then (by provider) the weekly remaining share descending.
+    #[test]
+    fn test_al45_the_shared_order_vectors_hold_for_the_dense_orders() {
+        let fixture: serde_json::Value = serde_json::from_str(ORDER_VECTORS).expect("vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let vectors = fixture["vectors"].as_array().expect("vectors");
+        assert!(vectors.len() >= 3, "the fixture lost its vectors");
+        for vector in vectors {
+            let name = vector["name"].as_str().expect("name");
+            let accounts: Vec<AccountLimits> = vector["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .map(|row| {
+                    let mut listed = account(
+                        row["account_id"].as_str().expect("id"),
+                        row["windows"]
+                            .as_array()
+                            .expect("windows")
+                            .iter()
+                            .map(vector_window)
+                            .collect(),
+                    );
+                    listed.limit_provider =
+                        row["limit_provider"].as_str().expect("provider").into();
+                    listed
+                })
+                .collect();
+            let ids = |order: DenseOrder| -> Vec<String> {
+                let mut sorted = accounts.clone();
+                sort_accounts(&mut sorted, order, now_ms);
+                sorted.into_iter().map(|account| account.account_id).collect()
+            };
+            let expected: Vec<String> = vector["expected"]["underutilization"]
+                .as_array()
+                .expect("underutilization")
+                .iter()
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(
+                ids(DenseOrder::Underutilization),
+                expected,
+                "{name}: underutilization"
+            );
+            let expected: Vec<String> = vector["expected"]["provider"]
+                .as_array()
+                .expect("provider")
+                .iter()
+                .flat_map(|group| group["accounts"].as_array().expect("accounts").iter())
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(ids(DenseOrder::Provider), expected, "{name}: provider");
+        }
+    }
+
+    /// AL45: the depleted order reads the windows at the clock: a weekly
+    /// window that rolls over while the table is watched leaves the
+    /// weekly-depleted group, and the order moves with it.
+    #[test]
+    fn test_al45_a_weekly_reset_that_passes_leaves_the_weekly_depleted_group() {
+        let weekly = |reset| AccountLimitWindow {
+            window_seconds: Some(604_800),
+            ..window("weekly", Some(100.0), "limited", Some(reset))
+        };
+        let soon = account("claude:soon", vec![weekly(NOW + MINUTE_MS)]);
+        let late = account("claude:late", vec![weekly(NOW + 2 * HOUR_MS)]);
+        let five = account(
+            "claude:five",
+            vec![window(
+                "rolling_5h",
+                Some(100.0),
+                "limited",
+                Some(NOW + HOUR_MS),
+            )],
+        );
+        let ids = |accounts: &[AccountLimits]| -> Vec<String> {
+            accounts.iter().map(|account| account.account_id.clone()).collect()
+        };
+        let mut accounts = vec![five.clone(), late.clone(), soon.clone()];
+        sort_accounts(&mut accounts, DenseOrder::Underutilization, NOW);
+        assert_eq!(
+            ids(&accounts),
+            ["claude:soon", "claude:late", "claude:five"]
+        );
+        sort_accounts(&mut accounts, DenseOrder::Provider, NOW);
+        assert_eq!(
+            ids(&accounts),
+            ["claude:soon", "claude:late", "claude:five"]
+        );
+        // Two minutes on, claude:soon's weekly window has rolled over: it is
+        // no longer depleted (a presumed 0 %, the most remaining) and leaves
+        // the depleted tail of the default order for the unknown group.
+        let later = NOW + 2 * MINUTE_MS;
+        sort_accounts(&mut accounts, DenseOrder::Underutilization, later);
+        assert_eq!(
+            ids(&accounts),
+            ["claude:soon", "claude:late", "claude:five"]
+        );
+        assert_eq!(depletion_key_at(&soon, later).group, None);
+        sort_accounts(&mut accounts, DenseOrder::Provider, later);
+        assert_eq!(
+            ids(&accounts),
+            ["claude:late", "claude:five", "claude:soon"]
+        );
     }
 }

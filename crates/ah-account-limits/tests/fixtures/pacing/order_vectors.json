@@ -1,0 +1,120 @@
+{
+  "description": "Shared vectors of the account orders with the depleted groups and the by-provider order (specs/Account-Limits-Dashboard.md § Pacing and the underutilization score, \"Order\" and \"The other orders\"; milestone AL45, operator request 2026-11-02). Read by crates/ah-account-limits-hub/src/dense.rs (the order of ah account-limits, ah credentials status, the ah tui limits page and the server's sort=provider) and by webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts, so the terminal surfaces and the WebUI cannot drift apart. Each account's windows are as served at now_ms; a window whose reset passed after it was observed reads as rolled over. expected.underutilization is the flat default order; expected.provider lists the groups in limit-provider id order, each with its accounts in order. Invented data only.",
+  "now_ms": 1792584000000,
+  "vectors": [
+    {
+      "name": "weekly-depleted accounts by weekly reset, no reset last, then 5h-depleted by 5h reset",
+      "accounts": [
+        { "account_id": "claude:wk-late", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 10, "status": "ok", "reset_at_ms": 1792591200000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:wk-soon", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 0, "status": "ok", "reset_at_ms": 1792598400000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 80, "status": "limited", "reset_at_ms": 1792670400000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:wk-none", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": null, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:wk-mid", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792756800000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:fh-late", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792598400000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 50, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:fh-soon", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792585800000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:paced-low", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:paced-high", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 90, "status": "warning", "reset_at_ms": 1792598400000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 10, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:unknown", "limit_provider": "anthropic", "windows": [] },
+        { "account_id": "claude:weekly-only", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 70, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] }
+      ],
+      "expected": {
+        "underutilization": [
+          "claude:paced-low", "claude:paced-high",
+          "claude:unknown", "claude:weekly-only",
+          "claude:wk-soon", "claude:wk-mid", "claude:wk-late", "claude:wk-none",
+          "claude:fh-soon", "claude:fh-late"
+        ],
+        "provider": [
+          { "provider": "anthropic", "accounts": [
+            "claude:wk-soon", "claude:wk-mid", "claude:wk-late", "claude:wk-none",
+            "claude:fh-soon", "claude:fh-late",
+            "claude:paced-high", "claude:paced-low", "claude:weekly-only", "claude:unknown"
+          ] }
+        ]
+      }
+    },
+    {
+      "name": "by provider: grouped, depleted first, then weekly remaining descending; a rolled-over weekly window is not depleted",
+      "accounts": [
+        { "account_id": "codex:b", "limit_provider": "openai-chatgpt", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "codex:a", "limit_provider": "openai-chatgpt", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 90, "status": "warning", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "codex:c", "limit_provider": "openai-chatgpt", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792591200000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 95, "status": "warning", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:x", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 5, "status": "ok", "reset_at_ms": 1792598400000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 0, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:y", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": -3, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:z", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1793016000000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:rolled", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792580400000, "window_seconds": 604800, "observed_at_ms": 1792576800000, "freshness": "rolled_over" }
+        ] }
+      ],
+      "expected": {
+        "underutilization": [
+          "claude:x",
+          "claude:rolled", "claude:y", "codex:a", "codex:b",
+          "claude:z", "codex:c"
+        ],
+        "provider": [
+          { "provider": "anthropic", "accounts": ["claude:z", "claude:rolled", "claude:x", "claude:y"] },
+          { "provider": "openai-chatgpt", "accounts": ["codex:c", "codex:b", "codex:a"] }
+        ]
+      }
+    },
+    {
+      "name": "equal weekly resets fall to the account id",
+      "accounts": [
+        { "account_id": "claude:q", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792670400000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:p", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792670400000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:o", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] }
+      ],
+      "expected": {
+        "underutilization": ["claude:p", "claude:q", "claude:o"],
+        "provider": [
+          { "provider": "anthropic", "accounts": ["claude:p", "claude:q", "claude:o"] }
+        ]
+      }
+    }
+  ]
+}

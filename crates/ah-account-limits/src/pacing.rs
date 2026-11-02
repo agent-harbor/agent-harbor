@@ -31,6 +31,12 @@
 //! window resets first (`not_before_reset`). A depleted window is `limited`
 //! until its reset, `u = 0` is `idle`, and missing inputs are `unknown`.
 //!
+//! The depleted accounts are ordered by their group (milestone AL45,
+//! [`depletion_key`], [`depleted_order`]): weekly-depleted first by the
+//! weekly reset, then five-hour-depleted by the five-hour reset; the
+//! by-provider order lists each provider's depleted accounts so, then the
+//! rest by the weekly remaining share ([`provider_member_order`]).
+//!
 //! This is the one definition. The REST server serves it with each account
 //! (`AccountLimits.pacing` in `ah-rest-api-contract`), the WebUI view model
 //! (`webui/shared/src/viewmodel/account-limits-vm.ts`, `pacingOf`) evaluates
@@ -407,12 +413,126 @@ pub fn pacing_order(a: &Pacing, b: &Pacing) -> Ordering {
     })
 }
 
+// ---------------------------------------------------------------------------
+// The depleted groups and the by-provider order (milestone AL45)
+// ---------------------------------------------------------------------------
+
+/// Which depleted group an account falls in (milestone AL45, operator request
+/// 2026-11-02; spec § "Pacing and the underutilization score", "Order" and
+/// "The other orders"). Unlike [`Pacing::depleted_window`], which names
+/// `rolling_5h` when both windows are, a depleted **weekly** window decides
+/// the group whatever the five-hour window reads: the account cannot be used
+/// until the weekly reset, so that reset is what the operator waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DepletedGroup {
+    /// The account-wide weekly window is depleted.
+    Weekly,
+    /// The account-wide five-hour window is depleted and the weekly is not.
+    FiveHour,
+}
+
+/// The figures the depleted-group and by-provider orders read, from an
+/// account's windows as served at the reader's clock (milestone AL45).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepletionKey {
+    /// The account's depleted group; `None` when neither account-wide window
+    /// is depleted.
+    pub group: Option<DepletedGroup>,
+    /// The depleted window's `reset_at_ms` (the weekly window's for
+    /// [`DepletedGroup::Weekly`], the five-hour window's for
+    /// [`DepletedGroup::FiveHour`]); `None` when the provider stated none, or
+    /// when the account is not depleted.
+    pub reset_at_ms: Option<i64>,
+    /// `100 - used_percent` of the account-wide weekly window (a negative
+    /// reading counts as 0 used), when it reports a finite share.
+    pub weekly_remaining_percent: Option<f64>,
+}
+
+/// The [`DepletionKey`] of an account's windows (as served at the reader's
+/// clock, so a rolled-over window reads its presumed 0 % and is not
+/// depleted).
+pub fn depletion_key(windows: &[PacingWindow<'_>]) -> DepletionKey {
+    let five_hour = windows.iter().find(|window| window.is_account_wide(WindowKind::Rolling5h));
+    let weekly = windows.iter().find(|window| window.is_account_wide(WindowKind::Weekly));
+    let (group, reset_at_ms) = match (weekly, five_hour) {
+        (Some(weekly), _) if is_depleted(weekly) => {
+            (Some(DepletedGroup::Weekly), weekly.reset_at_ms)
+        }
+        (_, Some(five_hour)) if is_depleted(five_hour) => {
+            (Some(DepletedGroup::FiveHour), five_hour.reset_at_ms)
+        }
+        _ => (None, None),
+    };
+    let weekly_remaining_percent = weekly
+        .and_then(|window| window.used_percent)
+        .filter(|used| used.is_finite())
+        .map(|used| 100.0 - used.max(0.0));
+    DepletionKey {
+        group,
+        reset_at_ms,
+        weekly_remaining_percent,
+    }
+}
+
+/// The rank of a depleted group: weekly-depleted, then five-hour-depleted,
+/// then not depleted.
+fn depleted_group_rank(group: Option<DepletedGroup>) -> u8 {
+    match group {
+        Some(DepletedGroup::Weekly) => 0,
+        Some(DepletedGroup::FiveHour) => 1,
+        None => 2,
+    }
+}
+
+/// Ascending, with `None` after every value.
+fn none_last<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// The order inside the depleted accounts (milestone AL45): weekly-depleted
+/// accounts first, by the weekly window's reset soonest first; then
+/// five-hour-depleted accounts, by the five-hour reset soonest first; a
+/// group's accounts with no stated reset last in it. Two accounts that are
+/// not depleted compare equal (a depleted account before one that is not).
+/// The underutilization order applies it to its depleted tail, after
+/// [`pacing_order`]; callers break the remaining ties by account id.
+pub fn depleted_order(a: &DepletionKey, b: &DepletionKey) -> Ordering {
+    depleted_group_rank(a.group)
+        .cmp(&depleted_group_rank(b.group))
+        .then_with(|| none_last(a.reset_at_ms, b.reset_at_ms))
+}
+
+/// The order of the accounts **within one provider** of the by-provider
+/// order (milestone AL45): [`depleted_order`]'s depleted groups first, then
+/// the accounts that are not depleted by the weekly window's remaining share,
+/// most remaining first, an account with no weekly reading last. Callers
+/// group by limit provider before it and break ties by account id after it.
+pub fn provider_member_order(a: &DepletionKey, b: &DepletionKey) -> Ordering {
+    depleted_order(a, b).then_with(|| {
+        if a.group.is_some() {
+            return Ordering::Equal;
+        }
+        match (a.weekly_remaining_percent, b.weekly_remaining_percent) {
+            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
     /// 2026-10-21T12:00:00Z, the invented clock of every test.
     const NOW: i64 = 1_792_584_000_000;
 
@@ -837,5 +957,129 @@ mod tests {
             Some(NOW + 2 * HOUR)
         );
         assert_eq!(nearest_reset_at_ms(&[banked], NOW), None);
+    }
+
+    /// A depleted weekly window resetting `reset_in_ms` from now (`None`: no
+    /// stated reset).
+    fn weekly_out(reset_in_ms: Option<i64>) -> PacingWindow<'static> {
+        PacingWindow {
+            reset_at_ms: reset_in_ms.map(|delta| NOW + delta),
+            ..weekly(100.0, WindowStatus::Limited)
+        }
+    }
+
+    #[test]
+    fn test_al45_the_depleted_group_is_weekly_whatever_the_five_hour_window_reads() {
+        // Weekly depleted with a light, an unused and a depleted 5-hour window:
+        // the group is weekly, its reset the weekly one.
+        for five in [Some(10.0), Some(0.0), Some(100.0)] {
+            let key = depletion_key(&[five_hour(five, Some(HOUR)), weekly_out(Some(2 * DAY))]);
+            assert_eq!(key.group, Some(DepletedGroup::Weekly), "{five:?}");
+            assert_eq!(key.reset_at_ms, Some(NOW + 2 * DAY));
+            assert_eq!(key.weekly_remaining_percent, Some(0.0));
+        }
+        // Only the 5-hour window depleted: the 5-hour group and reset.
+        let key = depletion_key(&[
+            five_hour(Some(100.0), Some(HOUR)),
+            weekly(30.0, WindowStatus::Ok),
+        ]);
+        assert_eq!(key.group, Some(DepletedGroup::FiveHour));
+        assert_eq!(key.reset_at_ms, Some(NOW + HOUR));
+        assert_eq!(key.weekly_remaining_percent, Some(70.0));
+        // Not depleted: no group and no reset; a negative weekly share counts
+        // as nothing used; a scoped weekly window is not the account's.
+        let key = depletion_key(&[
+            five_hour(Some(10.0), Some(HOUR)),
+            weekly(-4.0, WindowStatus::Ok),
+        ]);
+        assert_eq!((key.group, key.reset_at_ms), (None, None));
+        assert_eq!(key.weekly_remaining_percent, Some(100.0));
+        let scoped = PacingWindow {
+            scope: "opus",
+            ..weekly_out(Some(DAY))
+        };
+        let key = depletion_key(&[scoped]);
+        assert_eq!((key.group, key.weekly_remaining_percent), (None, None));
+    }
+
+    #[test]
+    fn test_al45_weekly_depleted_accounts_order_by_weekly_reset_then_five_hour_depleted() {
+        let key = |windows: &[PacingWindow<'_>]| depletion_key(windows);
+        let mut accounts = [
+            (
+                "claude:a-five-late",
+                key(&[five_hour(Some(100.0), Some(4 * HOUR))]),
+            ),
+            ("claude:b-week-none", key(&[weekly_out(None)])),
+            ("claude:c-week-late", key(&[weekly_out(Some(3 * DAY))])),
+            (
+                "claude:d-five-soon",
+                key(&[five_hour(Some(100.0), Some(10 * MINUTE))]),
+            ),
+            ("claude:e-week-soon", key(&[weekly_out(Some(DAY))])),
+            ("claude:f-week-soon", key(&[weekly_out(Some(DAY))])),
+            ("claude:g-five-none", key(&[five_hour(Some(100.0), None)])),
+        ];
+        accounts.sort_by(|(a_id, a), (b_id, b)| depleted_order(a, b).then_with(|| a_id.cmp(b_id)));
+        let order: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            order,
+            [
+                "claude:e-week-soon",
+                "claude:f-week-soon",
+                "claude:c-week-late",
+                "claude:b-week-none",
+                "claude:d-five-soon",
+                "claude:a-five-late",
+                "claude:g-five-none",
+            ]
+        );
+        // Two accounts that are not depleted compare equal, after the depleted.
+        let idle = key(&[
+            five_hour(Some(10.0), Some(HOUR)),
+            weekly(20.0, WindowStatus::Ok),
+        ]);
+        let busy = key(&[
+            five_hour(Some(90.0), Some(HOUR)),
+            weekly(80.0, WindowStatus::Ok),
+        ]);
+        assert_eq!(depleted_order(&idle, &busy), Ordering::Equal);
+        assert_eq!(depleted_order(&accounts[6].1, &idle), Ordering::Less);
+    }
+
+    #[test]
+    fn test_al45_a_providers_rest_orders_by_weekly_remaining_descending() {
+        let key = |windows: &[PacingWindow<'_>]| depletion_key(windows);
+        let mut accounts = [
+            ("codex:a-used", key(&[weekly(80.0, WindowStatus::Warning)])),
+            ("codex:b-fresh", key(&[weekly(5.0, WindowStatus::Ok)])),
+            ("codex:c-none", key(&[five_hour(Some(1.0), Some(HOUR))])),
+            ("codex:d-mid", key(&[weekly(40.0, WindowStatus::Ok)])),
+            (
+                "codex:e-five",
+                key(&[
+                    five_hour(Some(100.0), Some(HOUR)),
+                    weekly(1.0, WindowStatus::Ok),
+                ]),
+            ),
+            ("codex:f-week", key(&[weekly_out(Some(DAY))])),
+            ("codex:g-mid", key(&[weekly(40.0, WindowStatus::Ok)])),
+        ];
+        accounts.sort_by(|(a_id, a), (b_id, b)| {
+            provider_member_order(a, b).then_with(|| a_id.cmp(b_id))
+        });
+        let order: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            order,
+            [
+                "codex:f-week",
+                "codex:e-five",
+                "codex:b-fresh",
+                "codex:d-mid",
+                "codex:g-mid",
+                "codex:a-used",
+                "codex:c-none",
+            ]
+        );
     }
 }

@@ -99,7 +99,10 @@ pub enum AccountLimitsSort {
     /// at a known time, earliest first; unknown last.
     #[default]
     Availability,
-    /// By limit provider, then account id.
+    /// By limit provider; within one, weekly-depleted accounts by the weekly
+    /// reset soonest (none stated last), then 5-hour-depleted accounts by the
+    /// 5-hour reset soonest, then the rest by the weekly remaining share,
+    /// most first (no weekly reading last); then account id (milestone AL45).
     Provider,
 }
 

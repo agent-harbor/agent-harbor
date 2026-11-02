@@ -160,7 +160,9 @@ async fn wait_connected(node: &Node, hub: &Hub) {
 /// recorded as an invented account's readings, its times moved to now.
 struct Seeded {
     account_id: String,
-    /// The vector's expected state rank (paced 0, unknown 1, depleted 2) and
+    /// The vector's expected state rank (paced 0, unknown 1, then since AL45
+    /// weekly-depleted 2 and 5-hour-depleted 3: none of these vectors has
+    /// both windows depleted, so `depleted_window` names the group) and
     /// score, which order the table.
     rank: u8,
     score: f64,
@@ -262,10 +264,14 @@ async fn e2e_al42_account_limits_lists_the_fleet_from_the_hub() {
         seeded.push((
             Seeded {
                 account_id: format!("claude:al42-v{index}"),
-                rank: match expected["state"].as_str().expect("state") {
-                    "paced" => 0,
-                    "unknown" => 1,
-                    _ => 2,
+                rank: match (
+                    expected["state"].as_str().expect("state"),
+                    expected["depleted_window"].as_str(),
+                ) {
+                    ("paced", _) => 0,
+                    ("unknown", _) => 1,
+                    (_, Some("weekly")) => 2,
+                    _ => 3,
                 },
                 score: expected["score"].as_f64().unwrap_or(0.0),
                 five_hour,
@@ -403,6 +409,164 @@ async fn e2e_al42_account_limits_lists_the_fleet_from_the_hub() {
         assert_eq!(cells[2], seed.weekly, "{}: {row}", seed.account_id);
     }
     assert!(!daemon_alive(&b), "a read started no daemon");
+}
+
+/// The shared order vectors' fixture (milestone AL45).
+fn order_vectors() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../ah-account-limits/tests/fixtures/pacing/order_vectors.json"
+    ))
+    .expect("the shared order vectors")
+}
+
+/// The account ids of a table's rows that start with `prefix`, in order.
+fn printed_ids<'a>(table: &'a str, prefix: &str) -> Vec<&'a str> {
+    table
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .map(|line| line.split_whitespace().next().expect("an account"))
+        .collect()
+}
+
+/// AL45 (operator request 2026-11-02): weekly-depleted accounts print in
+/// their weekly reset order, soonest first and none stated last, before the
+/// 5-hour-depleted ones in their 5-hour reset order, in `ah account-limits`
+/// (the default underutilization order and `--sort provider`) and in `ah
+/// credentials status` (its default by-provider order, the table and
+/// `--json`); the hub's own `sort=provider` list agrees. The accounts are the
+/// first shared order vector's, recorded on workstation A with their times
+/// moved to now (the vector's account with no window is left out: an account
+/// with no reading reaches the hub only through its registry).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order() {
+    let fixture = order_vectors();
+    let vector_now = fixture["now_ms"].as_i64().expect("now_ms");
+    let vector = &fixture["vectors"][0];
+    let rename = |id: &str| id.replace("claude:", "claude:al45-");
+    let seeded: Vec<&serde_json::Value> = vector["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter(|row| !row["windows"].as_array().expect("windows").is_empty())
+        .collect();
+    let seeded_ids: Vec<String> = seeded
+        .iter()
+        .map(|row| rename(row["account_id"].as_str().expect("id")))
+        .collect();
+    assert!(seeded.len() >= 8, "the vector lost its accounts");
+    let expected = |ids: Vec<&serde_json::Value>| -> Vec<String> {
+        ids.into_iter()
+            .map(|id| rename(id.as_str().expect("an id")))
+            .filter(|id| seeded_ids.contains(id))
+            .collect()
+    };
+    let by_score = expected(
+        vector["expected"]["underutilization"]
+            .as_array()
+            .expect("order")
+            .iter()
+            .collect(),
+    );
+    let by_provider = expected(
+        vector["expected"]["provider"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .flat_map(|group| group["accounts"].as_array().expect("accounts").iter())
+            .collect(),
+    );
+    // The new level is what these lists test: four weekly-depleted accounts
+    // in reset order, the one with no reset last.
+    assert_eq!(
+        &by_provider[..4],
+        [
+            "claude:al45-wk-soon",
+            "claude:al45-wk-mid",
+            "claude:al45-wk-late",
+            "claude:al45-wk-none"
+        ]
+    );
+
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let accounts: Vec<Account> = seeded_ids
+        .iter()
+        .map(|id| {
+            Account::new(
+                id.trim_start_matches("claude:").to_string(),
+                AgentSoftware::Claude,
+            )
+        })
+        .collect();
+    let a = start_workstation("al45-a-", &hub.url(), KEY_A, DEVICE_A, 0, accounts, &[]).await;
+    let shift = now_ms() - vector_now;
+    for (row, account_id) in seeded.iter().zip(&seeded_ids) {
+        for observation in vector_observations(row, account_id, DEVICE_A, shift) {
+            record(&a, &observation, now_ms()).await;
+        }
+    }
+    let windows_of = |row: &serde_json::Value| row["windows"].as_array().expect("windows").len();
+    wait_until(
+        "the hub lists every recorded window",
+        &[&hub.node, &a],
+        || async {
+            let list = hub.list(KEY_A).await;
+            seeded.iter().zip(&seeded_ids).all(|(row, id)| {
+                account(&list, id).is_some_and(|account| account.windows.len() == windows_of(row))
+            })
+        },
+    )
+    .await;
+
+    // The hub's own `sort=provider` order (what `ah credentials status`
+    // asks for), before any client re-sorts it.
+    let served: AccountLimitsList = reqwest::Client::new()
+        .get(format!("{}/api/v1/account-limits?sort=provider", hub.url()))
+        .header("Authorization", format!("ApiKey {KEY_A}"))
+        .send()
+        .await
+        .expect("reach the hub")
+        .json()
+        .await
+        .expect("the hub's list");
+    let served_ids: Vec<String> = served
+        .accounts
+        .iter()
+        .map(|account| account.account_id.clone())
+        .filter(|id| seeded_ids.contains(id))
+        .collect();
+    assert_eq!(served_ids, by_provider, "the hub's sort=provider");
+
+    let table = a.run(&["account-limits"]).await;
+    assert_eq!(table.code, Some(0), "{}\n{}", table.stdout, table.stderr);
+    assert_eq!(
+        printed_ids(&table.stdout, "claude:al45-"),
+        by_score,
+        "ah account-limits\n{}",
+        table.stdout
+    );
+    let table = a.run(&["account-limits", "--sort", "provider"]).await;
+    assert_eq!(table.code, Some(0), "{}\n{}", table.stdout, table.stderr);
+    assert_eq!(
+        printed_ids(&table.stdout, "claude:al45-"),
+        by_provider,
+        "ah account-limits --sort provider\n{}",
+        table.stdout
+    );
+    let (stdout, _) = a.status(&[]).await;
+    assert_eq!(
+        printed_ids(&stdout, "claude:al45-"),
+        by_provider,
+        "ah credentials status\n{stdout}"
+    );
+    let (stdout, _) = a.status(&["--json"]).await;
+    let printed: AccountLimitsList = serde_json::from_str(&stdout).expect("the JSON list");
+    let printed: Vec<String> = printed
+        .accounts
+        .into_iter()
+        .map(|account| account.account_id)
+        .filter(|id| seeded_ids.contains(id))
+        .collect();
+    assert_eq!(printed, by_provider, "ah credentials status --json");
 }
 
 /// AL42: with the hub stopped, `ah account-limits` prints the local copy, the
