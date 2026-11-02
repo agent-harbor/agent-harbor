@@ -518,15 +518,20 @@ async fn e2e_sync_applies_clock_skew_on_both_sides_and_rejects_stale_window_inst
         (skew + OFFSET).abs() < 5_000,
         "the server estimates -10 min: {skew}"
     );
-    assert_eq!(
-        *observed_at,
-        current.observed_at_raw_ms + skew,
-        "observation time corrected"
+    // The server corrects a row with the skew it estimated from the batch
+    // that carried it, and replaces its stored estimate on every later push
+    // (a status or roster push, the next round), each estimate a few
+    // milliseconds off the last. So the stored skew bounds the correction,
+    // and the observation and its relative reset carry the same one.
+    let correction = observed_at - current.observed_at_raw_ms;
+    assert!(
+        (correction - skew).abs() < 5_000,
+        "observation time corrected by the estimated skew: {correction} vs {skew}"
     );
     assert_eq!(
         *reset_at,
-        current.values.reset_at_ms.map(|reset| reset + skew),
-        "the relative reset corrected"
+        current.values.reset_at_ms.map(|reset| reset + correction),
+        "the relative reset corrected as its observation"
     );
     assert!(
         (observed_at - (now_ms() - MINUTE_MS)).abs() < 30_000,
