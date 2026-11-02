@@ -5,7 +5,11 @@
 
 import { describe, it, expect } from 'vitest';
 import type { PlatformCapabilities } from '~/contexts/PlatformContext';
-import { getPortalNavSections, getAdminNavSections } from '~/lib/nav-registry';
+import {
+  getPortalNavSections,
+  getAdminNavSections,
+  getHomePortalNavItems,
+} from '~/lib/nav-registry';
 
 const ALL_FALSE: PlatformCapabilities = {
   mode: 'local',
@@ -186,5 +190,22 @@ describe('getAdminNavSections', () => {
     expect(names).toContain('Customers');
     expect(names).toContain('Revenue');
     expect(names).not.toContain('Executors');
+  });
+});
+
+describe('getHomePortalNavItems (AL46)', () => {
+  it('links the account limits page from the home screen under every capability set', () => {
+    for (const capabilities of [ALL_FALSE, ALL_TRUE, TEAMS_AND_BILLING]) {
+      const items = getHomePortalNavItems(capabilities);
+      expect(items.map(item => item.href)).toEqual(['/portal/account-limits']);
+      expect(items[0]?.name).toBe('Account limits');
+    }
+  });
+
+  it('takes each item from the portal navigation, so name, icon and gates agree', () => {
+    const portalItems = getPortalNavSections(ALL_TRUE).flatMap(section => section.items);
+    for (const item of getHomePortalNavItems(ALL_TRUE)) {
+      expect(portalItems).toContainEqual(item);
+    }
   });
 });

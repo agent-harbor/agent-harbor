@@ -434,3 +434,138 @@ test.describe('Account limits notifications on the hub view (AL41)', () => {
     }
   });
 });
+
+/**
+ * AL46 (`specs/Handling-AH-URL-Scheme.md` § "URL shapes",
+ * `specs/Account-Limits-Dashboard.md` § Electron app, "The deep link"):
+ * `agent-harbor://account-limits` reaches the dashboard through each of the
+ * app's real delivery paths. The link is handed to the app the way the
+ * operating system hands it: on the command line at launch (Linux and
+ * Windows), as a second instance's argv (Linux and Windows, app running) and
+ * as macOS's `open-url` event. A test cannot click a link in a desktop
+ * session, and must not register the scheme with this host's desktop, so the
+ * last two are emitted on the app's own `app` object with the arguments
+ * Electron passes; the app's listeners, parser and navigation are the real
+ * ones. The single-instance lock is not taken in test mode (two test apps
+ * must not collide), which is why the second instance is emitted rather than
+ * launched.
+ */
+test.describe('Account limits deep link (AL46)', () => {
+  test.skip(process.platform === 'win32', 'the fixture `ah` is a shell script');
+
+  let server: MockServer | null = null;
+  let app: ElectronApplication | undefined;
+  let scratch: string | null = null;
+
+  test.afterEach(async () => {
+    await closeElectronApp(app);
+    app = undefined;
+    server?.kill();
+    server = null;
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+    scratch = null;
+  });
+
+  async function launch(extraArgs: string[]): Promise<Page> {
+    server = await spawnMockServer();
+    scratch = await mkdtemp(join(tmpdir(), 'ah-al46-electron-'));
+    const fakeAh = await writeFakeAh(scratch, server.url);
+    app = await electron.launch({
+      executablePath: resolveElectronExecutable(),
+      args: [
+        ...ciChromiumArgs,
+        join(__dirname, '../dist-electron/index.js'),
+        `--user-data-dir=${join(scratch, 'user-data')}`,
+        ...extraArgs,
+      ],
+      timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        WEBUI_URL: server.url,
+        AH_BINARY: fakeAh,
+        AH_GUI_TOKEN_WITH_WEBUI_URL: '1',
+      },
+    });
+    const page = await app.firstWindow();
+    await page.waitForSelector('#app', { timeout: 30_000 });
+    return page;
+  }
+
+  async function expectDashboard(page: Page): Promise<void> {
+    await expect(page).toHaveURL(/\/portal\/account-limits$/, { timeout: 30_000 });
+    const dashboard = page.getByTestId('account-limits-page');
+    await expect(dashboard).toBeVisible({ timeout: 30_000 });
+    await expect(dashboard.locator('[data-account-id="claude:al21-work"]')).toBeVisible({
+      timeout: 30_000,
+    });
+  }
+
+  /** Back to the tasks view, the app's start page, through the WebUI's own router. */
+  async function backToTasks(page: Page): Promise<void> {
+    await page.goto(new URL('/', page.url()).toString());
+    await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
+  }
+
+  test('agent-harbor://account-limits at launch opens the dashboard', async () => {
+    // macOS delivers a launch link as `open-url`, covered below.
+    test.skip(process.platform === 'darwin', 'macOS delivers the link as open-url');
+    const page = await launch(['agent-harbor://account-limits']);
+    await expectDashboard(page);
+    // The launch link is not lost to the WebUI's own first load: it stays.
+    await page.waitForTimeout(1_000);
+    await expect(page).toHaveURL(/\/portal\/account-limits$/);
+  });
+
+  test('a running app opens the dashboard from a second instance and from open-url', async () => {
+    const page = await launch([]);
+    await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
+
+    // A second instance with an unknown or hostile link: nothing is opened,
+    // the app stays on its view.
+    for (const link of [
+      'agent-harbor://nonsense',
+      'agent-harbor://account-limits/../admin',
+      'agent-harbor://account-limits?next=https%3A%2F%2Fexample.invalid%2F',
+    ]) {
+      await app!.evaluate(({ app: electronApp }, url) => {
+        electronApp.emit('second-instance', {}, ['/opt/agent-harbor/agent-harbor', url], '/');
+      }, link);
+    }
+    await page.waitForTimeout(1_000);
+    await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/);
+
+    // A second instance launched by the link (Linux and Windows).
+    await app!.evaluate(({ app: electronApp }) => {
+      electronApp.emit(
+        'second-instance',
+        {},
+        ['/opt/agent-harbor/agent-harbor', '--', 'agent-harbor://account-limits'],
+        '/',
+      );
+    });
+    await expectDashboard(page);
+
+    // macOS's `open-url`.
+    await backToTasks(page);
+    await app!.evaluate(({ app: electronApp }) => {
+      electronApp.emit(
+        'open-url',
+        { preventDefault: () => undefined },
+        'agent-harbor://account-limits',
+      );
+    });
+    await expectDashboard(page);
+  });
+
+  test('the top bar has an Account limits entry that opens the dashboard', async () => {
+    const page = await launch([]);
+    await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
+    const entry = page.getByRole('navigation', { name: 'Primary' }).getByRole('link', {
+      name: 'Account limits',
+    });
+    await expect(entry).toBeVisible();
+    await entry.click();
+    await expectDashboard(page);
+  });
+});
