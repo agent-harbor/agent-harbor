@@ -2172,6 +2172,11 @@ fn schedule_hide_animation_completion(
 }
 
 /// Run the Tier-1 launcher until the Slint event loop exits.
+///
+/// On Linux, native GUI modes require an entered, independently driven Tokio
+/// runtime: Slint's main-thread appearance watcher uses the Tokio-backed zbus
+/// selected by this application's features. The executable owns a bounded
+/// runtime for this lifetime; library callers retain control of their runtime.
 pub fn run(config: Tier1Config) -> anyhow::Result<()> {
     match config.mode.clone() {
         Tier1Mode::Run => {

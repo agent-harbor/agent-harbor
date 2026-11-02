@@ -12,6 +12,13 @@ measured from the true end of speech.
 
 Nothing is played aloud and no microphone is opened: utterances are
 generated with `say -o` and fed by the conductor's file mode in real time.
+
+Only runs on idle hosts count (guard.py, README.md "Measurement validity"):
+one bench per host (a lock), no other client on the talker, the load of the
+conductor host and the talker host under guard.IdleThreshold, and a talker
+not still recovering from an earlier run's GPU out-of-memory. A run outside
+it is rejected (kept under runs/rejected/) and run again. Resuming with
+--stamp re-checks the runs already accepted against the current threshold.
 """
 
 # cspell:ignore afconvert bargein nosmart nevermind utts loadavg getloadavg ncpu deepdml PYTHONUNBUFFERED
@@ -26,6 +33,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
+
+import guard
 
 HERE = Path(__file__).resolve().parent
 CONDUCTOR = HERE.parent / "conductor"
@@ -221,33 +231,48 @@ def context_file(tokens):
 # environment
 # --------------------------------------------------------------------------
 
-def load_snapshot():
-    snap = {"loadavg": os.getloadavg(), "ncpu": os.cpu_count(), "at": time.time()}
-    try:
-        out = subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=10).stdout
-        m = re.search(r"free percentage:\s*(\d+)%", out)
-        if m:
-            snap["memory_free_pct"] = int(m.group(1))
-    except Exception:
-        pass
-    try:
-        out = subprocess.run(["uptime"], capture_output=True, text=True, timeout=5).stdout.strip()
-        snap["uptime"] = out
-    except Exception:
-        pass
-    return snap
+def talker_up(url):
+    """Something answers on the talker's port. This asks GET /health rather
+    than opening a bare TCP connection: the talker logs every bare connection
+    as a failed WebSocket handshake, with a traceback."""
+    h = guard.talker_health(url)
+    return "clients" in h or h.get("up", False)
 
 
-def listening(url, timeout=2):
-    import socket
-    from urllib.parse import urlparse
+def wait_for_talker(url, indent=""):
+    """Wait (up to 30 min) for the talker to answer, so a talker redeploy pauses the bench."""
+    waited = 0
+    while not talker_up(url) and waited < 1800:
+        if waited % 60 == 0:
+            print(f"{indent}waiting for the talker at {url} ({waited}s)", flush=True)
+        time.sleep(10)
+        waited += 10
+    return talker_up(url)
 
-    u = urlparse(url)
-    try:
-        with socket.create_connection((u.hostname, u.port or 80), timeout=timeout):
-            return True
-    except OSError:
-        return False
+
+def wait_until_idle(args, talker, threshold):
+    """Wait until guard.IdleThreshold says a run may start; returns the three
+    snapshots it decided on. Raises HostsBusy after --idle-wait seconds."""
+    started = time.time()
+    last_print = None
+    while True:
+        host = guard.host_load()
+        server = guard.server_load(args.talker_ssh)
+        health = guard.talker_health(talker)
+        reasons = threshold.ready_reasons(host, server, health)
+        if not reasons:
+            return host, server, health
+        waited = time.time() - started
+        if waited > args.idle_wait:
+            raise HostsBusy(f"not idle after {waited:.0f} s: {'; '.join(reasons)}")
+        if last_print is None or time.time() - last_print >= 60:
+            print(f"    waiting for idle ({waited:.0f}s): {'; '.join(reasons)}", flush=True)
+            last_print = time.time()
+        time.sleep(15)
+
+
+class HostsBusy(RuntimeError):
+    """The hosts did not become idle within --idle-wait."""
 
 
 PROBE = r"""
@@ -300,13 +325,16 @@ def conductor_argv(cfg, utt, report, args):
     return argv
 
 
-def run_one(python, name, cfg, utt, k, args, env):
+def run_one(python, name, cfg, utt, k, args, env, ready=None, threshold=None):
+    """One conductor run. `ready` holds the (host, server, talker health)
+    snapshots taken just before it; the result records them, the snapshots
+    after it, and (with `threshold`) whether the run counts."""
     out_dir = args.out / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
     report = out_dir / f"{name}.json"
     log = out_dir / f"{name}.log"
     argv = conductor_argv(cfg, utt, report, args)
-    before = load_snapshot()
+    before, server_before, health_before = ready or (guard.host_load(), None, None)
     started = time.time()
     with open(log, "w") as f:
         try:
@@ -315,13 +343,21 @@ def run_one(python, name, cfg, utt, k, args, env):
         except subprocess.TimeoutExpired:
             rc = "timeout"
     result = {"name": name, "config": cfg, "utt": utt, "repeat": k, "rc": rc, "wall": time.time() - started,
-              "load_before": before, "load_after": load_snapshot(), "log": str(log)}
-    if report.exists():
-        data = json.loads(report.read_text())
-        data["bench"] = result
-        report.write_text(json.dumps(data, indent=1, default=str))
-    else:
-        report.write_text(json.dumps({"bench": result, "utterances": []}, indent=1))
+              "load_before": before, "load_after": guard.host_load(), "log": str(log),
+              "server_before": server_before, "talker_health_before": health_before}
+    if server_before is not None:
+        result["server_after"] = guard.server_load(args.talker_ssh)
+    wav = report.with_suffix(".wav")
+    if wav.exists() and not args.keep_wav:
+        wav.unlink()  # the report holds every measurement; the recording is ~1.5 MB a run
+    data = json.loads(report.read_text()) if report.exists() else {"utterances": []}
+    result["talker_recovery"] = guard.talker_recovery(data)
+    if threshold is not None:
+        result["threshold"] = threshold.as_dict()
+        result["rejected"] = threshold.run_reasons(result, data.get("meta"))
+        result["accepted"] = not result["rejected"]
+    data["bench"] = result
+    report.write_text(json.dumps(data, indent=1, default=str))
     return report
 
 
@@ -405,8 +441,30 @@ def group_key(r):
     return b["preset"], b["variant"], b["utt"]
 
 
-def summarize(out, max_load=None, name="summary.md"):
-    reports = [r for r in load_reports(out) if "preset" in r.get("bench", {})]
+def counted(r, stamp=None):
+    """A run the summary uses: from this bench session (`stamp`) and, when the
+    bench judged it (guard.IdleThreshold), accepted. Runs from before the
+    guard existed carry no verdict and are kept."""
+    b = r.get("bench", {})
+    if "preset" not in b:
+        return False
+    if stamp and not b.get("name", "").startswith(f"{stamp}-"):
+        return False
+    return b.get("accepted", True)
+
+
+def chain_steps(us):
+    """Median seconds of each CHAIN step over the utterance reports `us`, and their sum."""
+    steps = []
+    for _, a, b in CHAIN:
+        vals = [u["from_true_end"][b] - (u["from_true_end"][a] if a else 0.0) for u in us
+                if b in u.get("from_true_end", {}) and (a is None or a in u["from_true_end"])]
+        steps.append(statistics.median(vals) if vals else None)
+    return steps, sum(s for s in steps if s is not None)
+
+
+def summarize(out, max_load=None, name="summary.md", stamp=None):
+    reports = [r for r in load_reports(out) if counted(r, stamp)]
     skipped = 0
     if max_load is not None:
         kept = [r for r in reports if (r["bench"].get("load_before") or {}).get("loadavg", [0])[0] <= max_load]
@@ -455,12 +513,7 @@ def summarize(out, max_load=None, name="summary.md"):
         lines.append("|" + "---|" * len(header))
         for key in keys:
             us = [u for r in groups[key] for u in r.get("utterances", [])[-1:]]
-            steps = []
-            for _, a, b in CHAIN:
-                vals = [u["from_true_end"][b] - (u["from_true_end"][a] if a else 0.0) for u in us
-                        if b in u.get("from_true_end", {}) and (a is None or a in u["from_true_end"])]
-                steps.append(statistics.median(vals) if vals else None)
-            total = sum(s for s in steps if s is not None)
+            steps, total = chain_steps(us)
             row = [key[1] or "–", key[2]]
             row += [f"{s:.2f} ({s / total * 100:.0f}%)" if s is not None and total > 0 else "–" for s in steps]
             row.append(f"{total:.2f}")
@@ -512,6 +565,182 @@ def summarize(out, max_load=None, name="summary.md"):
 
 
 # --------------------------------------------------------------------------
+# results for the repository
+# --------------------------------------------------------------------------
+
+RESULTS_SCHEMA = "voice-poc.latency.results.v1"
+
+
+def compact_run(r):
+    """What the repository keeps of one run: identity, verdict, the load of
+    both hosts, and the stages of its last utterance from the true end of speech."""
+    b = r["bench"]
+    meta = r.get("meta") or {}
+    u = (r.get("utterances") or [{}])[-1]
+    timing = {}
+    for e in u.get("talker_timing", []):
+        if isinstance(e.get("secs"), (int, float)):
+            timing.setdefault(e.get("timing"), []).append(e["secs"])
+    return {
+        "name": b["name"], "preset": b.get("preset"), "variant": b.get("variant"), "utt": b.get("utt"),
+        "repeat": b.get("repeat"), "attempt": b.get("attempt"), "rc": b.get("rc"), "wall": round(b["wall"], 2),
+        "accepted": b.get("accepted"), "rejected": b.get("rejected"), "config": b.get("config"),
+        "load_before": b.get("load_before"), "load_after": b.get("load_after"),
+        "server_before": b.get("server_before"), "server_after": b.get("server_after"),
+        "talker_health_before": b.get("talker_health_before"),
+        "talker_clients_max": meta.get("talker_clients_max"), "feed_lag_max": meta.get("feed_lag_max"),
+        "prefill_echo": meta.get("prefill_echo"),
+        "from_true_end": u.get("from_true_end", {}),
+        "from_true_start": {k: v for k, v in u.get("from_true_start", {}).items() if k == "barge_in_stop"},
+        "split": u.get("split"), "transcript": u.get("transcript"), "reply_text": u.get("reply_text"),
+        "talker_timing": timing,
+        "partial_secs": [p["secs"] for p in u.get("partials", []) if p.get("secs") is not None],
+        "talker_failed": [((e.get("details") or {}).get("error") or {}).get("message", "?")[:80]
+                          for e in r.get("events", []) if e.get("stage") == "talker_response_failed"],
+        # From the whole run's event log (talker_timing above is the measured
+        # utterance's only), so a recovery in an earlier turn is not lost.
+        "talker_recovery": guard.talker_recovery(r),
+    }
+
+
+def dump_results(doc):
+    """The export's JSON with one run per line: a fraction of the indented size,
+    and a rerun of one case shows as a one-line diff."""
+    def one(v):
+        return json.dumps(v, ensure_ascii=False, default=str, separators=(",", ":"))
+    parts = []
+    for key, value in doc.items():
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            body = ",\n".join("  " + one(x) for x in value)
+            parts.append(f"{one(key)}: [\n{body}\n ]")
+        elif isinstance(value, dict) and value and all(isinstance(v, dict) for v in value.values()):
+            body = ",\n".join(f"  {one(k)}: {one(v)}" for k, v in value.items())
+            parts.append(f"{one(key)}: {{\n{body}\n }}")
+        else:
+            parts.append(f"{one(key)}: {one(value)}")
+    return "{\n " + ",\n ".join(parts) + "\n}\n"
+
+
+def _range(values, digits=2):
+    values = [v for v in values if isinstance(v, (int, float))]
+    if not values:
+        return "–"
+    return f"{statistics.median(values):.{digits}f} ({min(values):.{digits}f}–{max(values):.{digits}f})"
+
+
+def export(out, stamp, stem, threshold):
+    """Write <stem>.json (every accepted and rejected run of `stamp`, compact,
+    plus the per-stage breakdown) and <stem>.md (load and validity, then the
+    summary tables) for latency/results/. check_results.py validates both."""
+    stem = Path(stem)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    accepted = [r for r in load_reports(out) if counted(r, stamp)]
+    rejected = []
+    for path in sorted((out / "runs" / "rejected").glob(f"{stamp}-*.json")):
+        try:
+            r = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            continue
+        rejected.append(r)
+    groups = {}
+    for r in accepted:
+        groups.setdefault(group_key(r), []).append(r)
+    breakdown = {}
+    for key, rs in sorted(groups.items()):
+        us = [u for r in rs for u in r.get("utterances", [])[-1:]]
+        steps, total = chain_steps(us)
+        audible = [u["from_true_end"]["audible_playback"] for u in us
+                   if "audible_playback" in u.get("from_true_end", {})]
+        breakdown["/".join(k or "base" for k in key)] = {
+            "n": len(rs), "n_audible": len(audible),
+            "end_to_audible_median": round(statistics.median(audible), 4) if audible else None,
+            "steps": {label: (round(v, 4) if v is not None else None) for (label, _, _), v in zip(CHAIN, steps)},
+            "steps_total": round(total, 4),
+        }
+    first = accepted[0]["bench"] if accepted else {}
+    doc = {
+        "schema": RESULTS_SCHEMA, "stamp": stamp, "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "conductor_host": (first.get("load_before") or {}).get("host"),
+        "talker_host": (first.get("server_before") or {}).get("host"),
+        "threshold": threshold.as_dict(), "chain": [label for label, _, _ in CHAIN],
+        "runs": [compact_run(r) for r in accepted], "rejected": [compact_run(r) for r in rejected],
+        "breakdown": breakdown,
+    }
+    js = stem.with_suffix(".json")
+    js.write_text(dump_results(doc))
+
+    t = threshold
+    lines = [f"# Latency bench: {doc['conductor_host']} conductor, {doc['talker_host']} talker", "",
+             "<!-- cspell:ignore bargein nosmart -->", "",
+             f"Bench session `{stamp}`, exported {doc['generated']}. Every run, accepted or rejected, with the "
+             f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`).", "",
+             "## Measurement validity", "",
+             "A run counts only when (`guard.IdleThreshold`, README.md \"Measurement validity\"):", "",
+             f"- conductor host: 1-min load average ≤ {t.load_fraction:g} × logical CPUs before and after the "
+             f"run, memory pressure {t.memory_pressure} before and after, conductor feed lag ≤ {t.feed_lag_max:g} s;",
+             f"- talker host: 1-min load average ≤ {t.server_load_fraction:g} × CPUs before and after, every GPU "
+             f"≤ {t.gpu_util_max} % busy before the run;",
+             f"- talker: no client before the run, at most {t.max_talker_clients} (the conductor) during it.", "",
+             "- talker: not still recovering from an earlier run's GPU out-of-memory (no `oom_recovery` or "
+             "`replay` during the run, unless one of the run's own replies ran out of memory).", "",
+             f"{len(accepted)} accepted runs, {len(rejected)} rejected attempts (run again).", ""]
+    oom = [r for r in accepted if guard.talker_recovery(r)["oom_failures"]]
+    if oom:
+        answered = sum(1 for r in oom if "audible_playback" in ((r.get("utterances") or [{}])[-1]
+                                                              .get("from_true_end") or {}))
+        cases = sorted({"/".join(k or "base" for k in group_key(r)) for r in oom})
+        lines += [f"Out of GPU memory (a finding, not a rejection): in {len(oom)} accepted runs a talker reply "
+                  f"failed with CUDA OOM, and {answered} of them still answered audibly ({', '.join(cases)}). "
+                  "The runs after them that found the talker recovering were rejected and run again.", ""]
+    reasons = {}
+    for r in rejected:
+        for why in r["bench"].get("rejected") or []:
+            kind = re.sub(r"[0-9.]+", "N", why)  # "conductor host load before N > N"
+            reasons[kind] = reasons.get(kind, 0) + 1
+    if reasons:
+        lines += ["Rejections by reason (a rejected attempt can have several):", ""]
+        lines += [f"- {k}: {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])] + [""]
+    lines += ["Load of the accepted runs, median (range):", "",
+              "| preset | runs | conductor load before | after | memory pressure | memory free % | talker host load before | after | GPU 0 / 1 util before % | talker clients | feed lag s |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    by_preset = {}
+    for r in accepted:
+        by_preset.setdefault(r["bench"]["preset"], []).append(r["bench"] | {"meta": r.get("meta") or {}})
+    for preset, bs in sorted(by_preset.items()):
+        def lb(b, k):
+            return (b.get(k) or {}).get("loadavg", [None])[0]
+        gpu = [g["util_pct"] for b in bs for g in (b.get("server_before") or {}).get("gpus", [])]
+        pressures = sorted({(b.get(k) or {}).get("memory_pressure") for b in bs for k in ("load_before", "load_after")})
+        lines.append("| " + " | ".join([
+            preset, str(len(bs)), _range([lb(b, "load_before") for b in bs]), _range([lb(b, "load_after") for b in bs]),
+            ", ".join(str(x) for x in pressures),
+            _range([(b.get("load_before") or {}).get("memory_free_pct") for b in bs], 0),
+            _range([lb(b, "server_before") for b in bs]), _range([lb(b, "server_after") for b in bs]),
+            _range(gpu, 0),
+            ", ".join(str(x) for x in sorted({b["meta"].get("talker_clients_max") for b in bs}, key=str)),
+            _range([b["meta"].get("feed_lag_max") for b in bs], 3)]) + " |")
+    lines += ["", "## End of speech → first audible reply, per stage", "",
+              "Median seconds of each step from the **true end of speech**, over the accepted runs "
+              "(n = runs with an audible reply):", "",
+              "| preset / variant / utterance | n | " + " | ".join(doc["chain"]) + " | sum | end → audible (median) |",
+              "|" + "---|" * (len(doc["chain"]) + 4)]
+    for key, bd in breakdown.items():
+        lines.append("| " + " | ".join([key, f"{bd['n_audible']}/{bd['n']}"]
+                                       + [fmt(v) for v in bd["steps"].values()]
+                                       + [fmt(bd["steps_total"] if bd["n_audible"] else None),
+                                          fmt(bd["end_to_audible_median"])]) + " |")
+    lines += [""]
+    body = summarize(out, stamp=stamp, name=f"summary-{stamp}.md").split("\n")
+    # summarize()'s own title and cspell line are replaced by the ones above
+    start = next(i for i, ln in enumerate(body) if ln.startswith("## "))
+    lines += ["## Per preset (median / p90)", ""]
+    lines += [ln.replace("## ", "### ", 1) if ln.startswith("## ") else ln for ln in body[start:]]
+    md = stem.with_suffix(".md")
+    md.write_text("\n".join(lines).rstrip() + "\n")
+    return md, js
+
+
+# --------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -525,9 +754,17 @@ def main():
     ap.add_argument("--stt", default=GPU_STT)
     ap.add_argument("--stt-model", default=STT_MODEL)
     ap.add_argument("--max-wait", type=float, default=60, help="conductor --max-wait (default %(default)s)")
-    ap.add_argument("--max-load", type=float, help="wait while the 1-min load average is above this")
-    ap.add_argument("--stamp", help="run-name prefix; with an existing one, runs that already succeeded are "
-                                    "skipped (resume after an interruption)")
+    ap.add_argument("--idle-wait", type=float, default=900,
+                    help="seconds to wait for idle hosts before a run; then the bench stops with exit 3 "
+                         "(resume with --stamp). Default %(default)s")
+    ap.add_argument("--attempts", type=int, default=4, help="runs of each case until one is accepted "
+                                                            "(default %(default)s)")
+    ap.add_argument("--talker-ssh", help="ssh host of the gpu talker, for its load (default: the talker URL's host)")
+    ap.add_argument("--keep-wav", action="store_true", help="keep each run's stereo recording (about 1.5 MB)")
+    ap.add_argument("--export", metavar="STEM", help="also write STEM.md and STEM.json for latency/results/ "
+                                                    "(with --summarize: from --stamp's runs)")
+    ap.add_argument("--stamp", help="run-name prefix; with an existing one, runs already accepted are "
+                                    "skipped (resume after an interruption or a BLOCKED stop)")
     ap.add_argument("--out", type=Path, default=BENCH_CACHE / "results", help="results directory")
     ap.add_argument("--python", default=str(CACHE / "venv/bin/python"), help="the conductor's venv Python")
     ap.add_argument("--list", action="store_true")
@@ -542,15 +779,55 @@ def main():
             print(f"{name:20s} {p['about']}\n{'':20s} variants: {', '.join(v or '-' for v in p['variants'])}; "
                   f"utterances: {', '.join(p['utts'])}")
         return
+    args.talker_ssh = args.talker_ssh or urlparse(args.gpu_talker).hostname
     if args.summarize:
         print(summarize(args.out, args.summary_max_load,
-                        "summary.md" if args.summary_max_load is None else f"summary-load{args.summary_max_load:g}.md"))
-        return
+                        "summary.md" if args.summary_max_load is None else f"summary-load{args.summary_max_load:g}.md",
+                        stamp=args.stamp))
+        if args.export:
+            if not args.stamp:
+                raise SystemExit("--summarize --export needs --stamp")
+            print("exported", *export(args.out, args.stamp, args.export, guard.IdleThreshold()))
+        return 0
+    if args.dry_run:
+        return dry_run(args, names_of(args))
+    try:
+        lock = guard.BenchLock(BENCH_CACHE / "bench.lock", sys.argv).acquire()
+    except guard.BenchBusy as e:
+        print(f"refusing to start: {e}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        return bench(args, names_of(args))
+    finally:
+        lock.release()
 
+
+def names_of(args):
     names = list(PRESETS) if args.preset == "all" else args.preset.split(",")
     for n in names:
         if n not in PRESETS:
             raise SystemExit(f"unknown preset {n!r}; --list shows them")
+    return names
+
+
+def dry_run(args, names):
+    for name in names:
+        p = PRESETS[name]
+        for variant, over in p["variants"].items():
+            if args.variants and variant not in args.variants.split(","):
+                continue
+            cfg = dict(BASE, **over)
+            for utt in p["utts"]:
+                if args.utts and utt not in args.utts.split(","):
+                    continue
+                print(" ".join(conductor_argv(cfg, utt, args.out / "runs" / f"{name}-{variant}-{utt}.json", args)))
+    return 0
+
+
+def bench(args, names):
+    """Run the plan (holding the bench lock): 0 when every case has an accepted
+    run, 3 when the hosts stayed busy past --idle-wait, 4 when some case was
+    rejected --attempts times (rerun with the same --stamp)."""
     for utt in UTTERANCES:
         for wav, (_, text) in zip(wavs(utt), UTTERANCES[utt]):
             make_wav(wav, text)
@@ -559,16 +836,12 @@ def main():
 
     support = {}
     for path, url in (("gpu", args.gpu_talker), ("local", args.local_talker)):
-        waited = 0
-        while path == "gpu" and not args.dry_run and not listening(url) and waited < 1800:
-            if waited % 60 == 0:
-                print(f"waiting for the gpu talker at {url} ({waited}s)", flush=True)
-            time.sleep(10)
-            waited += 10
-        if not listening(url):
+        if path == "gpu":
+            wait_for_talker(url)
+        if not talker_up(url):
             support[path] = {"up": False}
             continue
-        echo = probe_prefill(args.python, url, "incremental") if not args.dry_run else {}
+        echo = probe_prefill(args.python, url, "incremental")
         support[path] = {"up": True, "incremental": echo.get("x_prefill") == "incremental", "probe": echo}
         print(f"talker {path} ({url}): {echo}", flush=True)
 
@@ -583,7 +856,7 @@ def main():
             if not s.get("up"):
                 print(f"skip {name}/{variant}: the {cfg['path']} talker is not running", flush=True)
                 continue
-            if cfg["prefill"] == "incremental" and not s.get("incremental") and not args.dry_run:
+            if cfg["prefill"] == "incremental" and not s.get("incremental"):
                 print(f"skip {name}/{variant}: the {cfg['path']} talker does not support incremental prefill",
                       flush=True)
                 continue
@@ -591,46 +864,115 @@ def main():
                 if args.utts and utt not in args.utts.split(","):
                     continue
                 plan.append((name, variant, cfg, utt))
-    if args.dry_run:
-        for name, variant, cfg, utt in plan:
-            print(" ".join(conductor_argv(cfg, utt, args.out / "runs" / f"{name}-{variant}-{utt}.json", args)))
-        return
 
     stamp = args.stamp or time.strftime("%Y%m%d-%H%M%S")
+    args.stamp_used = stamp
+    threshold = guard.IdleThreshold()
     total = len(plan) * args.repeat
     i = 0
+    blocked = None
+    missing = []
     # Interleave repeats (round-robin over the plan) so slow drift in the
     # shared machines' load spreads over all variants.
     for k in range(1, args.repeat + 1):
         for name, variant, cfg, utt in plan:
             i += 1
-            if args.max_load:
-                waited = 0
-                while os.getloadavg()[0] > args.max_load and waited < 600:
-                    time.sleep(10)
-                    waited += 10
             run_name = f"{stamp}-{name}-{variant or 'base'}-{utt}-r{k}"
             done = args.out / "runs" / f"{run_name}.json"
-            if done.exists() and json.loads(done.read_text()).get("bench", {}).get("rc") == 0:
-                continue
+            if done.exists() and json.loads(done.read_text()).get("bench", {}).get("accepted"):
+                if still_accepted(args.out, run_name, threshold):
+                    continue
             talker = args.gpu_talker if cfg["path"] == "gpu" else args.local_talker
-            waited = 0
-            while not listening(talker) and waited < 1800:
-                if waited % 60 == 0:
-                    print(f"    waiting for the talker at {talker} ({waited}s)", flush=True)
-                time.sleep(10)
-                waited += 10
-            print(f"[{i}/{total}] {run_name} (load {os.getloadavg()[0]:.1f})", flush=True)
-            report = run_one(args.python, run_name, cfg, utt, k, args, env)
-            data = json.loads(report.read_text())
-            data["bench"].update(preset=name, variant=variant)
-            report.write_text(json.dumps(data, indent=1, default=str))
-            us = data.get("utterances") or [{}]
-            fte = us[-1].get("from_true_end", {})
-            print(f"    rc={data['bench']['rc']} turn complete {fmt(fte.get('turn_complete'))} | "
-                  f"audible {fmt(fte.get('audible_playback'))} | STT {fmt(fte.get('stt_result'))} | "
-                  f"brain done {fmt(fte.get('brain_done'))}", flush=True)
-    print(summarize(args.out))
+            try:
+                blocked = run_until_accepted(args, env, threshold, run_name, name, variant, cfg, utt, k, talker,
+                                             f"[{i}/{total}]")
+            except HostsBusy as e:
+                blocked = str(e)
+            if not blocked and not done.exists():
+                missing.append(run_name)
+            if blocked:
+                break
+        if blocked:
+            break
+    print(summarize(args.out, stamp=stamp))
+    if args.export:
+        md, js = export(args.out, stamp, args.export, threshold)
+        print(f"exported {md} and {js}")
+    if blocked:
+        print(f"BLOCKED: {blocked}. Resume with --stamp {stamp}.", flush=True)
+        return 3
+    if missing:
+        print(f"INCOMPLETE: no accepted run of {len(missing)} case(s) ({', '.join(missing[:5])}"
+              f"{', ...' if len(missing) > 5 else ''}). Resume with --stamp {stamp}.", flush=True)
+        return 4
+    return 0
+
+
+def reject(out, run_name, attempt):
+    """Move a rejected attempt's files (report, log) to runs/rejected/ as -a<attempt>."""
+    rejected = out / "runs" / "rejected"
+    rejected.mkdir(parents=True, exist_ok=True)
+    for f in out.joinpath("runs").glob(f"{run_name}.*"):
+        f.rename(rejected / f"{run_name}-a{attempt}{f.suffix}")
+
+
+def last_attempt(out, run_name):
+    """The highest attempt number of `run_name` already in runs/rejected/ (0: none)."""
+    n = 0
+    for f in (out / "runs" / "rejected").glob(f"{run_name}-a*.json"):
+        m = re.fullmatch(re.escape(run_name) + r"-a(\d+)", f.stem)
+        if m:
+            n = max(n, int(m.group(1)))
+    return n
+
+
+def still_accepted(out, run_name, threshold):
+    """Re-check an accepted run against the current threshold (a resume after
+    the threshold gained a condition, e.g. the talker recovery check). A run
+    that no longer counts is rejected with the new reasons, so it is run again."""
+    path = out / "runs" / f"{run_name}.json"
+    data = json.loads(path.read_text())
+    b = data["bench"]
+    b["talker_recovery"] = guard.talker_recovery(data)
+    reasons = threshold.run_reasons(b, data.get("meta"))
+    if not reasons:
+        path.write_text(json.dumps(data, indent=1, default=str))
+        return True
+    b.update(accepted=False, rejected=reasons, threshold=threshold.as_dict(),
+             rechecked=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    path.write_text(json.dumps(data, indent=1, default=str))
+    print(f"    {run_name} (accepted earlier) no longer counts: {'; '.join(reasons)}", flush=True)
+    reject(out, run_name, max(b.get("attempt") or 1, last_attempt(out, run_name) + 1))
+    return False
+
+
+def run_until_accepted(args, env, threshold, run_name, name, variant, cfg, utt, k, talker, label):
+    """Run until the run counts (guard.IdleThreshold), at most --attempts
+    times; a rejected attempt's files move to runs/rejected/ with -a<N>
+    (numbered after the attempts already there, so a resumed case keeps its
+    earlier rejections). Returns a reason to stop the bench, or None."""
+    first = last_attempt(args.out, run_name) + 1
+    for attempt in range(first, first + args.attempts):
+        if not wait_for_talker(talker, "    "):
+            return f"the talker at {talker} did not come back"
+        ready = wait_until_idle(args, talker, threshold)
+        print(f"{label} {run_name} attempt {attempt} (load {ready[0]['loadavg'][0]:.2f}, "
+              f"{args.talker_ssh} load {ready[1]['loadavg'][0]:.2f})", flush=True)
+        report = run_one(args.python, run_name, cfg, utt, k, args, env, ready, threshold)
+        data = json.loads(report.read_text())
+        data["bench"].update(preset=name, variant=variant, attempt=attempt, stamp=args.stamp_used)
+        report.write_text(json.dumps(data, indent=1, default=str))
+        us = data.get("utterances") or [{}]
+        fte = us[-1].get("from_true_end", {})
+        print(f"    rc={data['bench']['rc']} turn complete {fmt(fte.get('turn_complete'))} | "
+              f"audible {fmt(fte.get('audible_playback'))} | STT {fmt(fte.get('stt_result'))} | "
+              f"brain done {fmt(fte.get('brain_done'))}", flush=True)
+        if data["bench"]["accepted"]:
+            return None
+        print(f"    rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
+        reject(args.out, run_name, attempt)
+    print(f"    {run_name}: no accepted run in {args.attempts} attempts", flush=True)
+    return None
 
 
 if __name__ == "__main__":

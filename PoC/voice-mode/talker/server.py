@@ -15,8 +15,12 @@ connections swaps their saved model state (KV caches) in and out.
 
 Extensions (see README.md): `session.x_prefill` ("incremental": prefill the
 user's audio in chunks while it arrives, the default; "commit": all of it at
-input_audio_buffer.commit), and `x.talker.timing` server events with the
-duration of each prefill/generation stage.
+input_audio_buffer.commit), `x.talker.timing` server events with the
+duration of each prefill/generation stage, and the client count: `x_clients`
+in the session object, `x.talker.clients` events whenever another client
+connects or leaves, and `GET /health` (plain HTTP on the same port, no
+WebSocket). A latency measurement is only valid while it is the one client,
+because the model serves the connections one job at a time.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import argparse
 import asyncio
 import base64
 import concurrent.futures
+import http
 import json
 import logging
 import os
@@ -38,6 +43,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
 
 log = logging.getLogger("talker")
 SAMPLE_RATE = 24000
@@ -155,6 +161,21 @@ class Talker:
         self.owner: Session | None = None
         self.last_used = time.monotonic()
         self.parked: dict[str, tuple[Session, object]] = {}
+        # Open client connections (event loop only). Their number goes out as
+        # session.x_clients, x.talker.clients and GET /health, so that a
+        # latency bench can tell that another client shared the model.
+        self.connections: set[Connection] = set()
+
+    def health(self) -> dict:
+        """What GET /health reports: the backend and how many clients are connected."""
+        return {"status": "ok", "model": self.backend.name, "clients": len(self.connections)}
+
+    async def client_count_changed(self, changed: Connection) -> None:
+        """Tell every other open connection how many clients there are now."""
+        n = len(self.connections)
+        for conn in list(self.connections):
+            if conn is not changed:
+                await conn.send({"type": "x.talker.clients", "clients": n})
 
     def forget(self, session: Session) -> None:
         """(worker thread) A client left: drop its parked state."""
@@ -395,6 +416,10 @@ class Connection:
         self.session = Session(prefill=prefill)
         self.response_task: asyncio.Task | None = None
         self.cancel = threading.Event()
+        # The active response's id and when response.create arrived (for the
+        # cancel_received timing).
+        self.response_id: str | None = None
+        self.response_t0 = 0.0
         self.last_item_id: str | None = None
         # Item work (prefill) is queued in order behind the model thread; a
         # response waits for it.
@@ -424,9 +449,21 @@ class Connection:
             }
         )
 
+    def describe(self) -> dict:
+        return dict(self.session.describe(), x_clients=len(self.talker.connections))
+
     async def serve(self) -> None:
-        log.info("client connected %s", self.ws.remote_address)
-        await self.send({"type": "session.created", "session": self.session.describe()})
+        self.talker.connections.add(self)
+        log.info("client connected %s (%d open)", self.ws.remote_address, len(self.talker.connections))
+        try:
+            await self.send({"type": "session.created", "session": self.describe()})
+            await self.talker.client_count_changed(self)
+            await self._serve_events()
+        finally:
+            self.talker.connections.discard(self)
+            await self.talker.client_count_changed(self)
+
+    async def _serve_events(self) -> None:
         try:
             async for raw in self.ws:
                 try:
@@ -462,7 +499,7 @@ class Connection:
             self.session.voice = s["voice"]
         if s.get("turn_detection"):
             log.warning("turn_detection %r ignored: the conductor detects turns", s["turn_detection"])
-        await self.send({"type": "session.updated", "session": self.session.describe()})
+        await self.send({"type": "session.updated", "session": self.describe()})
 
     async def on_input_audio_buffer_append(self, ev):
         try:
@@ -601,7 +638,8 @@ class Connection:
             await self._add_text_item(Item(new_id("item"), "system", "text", text=extra),
                                       [{"type": "input_text", "text": extra}])
         self.cancel = threading.Event()
-        self.response_task = asyncio.create_task(self._respond(self.cancel, t_create))
+        self.response_id, self.response_t0 = new_id("resp"), t_create
+        self.response_task = asyncio.create_task(self._respond(self.cancel, t_create, self.response_id))
 
     async def on_response_cancel(self, ev):
         if not self.response_task or self.response_task.done():
@@ -609,12 +647,21 @@ class Connection:
             return
         log.info("response.cancel")
         self.cancel.set()
+        # Acknowledge the cancel in order with the audio. The reply's pump
+        # checks the cancel right before it writes each delta, so every delta
+        # the client receives after this event was sent after the cancel
+        # arrived (a defect), and every one before it was already on its way
+        # (in flight: sent before the server saw the cancel; the client drops
+        # it). Without this mark a client cannot tell the two apart: a 1 s
+        # MiniCPM chunk sent a few ms before the cancel arrived looked like
+        # 1 s of audio "after the cancel" (talker/run.sh test, 2026-11-02).
+        await self.send(timing("cancel_received", time.monotonic() - self.response_t0, response_id=self.response_id))
 
     # ---- the reply ------------------------------------------------------------
 
-    async def _respond(self, cancel: threading.Event, t0: float) -> None:
+    async def _respond(self, cancel: threading.Event, t0: float, rid: str) -> None:
         loop = asyncio.get_running_loop()
-        rid, iid = new_id("resp"), new_id("item")
+        iid = new_id("item")
         base = {"response_id": rid, "item_id": iid, "output_index": 0, "content_index": 0}
         await self.send({"type": "response.created",
                          "response": {"id": rid, "object": "realtime.response", "status": "in_progress", "output": []}})
@@ -645,15 +692,24 @@ class Connection:
                     if stats["first_text"] is None:
                         stats["first_text"] = time.monotonic() - t0
                         await self.send(timing("first_text", stats["first_text"], response_id=rid))
-                    await self.send({"type": "response.audio_transcript.delta", **base, "delta": value})
+                    delta = {"type": "response.audio_transcript.delta", **base, "delta": value}
                 else:
                     pcm16 = (np.clip(value, -1.0, 1.0) * 32767).astype("<i2")
                     if stats["first_audio"] is None:
                         stats["first_audio"] = time.monotonic() - t0
                         await self.send(timing("first_audio", stats["first_audio"], response_id=rid))
+                    delta = {"type": "response.audio.delta", **base,
+                             "delta": base64.b64encode(pcm16.tobytes()).decode()}
+                # Checked again right before the write, with no await in
+                # between (websockets writes a frame synchronously inside
+                # send()): the first_text/first_audio timing above may have
+                # yielded to on_response_cancel, and nothing may be written
+                # after its cancel_received mark.
+                if cancel.is_set():
+                    continue
+                if kind != "text":
                     stats["audio_s"] += len(pcm16) / SAMPLE_RATE
-                    await self.send({"type": "response.audio.delta", **base,
-                                     "delta": base64.b64encode(pcm16.tobytes()).decode()})
+                await self.send(delta)
 
         pumper = asyncio.create_task(pump())
         status, details, text = "completed", None, ""
@@ -702,16 +758,37 @@ def max_rss_mb() -> float:
     return r / 1e6 if sys.platform == "darwin" else r / 1e3
 
 
+def talker_server(talker: Talker, host: str, port: int, prefill: str):
+    """The WebSocket server (an async context manager) for `talker`.
+
+    `GET /health` is answered over plain HTTP before the WebSocket handshake
+    (websockets' process_request hook,
+    https://websockets.readthedocs.io/en/stable/reference/asyncio/server.html),
+    so checking the talker opens no session and does not touch the model.
+    Every other path is the Realtime WebSocket."""
+
+    async def handler(ws: ServerConnection):
+        await Connection(talker, ws, prefill).serve()
+
+    def process_request(connection: ServerConnection, request: Request) -> Response | None:
+        if request.path.split("?", 1)[0] != "/health":
+            return None
+        response = connection.respond(http.HTTPStatus.OK, json.dumps(talker.health()) + "\n")
+        del response.headers["Content-Type"]  # respond() sets text/plain
+        response.headers["Content-Type"] = "application/json"
+        return response
+
+    return serve(handler, host, port, process_request=process_request, max_size=16 * 1024 * 1024,
+                 ping_interval=20, ping_timeout=60)
+
+
 async def main_async(args) -> None:
     talker = Talker(args)
     log.info("model ready (%s), rss %.0f MB", talker.backend.name, max_rss_mb())
     warm_task = asyncio.create_task(talker.keep_warm(args.keep_warm))  # noqa: F841
 
-    async def handler(ws: ServerConnection):
-        await Connection(talker, ws, args.prefill).serve()
-
-    async with serve(handler, args.host, args.port, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=60):
-        log.info("listening on ws://%s:%d (any path, e.g. /v1/realtime)", args.host, args.port)
+    async with talker_server(talker, args.host, args.port, args.prefill):
+        log.info("listening on ws://%s:%d (any path, e.g. /v1/realtime; GET /health)", args.host, args.port)
         await asyncio.Future()
 
 
