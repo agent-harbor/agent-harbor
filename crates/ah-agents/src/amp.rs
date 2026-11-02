@@ -911,6 +911,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,

@@ -6,7 +6,8 @@
 
 ## 13) Garbage Collection (`ah gc ...`)
 
-Commands for garbage-collecting cached resources. Currently supports starting-point cache cleanup.
+Commands for garbage-collecting cached and leaked resources: the starting-point
+cache, Agent Harbor ZFS snapshots and clones, and agent-home caches (report only).
 
 ### ah gc starting-points
 
@@ -63,6 +64,60 @@ ah gc starting-points --json
 # Detect and remove orphaned starting points
 ah gc starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 ```
+
+### ah gc zfs-snapshots
+
+```text
+ah gc zfs-snapshots [OPTIONS]
+
+DESCRIPTION
+  Inventory the ZFS snapshots and clone datasets Agent Harbor created for this
+  deployment (`ah:owner`), select those past their lease and the age guard,
+  and — with --apply — destroy them, clones before the snapshots they depend
+  on. Preview (dry run) by default.
+
+OPTIONS
+  --apply                       Destroy the selected resources. Without it
+                                nothing is changed.
+  --include-session-snapshots   Also select retained (time-travel) snapshots
+                                (`ah:lifecycle=retained-snapshot`).
+  --include-branch-clones       Deprecated; accepted and ignored. Clones are
+                                selected by `ah:lifecycle`, never by name.
+  --min-age-hours <HOURS>       Only destroy resources at least this old
+                                (default: 24). 0 for immediate cleanup.
+  --dataset-prefix <DATASET>    Restrict selection to this dataset prefix.
+                                Repeatable.
+  --json                        Print the report as JSON.
+```
+
+Behavior:
+
+- **Authority.** A resource is selected only by its locally-set `ah:owner`
+  (this deployment), `ah:branch`, `ah:lease-id` and `ah:lifecycle`, never by
+  its name, and every selected resource is re-validated against those
+  properties immediately before it is destroyed. Resources with missing or
+  unparseable creation times are protected unless `--min-age-hours 0`.
+- **Destruction goes through the snapshots daemon.** The resources were
+  created by the privileged snapshots daemon (as root), so an unprivileged
+  operator usually cannot destroy them directly. `--apply` destroys each one
+  through that daemon's exact operations (`DeleteZfsExact`, after
+  `UnmountZfsExact` for a clone), which re-check the resource's `ah:`
+  identity under the daemon's mutation fence; the daemon socket is resolved
+  as for every other ZFS operation (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`, the
+  dev-mode socket, the system socket). Only when no daemon answers does the
+  command fall back to `zfs destroy`, then `sudo -n zfs destroy`. The report
+  says which path was used. Under the test harness the same refusal as for
+  every ZFS mutation applies to both paths
+  ([FS-Snapshots-Overview.md § Tests never reach a real dataset](../FS-Snapshots/FS-Snapshots-Overview.md#tests-never-reach-a-real-dataset)).
+- **Exit status.** A run in which any selected resource could not be
+  re-validated or destroyed **exits non-zero**. The human report ends with
+  `Result: <N> destroyed, <M> failed` and, when M > 0, a `FAILED:` line
+  pointing at the listed errors; `--json` prints the complete report
+  (including `errors` and `destroy_path`) before the non-zero exit. A clean
+  run, and every dry run, exits 0.
+- After an `--apply` run, empty temporary mount-point directories whose clone
+  no longer exists are removed (see
+  [FS-Snapshots-Overview.md § ZFS Resource Reconciliation](../FS-Snapshots/FS-Snapshots-Overview.md#zfs-resource-reconciliation)).
 
 ### ah gc agent-home-caches
 

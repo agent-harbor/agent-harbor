@@ -317,6 +317,13 @@ ends:
   namespace init first, then the helper; a pid is signalled only after its start
   time is re-checked), and at the start of every `ah sandbox` run.
 
+**Git worktrees.** A task session's Git worktree has no owner-liveness worker:
+the local task manager that prepared it removes it when the session reaches a
+terminal state, records that obligation durably before the agent starts, and
+the daemon's startup reconciliation removes the worktrees of recorded sessions
+that a restart left without a live recorder
+([Git-Based-Snapshots.md § Cleanup](FS-Snapshots/Git-Based-Snapshots.md#cleanup)).
+
 **ZFS objects.** A session-owned workspace closure (a clone and its private
 origin snapshot) is destroyed by its owner's teardown on normal exit, on
 failure, and after a forwarded `SIGTERM`/`SIGINT`/`SIGHUP`. For `SIGKILL` the
@@ -405,10 +412,34 @@ tier and reason. A record none of whose objects exists any more is pruned once
 its owner is dead. Another deployment's objects, and objects with incomplete or
 inherited AH properties, are never destroyed.
 
+The count bound's one-hour minimum age is `AH_LEAK_GC_RETAINED_MIN_AGE_SECS`.
+
 The leak GC runs in the local `ah` daemon every 10 minutes
-(`AH_LEAK_GC_INTERVAL_SECS`), the orphaned-sandbox half also at the start of
-every `ah sandbox` run; an orphaned sandbox is ended once it is a minute old
-(`AH_LEAK_GC_ORPHAN_MIN_AGE_SECS`). `AH_LEAK_GC_ENABLED=0` disables both.
+(`AH_LEAK_GC_INTERVAL_SECS`). Its ZFS pass **also runs in every process that
+allocates a retained snapshot**, right after the allocation, at most once per
+that interval per user: the process claims the pass by the modification time
+of a stamp file (`.last-opportunistic-pass`) in the owner-registry directory,
+which every Agent Harbor process of the user shares whatever its `HOME` or
+`AH_HOME`. Retained snapshots are mostly taken by short-lived snapshot-hook
+processes of launches that never start an `ah` daemon (an in-place,
+unsandboxed `ah claude`), and a GC that ran only in the daemon collected
+nothing on such hosts: thousands of retained snapshots of a home dataset, each
+attributed to a dead hook process and past the count bound, stayed
+([issue](../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+The opportunistic pass is the same selection with the same protections, limited
+to retained snapshots this user's owner registry attributes: it collects no
+session workspace and no unattributed retained snapshot. Those two tiers rely
+on the resource-intent ledger (a promoted session and a starting point's
+snapshot are protected only by their ledger intents), and the allocating
+process reads the ledger its own `HOME`/`AH_HOME` resolves, which for a hook
+of an isolated-home launch is not the one the user's branches are recorded in;
+they stay with the `ah` daemon and `ah gc`. The caller's own new snapshot is
+safe because its owner, the caller, is alive, and the pass never fails the
+snapshot: an error is logged and the snapshot stands.
+The orphaned-sandbox half also runs at the start of every `ah sandbox` run; an
+orphaned sandbox is ended once it is a minute old
+(`AH_LEAK_GC_ORPHAN_MIN_AGE_SECS`). `AH_LEAK_GC_ENABLED=0` disables all of
+them.
 `ah health` runs the same selection without destroying anything and reports,
 under **Leaked resources**: session workspaces with a dead owner, retained
 snapshots past the bounds, and this deployment's objects older than a day that
@@ -495,7 +526,13 @@ Providers today: **Cloud VM adapters** (per
   resources, **preview by default**, destroy children before parents, and apply a
   creation-time age guard — e.g. `ah gc zfs-snapshots` (ZFS) and the FSKit
   cleanup/reset flow (`just reset-fskitd`, `scripts/reset-fskitd.sh`). These share
-  the same provider `destroy`/`recover` paths the inbox action invokes.
+  the same provider `destroy`/`recover` paths the inbox action invokes. In
+  particular `ah gc zfs-snapshots` destroys through the snapshots daemon's
+  exact operations — the daemon that created the resources as root, which
+  re-checks their `ah:` identity under its mutation fence — so an
+  unprivileged operator can collect them without `sudo`; the direct `zfs
+destroy` path is only the fallback when no daemon answers. A run in which any
+  destroy failed exits non-zero ([CLI/gc.md](CLI/gc.md#ah-gc-zfs-snapshots)).
 - **"Children before parents" is visible in the session taxonomy, not only in the
   destroy order.** A session whose work has ended while its resources are still
   held reports the status `finished`, and only reports `reclaimed` (or an

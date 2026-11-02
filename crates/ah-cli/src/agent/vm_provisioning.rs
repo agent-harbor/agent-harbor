@@ -284,6 +284,7 @@ impl AgentStartArgs {
             wait_out_session_limit_up_to: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
+            continuous_snapshots: None,
             home_isolation: super::start::HomeIsolationMode::Isolated,
             cwd: None,
             collect_output_files: Vec::new(),

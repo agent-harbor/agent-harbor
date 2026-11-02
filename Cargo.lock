@@ -3176,7 +3176,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
  "unicode-normalization",
  "unicode-script",
  "url",
@@ -4119,8 +4118,10 @@ dependencies = [
  "ah-local-db",
  "ah-recorder",
  "anyhow",
+ "tempfile",
  "tokio",
  "tracing",
+ "which 7.0.3",
 ]
 
 [[package]]

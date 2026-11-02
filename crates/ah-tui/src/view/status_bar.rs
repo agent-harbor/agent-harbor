@@ -31,6 +31,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
@@ -52,12 +53,202 @@ pub fn context_color(pct: u8, theme: &Theme) -> Color {
     }
 }
 
+/// Separator between the halts and changes segments.
+const HEALTH_SEPARATOR: &str = " \u{2022} ";
+/// Gap between the scroll indicator and `Context: N%`.
+const SCROLL_GAP: &str = "   ";
+
+/// How much of the health group a footer row shows, widest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthDetail {
+    /// `⛨ N halts prevented • ◳ N changes recorded · S MB`.
+    Full,
+    /// `⛨ N • ◳ N · S MB`.
+    Compact,
+    /// `⛨ N • ◳ N`.
+    CompactNoDisk,
+    /// `⛨ N`.
+    HaltsOnly,
+    /// No health segment.
+    Hidden,
+}
+
+impl HealthDetail {
+    /// Every detail level, widest first: the order in which a narrow row gives
+    /// the health group up.
+    const NARROWING: [Self; 5] = [
+        Self::Full,
+        Self::Compact,
+        Self::CompactNoDisk,
+        Self::HaltsOnly,
+        Self::Hidden,
+    ];
+}
+
+/// The halts and changes labels of the health group at one [`HealthDetail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HealthGroup {
+    halts: Option<String>,
+    changes: Option<String>,
+}
+
+impl HealthGroup {
+    fn new(indicators: &SessionIndicatorsViewModel, detail: HealthDetail) -> Self {
+        let (halts, changes) = match detail {
+            HealthDetail::Full => (
+                Some(indicators.halts_label()),
+                Some(indicators.changes_label()),
+            ),
+            HealthDetail::Compact => (
+                Some(indicators.halts_label_compact()),
+                Some(indicators.changes_label_compact(true)),
+            ),
+            HealthDetail::CompactNoDisk => (
+                Some(indicators.halts_label_compact()),
+                Some(indicators.changes_label_compact(false)),
+            ),
+            HealthDetail::HaltsOnly => (Some(indicators.halts_label_compact()), None),
+            HealthDetail::Hidden => (None, None),
+        };
+        Self { halts, changes }
+    }
+
+    /// The widest health group whose display width is at most `max_width`
+    /// (the hidden, zero-width group when nothing else fits).
+    fn fit(indicators: &SessionIndicatorsViewModel, max_width: usize) -> Self {
+        HealthDetail::NARROWING
+            .iter()
+            .map(|&detail| Self::new(indicators, detail))
+            .find(|group| group.width() <= max_width)
+            .unwrap_or_else(|| Self::new(indicators, HealthDetail::Hidden))
+    }
+
+    /// Display width of the group, separator included; 0 when hidden.
+    fn width(&self) -> usize {
+        match (&self.halts, &self.changes) {
+            (Some(h), Some(c)) => h.width() + HEALTH_SEPARATOR.width() + c.width(),
+            (Some(h), None) => h.width(),
+            (None, Some(c)) => c.width(),
+            (None, None) => 0,
+        }
+    }
+
+    /// The group as styled spans, without a gutter: the halts in the success
+    /// color once any halt was prevented (muted before), the separator in the
+    /// border color and the changes in the text color.
+    fn into_spans(
+        self,
+        indicators: &SessionIndicatorsViewModel,
+        theme: &Theme,
+    ) -> Vec<Span<'static>> {
+        let halts_color = if indicators.halts_prevented > 0 {
+            theme.success
+        } else {
+            theme.muted
+        };
+        let mut spans = Vec::new();
+        if let Some(halts) = self.halts {
+            spans.push(Span::styled(halts, Style::default().fg(halts_color)));
+        }
+        if let Some(changes) = self.changes {
+            if !spans.is_empty() {
+                spans.push(Span::styled(
+                    HEALTH_SEPARATOR,
+                    Style::default().fg(theme.border),
+                ));
+            }
+            spans.push(Span::styled(changes, Style::default().fg(theme.text)));
+        }
+        spans
+    }
+}
+
+/// The session-health group (halts, changes, disk) as styled spans, at the
+/// widest detail whose display width is at most `max_width`: full labels, then
+/// compact ones, then without the disk size, then halts only, then nothing
+/// (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
+///
+/// For footer overlays that pair the health group with text of their own, such
+/// as the native exit-confirmation prompt.
+pub fn fitted_health_spans(
+    indicators: &SessionIndicatorsViewModel,
+    theme: &Theme,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    HealthGroup::fit(indicators, max_width).into_spans(indicators, theme)
+}
+
+/// The segments the footer row shows at a given width. Built by
+/// [`SpinePlan::fit`], which degrades the row by whole segments so that no
+/// label is ever clipped mid-word (`specs/Agent-Activity-TUI-PRD.md` § Footer,
+/// "When the row is too narrow").
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpinePlan {
+    health: HealthGroup,
+    scroll: Option<String>,
+    /// `Context: N%` label and its percentage (for the threshold color).
+    context: Option<(String, u8)>,
+}
+
+impl SpinePlan {
+    fn new(
+        indicators: &SessionIndicatorsViewModel,
+        detail: HealthDetail,
+        show_scroll: bool,
+        context_percent: Option<u8>,
+    ) -> Self {
+        Self {
+            health: HealthGroup::new(indicators, detail),
+            scroll: indicators.scroll.filter(|_| show_scroll).map(|s| s.label()),
+            context: context_percent.map(|pct| (format!("Context: {pct}%"), pct)),
+        }
+    }
+
+    /// Display width of the row this plan renders: both gutters, the health
+    /// group, a one-column gap when both groups are present, and the right group.
+    fn width(&self) -> usize {
+        let health = self.health.width();
+        let right = self.scroll.as_ref().map_or(0, |s| s.width() + SCROLL_GAP.width())
+            + self.context.as_ref().map_or(0, |(c, _)| c.width());
+        let gap = usize::from(health > 0 && right > 0);
+        2 * FOOTER_MARGIN_X as usize + health + gap + right
+    }
+
+    /// The widest plan that fits `width` columns. The row gives up, in order:
+    /// the scroll indicator, the long labels (switching to compact `⛨ N` /
+    /// `◳ N · S MB`), the disk size, the changes segment, the halts segment
+    /// and finally `Context: N%` — each as a whole segment.
+    fn fit(
+        indicators: &SessionIndicatorsViewModel,
+        context_percent: Option<u8>,
+        width: usize,
+    ) -> Self {
+        const STEPS: [(HealthDetail, bool); 6] = [
+            (HealthDetail::Full, true),
+            (HealthDetail::Full, false),
+            (HealthDetail::Compact, false),
+            (HealthDetail::CompactNoDisk, false),
+            (HealthDetail::HaltsOnly, false),
+            (HealthDetail::Hidden, false),
+        ];
+        STEPS
+            .iter()
+            .map(|&(detail, scroll)| Self::new(indicators, detail, scroll, context_percent))
+            .find(|plan| plan.width() <= width)
+            .unwrap_or_else(|| Self::new(indicators, HealthDetail::Hidden, false, None))
+    }
+}
+
 /// Render the unified footer spine into `area`.
 ///
 /// Draws the left health group and the right `Context: N%` + affordance slot,
 /// reserving the slot's width up-front so the health/context text never overlaps
 /// it. A conditional scroll indicator (from `indicators.scroll`) is docked just
 /// left of `Context: N%`.
+///
+/// When the row is too narrow for every segment it degrades by whole segments
+/// (see [`SpinePlan::fit`]) instead of clipping a label mid-word; the slot and
+/// `Context: N%` keep their right-docked place for as long as they fit.
 ///
 /// Returns the slot [`Rect`] **only when it is clickable** (the interactive
 /// switch affordance), so the caller can register its view-specific `SwitchUi`
@@ -78,57 +269,48 @@ pub fn render_unified_status_bar(
     // label). Its width plus a one-column gutter is carved off the far-right
     // edge before the spine is laid out.
     let mut footer_area = area;
-    let slot_width = slot_label.chars().count() as u16;
-    let slot_rect = if !slot_label.is_empty() && footer_area.width > slot_width + margin + 1 {
-        let rect = Rect {
-            x: footer_area.x + footer_area.width - slot_width - margin,
-            y: footer_area.y,
-            width: slot_width,
-            height: 1,
+    // Display width, not `chars().count()`: a label may carry wide glyphs.
+    let slot_width = u16::try_from(slot_label.width()).unwrap_or(u16::MAX);
+    let slot_rect =
+        if !slot_label.is_empty() && footer_area.width > slot_width.saturating_add(margin + 1) {
+            let rect = Rect {
+                x: footer_area.x + footer_area.width - slot_width - margin,
+                y: footer_area.y,
+                width: slot_width,
+                height: 1,
+            };
+            footer_area.width -= slot_width + margin;
+            Some(rect)
+        } else {
+            None
         };
-        footer_area.width -= slot_width + margin;
-        Some(rect)
-    } else {
-        None
-    };
 
     let inner = footer_area.width as usize;
+    let plan = SpinePlan::fit(indicators, context_percent, inner);
 
-    // Left health group: ⛨ halts • ◳ changes · disk.
-    let halts_color = if indicators.halts_prevented > 0 {
-        theme.success
-    } else {
-        theme.muted
-    };
-    let bullet = " \u{2022} ";
-    let left: Vec<Span> = vec![
-        Span::raw(" ".repeat(margin as usize)),
-        Span::styled(indicators.halts_label(), Style::default().fg(halts_color)),
-        Span::styled(bullet.to_string(), Style::default().fg(theme.border)),
-        Span::styled(indicators.changes_label(), Style::default().fg(theme.text)),
-    ];
+    // Left health group: ⛨ halts • ◳ changes · disk (full or compact labels).
+    let mut left: Vec<Span> = vec![Span::raw(" ".repeat(margin as usize))];
+    left.extend(plan.health.into_spans(indicators, theme));
     let left_width = Line::from(left.clone()).width();
 
     // Right group: optional scroll indicator, then Context: N%.
     let mut right: Vec<Span> = Vec::new();
-    if let Some(scroll) = indicators.scroll {
-        right.push(Span::styled(
-            scroll.label(),
-            Style::default().fg(theme.muted),
-        ));
-        right.push(Span::raw("   "));
+    if let Some(scroll) = plan.scroll {
+        right.push(Span::styled(scroll, Style::default().fg(theme.muted)));
+        right.push(Span::raw(SCROLL_GAP));
     }
-    if let Some(pct) = context_percent {
+    if let Some((label, pct)) = plan.context {
         right.push(Span::styled(
-            format!("Context: {pct}%"),
+            label,
             Style::default().fg(context_color(pct, theme)),
         ));
     }
     let right_width = Line::from(right.clone()).width();
 
     // Flexible spacer right-aligns the right group, leaving a trailing gutter.
+    // `SpinePlan::fit` guarantees the segments fit, so nothing is clipped.
     let content = left_width + right_width + margin as usize;
-    let spacer = inner.saturating_sub(content).max(1);
+    let spacer = inner.saturating_sub(content);
 
     let mut spans = left;
     spans.push(Span::raw(" ".repeat(spacer)));
@@ -156,4 +338,231 @@ pub fn render_unified_status_bar(
 
     // Only the interactive switch affordance registers a hit zone.
     if slot_clickable { slot_rect } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Render tests of the footer spine's narrow-width degradation
+    //! (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too
+    //! narrow"). Each test draws the bar alone into a one-row `TestBackend`.
+
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    const MIB: u64 = 1024 * 1024;
+    /// The live recorder's passive close-session hint (`record.rs`).
+    const CLOSE_HINT: &str = " F10 Close session ";
+
+    /// 3 halts, 5 changes / 412 MB, scrolled to 42/61 (scroll indicator shown).
+    fn scrolled_indicators() -> SessionIndicatorsViewModel {
+        SessionIndicatorsViewModel::derive(3, 5, 412 * MIB, 42, 61, 24)
+    }
+
+    /// Render the bar at `width` and return the row as display cells
+    /// (one `String` per buffer cell, so wide glyphs keep their column).
+    fn render_cells(
+        width: u16,
+        indicators: &SessionIndicatorsViewModel,
+        context: Option<u8>,
+        slot: &str,
+    ) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).expect("terminal");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_unified_status_bar(
+                    f,
+                    area,
+                    &Theme::default(),
+                    indicators,
+                    context,
+                    slot,
+                    false,
+                );
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        (0..width).map(|x| buffer[(x, 0)].symbol().to_string()).collect()
+    }
+
+    fn row(cells: &[String]) -> String {
+        cells.concat()
+    }
+
+    /// The row with runs of spaces collapsed, for order-of-segments checks.
+    fn words(cells: &[String]) -> String {
+        row(cells).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Display column at which `needle` starts in the row, if present.
+    fn col_of(cells: &[String], needle: &str) -> Option<usize> {
+        let text = row(cells);
+        text.find(needle).map(|byte| text[..byte].width())
+    }
+
+    /// Every word the bar may legitimately show. A word that is not in this
+    /// set is a label cut mid-way (e.g. `recor`, `Cont`, `halt`).
+    fn vocabulary() -> Vec<String> {
+        let vm = scrolled_indicators();
+        let full = format!(
+            "{} {} {} Context: 45% {CLOSE_HINT}",
+            vm.halts_label(),
+            vm.changes_label(),
+            vm.scroll.expect("scrolled").label()
+        );
+        let mut vocab: Vec<String> = full.split_whitespace().map(str::to_string).collect();
+        vocab.push("\u{2022}".to_string());
+        vocab
+    }
+
+    fn assert_no_cut_words(width: u16, cells: &[String]) {
+        let vocab = vocabulary();
+        for word in row(cells).split_whitespace() {
+            assert!(
+                vocab.iter().any(|v| v == word),
+                "width {width}: word {word:?} is not a whole footer word (label cut mid-way?); \
+                 row: {:?}",
+                words(cells)
+            );
+        }
+    }
+
+    #[test]
+    fn status_bar_never_cuts_a_word_at_any_width() {
+        let vm = scrolled_indicators();
+        for width in 1..=130u16 {
+            let cells = render_cells(width, &vm, Some(45), CLOSE_HINT);
+            assert_no_cut_words(width, &cells);
+            let cells = render_cells(width, &vm, None, "");
+            assert_no_cut_words(width, &cells);
+        }
+    }
+
+    /// The degradation order, widest to narrowest: full + scroll, then the
+    /// scroll indicator dropped, then compact labels, then the disk size
+    /// dropped, then the changes and halts segments, while `Context: N%` and
+    /// the slot stay.
+    #[test]
+    fn status_bar_degrades_by_whole_segments_in_order() {
+        let vm = scrolled_indicators();
+        let cases: &[(u16, &str)] = &[
+            (
+                120,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB \
+                 42/61 \u{2195} Context: 45% F10 Close session",
+            ),
+            (
+                90,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB \
+                 Context: 45% F10 Close session",
+            ),
+            (
+                60,
+                "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Context: 45% F10 Close session",
+            ),
+            (
+                48,
+                "\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% F10 Close session",
+            ),
+            (40, "\u{26E8} 3 Context: 45% F10 Close session"),
+            (36, "Context: 45% F10 Close session"),
+            (30, "F10 Close session"),
+            (22, "F10 Close session"),
+            // Too narrow for the slot: it is omitted and its room goes back
+            // to the spine, which shows what fits there.
+            (20, "\u{26E8} 3 Context: 45%"),
+            (16, "Context: 45%"),
+            (12, ""),
+        ];
+        for &(width, expected) in cases {
+            let cells = render_cells(width, &vm, Some(45), CLOSE_HINT);
+            assert_eq!(words(&cells), expected, "width {width}");
+        }
+    }
+
+    /// `Context: N%` and the slot hint stay docked at the same distance from
+    /// the right edge at every width that has room for them.
+    #[test]
+    fn status_bar_keeps_context_and_slot_in_place() {
+        let vm = scrolled_indicators();
+        let slot_w = CLOSE_HINT.width();
+        let context_w = "Context: 45%".width();
+        for width in [120u16, 90, 80, 60, 48, 40, 36] {
+            let cells = render_cells(width, &vm, Some(45), CLOSE_HINT);
+            let w = width as usize;
+            assert_eq!(
+                col_of(&cells, CLOSE_HINT.trim()),
+                Some(w - FOOTER_MARGIN_X as usize - slot_w + 1),
+                "width {width}: slot hint is right-docked; row {:?}",
+                words(&cells)
+            );
+            assert_eq!(
+                col_of(&cells, "Context: 45%"),
+                Some(w - FOOTER_MARGIN_X as usize - slot_w - FOOTER_MARGIN_X as usize - context_w),
+                "width {width}: Context keeps its place; row {:?}",
+                words(&cells)
+            );
+        }
+    }
+
+    /// Without a slot and a context figure the health group alone degrades
+    /// the same way, and a row too narrow for anything is left blank.
+    #[test]
+    fn status_bar_health_group_alone_degrades_then_blanks() {
+        let vm = scrolled_indicators();
+        let cases: &[(u16, &str)] = &[
+            (
+                80,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB \
+                 42/61 \u{2195}",
+            ),
+            (
+                60,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB",
+            ),
+            (30, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB"),
+            (12, "\u{26E8} 3 \u{2022} \u{25F3} 5"),
+            (6, "\u{26E8} 3"),
+            (3, ""),
+        ];
+        for &(width, expected) in cases {
+            let cells = render_cells(width, &vm, None, "");
+            assert_eq!(words(&cells), expected, "width {width}");
+        }
+    }
+
+    /// `fitted_health_spans` (used by footer overlays such as the
+    /// exit-confirmation prompt) never exceeds its budget and gives up whole
+    /// segments in the same order as the bar.
+    #[test]
+    fn fitted_health_spans_fit_their_budget_by_whole_segments() {
+        let vm = scrolled_indicators();
+        let theme = Theme::default();
+        let text = |budget: usize| -> String {
+            let line = Line::from(fitted_health_spans(&vm, &theme, budget));
+            assert!(
+                line.width() <= budget,
+                "budget {budget}: {} columns",
+                line.width()
+            );
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        for budget in 0..=80 {
+            text(budget);
+        }
+        let cases: &[(usize, &str)] = &[
+            (
+                80,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB",
+            ),
+            (40, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB"),
+            (12, "\u{26E8} 3 \u{2022} \u{25F3} 5"),
+            (5, "\u{26E8} 3"),
+            (2, ""),
+        ];
+        for &(budget, expected) in cases {
+            assert_eq!(text(budget), expected, "budget {budget}");
+        }
+    }
 }

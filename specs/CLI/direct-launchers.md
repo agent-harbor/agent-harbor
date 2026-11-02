@@ -180,11 +180,15 @@ COMMON OPTIONS
                           isolated `--branch` provision an isolated copy.
   --fs-snapshots <PROVIDER>
                           Snapshot provider: `auto` (default: ZFS, Btrfs,
-                          AgentHarborFS, then Git), `zfs`, `btrfs`,
-                          `agentharborfs` (or its `-fuse`, `-interpose`,
-                          `-fskit` backends), `git`, or `disable`, which
-                          takes no workspace snapshots and, with
-                          `--working-copy in-place`, prepares nothing.
+                          AgentHarborFS, then Git, for preparing an isolated
+                          working copy), `zfs`, `btrfs`, `agentharborfs` (or
+                          its `-fuse`, `-interpose`, `-fskit` backends),
+                          `git`, or `disable`. Naming a provider also turns
+                          on continuous snapshots (one after every
+                          file-changing tool call), which are otherwise off;
+                          `auto` does not. `disable` takes no snapshots at
+                          all and, with `--working-copy in-place`, prepares
+                          nothing.
   --home-isolation <MODE> Whose HOME the agent runs with: `isolated`
                           (default: a HOME Agent Harbor manages under
                           AH_HOME) or `host` (the caller's own HOME, with
@@ -386,8 +390,13 @@ Each flag, and what the launch keeps:
   permission prompts are still bypassed (§"Permission posture").
 - **`--working-copy in-place`** (the default for direct launchers) and
   **`--fs-snapshots disable`** — the agent works in the current checkout, and
-  Agent Harbor prepares no workspace and takes no workspace snapshots, so
+  Agent Harbor prepares no workspace and takes no snapshot of any kind, so
   nothing is created next to the checkout and nothing is left to clean up.
+  No snapshot hook is installed (the turn-boundary hooks that only notify the
+  recorder stay), and the agent's environment carries
+  `AH_CONTINUOUS_SNAPSHOTS=off`, so even a snapshot hook an older build left
+  in the agent's settings takes nothing
+  ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
 - **`--home-isolation host`** — the agent runs with the caller's own HOME:
   its own configuration, history and login, exactly as when it is run
   directly. Without `--account`, the launch chooses among the agent's active

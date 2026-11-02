@@ -6195,6 +6195,7 @@ fn external_pty_relay_recorder_config(
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),
+        env_remove: Vec::new(),
         // External-PTY mode spawns no child, so there is no launch to apply
         // the non-interactive defaults to: the snapshots daemon created the
         // agent process and owns its environment.

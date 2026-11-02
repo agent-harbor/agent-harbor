@@ -7927,12 +7927,17 @@ exit {}
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("agent_start_fs_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
+        // A dataset of this test's own, not a subdirectory of the shared test
+        // dataset: a retained snapshot is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture"). Dropped after the snapshot
+        // cleanup below, which it outlives.
+        let owned_dataset = crate::test_config::OwnedZfsTestDataset::create(
+            daemon.socket_path(),
+            "agent_start_fs",
+        )?;
+        let repo_dir = owned_dataset.mountpoint.clone();
+        let zfs_dataset = owned_dataset.dataset.clone();
 
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)

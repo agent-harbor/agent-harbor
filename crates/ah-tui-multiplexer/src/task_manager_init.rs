@@ -50,6 +50,17 @@ pub struct TaskManagerConfig {
     pub mcp_config_path: Option<String>,
     pub tui_user_shell: Option<String>,
     pub snapshot_provider: Option<std::sync::Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+    /// Whether the task manager stays alive until the sessions it prepares
+    /// end, so it can remove their Git worktrees itself and finish, at its
+    /// next start, what a restart interrupted (Git-Based-Snapshots.md §
+    /// Cleanup, "Task session worktrees"). The daemon's task manager does;
+    /// `ah task`'s in-process one exits with the CLI right after the launch,
+    /// on a private recorder socket the daemon never sees. Only a task manager
+    /// that outlives its sessions records the removal obligation durably: a
+    /// record left by one that does not would be reaped at the next daemon
+    /// start — whose live-session view is its own recorder's — while the
+    /// agent may still be running in the worktree.
+    pub outlives_sessions: bool,
 }
 
 impl std::fmt::Debug for TaskManagerConfig {
@@ -59,6 +70,7 @@ impl std::fmt::Debug for TaskManagerConfig {
             .field("config_file", &self.config_file)
             .field("mcp_config_path", &self.mcp_config_path)
             .field("tui_user_shell", &self.tui_user_shell)
+            .field("outlives_sessions", &self.outlives_sessions)
             .field(
                 "snapshot_provider",
                 &self.snapshot_provider.as_ref().map(|p| p.kind()),
@@ -317,6 +329,7 @@ pub async fn create_dashboard_task_manager() -> Result<Arc<dyn TaskManager>, Str
         mcp_config_path: None,
         tui_user_shell: None,
         snapshot_provider: None,
+        outlives_sessions: true,
     })
     .await
 }
@@ -328,6 +341,7 @@ pub async fn create_session_viewer_task_manager() -> Result<Arc<dyn TaskManager>
         mcp_config_path: None,
         tui_user_shell: None,
         snapshot_provider: None,
+        outlives_sessions: true,
     })
     .await
 }
@@ -342,6 +356,7 @@ pub async fn create_local_task_manager_with_multiplexer(
         mcp_config_path,
         tui_user_shell,
         snapshot_provider,
+        outlives_sessions,
     } = config;
     let agent_config = AgentExecutionConfig {
         config_file,
@@ -359,6 +374,13 @@ pub async fn create_local_task_manager_with_multiplexer(
         snapshot_provider,
     )
     .await
+    .map(|tm| {
+        if outlives_sessions {
+            tm
+        } else {
+            tm.without_durable_workspace_obligations()
+        }
+    })
     .map(|tm| Arc::new(tm) as Arc<dyn TaskManager>)
     .map_err(|e| format!("Failed to create local task manager: {}", e))
 }
@@ -370,6 +392,8 @@ pub async fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, 
         mcp_config_path: None,
         tui_user_shell: None,
         snapshot_provider: None,
+        // `ah task` exits right after the launch; see `outlives_sessions`.
+        outlives_sessions: false,
     })
     .await
 }
@@ -432,6 +456,7 @@ mod tests {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            outlives_sessions: true,
         };
 
         let result =
@@ -457,6 +482,7 @@ mod tests {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            outlives_sessions: true,
         };
 
         let result =
@@ -476,6 +502,7 @@ mod tests {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            outlives_sessions: true,
         };
 
         let variants = vec![

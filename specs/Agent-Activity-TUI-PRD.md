@@ -204,7 +204,7 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
   ```
 
 - **Content**:
-  - **Left (always visible)**: The session-health indicators.
+  - **Left (always visible; see "When the row is too narrow")**: The session-health indicators.
     - **Halts Prevented**: The running count of prevented halts for the session
       (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session
       progressing via anti-halting, the LLM proxy's silent recovery, a
@@ -227,6 +227,25 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
     `SessionEvent::TurnComplete`, and `context_window` is the model's context
     limit (default 200K). When no token source is attached, `Context: N%` is
     hidden rather than showing a fabricated number.
+- **When the row is too narrow**: The bar never clips a label mid-word. When
+  the whole spine does not fit, it gives up whole segments, in this order:
+  1. the scroll indicator;
+  2. the long health labels, replaced by compact ones that keep the glyph and
+     the count (`⛨ 3 • ◳ 5 · 412 MB`);
+  3. the disk size (`⛨ 3 • ◳ 5`);
+  4. the changes segment, then the halts segment;
+  5. `Context: N%`, last of all.
+
+  The switch-affordance slot and `Context: N%` keep their right-docked place
+  while the health group degrades. The slot is shown whenever the row has room
+  for it and is never shortened; a row too narrow for it omits it, and the
+  spine then lays out in the whole row by the same order, so a row just too
+  narrow for the slot may show `Context: N%` and the compact halts again.
+
+  The exit-confirmation prompt, which replaces the bar, keeps its prompt whole
+  and degrades the health group before it in the same order; only a row
+  narrower than the prompt itself clips it.
+
 - **Removed from the bar**:
   - The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator** — deleted.
   - The **inline shortcut chips** (`F1 Dashboard  F2 Context  Alt+↑↓ Select

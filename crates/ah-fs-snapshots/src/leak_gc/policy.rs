@@ -57,6 +57,8 @@ pub const DEAD_OWNER_GRACE_ENV: &str = "AH_LEAK_GC_DEAD_OWNER_GRACE_SECS";
 pub const RETAINED_MAX_AGE_ENV: &str = "AH_LEAK_GC_RETAINED_MAX_AGE_HOURS";
 /// See [`RetentionPolicy::retained_max_per_dataset`].
 pub const RETAINED_MAX_COUNT_ENV: &str = "AH_LEAK_GC_RETAINED_MAX_PER_DATASET";
+/// See [`RetentionPolicy::retained_min_age`].
+pub const RETAINED_MIN_AGE_ENV: &str = "AH_LEAK_GC_RETAINED_MIN_AGE_SECS";
 /// See [`RetentionPolicy::unattributed_retained_max_age`].
 pub const UNATTRIBUTED_RETAINED_MAX_AGE_ENV: &str =
     "AH_LEAK_GC_UNATTRIBUTED_RETAINED_MAX_AGE_HOURS";
@@ -75,7 +77,7 @@ pub struct RetentionPolicy {
     /// count bound. Default 32.
     pub retained_max_per_dataset: usize,
     /// The count bound never removes a retained snapshot younger than this.
-    /// Default 1 hour.
+    /// Default 1 hour (`AH_LEAK_GC_RETAINED_MIN_AGE_SECS`).
     pub retained_min_age: Duration,
     /// An Agent Harbor retained snapshot that **no owner record attributes**
     /// (taken by an older build, or its record lost) is destroyed once older
@@ -112,6 +114,9 @@ impl RetentionPolicy {
         }
         if let Some(count) = read(RETAINED_MAX_COUNT_ENV) {
             policy.retained_max_per_dataset = usize::try_from(count).unwrap_or(usize::MAX);
+        }
+        if let Some(secs) = read(RETAINED_MIN_AGE_ENV) {
+            policy.retained_min_age = Duration::from_secs(secs);
         }
         policy.unattributed_retained_max_age = policy.retained_max_age;
         if let Some(hours) = read(UNATTRIBUTED_RETAINED_MAX_AGE_ENV).filter(|hours| *hours > 0) {

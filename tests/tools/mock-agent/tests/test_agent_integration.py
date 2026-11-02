@@ -1116,13 +1116,26 @@ class MockAgentIntegrationTest(unittest.TestCase):
             # Wait a moment for recording to start and IPC server to be ready
             time.sleep(1)
 
+            # The workspace is a git repository and the snapshot names the git
+            # provider: continuous snapshots are opt-in, and a test must never
+            # let auto-detection pick a ZFS dataset (the temp directory may be
+            # on the host's root or home dataset) through the machine-wide
+            # snapshots daemon.
+            for git_args in (["init", "-q"],
+                             ["-c", "user.email=test@example.invalid", "-c", "user.name=Test",
+                              "commit", "-q", "--allow-empty", "-m", "init"]):
+                subprocess.run(["git", *git_args], cwd=workspace, check=True,
+                               capture_output=True)
+
             # Now call ah agent fs snapshot - this should block until the write completes
             snapshot_start = time.time()
             snapshot_result = subprocess.run(
-                [ah_binary, "agent", "fs", "snapshot", "--label", "test-sync-snapshot"],
+                [ah_binary, "agent", "fs", "snapshot", "--fs-snapshots", "git",
+                 "--label", "test-sync-snapshot"],
                 cwd=workspace,
                 capture_output=True,
                 text=True,
+                env={**os.environ, "AH_TEST_HARNESS": "1"},
                 timeout=10  # Should complete well within this time if synchronous
             )
             snapshot_end = time.time()

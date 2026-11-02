@@ -22,7 +22,10 @@
 //!   dead owners, age and count bounds for retained snapshots);
 //! - [`inventory`]: the read-only `zfs` queries, the process-table owner
 //!   probe, and destruction through the snapshots daemon;
-//! - [`sweep`]: one pass, used periodically by the `ah` daemon and, without
+//! - [`sweep`]: one pass, used periodically by the `ah` daemon, after each
+//!   retained-snapshot allocation (attributed retained snapshots only,
+//!   rate-limited per user; see
+//!   `ah_snapshot_service::leak_gc_pass`), and, without
 //!   destroying anything, by `ah health`.
 //!
 //! Spec: `specs/Task-Resource-Management.md` § "Owner death and the leak GC".

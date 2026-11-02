@@ -22,7 +22,7 @@
 //! │  2. Start `ah <agent> --no-sandbox "prompt"` with API env vars      │
 //! │     - Internally sets up AHR recording + session viewer             │
 //! │     - Agent's start() installs PostToolUse snapshot hooks           │
-//! │     - Hooks fire `ah agent fs snapshot` (auto-detects git provider) │
+//! │     - Hooks fire `ah agent fs snapshot --fs-snapshots git`          │
 //! │  3. Monitor status bar region for "N changes recorded" counter chgs │
 //! │     via wait_for_region_change() on the bottom status bar           │
 //! │  4. At each change, capture golden screenshot via insta             │
@@ -2637,7 +2637,7 @@ impl TestHarness {
                         "hooks": [{
                             "type": "command",
                             "command": format!(
-                                "{} agent fs snapshot 2>/dev/null || true",
+                                "{} agent fs snapshot --fs-snapshots git 2>/dev/null || true",
                                 ah_bin.display()
                             ),
                             "async": true
@@ -2833,9 +2833,14 @@ impl TestHarness {
         if !launch_via_agent_start {
             args_vec.push("--no-sandbox".to_string());
         }
+        // Continuous snapshots are opt-in: name the provider explicitly. Git,
+        // never auto-detection: a test must not reach a real ZFS dataset
+        // through the machine-wide snapshots daemon.
         args_vec.extend([
             "--working-copy".to_string(),
             "in-place".to_string(),
+            "--fs-snapshots".to_string(),
+            "git".to_string(),
             "--cwd".to_string(),
             cwd_str,
         ]);
