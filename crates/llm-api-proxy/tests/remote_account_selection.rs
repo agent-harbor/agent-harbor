@@ -850,8 +850,8 @@ async fn a_session_without_policy_uses_scored_selection() {
     )
     .await;
     log.check(
-        none.status == 502 && none.json["error"] == "remote_proxy_no_account",
-        "an agent without accounts is still remote_proxy_no_account (Q31)",
+        none.status == 403 && none.json["error"] == "remote_proxy_no_account",
+        "an agent without accounts is still remote_proxy_no_account (Q31), a final 403 (Q111)",
     );
 }
 

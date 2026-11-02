@@ -1084,21 +1084,34 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   [Credentials-Management.md](Credentials-Management.md) § Remote proxy
   accounts) before the `CONNECT` is answered `200` or a base-URL request is
   dialed, and the credential must belong to the requested host (an Anthropic
-  key is never presented to an OpenAI host). A failure is answered `502` with
-  a JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed:
+  key is never presented to an OpenAI host). A failure is answered with a
+  JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed. A
+  refusal the proxy decides from the proxy host's own registry and
+  configuration is final and answered `403` (decision Q111 of
+  [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions);
+  before 2026-11-02 these were `502`, which agents retried as a bad hop):
   `remote_proxy_no_account`, `remote_proxy_account_not_found`,
   `remote_proxy_account_inactive`, `remote_proxy_account_locked` (encrypted),
   `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_held_credential_missing`,
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
-  `remote_proxy_host_not_served_by_account`,
-  `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
-  admits no proxy-host account is refused `403`
-  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
-  that no storable account's credential belongs to. Today those are
-  `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
-  no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
-  stored in future it goes to `opencode.ai` only, never to `api.openai.com`.
+  `remote_proxy_host_not_served_by_account` and
+  `remote_proxy_no_injection_rule`, as is a session whose repository LLM
+  policy admits no proxy-host account (`disjoint-repository-llm-policy`).
+  `remote_proxy_credential_store_unavailable` (the proxy host's store cannot
+  be read now) stays `502`, and a provider's verdict on a held or served
+  login (`..._needs_login`, `..._reuse_detected`, the Cursor refusals) is
+  relayed as `502`, with the transient refresh and exchange failures `503`
+  and `Retry-After` ([Remote-LLM-Proxy-Held-Logins.md § Failure behaviour of held logins](Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins)).
+  The `no_injection_rule` code is for an intercepted host
+  that no storable account's credential belongs to; since OpenCode accounts
+  are storable (`specs/Remote-LLM-Proxy-Coverage.md` G5) `opencode.ai` has the
+  rule of OpenCode's own key, which goes to `opencode.ai` only, never to
+  `api.openai.com`, and a session of another agent's account is refused there
+  with `remote_proxy_host_not_served_by_account`. The hosts without a rule are
+  the token endpoints the proxy answers itself (`auth.openai.com`,
+  `auth.x.ai`, `authapi.ampcode.com`, `oauth2.googleapis.com`,
+  `platform.claude.com`).
   The proxy never forwards the agent's own credential to such a host. On every forwarded request
   (HTTP/1.1, HTTP/2 and WebSocket upgrades alike) the proxy drops every
   credential the agent sent (`authorization`, `x-api-key`,
@@ -1240,11 +1253,25 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       bounded because agy's Google login is not held (decision Q32) and its
       token serves Code Assist only; an allowlist of methods should replace
       the denylist once an agy 1.4 binary can be observed.
-  - `opencode.ai` (OpenCode's Zen and Go gateways):
-    - Allowed: `POST /zen/v1/responses`, `/chat/completions`, `/messages`,
-      and `/models/*:generateContent` and `:streamGenerateContent`;
-      `GET /zen/v1/models`. The same under `/zen/go/v1/`.
-    - Observed: `POST /zen/v1/responses`.
+  - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
+    paths, because the gateway serves both and the proxy must pass whichever
+    the installed OpenCode sends):
+    - Allowed, OpenCode 1.19.4's inference paths, one base per protocol:
+      `POST /inference/openai/v1/responses` and `/chat/completions`,
+      `GET /inference/openai/v1/models`; `POST /inference/anthropic/v1/messages`;
+      `POST /inference/google/v1beta/models/*:generateContent` and
+      `:streamGenerateContent`. The same under `/inference/go/...` (Go).
+      These are the `api` bases of the `opencode` and `opencode-go`
+      providers in the model catalogue bundled with OpenCode 1.19.4
+      (`@ai-sdk/openai-compatible` and `@ai-sdk/openai` on
+      `/inference/openai/v1`, `@ai-sdk/anthropic` on `/inference/anthropic/v1`,
+      `@ai-sdk/google` on `/inference/google/v1beta`).
+    - Allowed, OpenCode 1.19.0's paths: `POST /zen/v1/responses`,
+      `/chat/completions`, `/messages`, and `/models/*:generateContent` and
+      `:streamGenerateContent`; `GET /zen/v1/models`. The same under
+      `/zen/go/v1/`.
+    - Observed: `POST /inference/openai/v1/responses` (1.19.4);
+      `POST /zen/v1/responses` (1.19.0).
     - Refused: the console's device login and token endpoints
       (`/console/auth/device/...`) and its account API (`/console/api/...`).
   - `api.githubcopilot.com` (OpenCode's Copilot login; Copilot CLI 1.0.40,

@@ -122,6 +122,11 @@ const GEMINI_KEY: &str = "fake-proxy-host-gemini-api-key-for-tests";
 const OPENCODE_ZEN: &str = "opencode-zen";
 /// The Zen key it stores (a fake test value the simulated gateway accepts).
 const ZEN_KEY: &str = "fake-opencode-zen-key-for-tests";
+/// An OpenCode account that is an OpenAI API key (static; no custody), as
+/// `ah credentials import opencode` stores OpenCode's `openai` API entry.
+const OPENCODE_OPENAI_KEY_ACCOUNT: &str = "opencode-openai-key";
+/// The OpenAI key it stores (a fake test value the simulated API accepts).
+const OPENCODE_OPENAI_KEY: &str = "sk-fake-opencode-account-openai-key-for-tests";
 /// An Amp API key account (static; no custody; G6).
 const AMP_KEY_ACCOUNT: &str = "amp-key";
 /// The Amp API key it stores (a fake test value the simulated Amp accepts).
@@ -401,6 +406,14 @@ impl Proxy {
                 HELD_AMP,
                 sim.new_login(Style::Amp).amp_stored_login(),
             ),
+            // As `ah credentials import opencode` stores OpenCode's `openai`
+            // API-key entry (Q106 as amended: the session names the key's
+            // provider).
+            (
+                ah_credentials::AgentSoftware::Opencode,
+                OPENCODE_OPENAI_KEY_ACCOUNT,
+                json!({ "openai": { "type": "api", "key": OPENCODE_OPENAI_KEY } }),
+            ),
             // As `ah credentials import claude` stores Claude Code's
             // claude.ai login on the proxy host (held below).
             (
@@ -430,6 +443,7 @@ impl Proxy {
             .expect("write account credentials");
         }
         sim.add_gateway_key(ZEN_KEY);
+        sim.add_openai_key(OPENCODE_OPENAI_KEY);
         sim.add_gemini_key(GEMINI_KEY);
         sim.add_amp_key(AMP_KEY);
         sim.add_claude_key(CLAUDE_KEY);
@@ -3367,24 +3381,7 @@ async fn e2e_real_opencode_on_a_fresh_configuration_runs_the_held_chatgpt_logins
             format!("{run}: the device starts with no OpenCode configuration or state"),
         );
         if zen_recent {
-            // OpenCode's TUI state, where the launch's OpenCode reads it
-            // (`XDG_STATE_HOME`) and where a managed home copies it from.
-            let recents = r#"{"recent":[{"providerID":"opencode","modelID":"big-pickle"}],"favorite":[],"variant":{}}"#;
-            for dir in [
-                device.state.join("opencode"),
-                device.home.join(".local/state/opencode"),
-            ] {
-                std::fs::create_dir_all(&dir).expect("state dir");
-                std::fs::write(dir.join("model.json"), recents).expect("model.json");
-            }
-            // And OpenCode's global configuration choosing it.
-            let config = device.home.join(".config/opencode");
-            std::fs::create_dir_all(&config).expect("config dir");
-            std::fs::write(
-                config.join("opencode.json"),
-                r#"{"$schema":"https://opencode.ai/config.json","model":"opencode/big-pickle"}"#,
-            )
-            .expect("opencode.json");
+            write_opencode_zen_choice(&device);
         }
         let inferences_before = sim.inferences().len();
         let launched = launch_with(
@@ -3459,10 +3456,39 @@ async fn e2e_real_opencode_on_a_fresh_configuration_runs_the_held_chatgpt_logins
     }
 }
 
+/// Make the device's OpenCode choose an OpenCode Zen model on its own, as
+/// an operator's files would: OpenCode's TUI state (`model.json` recents,
+/// where the launch's OpenCode reads it under `XDG_STATE_HOME` and where a
+/// managed home copies it from) and its global configuration (`model`).
+fn write_opencode_zen_choice(device: &Device) {
+    let recents = r#"{"recent":[{"providerID":"opencode","modelID":"big-pickle"}],"favorite":[],"variant":{}}"#;
+    for dir in [
+        device.state.join("opencode"),
+        device.home.join(".local/state/opencode"),
+    ] {
+        std::fs::create_dir_all(&dir).expect("state dir");
+        std::fs::write(dir.join("model.json"), recents).expect("model.json");
+    }
+    let config = device.home.join(".config/opencode");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("opencode.json"),
+        r#"{"$schema":"https://opencode.ai/config.json","model":"opencode/big-pickle"}"#,
+    )
+    .expect("opencode.json");
+}
+
+/// The Zen gateway's inference paths, by OpenCode generation: 1.19.4 sends
+/// `POST /inference/openai/v1/responses` (one base per protocol, from its
+/// bundled model catalogue), 1.19.0 sent `POST /zen/v1/responses`. The proxy
+/// passes both (`llm_api_proxy::remote::path_policy`).
+const ZEN_RESPONSES_PATHS: [&str; 2] = ["/inference/openai/v1/responses", "/zen/v1/responses"];
+
 /// G5 (2): the real OpenCode, launched in remote mode on an OpenCode Zen key
 /// account of the proxy host, runs with the placeholder `opencode` entry
-/// and completes its turn on the simulated gateway's `/zen/v1/responses`;
-/// the proxy presented the Zen key, which never reaches the device.
+/// and completes its turn on the simulated gateway's Responses endpoint
+/// ([`ZEN_RESPONSES_PATHS`]); the proxy presented the Zen key, which never
+/// reaches the device.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_opencode_runs_on_a_zen_key_account() {
@@ -3510,12 +3536,16 @@ async fn e2e_real_opencode_runs_on_a_zen_key_account() {
     log.check(
         gateway.iter().any(|record| {
             record.method == "POST"
-                && record.path == "/zen/v1/responses"
+                && ZEN_RESPONSES_PATHS.contains(&record.path.as_str())
                 && record.status == 200
                 && record.header.as_deref() == Some("authorization")
                 && record.key == ZEN_KEY
         }),
-        "opencode's model request reached opencode.ai/zen/v1/responses with the proxy's Zen key",
+        format!(
+            "opencode's model request reached the gateway's Responses endpoint ({}) with the \
+             proxy's Zen key",
+            ZEN_RESPONSES_PATHS.join(" or ")
+        ),
     );
     log.check(
         !gateway.iter().any(|record| record.key == PLACEHOLDER),
@@ -3531,6 +3561,254 @@ async fn e2e_real_opencode_runs_on_a_zen_key_account() {
         &mut log,
         "the Zen key",
         ZEN_KEY,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// How many `CONNECT`s to the refused host a one-shot OpenCode may make before
+/// it gives up on the proxy's final refusal (decision Q111): OpenCode 1.19.4
+/// retries a `CONNECT` `403` once (two in all) and fails within 5 s; a `502`
+/// it retried with backoff for about a minute (nine `CONNECT`s) and only the
+/// 120 s silence watchdog ended a launch that had more patience.
+const REFUSED_CONNECTS_AT_MOST: usize = 3;
+
+/// How long OpenCode's retries of the refused `CONNECT` may span, first to
+/// last (the launch's own start-up on a loaded host is not counted): well
+/// under the minute a `502` was retried for.
+const REFUSAL_RETRIES_END_WITHIN: Duration = Duration::from_secs(20);
+
+/// Decision Q111: the real OpenCode, launched in remote mode on a held
+/// ChatGPT login with an explicit OpenCode Zen model after `--` (the
+/// operator's word, which Q106 leaves alone), is refused by the proxy on
+/// `opencode.ai` with a **final** `403` and ends at once, reporting the
+/// refusal, instead of retrying a `502` silently until the one-shot
+/// silence watchdog stops it two minutes in (the FC4 failure). The proxy
+/// log carries one or two refusals, not a flood, and nothing reaches the
+/// gateway or the ChatGPT backend.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_reports_a_refused_account_at_once() {
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_reports_a_refused_account_at_once");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let started = std::time::Instant::now();
+    let launched = launch_with(
+        &device,
+        "opencode",
+        HELD_CODEX,
+        &opencode,
+        "opencode-refused",
+        OPENCODE_HERMETIC_ENV,
+        &["--model", "opencode/big-pickle"],
+        None,
+        LaunchOptions {
+            test_model: false,
+            operator_keys: OPERATOR_KEYS_WITHOUT_OPENAI,
+            host_home: false,
+        },
+        &mut log,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    log_records(&mut log, &sim, &proxy);
+    // The relay's tunnel log (Q104) is the measure: every `CONNECT
+    // opencode.ai` the agent made, with the status the proxy answered and
+    // when. Before Q111 OpenCode retried the `502` with backoff for about a
+    // minute (nine `CONNECT`s); on the `403` it gives up after one retry.
+    let zen_connects: Vec<Value> = relay_tunnel_log(&device)
+        .into_iter()
+        .filter(|line| line["host"] == "opencode.ai")
+        .collect();
+    let times: Vec<chrono::DateTime<chrono::Utc>> = zen_connects
+        .iter()
+        .filter_map(|line| line["time"].as_str())
+        .filter_map(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .collect();
+    let retry_window = match (times.iter().min(), times.iter().max()) {
+        (Some(first), Some(last)) => (*last - *first).to_std().unwrap_or_default(),
+        _ => Duration::ZERO,
+    };
+    let proxy_refusals = proxy
+        .output()
+        .lines()
+        .filter(|line| line.contains("remote_proxy_host_not_served_by_account"))
+        .count();
+    log.line(format!(
+        "launch took {elapsed:?}; {} CONNECT(s) to opencode.ai over {retry_window:?}: {:?}; the \
+         proxy logged {proxy_refusals} refusal(s)",
+        zen_connects.len(),
+        zen_connects
+            .iter()
+            .map(|line| format!("{} {}", line["status"], line["code"]))
+            .collect::<Vec<_>>()
+    ));
+    log.check(
+        !launched.status.success(),
+        format!("the launch failed ({})", launched.status),
+    );
+    log.check(
+        !zen_connects.is_empty()
+            && zen_connects.iter().all(|line| {
+                line["status"] == 403 && line["code"] == "remote_proxy_host_not_served_by_account"
+            }),
+        "every CONNECT to opencode.ai was answered a final 403 naming the refusal",
+    );
+    log.check(
+        zen_connects.len() <= REFUSED_CONNECTS_AT_MOST,
+        format!(
+            "opencode gave up after at most {REFUSED_CONNECTS_AT_MOST} CONNECTs, not a retry loop \
+             ({})",
+            zen_connects.len()
+        ),
+    );
+    log.check(
+        retry_window < REFUSAL_RETRIES_END_WITHIN,
+        format!(
+            "opencode's retries ended within {REFUSAL_RETRIES_END_WITHIN:?}, not at the watchdog"
+        ),
+    );
+    log.check(
+        launched.stderr.contains("Proxy refused to open a tunnel: 403 Forbidden"),
+        "opencode reported the proxy's final refusal of the tunnel",
+    );
+    log.check(
+        launched
+            .stderr
+            .contains("opencode.ai (remote_proxy_host_not_served_by_account)"),
+        "the launch named the refused host and the proxy's code when the agent exited (Q104)",
+    );
+    log.check(
+        !launched.stderr.contains("502 Bad Gateway")
+            && !launched.stdout.contains("502 Bad Gateway"),
+        "no refusal was answered 502",
+    );
+    log.check(
+        sim.gateway_requests().is_empty(),
+        "nothing reached the OpenCode Zen gateway",
+    );
+    log.check(
+        !sim.inferences()
+            .iter()
+            .any(|record| record.path == "/backend-api/codex/responses"),
+        "no turn reached the ChatGPT backend: the operator's model stood",
+    );
+}
+
+/// Decision Q106, as amended for provider keys: the real OpenCode, launched
+/// as `ai --ah-lite` does (`--home-isolation host` on a scratch HOME whose
+/// `opencode.json` and `model.json` choose an OpenCode Zen model) on an
+/// OpenCode account that is an **OpenAI API key**, with no `--model` and no
+/// OpenAI key exported, runs Agent Harbor's `openai/` policy model: the
+/// capture session names the key's provider in its `opencode-key`
+/// descriptor, so the device's OpenCode runs with the `openai` placeholder
+/// entry alone. Its turn reaches the simulated `api.openai.com` with the
+/// proxy host's key, which never reaches the device; nothing reaches the
+/// Zen gateway. Before the amendment such a session carried no descriptor,
+/// OpenCode ran the configured `opencode/big-pickle`, and the proxy refused
+/// it on `opencode.ai`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider() {
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let policy_model = ah_domain_types::model_defaults::provider_model("openai");
+    let device = Device::new(&server, &proxy);
+    write_opencode_zen_choice(&device);
+    let launched = launch_with(
+        &device,
+        "opencode",
+        OPENCODE_OPENAI_KEY_ACCOUNT,
+        &opencode,
+        "opencode-openai-key-host-home",
+        OPENCODE_HERMETIC_ENV,
+        &[],
+        None,
+        LaunchOptions {
+            test_model: false,
+            operator_keys: OPERATOR_KEYS_WITHOUT_OPENAI,
+            host_home: true,
+        },
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    let openai = sim.openai_api_requests();
+    log.line(format!(
+        "api.openai.com: {:?}",
+        openai
+            .iter()
+            .map(|record| format!(
+                "{} {} {} {:?}",
+                record.method, record.path, record.status, record.header
+            ))
+            .collect::<Vec<_>>()
+    ));
+    log.check(
+        launched.status.success(),
+        format!("the real opencode launch succeeded ({})", launched.status),
+    );
+    log.check(
+        launched.stdout.contains(SIM_ANSWER_TEXT),
+        "opencode printed the simulated model's answer",
+    );
+    log.check(
+        launched.stderr.contains(&format!("\u{b7} {policy_model}\n")),
+        format!("opencode ran Agent Harbor's openai/{policy_model}, not the configured Zen model"),
+    );
+    log.check(
+        openai.iter().any(|record| {
+            record.method == "POST"
+                && record.path == "/v1/responses"
+                && record.status == 200
+                && record.header.as_deref() == Some("authorization")
+                && record.key == OPENCODE_OPENAI_KEY
+        }),
+        "opencode's model request reached api.openai.com/v1/responses with the proxy host's key",
+    );
+    log.check(
+        !openai.iter().any(|record| record.key == PLACEHOLDER),
+        "the placeholder key never reached api.openai.com",
+    );
+    log.check(
+        sim.gateway_requests().is_empty(),
+        "nothing reached the OpenCode Zen gateway",
+    );
+    log.check(
+        !launched.stdout.contains("is not presented to")
+            && !launched.stderr.contains("is not presented to"),
+        "the proxy refused no request for another provider",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| opencode_login_host(host)),
+        "no host that carries the key was tunnelled around the proxy",
+    );
+    assert_absent_on_device(
+        &mut log,
+        "the OpenAI key",
+        OPENCODE_OPENAI_KEY,
         &[
             &device.relay_out,
             &device.home,

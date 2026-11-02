@@ -230,9 +230,16 @@ injection rule); the operator names `amp` and `cursor-cli` next. The other agent
     (`ah_credentials::held::accounts_serving`). Live load is counted per
     account across the agents' sessions, and the limit book is keyed by the
     account's own agent.
-  - The Zen, Go and Copilot accounts also send the device a placeholder
-    descriptor (`opencode-key`, naming the provider id), so the device's
-    OpenCode runs with that provider's entry; every OpenCode placeholder
+  - Every OpenCode account sends the device a placeholder descriptor
+    (`opencode-key`, naming the provider id OpenCode files the login under:
+    `opencode`, `opencode-go`, `github-copilot`, or `openai`, `anthropic` or
+    `google` for a provider API key), so the device's OpenCode runs with
+    that provider's entry alone and its model policy knows the provider
+    (decision Q106 of
+    [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions));
+    a provider-key account got no descriptor before 2026-11-02, so the
+    device's OpenCode ran with the placeholder keys of every provider and an
+    environment-keyed model choice. Every OpenCode placeholder
     reaches it in `OPENCODE_AUTH_CONTENT`, and a remote-mode launch removes
     an `OPENCODE_AUTH_CONTENT` the operator exported. A refresh OpenCode
     runs itself (on the stored `expires`, a year ahead) writes the

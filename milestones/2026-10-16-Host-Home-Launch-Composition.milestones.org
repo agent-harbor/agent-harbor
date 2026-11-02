@@ -3311,7 +3311,7 @@
     - test_name: e2e_real_opencode_runs_on_a_zen_key_account
       description: (existing, explicit =--model opencode/gpt-5.5=)
       file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
-      status: failing with OpenCode 1.19.4, identically on the unmodified baseline (479b6724e06), so not caused by this change (the model is explicit). OpenCode 1.19.4 sends Zen turns to =opencode.ai/inference/openai/v1/responses=, which the proxy's path allowlist refuses ("this request … is not one of them and was not forwarded"); the test was written for 1.19.0's =/zen/v1/=
+      status: passing 2026-11-02 (OpenCode 1.19.4). Was failing with 1.19.4 since the Zen path moved to =opencode.ai/inference/openai/v1/responses=, which the allowlist of 1.19.0's =/zen/v1/= refused; the allowlist carries both generations now
 
 *** Key Source Files
     - crates/ah-agents/src/native_model_policy.rs - =opencode_model_for_provider=.
@@ -3321,15 +3321,26 @@
 
 *** Outstanding Tasks
     - [ ] Verify on the macOS fleet host (=ai --ah-lite -p hi opencode=).
-    - [ ] An OpenCode account that is a provider API key carries no
+    - [X] An OpenCode account that is a provider API key carries no
       placeholder descriptor, so the device does not learn its provider and
       the environment-keyed policy still applies; the capture session could
-      name it.
-    - [ ] The proxy's refusal of another provider's host is a =502=, which
+      name it. Done 2026-11-02 (Q106 amended): every OpenCode account carries
+      an =opencode-key= descriptor, a provider key naming =openai= or
+      =anthropic= (a =google= key is not served to OpenCode,
+      =remote_proxy_provider_not_routed=); test
+      =e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider=.
+    - [X] The proxy's refusal of another provider's host is a =502=, which
       OpenCode retries silently until the 120 s watchdog; answering it as a
-      final =4xx= OpenCode reports at once is not decided.
-    - [ ] OpenCode 1.19.4's Zen path =/inference/openai/v1/responses= is not
+      final =4xx= OpenCode reports at once is not decided. Decided 2026-11-02
+      (Q111): a refusal decided from the proxy host's registry is a final
+      =403=; OpenCode 1.19.4 ends within 5 s on it (measured); tests
+      =remote_policy_refusals_are_final_4xx= and
+      =e2e_real_opencode_reports_a_refused_account_at_once=.
+    - [X] OpenCode 1.19.4's Zen path =/inference/openai/v1/responses= is not
       on the proxy's =opencode.ai= allowlist (see the Zen-key run above).
+      Added 2026-11-02 with the Anthropic, Google and Go bases of the bundled
+      catalogue; =e2e_real_opencode_runs_on_a_zen_key_account= passes with
+      1.19.4 again.
 
 ** HL22: Esc is the agent's while its TUI is in the foreground; F10 closes the session (UXFIX 6, from FC4)
    :PROPERTIES:

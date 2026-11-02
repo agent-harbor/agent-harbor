@@ -132,9 +132,10 @@ impl RemoteLlmProxyLaunch {
     /// The OpenCode provider whose models the session must run (decision
     /// Q106): the provider of the placeholder login of the capture session
     /// this launch opened, or of the one it joins (as [`prepare_relay`] will
-    /// find it). `None` when the launch serves another agent, when the
-    /// session carries no OpenCode login (a provider API key, which comes
-    /// without a descriptor), or before a session is opened.
+    /// find it). Every OpenCode account carries one, a provider API key
+    /// included (Q106 as amended on 2026-11-02). `None` when the launch
+    /// serves another agent, when the session carries a login OpenCode
+    /// cannot use, or before a session is opened.
     pub fn opencode_session_provider(&self) -> Option<String> {
         if self.served_agent != AgentSoftware::Opencode || self.bridge.is_some() {
             return None;
@@ -2366,8 +2367,8 @@ mod tests {
     /// from the placeholder login of the capture session the launch opened
     /// or joins on the same proxy: `openai` for a held ChatGPT (Codex) login,
     /// `xai` for a held SuperGrok (grok) login, the gateway of a Zen key;
-    /// none for a session on another proxy, without a descriptor (a provider
-    /// API key) or with one OpenCode cannot use.
+    /// none for a session on another proxy, without a descriptor or with one
+    /// OpenCode cannot use.
     #[test]
     #[serial_test::parallel(env)]
     fn opencode_provider_follows_the_sessions_placeholder_login() {
@@ -2407,6 +2408,32 @@ mod tests {
             None
         );
         assert_eq!(session_opencode_provider(url, None), None);
+    }
+
+    /// Decision Q106 as amended: a session on an OpenCode account that is a
+    /// provider API key names that provider through its `opencode-key`
+    /// descriptor, so `policy_model` pins `<provider>/<policy model>` as it
+    /// does for a held ChatGPT login (`ah_agents::native_model_policy` has a
+    /// policy model for each of these providers; the real-OpenCode run is
+    /// `e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_provider_follows_an_api_key_accounts_session() {
+        let url = "https://proxy.example.com:18443";
+        for provider in ah_credentials::opencode_login::PROVIDER_KEY_PROVIDERS {
+            let session = Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-key".to_string(),
+                placeholder: Some(
+                    serde_json::json!({"shape": "opencode-key", "provider": provider}),
+                ),
+            });
+            assert_eq!(
+                session_opencode_provider(url, session).as_deref(),
+                Some(provider),
+                "{provider}"
+            );
+        }
     }
 
     #[test]

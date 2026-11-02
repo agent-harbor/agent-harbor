@@ -1104,9 +1104,9 @@ async fn rotating_logins_not_held_here_are_still_refused() {
             refused.body_text()
         ));
         log.check(
-            refused.status == 502
+            refused.status == 403
                 && error_code(&refused) == llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
-            format!("{account} is refused with remote_proxy_rotating_credential_unsupported"),
+            format!("{account} is refused 403 with remote_proxy_rotating_credential_unsupported"),
         );
     }
     log.check(
@@ -1127,7 +1127,7 @@ async fn rotating_logins_not_held_here_are_still_refused() {
     .await;
     let refused = device.open_session(&proxy, &ca_pem, "codex", "codex-held").await;
     log.check(
-        refused.status == 502
+        refused.status == 403
             && error_code(&refused) == llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
         "a host that is no enrolled vault device holds nothing",
     );
@@ -1934,27 +1934,27 @@ async fn the_vaults_view_decides_which_held_logins_are_served() {
         ("served", 201, ""),
         (
             "elsewhere",
-            502,
+            403,
             llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
         ),
         (
             "handed-over",
-            502,
+            403,
             llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
         ),
-        ("retired", 502, "remote_proxy_account_inactive"),
-        ("mismatch", 502, "remote_proxy_account_inactive"),
+        ("retired", 403, "remote_proxy_account_inactive"),
+        ("mismatch", 403, "remote_proxy_account_inactive"),
         (
             "device-only",
-            502,
+            403,
             llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
         ),
         (
             "missing",
-            502,
+            403,
             llm_api_proxy::remote::HELD_CREDENTIAL_MISSING,
         ),
-        ("missing-journaled", 502, "remote_proxy_account_inactive"),
+        ("missing-journaled", 403, "remote_proxy_account_inactive"),
     ];
     for (account, status, code) in expected {
         let answer = device.open_session(&proxy, &ca_pem, "codex", account).await;
@@ -2023,7 +2023,7 @@ async fn the_vaults_view_decides_which_held_logins_are_served() {
         after_retire.body_text()
     ));
     log.check(
-        after_retire.status == 502 && error_code(&after_retire) == "remote_proxy_account_inactive",
+        after_retire.status == 403 && error_code(&after_retire) == "remote_proxy_account_inactive",
         "a retire the view records after the proxy started applies to the next connection",
     );
 }

@@ -332,13 +332,42 @@ const CLOUD_CODE_DENIED: &[Rule] = &[
     rule(GET | POST, "/v1internal:proxyCommand"),
 ];
 
-/// `opencode.ai`: OpenCode 1.19.0's Zen and Go gateways, which serve the
-/// OpenAI Responses and chat-completions, Anthropic messages and Gemini
-/// protocols on one host. Observed: `POST /zen/v1/responses`. Not allowed:
-/// the console's device login and token endpoints
+/// `opencode.ai`: OpenCode's Zen and Go gateways, which serve the OpenAI
+/// Responses and chat-completions, Anthropic messages and Gemini protocols
+/// on one host, under two generations of paths the gateway serves both of:
+///
+/// - OpenCode 1.19.4 (observed: `POST /inference/openai/v1/responses`): one
+///   base per protocol, the `api` of the `opencode` and `opencode-go`
+///   providers in its bundled model catalogue and of their per-model
+///   overrides (`@ai-sdk/openai-compatible` and `@ai-sdk/openai` on
+///   `/inference/openai/v1`, `@ai-sdk/anthropic` on `/inference/anthropic/v1`,
+///   `@ai-sdk/google` on `/inference/google/v1beta`; Go under
+///   `/inference/go/...`).
+/// - OpenCode 1.19.0 (observed: `POST /zen/v1/responses`): `/zen/v1/...` and
+///   `/zen/go/v1/...`.
+///
+/// Not allowed: the console's device login and token endpoints
 /// (`/console/auth/device/{code,token}`), its account, organisation and
 /// remote-configuration API (`/console/api/...`) and the web pages.
 const OPENCODE_GATEWAY: &[Rule] = &[
+    rule(POST, "/inference/openai/v1/responses"),
+    rule(POST, "/inference/openai/v1/chat/completions"),
+    rule(GET, "/inference/openai/v1/models"),
+    rule(POST, "/inference/anthropic/v1/messages"),
+    rule(POST, "/inference/google/v1beta/models/*:generateContent"),
+    rule(
+        POST,
+        "/inference/google/v1beta/models/*:streamGenerateContent",
+    ),
+    rule(POST, "/inference/go/openai/v1/responses"),
+    rule(POST, "/inference/go/openai/v1/chat/completions"),
+    rule(GET, "/inference/go/openai/v1/models"),
+    rule(POST, "/inference/go/anthropic/v1/messages"),
+    rule(POST, "/inference/go/google/v1beta/models/*:generateContent"),
+    rule(
+        POST,
+        "/inference/go/google/v1beta/models/*:streamGenerateContent",
+    ),
     rule(POST, "/zen/v1/responses"),
     rule(POST, "/zen/v1/chat/completions"),
     rule(POST, "/zen/v1/messages"),
@@ -1111,6 +1140,8 @@ mod tests {
             ("api.x.ai", "POST", "/v1/tokenize-text"),
             ("api.x.ai", "POST", "/v1/responses"),
             ("opencode.ai", "POST", "/zen/v1/responses"),
+            // OpenCode 1.19.4's Zen path, one base per protocol.
+            ("opencode.ai", "POST", "/inference/openai/v1/responses"),
             ("api.githubcopilot.com", "POST", "/chat/completions"),
             // G9 (Q53-Q55): Goose's OpenRouter provider, Qwen Code on
             // DashScope and the Coding Plan, Copilot CLI's auto model.
@@ -1182,6 +1213,57 @@ mod tests {
         ));
         // A host without an allowlist allows nothing.
         assert!(!is_allowed("example.com", "POST", "/v1/messages"));
+    }
+
+    /// OpenCode 1.19.4 sends Zen and Go inference to `opencode.ai/inference/...`
+    /// (one base per protocol, from its bundled model catalogue), and 1.19.0
+    /// to `/zen/v1/...`; both generations pass, and the console's login and
+    /// account endpoints still do not.
+    #[test]
+    fn opencode_inference_paths_of_both_generations_are_allowed() {
+        for (method, path) in [
+            ("POST", "/inference/openai/v1/responses"),
+            ("POST", "/inference/openai/v1/chat/completions"),
+            ("GET", "/inference/openai/v1/models"),
+            ("POST", "/inference/anthropic/v1/messages"),
+            (
+                "POST",
+                "/inference/google/v1beta/models/gemini-3-pro:generateContent",
+            ),
+            (
+                "POST",
+                "/inference/google/v1beta/models/gemini-3-pro:streamGenerateContent",
+            ),
+            ("POST", "/inference/go/openai/v1/responses"),
+            ("POST", "/inference/go/anthropic/v1/messages"),
+            (
+                "POST",
+                "/inference/go/google/v1beta/models/gemini-3-pro:streamGenerateContent",
+            ),
+            ("POST", "/zen/v1/responses"),
+            ("POST", "/zen/go/v1/responses"),
+        ] {
+            assert!(is_allowed("opencode.ai", method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            // The console: device login, token and account API, and the pages.
+            ("POST", "/console/auth/device/code"),
+            ("POST", "/console/auth/device/token"),
+            ("GET", "/console/api/user"),
+            ("GET", "/"),
+            ("GET", "/zen"),
+            // A wrong method, a prefix, a protocol under another base.
+            ("GET", "/inference/openai/v1/responses"),
+            ("POST", "/inference/openai/v1"),
+            ("POST", "/inference/anthropic/v1/responses"),
+            ("POST", "/inference/openai/v1/messages"),
+            (
+                "POST",
+                "/inference/google/v1/models/gemini-3-pro:generateContent",
+            ),
+        ] {
+            assert!(!is_allowed("opencode.ai", method, path), "{method} {path}");
+        }
     }
 
     /// Decision Q104: the claude.ai connector requests Claude Code 2.1.312

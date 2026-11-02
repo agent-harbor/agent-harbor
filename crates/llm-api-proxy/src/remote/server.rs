@@ -62,9 +62,11 @@
 //! session's account selection is resolved through the
 //! [`UpstreamCredentialSource`] **before** the `200` / the upstream dial; a
 //! resolution failure, or a credential that does not belong to the requested
-//! host, is answered `502` with the [`InjectionError`] code (`503` with
-//! `Retry-After` for a held login that cannot be refreshed now) and nothing
-//! is dialed. Every request then goes upstream through
+//! host, is answered with the [`InjectionError`] code and nothing is dialed:
+//! `403` for a refusal the proxy decides from its own registry (final;
+//! decision Q111), `503` with `Retry-After` for a held login that cannot be
+//! refreshed now, `502` for a provider's verdict on the account's credential
+//! ([`InjectionError::http_status`]). Every request then goes upstream through
 //! [`super::injection`]'s rewrite (agent credentials dropped, the account's
 //! headers added; a held login's current access token is looked up for each
 //! request) and is appended to the session's log. Refusals carry a JSON body
