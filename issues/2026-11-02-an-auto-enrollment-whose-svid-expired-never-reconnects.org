@@ -46,24 +46,6 @@
   executors", and the host stays out of the fleet until someone deletes the
   directory by hand.
 
-* Cause
-
-  The two halves answer "is there an identity?" differently:
-
-  - =fleet::ensure_auto_row= asks =identity_material_is_usable=, which reads
-    =notAfter=. It finds the SVID expired, mints a new capability and stages
-    it with =stage_bootstrap_payload=. It leaves the expired identity
-    directory in place.
-  - The SPIFFE path in =enrollment_pool.rs= redeems only
-    =if !cert_path.exists()=, a presence check. Here it skips the redeem and
-    goes on to =remove_consumed_bootstrap_token_if_present=. That step finds
-    a token but no tenant (=org_id= is written only by a redeem), so it fails
-    every time.
-
-  The revocation path (=remint_auto_enrollment=) already deletes the refused
-  identity directory once the replacement capability is in hand. The
-  reconciler's own mint does not.
-
 * Expected
 
   Executor-Enrollment.md §2.4.1 ("A service daemon renews its SVID"): a
@@ -87,3 +69,27 @@
   When =ensure_auto_row= mints because the stored SVID is unusable, delete
   that identity directory after the mint succeeds and before staging, in the
   same order =remint_auto_enrollment= uses, through one shared helper.
+
+* Related
+
+  issues/2026-11-02-ah-enroll-status-reports-every-automatic-enrollment-as-daemon-offline.org
+  (=ah enroll status= cannot show this row's connect failure, so the wedge is
+  visible only in the daemon log)
+
+* Cause
+
+  The two halves answer "is there an identity?" differently:
+
+  - =fleet::ensure_auto_row= asks =identity_material_is_usable=, which reads
+    =notAfter=. It finds the SVID expired, mints a new capability and stages
+    it with =stage_bootstrap_payload=. It leaves the expired identity
+    directory in place.
+  - The SPIFFE path in =enrollment_pool.rs= redeems only
+    =if !cert_path.exists()=, a presence check. Here it skips the redeem and
+    goes on to =remove_consumed_bootstrap_token_if_present=. That step finds
+    a token but no tenant (=org_id= is written only by a redeem), so it fails
+    every time.
+
+  The revocation path (=remint_auto_enrollment=) already deletes the refused
+  identity directory once the replacement capability is in hand. The
+  reconciler's own mint does not.
