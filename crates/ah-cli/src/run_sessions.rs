@@ -924,6 +924,84 @@ impl RunSessions {
         }
     }
 
+    /// Record the resolved workspace provider — and, for a namespaced clone
+    /// bound over the workspace path, its dataset and clone path — onto this
+    /// run's session row, at workspace-prep time.
+    ///
+    /// [`Self::register_launch`] writes the row BEFORE the workspace clone
+    /// exists, and sets a provider only for a `--branch` launch. So an
+    /// `auto`/isolated launch without `--branch` left the row with no provider,
+    /// and the REST read path defaulted it to `in_place` — a safe isolated run
+    /// (a ZFS clone of `/home` bound over the canonical path) was then
+    /// indistinguishable from one editing the host checkout
+    /// (`issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org`).
+    /// The process that prepares the workspace is the first point the resolved
+    /// provider and clone are known, so it merges them into the row's
+    /// `runtime_config` `workspace` object here, preserving every other key the
+    /// launch already wrote. `in_place` is recorded only for a genuinely
+    /// in-place working copy; anything else records its real provider.
+    pub async fn record_workspace(
+        &self,
+        provider: &str,
+        mount_path: &Path,
+        bound_clone: Option<(&Path, &str)>,
+    ) {
+        let tenant = match self.session_tenant(&self.run_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not resolve the session tenant to record its workspace provider: \
+                     {error:#}"
+                ));
+                return;
+            }
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        // Merge into the existing runtime_config, preserving its other keys
+        // (`unit`, `worker_noun`, the worker list). The `workspace` object is
+        // the shape `parse_persisted_runtime_config` reads back as
+        // `WorkspaceInfo` (`snapshotProvider`, `mountPath`, `boundClone`).
+        let mut map: serde_json::Map<String, serde_json::Value> = record
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let mut workspace = serde_json::Map::new();
+        workspace.insert(
+            "snapshotProvider".to_string(),
+            serde_json::Value::String(provider.to_string()),
+        );
+        workspace.insert(
+            "mountPath".to_string(),
+            serde_json::Value::String(mount_path.to_string_lossy().into_owned()),
+        );
+        if let Some((clone_path, dataset)) = bound_clone {
+            workspace.insert(
+                "boundClone".to_string(),
+                serde_json::json!({
+                    "clonePath": clone_path.to_string_lossy(),
+                    "dataset": dataset,
+                }),
+            );
+        }
+        map.insert(
+            "workspace".to_string(),
+            serde_json::Value::Object(workspace),
+        );
+        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&record).await {
+            warn!(
+                component = "ah-cli",
+                operation = "review_session",
+                run_id = %self.run_id,
+                "could not record the resolved workspace provider: {error:#}"
+            );
+        }
+    }
+
     async fn upsert(&self, record: &SessionRecord, what: &str) {
         if let Err(error) = self.db.create_session(record).await {
             Self::complain(format_args!(
@@ -1047,6 +1125,32 @@ pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
 /// the run's own `worker_noun` — `reviewers` for a review, which is byte for
 /// byte what this column has always held, and `workers` for a run with no
 /// fan-out of its own.
+/// Extract the dataset/subvolume identifier of the clone a provider bound,
+/// from its opaque cleanup token, for the session row's bound-clone record.
+///
+/// Pure (no provider, no filesystem), so it is unit-tested directly. Returns
+/// `None` for an in-place token (`zfs:inplace:…`, `btrfs:inplace:…`) or any
+/// token whose clone target cannot be parsed — the caller then records the run
+/// with no bound clone. For ZFS it reuses the provider's own tested token
+/// parser, whose first target is the clone dataset.
+pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
+    if token.starts_with("zfs:") {
+        return ah_fs_snapshots::zfs_cleanup_targets(token)
+            .ok()
+            .and_then(|targets| targets.into_iter().next())
+            .filter(|dataset| !dataset.is_empty());
+    }
+    for prefix in ["btrfs:branch:", "btrfs:cow:", "btrfs:reuse:"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -1320,6 +1424,79 @@ mod tests {
         assert_eq!(vcs.commit.as_ref().map(String::len), Some(40));
         let plain = tempfile::tempdir().unwrap();
         assert_eq!(launch_vcs(plain.path()).await.commit, None);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn clone_dataset_from_cleanup_token_parses_clones_and_skips_in_place() {
+        // ZFS CoW v2 token: `zfs:cow-v2:<snaplen>:<snapshot><clone>`; the clone
+        // dataset is the first cleanup target the provider's own parser yields.
+        let snapshot = "zfs_root/root/home@ah_snapshot_branch-abc";
+        let clone = "zfs_root/root/home-ah_branch_branch-abc";
+        let token = format!("zfs:cow-v2:{}:{snapshot}{clone}", snapshot.len());
+        assert_eq!(
+            clone_dataset_from_cleanup_token(&token).as_deref(),
+            Some(clone)
+        );
+        // `zfs:branch:` names the clone directly.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("zfs:branch:pool/clone").as_deref(),
+            Some("pool/clone")
+        );
+        // Btrfs subvolume tokens.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("btrfs:branch:/snaps/b").as_deref(),
+            Some("/snaps/b")
+        );
+        // In-place tokens carry no clone: the run is genuinely in-place.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("zfs:inplace:/home/op/repo"),
+            None
+        );
+        assert_eq!(
+            clone_dataset_from_cleanup_token("btrfs:inplace:/home/op/repo"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_merges_provider_without_dropping_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-merge";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        // The launch registers the row (with `unit`/`worker_noun` keys) before
+        // any workspace clone exists and with no provider.
+        runs.register_run("merge test", dir.path(), AgentSoftware::Acp, &[]).await;
+        // The preparing process records the resolved provider + bound clone.
+        runs.record_workspace(
+            "zfs",
+            std::path::Path::new("/home/op/agent-harbor"),
+            Some((
+                std::path::Path::new("/home/op/agent-harbor"),
+                "zfs_root/root/home-ah_branch_branch-x",
+            )),
+        )
+        .await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        // The launch's own runtime_config keys survive the merge.
+        assert!(cfg.get("unit").is_some(), "unit key preserved: {cfg}");
+        assert!(
+            cfg.get("worker_noun").is_some(),
+            "worker_noun key preserved: {cfg}"
+        );
+        // And the workspace is recorded in the shape the REST projection reads.
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg.get("workspace").unwrap().clone()).unwrap();
+        assert_eq!(ws.snapshot_provider, "zfs");
+        assert_eq!(ws.mount_path, "/home/op/agent-harbor");
+        let bound = ws.bound_clone.expect("bound clone recorded");
+        assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
     }
 
     #[test]

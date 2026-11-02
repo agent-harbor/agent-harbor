@@ -319,6 +319,8 @@ async fn insert_vm_session(
             mount_path: "/home/agent/agent-harbor".to_string(),
             host: Some("ah-agent-test".to_string()),
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

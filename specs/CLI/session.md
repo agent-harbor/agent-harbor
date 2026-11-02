@@ -1304,6 +1304,23 @@ masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
 
+`show` reports the session's workspace on a `Workspace:` line as
+`Workspace: <path> (provider: <provider>)`, where `<provider>` is the
+**resolved** snapshot provider recorded for the run per
+[README.md "Session Workspace Recording"](README.md#session-workspace-recording)
+(`zfs`/`btrfs`/`agentharborfs`/`git`/`disable`, or `in_place`). An
+auto/isolated launch records its resolved provider at workspace-prep time, so
+an isolated run reports the provider that made its workspace rather than
+`in_place`. When isolation is via a namespaced home clone — a snapshot clone of
+the home dataset bound over the canonical workspace path
+(`--home-isolation`/`--working-copy auto` resolving to a snapshot provider) —
+`show` additionally prints an `Isolated:` line naming the clone's
+dataset/subvolume identifier and the path it is bound at, so an operator (or a
+coordinator watching `ah agent monitor`) can tell a safely isolated run from one
+running in place. A provider recorded as `unrecorded` is rendered distinctly
+from a confirmed `in_place`, so an unrecorded provider is never presented as a
+confirmed in-place run.
+
 The message may be a **second positional argument** or the `--message` flag;
 the two are mutually exclusive, because two messages in one invocation is a
 caller bug rather than a precedence question. The positional form is the one

@@ -203,6 +203,8 @@ mod tests {
                 mount_path: workspace.to_string_lossy().into_owned(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,

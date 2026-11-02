@@ -714,6 +714,8 @@ async fn insert_poisoned_task_session_with_branch(
             mount_path: "/tmp/poisoned-cross-tenant-session".to_string(),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

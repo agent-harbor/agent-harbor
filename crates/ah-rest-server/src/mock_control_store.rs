@@ -299,6 +299,8 @@ impl SessionStore for MockControlSessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: ah_rest_api_contract::VcsInfo {
                         repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
@@ -787,6 +789,8 @@ mod tests {
                     mount_path: "/tmp/workspace".to_string(),
                     host: None,
                     devcontainer_details: None,
+
+                    bound_clone: None,
                 },
                 vcs: ah_rest_api_contract::VcsInfo {
                     repo_url: None,

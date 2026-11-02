@@ -210,6 +210,8 @@ pub(crate) fn hosted_task_session(
                 mount_path: request.workspace_path.clone().unwrap_or_else(|| ".".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -549,6 +551,8 @@ async fn create_executor_startup_anchor_session(
                 mount_path: workspace_path,
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),

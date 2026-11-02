@@ -94,6 +94,8 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
             mount_path: "/tmp/warmth".to_string(),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

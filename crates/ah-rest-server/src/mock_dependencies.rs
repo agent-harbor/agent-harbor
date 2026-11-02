@@ -842,6 +842,8 @@ impl SessionStore for ScenarioSessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: VcsInfo {
                         repo_url: request.repo.url.as_ref().map(|u| u.to_string()),

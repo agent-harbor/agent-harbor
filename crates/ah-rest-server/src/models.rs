@@ -1424,6 +1424,8 @@ impl SessionStore for InMemorySessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: VcsInfo {
                         repo_url: request
@@ -2755,12 +2757,24 @@ impl DatabaseSessionStore {
 
         let persisted = parse_persisted_runtime_config(record.runtime_config.as_deref());
         let runtime = persisted.runtime.clone().unwrap_or_else(default_runtime_config);
+        // An auto/isolated launch records its resolved provider and bound clone
+        // at prep time (`RunSessions::record_workspace`), so an isolated run
+        // carries a persisted `workspace` here and is no longer flattened to the
+        // `in_place` default — the defect in
+        // `issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org`.
+        // A session that recorded no provider at all still defaults to
+        // `in_place`; reclassifying that default as `unrecorded` is deferred (it
+        // needs every in-place-resolving server path to record `in_place`
+        // explicitly, or the common explicit-in-place run would read as
+        // `unrecorded`).
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         });
 
         let session_id = record.id.clone();
@@ -4024,6 +4038,8 @@ impl SessionStore for DatabaseSessionStore {
                                 .unwrap_or_else(|| "/tmp/workspace".to_string()),
                             host: None,
                             devcontainer_details: None,
+
+                            bound_clone: None,
                         },
                         vcs: VcsInfo {
                             repo_url: request
@@ -7286,6 +7302,8 @@ mod tests {
                     mount_path: "/home/agent/agent-harbor".to_string(),
                     host: Some(image.to_string()),
                     devcontainer_details: None,
+
+                    bound_clone: None,
                 },
                 vcs: VcsInfo {
                     repo_url: None,

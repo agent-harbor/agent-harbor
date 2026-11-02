@@ -436,6 +436,8 @@ mod tests {
                 mount_path: "/tmp/workspace".to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: Some("https://example.test/repo".to_string()),

@@ -812,6 +812,8 @@ mod tests {
                 mount_path: "/workspace".into(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: ah_rest_api_contract::VcsInfo {
                 repo_url: None,

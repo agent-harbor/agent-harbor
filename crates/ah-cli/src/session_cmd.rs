@@ -5184,10 +5184,30 @@ fn format_session_detail(session: &Session) -> String {
         session.agent.count,
     ));
     out.push_str(&format!("Runtime:   {:?}\n", session.runtime.runtime_type));
-    out.push_str(&format!(
-        "Workspace: {} (provider: {})\n",
-        session.workspace.mount_path, session.workspace.snapshot_provider,
-    ));
+    // Render an unrecorded provider distinctly from a confirmed in-place run,
+    // and surface a bound home clone, so a safe isolated run (a snapshot clone
+    // mounted over the canonical path) is not read as one editing the host
+    // checkout. See specs/CLI/session.md and
+    // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
+    if session.workspace.snapshot_provider
+        == ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER
+    {
+        out.push_str(&format!(
+            "Workspace: {} (provider: unrecorded; not a confirmed in-place run)\n",
+            session.workspace.mount_path,
+        ));
+    } else {
+        out.push_str(&format!(
+            "Workspace: {} (provider: {})\n",
+            session.workspace.mount_path, session.workspace.snapshot_provider,
+        ));
+    }
+    if let Some(clone) = &session.workspace.bound_clone {
+        out.push_str(&format!(
+            "Isolated:  {} clone {} at {}, bound over the workspace path\n",
+            session.workspace.snapshot_provider, clone.dataset, clone.clone_path,
+        ));
+    }
     if let Some(host) = &session.workspace.host {
         out.push_str(&format!("Host:      {}\n", host));
     }
@@ -5814,6 +5834,8 @@ mod tests {
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: Some("https://github.com/demo/repo".to_string()),
@@ -6114,6 +6136,66 @@ mod tests {
         assert!(
             rendered.contains("2023-11-14"),
             "started_at should render as rfc3339: {rendered}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_tells_isolated_from_in_place_from_unrecorded() {
+        // An isolated run: a ZFS clone bound over the workspace path. It must
+        // render its provider AND the clone's dataset, distinctly from a true
+        // in-place run. (The defect:
+        // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.)
+        let mut isolated = sample_session();
+        isolated.workspace.snapshot_provider = "zfs".to_string();
+        isolated.workspace.mount_path = "/home/op/agent-harbor".to_string();
+        isolated.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/home/op/agent-harbor".to_string(),
+            dataset: "zfs_root/root/home-ah_branch_branch-2055a31f".to_string(),
+        });
+        let rendered = format_session_detail(&isolated);
+        assert!(
+            rendered.contains("(provider: zfs)"),
+            "isolated run shows its resolved provider: {rendered}"
+        );
+        assert!(
+            rendered.contains("Isolated:")
+                && rendered.contains("zfs_root/root/home-ah_branch_branch-2055a31f"),
+            "isolated run surfaces the bound clone's dataset: {rendered}"
+        );
+        assert!(
+            !rendered.contains("provider: in_place"),
+            "an isolated run must never read as confirmed in-place: {rendered}"
+        );
+
+        // A true in-place run: `(provider: in_place)`, and no `Isolated:` line.
+        let mut in_place = sample_session();
+        in_place.workspace.snapshot_provider = "in_place".to_string();
+        in_place.workspace.bound_clone = None;
+        let rendered = format_session_detail(&in_place);
+        assert!(
+            rendered.contains("(provider: in_place)"),
+            "a confirmed in-place run still reads as in_place: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Isolated:"),
+            "an in-place run has no bound clone to surface: {rendered}"
+        );
+
+        // An unrecorded provider must read distinctly from a confirmed
+        // in-place run — this is the whole point of the fix.
+        let mut unrecorded = sample_session();
+        unrecorded.workspace.snapshot_provider =
+            ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER.to_string();
+        unrecorded.workspace.bound_clone = None;
+        let rendered = format_session_detail(&unrecorded);
+        assert!(
+            rendered.contains("unrecorded; not a confirmed in-place run"),
+            "an unrecorded provider is labelled as such: {rendered}"
+        );
+        assert!(
+            !rendered.contains("(provider: in_place)"),
+            "an unrecorded provider must not be shown as confirmed in-place: {rendered}"
         );
     }
 

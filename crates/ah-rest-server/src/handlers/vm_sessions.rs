@@ -2417,6 +2417,7 @@ fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
         mount_path: req.cwd.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
         host: Some(req.vm_name.clone()),
         devcontainer_details: None,
+        bound_clone: None,
     }
 }
 

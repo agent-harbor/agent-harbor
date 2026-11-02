@@ -2755,6 +2755,8 @@ fn legacy_internal_session_from_summary(
                 mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -3914,6 +3916,8 @@ pub async fn create_session(
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -5007,6 +5011,8 @@ async fn create_hosted_session_branch(
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+
+            bound_clone: None,
         },
         vcs: parent.session.vcs.clone(),
         sandbox: parent.session.sandbox.clone(),
@@ -5541,6 +5547,8 @@ async fn create_session_branch_from_request(
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+
+            bound_clone: None,
         },
         vcs: parent.session.vcs.clone(),
         sandbox: parent.session.sandbox.clone(),
@@ -14682,6 +14690,8 @@ mod tests {
                 mount_path: "/home/agent/agent-harbor".to_string(),
                 host: Some("ah-agent-test".to_string()),
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,

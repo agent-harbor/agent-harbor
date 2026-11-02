@@ -175,6 +175,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             host: None,
             devcontainer_details: None,
             snapshot_preference: vec![],
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

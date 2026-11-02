@@ -15491,7 +15491,7 @@ impl AgentStartArgs {
                 SessionEvent::WorkspacePrepared {
                     working_dir: ws.exec_path.clone(),
                     working_copy: working_copy.to_string(),
-                    provider,
+                    provider: provider.clone(),
                     ts: chrono::Utc::now(),
                 },
             ));
@@ -15499,6 +15499,30 @@ impl AgentStartArgs {
                 "Emitted WorkspacePrepared event for branch path: {}",
                 ws.exec_path.display()
             );
+
+            // Record the resolved provider (and, for a bound clone, its dataset)
+            // onto the session row. `register_launch` wrote the row before this
+            // clone existed and set a provider only for a `--branch` launch, so
+            // without this an auto/isolated launch read back as `in_place` and a
+            // safe isolated run could not be told from one editing the host
+            // checkout. See `crate::run_sessions::RunSessions::record_workspace`
+            // and issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
+            let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
+            let recorded_provider = if is_in_place {
+                "in_place".to_string()
+            } else {
+                provider.clone()
+            };
+            let clone_dataset = if is_in_place {
+                None
+            } else {
+                crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
+            };
+            if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
+                let bound =
+                    clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
+                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+            }
         }
 
         // Attach the forwarding sink

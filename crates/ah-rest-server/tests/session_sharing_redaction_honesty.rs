@@ -256,6 +256,8 @@ fn create_owned_session_at(
             host: None,
             devcontainer_details: None,
             snapshot_preference: vec![],
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

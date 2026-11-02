@@ -1200,6 +1200,8 @@ async fn seed_event_backed_session(
             mount_path: "/tmp/task-list-projection".to_string(),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,

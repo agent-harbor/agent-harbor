@@ -1542,6 +1542,8 @@ async fn admit_sub_session(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,
@@ -3517,6 +3519,8 @@ async fn record_ask_session(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,

@@ -843,6 +843,8 @@ fn continuation_session(
                 mount_path: cwd.unwrap_or(".").to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
