@@ -1,0 +1,48 @@
+#+TITLE: =direct_sessions_reach_hub_m20::participants_and_snapshots_of_a_watched_session_without_snapshots= fails on =agents=: every attach through the hub to the direct session gets =503= from the hub's terminal WebSocket
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ bfbb39a92 (agents, plus issue-only commits), nixos-ci-bare-003
+  :area: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs, the hub's terminal WebSocket for direct sessions (Self-Hosted-Fleet M20)
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ just test-rust-package-focused ah-cli participants_and_snapshots_of_a_watched_session_without_snapshots
+  …
+  Error: watching through the hub must replay the agent's screen; log=…/target/test-logs/ah-cli/direct-sessions-reach-hub-m20/participants_and_snapshots-….log
+       Summary [  69.727s] 1 test run: 0 passed, 1 failed
+  #+end_example
+
+  The test's log holds 115 lines of:
+
+  #+begin_example
+  attach failed: open the hub's terminal WebSocket: HTTP error: 503 Service Unavailable
+  #+end_example
+
+  The hub's own log shows the requests authenticated (=auth_success=) and
+  then failing (=tower_http::trace::on_failure=). It fails the same way with
+  and without an unrelated working-tree change (both runs on this host,
+  2026-11-02), so it is on =agents= as it stands.
+
+* Expected
+
+  Not yet investigated. The test's own claim is that watching a direct
+  session through the hub replays the agent's screen (Self-Hosted-Fleet.md
+  §3.5; M20 "register direct launches with every connected server and
+  stream them there").
+
+* Evidence
+
+  The command above, run twice on nixos-ci-bare-003 against the checkout at
+  =bfbb39a92= (once with uncommitted changes to =session_watch.rs=,
+  =session_cmd.rs= and =in_vm_local_services.rs=, once with them stashed).
+  Test logs under =crates/ah-cli/target/test-logs/ah-cli/direct-sessions-reach-hub-m20/=.
+
+* Related
+
+  issues/2026-11-02-ah-session-prompt-cannot-reach-a-placed-session-that-attach-reaches.org
+  (another hub-relayed path to a session on another machine).
