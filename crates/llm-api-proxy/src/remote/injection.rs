@@ -130,6 +130,7 @@ use super::selection::{
     BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
     candidate_order, replay_bound,
 };
+use super::switch_coordinator::SwitchReason;
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
     LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
@@ -2765,8 +2766,10 @@ impl ConnectionInjection {
 
     /// Move the session from `from` to the account of `credential`: the
     /// durable binding, the AH session's affinity record, this connection's
-    /// credential and the `account_switched` event (decision Q37).
-    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: &str) {
+    /// credential and the `account_switched` event (decision Q37), counted
+    /// by the switch coordinator (`specs/Remote-LLM-Proxy.md` § Switching
+    /// counters).
+    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: SwitchReason) {
         let to = credential.account_name().to_string();
         self.session.rebind(&to, SelectionReason::Switched);
         self.accounts.sessions.record_affinity(
@@ -2775,7 +2778,8 @@ impl ConnectionInjection {
             &to,
         );
         self.set_credential(credential);
-        let mut line = self.event("account_switched", &to, reason);
+        self.accounts.coordinator.record_switch(self.session.agent(), reason);
+        let mut line = self.event("account_switched", &to, reason.as_str());
         line.from_account = Some(from.to_string());
         self.session.record_event(&line);
     }
@@ -2795,6 +2799,7 @@ impl ConnectionInjection {
         use super::switch_coordinator::SwitchAnswer;
         let coordinator = &self.accounts.coordinator;
         if !coordinator.has_shim(self.session.id()) {
+            coordinator.substitute_without_shim(self.session.agent());
             return None;
         }
         // A held login's placeholder is known once its current credential
@@ -2931,7 +2936,11 @@ impl ConnectionInjection {
                         to = %alternate.credential.account_name(),
                         "the session's account is unhealthy; switched before sending"
                     );
-                    self.switch_to(alternate.credential.clone(), &account, "account_unhealthy");
+                    self.switch_to(
+                        alternate.credential.clone(),
+                        &account,
+                        SwitchReason::AccountUnhealthy,
+                    );
                     alternate.credential
                 }
                 None => current,
@@ -2972,7 +2981,11 @@ impl ConnectionInjection {
                     to = %alternate.credential.account_name(),
                     "the session's account is known to be limited; switched before sending"
                 );
-                self.switch_to(alternate.credential.clone(), &account, "known_limited");
+                self.switch_to(
+                    alternate.credential.clone(),
+                    &account,
+                    SwitchReason::KnownLimited,
+                );
                 alternate.credential
             }
             None => current,
@@ -3185,10 +3198,12 @@ impl ConnectionInjection {
                         // Decision Q95: only an unhealthy account's 401 gets
                         // here (a suspect one's was detoured above).
                         ah_domain_types::AccountLineageReason::AuthFailure if status == 401 => {
-                            "account_unhealthy"
+                            SwitchReason::AccountUnhealthy
                         }
-                        ah_domain_types::AccountLineageReason::AuthFailure => "auth_failure",
-                        _ => "rate_limit",
+                        ah_domain_types::AccountLineageReason::AuthFailure => {
+                            SwitchReason::AuthFailure
+                        }
+                        _ => SwitchReason::RateLimit,
                     },
                 );
                 // ACS-AREQ1: the coordinator decides how the new account

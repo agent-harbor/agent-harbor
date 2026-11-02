@@ -228,6 +228,39 @@ pub struct SwitchingStatus {
     /// Agent versions demoted to substitution after a switch they did not
     /// adopt.
     pub not_adopted: Vec<NotAdopted>,
+    /// Sessions moved to another account since the start, per (session
+    /// agent, reason); only the keys counted at least once.
+    pub switches: Vec<SwitchCount>,
+    /// The switch coordinator's outcomes since the start, per (session
+    /// agent, outcome, substitution reason); only the keys counted at least
+    /// once.
+    pub shim_outcomes: Vec<ShimOutcomeCount>,
+}
+
+/// The switches of one session agent for one reason
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SwitchCount {
+    /// The switched sessions' agent.
+    pub agent: String,
+    /// `rate_limit`, `known_limited`, `account_unhealthy` or `auth_failure`.
+    pub reason: String,
+    /// Switches since the start.
+    pub count: u64,
+}
+
+/// One shim outcome of one session agent (`specs/Remote-LLM-Proxy.md`
+/// § Switching counters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShimOutcomeCount {
+    /// The sessions' agent.
+    pub agent: String,
+    /// `ordered`, `answered`, `substituted`, `adopted` or `not_adopted`.
+    pub outcome: String,
+    /// The substitution reason of `substituted`; `None` otherwise.
+    pub reason: Option<String>,
+    /// Occurrences since the start.
+    pub count: u64,
 }
 
 /// One demoted agent version.
@@ -345,6 +378,26 @@ impl RemoteStatus {
                 version,
             })
             .collect();
+        let counts = accounts.coordinator.counts();
+        let switches = counts
+            .switches
+            .into_iter()
+            .map(|(agent, reason, count)| SwitchCount {
+                agent: agent.to_string(),
+                reason: reason.as_str().to_string(),
+                count,
+            })
+            .collect();
+        let shim_outcomes = counts
+            .outcomes
+            .into_iter()
+            .map(|(agent, outcome, count)| ShimOutcomeCount {
+                agent: agent.to_string(),
+                outcome: outcome.outcome().to_string(),
+                reason: outcome.reason().map(str::to_string),
+                count,
+            })
+            .collect();
 
         Self {
             service: "serve-remote",
@@ -363,6 +416,8 @@ impl RemoteStatus {
             switching: SwitchingStatus {
                 attached_shims,
                 not_adopted,
+                switches,
+                shim_outcomes,
             },
             ingest: accounts.book.ingest_snapshot(),
         }
@@ -379,6 +434,11 @@ pub fn health_body(ca: &super::state::CaMetadata) -> Vec<u8> {
     })
     .to_string()
     .into_bytes()
+}
+
+/// `millis` milliseconds in seconds.
+fn millis_to_seconds(millis: u64) -> f64 {
+    millis as f64 / 1000.0
 }
 
 /// Render the traffic counters (shared by `serve-remote` and `proxy`).
@@ -404,23 +464,26 @@ pub fn render_traffic(text: &mut PrometheusText, traffic: &TrafficStatus) {
         "Requests in flight.",
         traffic.active_requests as f64,
     );
-    text.single(
-        "request_duration_milliseconds_total",
-        MetricKind::Counter,
-        "Summed latency of the completed proxied requests, in milliseconds.",
-        traffic.request_duration_ms_total as f64,
+    // Base units (seconds) as the Prometheus naming practice asks
+    // (https://prometheus.io/docs/practices/naming/#base-units); the status
+    // documents keep their integer milliseconds.
+    text.summary(
+        "request_duration_seconds",
+        "Latency of the completed proxied requests, in seconds (sum and count).",
+        millis_to_seconds(traffic.request_duration_ms_total),
+        traffic.requests_succeeded + traffic.requests_failed,
     );
     text.single(
-        "credential_wait_milliseconds_total",
+        "credential_wait_seconds_total",
         MetricKind::Counter,
-        "Summed proxy-attributable credential-rotation wait, in milliseconds.",
-        traffic.credential_wait_ms_total as f64,
+        "Summed proxy-attributable credential-rotation wait, in seconds.",
+        millis_to_seconds(traffic.credential_wait_ms_total),
     );
     text.single(
-        "rate_limit_wait_milliseconds_total",
+        "rate_limit_wait_seconds_total",
         MetricKind::Counter,
-        "Summed proxy-attributable rate-limit wait, in milliseconds.",
-        traffic.rate_limit_wait_ms_total as f64,
+        "Summed proxy-attributable rate-limit wait, in seconds.",
+        millis_to_seconds(traffic.rate_limit_wait_ms_total),
     );
 }
 
@@ -535,9 +598,9 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         status.sessions.live_tokens as f64,
     );
     text.single(
-        "open_connections",
+        "live_connections",
         MetricKind::Gauge,
-        "Authenticated connections open now (tunnels included).",
+        "Authenticated connections open now, holding the live device tokens (tunnels included).",
         status.sessions.open_connections as f64,
     );
     text.single(
@@ -551,6 +614,36 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         MetricKind::Gauge,
         "Agent versions demoted to substitution after a switch they did not adopt.",
         status.switching.not_adopted.len() as f64,
+    );
+    text.family(
+        "account_switches_total",
+        MetricKind::Counter,
+        "Capture sessions moved to another account, by session agent and reason.",
+        status.switching.switches.iter().map(|switch| {
+            (
+                vec![
+                    ("agent", switch.agent.clone()),
+                    ("reason", switch.reason.clone()),
+                ],
+                switch.count as f64,
+            )
+        }),
+    );
+    text.family(
+        "switch_shim_outcomes_total",
+        MetricKind::Counter,
+        "How the switch coordinator answered switches and whether agents adopted them, by session \
+         agent, outcome and substitution reason (empty unless substituted).",
+        status.switching.shim_outcomes.iter().map(|outcome| {
+            (
+                vec![
+                    ("agent", outcome.agent.clone()),
+                    ("outcome", outcome.outcome.clone()),
+                    ("reason", outcome.reason.clone().unwrap_or_default()),
+                ],
+                outcome.count as f64,
+            )
+        }),
     );
 
     let ingest: Vec<Sample<'_>> = status
@@ -646,6 +739,25 @@ mod tests {
             switching: SwitchingStatus {
                 attached_shims: 0,
                 not_adopted: Vec::new(),
+                switches: vec![SwitchCount {
+                    agent: "goose".to_string(),
+                    reason: "rate_limit".to_string(),
+                    count: 2,
+                }],
+                shim_outcomes: vec![
+                    ShimOutcomeCount {
+                        agent: "goose".to_string(),
+                        outcome: "adopted".to_string(),
+                        reason: None,
+                        count: 1,
+                    },
+                    ShimOutcomeCount {
+                        agent: "goose".to_string(),
+                        outcome: "substituted".to_string(),
+                        reason: Some("no_shim".to_string()),
+                        count: 1,
+                    },
+                ],
             },
             ingest: Some(IngestSnapshot {
                 buffered: 4,
@@ -663,9 +775,14 @@ mod tests {
             "ah_llm_proxy_requests_total{outcome=\"success\"} 2",
             "ah_llm_proxy_requests_total{outcome=\"failure\"} 1",
             "ah_llm_proxy_active_requests 1",
-            "ah_llm_proxy_request_duration_milliseconds_total 120",
-            "ah_llm_proxy_credential_wait_milliseconds_total 5",
-            "ah_llm_proxy_rate_limit_wait_milliseconds_total 7",
+            "ah_llm_proxy_request_duration_seconds_sum 0.12",
+            "ah_llm_proxy_request_duration_seconds_count 3",
+            "ah_llm_proxy_credential_wait_seconds_total 0.005",
+            "ah_llm_proxy_rate_limit_wait_seconds_total 0.007",
+            "ah_llm_proxy_live_connections 3",
+            "ah_llm_proxy_account_switches_total{agent=\"goose\",reason=\"rate_limit\"} 2",
+            "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"adopted\",reason=\"\"} 1",
+            "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"substituted\",reason=\"no_shim\"} 1",
             "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
             "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
             "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",

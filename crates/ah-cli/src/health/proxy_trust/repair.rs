@@ -41,7 +41,7 @@ use super::system_trust::{
 use super::{
     CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect_with, pem_to_der, server_report,
 };
-use ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME;
+use ah_proxy_ca_custody::{BuildPartition, CA_KEY_CREDENTIAL_NAME};
 use llm_api_proxy::remote::ca;
 use llm_api_proxy::remote::{CredentialEvidence, KeyLocation};
 
@@ -510,14 +510,24 @@ impl Run<'_> {
             // "Always Allow" adds it to the item's access list and partition
             // list; the item is then re-created as this build's, which a
             // build outside the partition list could not delete.
+            // A team-signed build re-creates the item in its team's
+            // partition, which later builds of the team share: this is the
+            // last approval. An ad-hoc build binds it to itself alone.
+            let readers = match &state.build_partition {
+                Some(BuildPartition::Team(team)) => format!(
+                    "this build of ah and later builds signed by the Apple team {team} may read \
+                     it without a prompt"
+                ),
+                _ => "this installation's ah may read it without a prompt".to_string(),
+            };
             self.propose(
                 state.role,
                 sha.as_deref(),
                 Action::RestrictKeyAccess,
                 &format!(
-                    "Re-create the Keychain item of {} {} so that this installation's ah may \
-                     read it without a prompt. macOS first asks you to allow this build of ah to \
-                     read the old item: choose \"Always Allow\".",
+                    "Re-create the Keychain item of {} {} so that {readers}. macOS first asks \
+                     you to allow this build of ah to read the old item: choose \"Always \
+                     Allow\".",
                     state.role.describe(),
                     short(sha.as_deref())
                 ),

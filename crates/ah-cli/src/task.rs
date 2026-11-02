@@ -1368,6 +1368,7 @@ impl TaskCreateArgs {
             branch: None,
             final_message: None,
             priority: Some(detach_priority),
+            description: None,
         };
         crate::detach::run_detachable(
             work,

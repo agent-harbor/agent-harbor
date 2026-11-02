@@ -33,12 +33,23 @@ use tracing::{debug, trace, warn};
 const DELIVERY_OPERATION_ID_FIELD: &str = "_ah_delivery_operation_id";
 const DELIVERY_EVENT_INDEX_FIELD: &str = "_ah_delivery_event_index";
 
+/// The most `events.ahr` writers one registry keeps open at once
+/// (Auto-Daemonization.md § "Event writer lifetime").
+///
+/// Each cached writer holds one descriptor. Sessions release theirs when they
+/// end ([`AhrEventWriterRegistry::finalize_session`]); the cap bounds the
+/// sessions that never do (abandoned, or whose terminal status was lost), so
+/// a long-running daemon or hub cannot run into `RLIMIT_NOFILE`. A writer is
+/// reopened in append mode on its session's next write, so the cap only costs
+/// a reopen for a session idle long enough to be evicted.
+pub const MAX_CACHED_WRITERS: usize = 64;
+
 /// Manages per-session AHR event writers.
 ///
 /// Thread-safe: uses interior mutability so it can be shared across
 /// async tasks without holding the session store's write lock.
 pub struct AhrEventWriterRegistry {
-    writers: Mutex<HashMap<String, CachedWriter>>,
+    writers: Mutex<WriterCache>,
     recordings_dir: PathBuf,
     policy: EventStoragePolicy,
     #[cfg(feature = "test-support")]
@@ -56,6 +67,25 @@ pub struct AhrEventWriterRegistry {
 struct CachedWriter {
     writer: Arc<Mutex<AhrWriter>>,
     file: FileIdentity,
+    /// [`WriterCache::clock`] at this writer's last use: the eviction order.
+    last_used: u64,
+}
+
+/// The open writers, bounded by [`MAX_CACHED_WRITERS`] in least-recently-used
+/// order.
+#[derive(Default)]
+struct WriterCache {
+    map: HashMap<String, CachedWriter>,
+    /// Ticks once per use of any writer. A logical clock rather than
+    /// `Instant`, so the order is total and never ties.
+    clock: u64,
+}
+
+impl WriterCache {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
 }
 
 /// The identity of the file at a path, compared on every write through a
@@ -144,7 +174,7 @@ impl AhrEventWriterRegistry {
     /// Writers are lazily created on first use for each session.
     pub fn new(recordings_dir: PathBuf, policy: EventStoragePolicy) -> Self {
         Self {
-            writers: Mutex::new(HashMap::new()),
+            writers: Mutex::new(WriterCache::default()),
             recordings_dir,
             policy,
             #[cfg(feature = "test-support")]
@@ -190,12 +220,14 @@ impl AhrEventWriterRegistry {
 
         let events_path = self.recordings_dir.join(session_id).join("events.ahr");
 
-        if let Some(cached) = writers.get(session_id) {
+        let now = writers.tick();
+        if let Some(cached) = writers.map.get_mut(session_id) {
             // Any failure to identify the current file (it is gone, or cannot
             // be opened) counts as a replacement: the reopen below then either
             // succeeds on the current file or reports why it cannot.
             let current = FileIdentity::of(&events_path).ok();
             if current.as_ref() == Some(&cached.file) {
+                cached.last_used = now;
                 return Ok(Arc::clone(&cached.writer));
             }
             debug!(
@@ -205,8 +237,12 @@ impl AhrEventWriterRegistry {
             );
             // Dropping the stale writer flushes its buffered records into the
             // file it opened, never into the current one.
-            writers.remove(session_id);
+            writers.map.remove(session_id);
         }
+
+        // Make room before opening, so the cache never holds more than the
+        // cap (Auto-Daemonization.md § "Event writer lifetime").
+        self.evict_least_recently_used(&mut writers);
 
         debug!(
             session_id = %session_id,
@@ -235,11 +271,12 @@ impl AhrEventWriterRegistry {
         })?;
 
         let writer = Arc::new(Mutex::new(writer));
-        writers.insert(
+        writers.map.insert(
             session_id.to_string(),
             CachedWriter {
                 writer: Arc::clone(&writer),
                 file,
+                last_used: now,
             },
         );
         Ok(writer)
@@ -621,7 +658,7 @@ impl AhrEventWriterRegistry {
     /// that holds the events lock.
     fn flush_session_locked(&self, session_id: &str) {
         if let Ok(writers) = self.writers.lock() {
-            if let Some(cached) = writers.get(session_id) {
+            if let Some(cached) = writers.map.get(session_id) {
                 if let Ok(mut w) = cached.writer.lock() {
                     if let Err(e) = w.flush_current_block() {
                         warn!(session_id = %session_id, error = %e, "Failed to flush AHR writer");
@@ -648,13 +685,14 @@ impl AhrEventWriterRegistry {
         // Checked before locking, which would create the session's directory:
         // a read never creates anything. A writer that has not flushed its
         // first block has not created the file yet either.
-        let has_writer = self.writers.lock().is_ok_and(|writers| writers.contains_key(session_id));
+        let has_writer =
+            self.writers.lock().is_ok_and(|writers| writers.map.contains_key(session_id));
         if !has_writer && !events_ahr_path(&self.recordings_dir, session_id).exists() {
             return Ok(None);
         }
         let _file_lock = self.lock_session_events(session_id)?;
         if let Ok(writers) = self.writers.lock() {
-            if let Some(cached) = writers.get(session_id) {
+            if let Some(cached) = writers.map.get(session_id) {
                 if let Ok(mut writer) = cached.writer.lock() {
                     writer.flush_current_block().with_context(|| {
                         format!("flushing the AHR writer of session {session_id}")
@@ -695,6 +733,7 @@ impl AhrEventWriterRegistry {
             .writers
             .lock()
             .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?
+            .map
             .remove(session_id);
         drop(removed);
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
@@ -711,24 +750,129 @@ impl AhrEventWriterRegistry {
         }
     }
 
-    /// Remove and finalize the writer for a session (e.g., when session completes).
+    /// Flush and close a session's cached writer, releasing its `events.ahr`
+    /// descriptor (Auto-Daemonization.md § "Event writer lifetime").
+    ///
+    /// Called when the session ends: its recording is finalized, it records a
+    /// terminal status, or its recorder's connection closes. Closing seals
+    /// nothing: a later write (a post-completion status transition, a
+    /// recorder reconnecting) reopens the file in append mode after the
+    /// records already in it. A session with no cached writer is left alone
+    /// without taking its events lock, which would create its directory. Not
+    /// gated on the storage policy, because [`Self::write_raw_record`] caches
+    /// writers whatever the policy says.
     pub fn finalize_session(&self, session_id: &str) {
-        if !self.policy.writes_to_ahr() {
+        if !self.has_cached_writer(session_id) {
             return;
         }
         let Ok(_file_lock) = self.lock_session_events(session_id) else {
             warn!(session_id = %session_id, "Failed to lock AHR events for finalization");
             return;
         };
-        if let Ok(mut writers) = self.writers.lock() {
-            if let Some(cached) = writers.remove(session_id) {
-                // Drop the Arc<Mutex<AhrWriter>>. If this is the last reference,
-                // the AhrWriter's Drop impl will flush remaining records.
-                drop(cached);
-                debug!(session_id = %session_id, "Finalized AHR events writer");
+        self.finalize_session_locked(session_id);
+    }
+
+    /// Whether a writer for `session_id` is cached.
+    fn has_cached_writer(&self, session_id: &str) -> bool {
+        self.writers.lock().is_ok_and(|writers| writers.map.contains_key(session_id))
+    }
+
+    /// [`Self::finalize_session`] for a caller that holds the events lock.
+    fn finalize_session_locked(&self, session_id: &str) {
+        let removed = match self.writers.lock() {
+            Ok(mut writers) => writers.map.remove(session_id),
+            Err(error) => {
+                warn!(session_id = %session_id, error = %error, "AHR writer registry lock poisoned");
+                return;
             }
+        };
+        if let Some(cached) = removed {
+            close_cached_writer(session_id, cached);
+            debug!(session_id = %session_id, "Finalized AHR events writer");
         }
     }
+
+    /// Evict least-recently-used writers until the cache has room for one
+    /// more under [`MAX_CACHED_WRITERS`].
+    ///
+    /// The caller holds the registry mutex and the events lock of the session
+    /// it is about to open, never of the ones evicted here. A writer is
+    /// evicted only while its own session's events lock can be taken without
+    /// waiting: it is flushed and closed under that lock, so no record is
+    /// lost and no block lands in the middle of another writer's append (in
+    /// this process or another sharing the recordings directory). A writer
+    /// whose session is mid-write holds that lock and is skipped; waiting for
+    /// it here, with the registry mutex held, could deadlock. When every
+    /// older writer is busy the cache briefly exceeds the cap, and the next
+    /// open evicts again.
+    fn evict_least_recently_used(&self, writers: &mut WriterCache) {
+        if writers.map.len() < MAX_CACHED_WRITERS {
+            return;
+        }
+        let mut candidates: Vec<(u64, String)> = writers
+            .map
+            .iter()
+            .map(|(session_id, cached)| (cached.last_used, session_id.clone()))
+            .collect();
+        candidates.sort_unstable();
+        for (_, session_id) in candidates {
+            if writers.map.len() < MAX_CACHED_WRITERS {
+                return;
+            }
+            let lock_path = self.recordings_dir.join(&session_id).join("events.ahr.lock");
+            let lock = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(lock) => Some(lock),
+                // The session's directory is gone (its recording was removed):
+                // the writer's file is unlinked, nothing can append to it any
+                // more, and there is no lock left to coordinate on.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    debug!(
+                        session_id = %session_id,
+                        error = %error,
+                        "Cannot open the AHR events lock of an eviction candidate; keeping it"
+                    );
+                    continue;
+                }
+            };
+            if let Some(lock) = lock.as_ref() {
+                if FileExt::try_lock_exclusive(lock).is_err() {
+                    continue;
+                }
+            }
+            if let Some(cached) = writers.map.remove(&session_id) {
+                close_cached_writer(&session_id, cached);
+                debug!(session_id = %session_id, "Evicted idle AHR events writer");
+            }
+            // Closing the lock's descriptor releases it, after the writer is
+            // closed.
+            drop(lock);
+        }
+        if writers.map.len() < MAX_CACHED_WRITERS {
+            return;
+        }
+        debug!(
+            cached = writers.map.len(),
+            cap = MAX_CACHED_WRITERS,
+            "Every AHR events writer older than the new one is busy; the cache is over its cap"
+        );
+    }
+}
+
+/// Flush a writer removed from the cache and close it, for a caller that
+/// holds its session's events lock.
+///
+/// The explicit flush reports a failure; dropping the writer then closes its
+/// descriptor (its `Drop` retries a failed flush and syncs the file). Only the
+/// cache held the writer outside a write, and every write holds the events
+/// lock the caller holds, so this is the last reference.
+fn close_cached_writer(session_id: &str, cached: CachedWriter) {
+    if let Ok(mut writer) = cached.writer.lock() {
+        if let Err(error) = writer.flush_current_block() {
+            warn!(session_id = %session_id, error = %error, "Failed to flush AHR writer before closing it");
+        }
+    }
+    drop(cached);
 }
 
 /// A session's events lock, held by [`AhrEventWriterRegistry::lock_session`]
@@ -758,6 +902,11 @@ impl SessionEventsGuard {
     /// [`AhrEventWriterRegistry::truncate_session`] under this guard.
     pub fn truncate(&self) -> Result<()> {
         self.registry.truncate_session_locked(&self.session_id)
+    }
+
+    /// [`AhrEventWriterRegistry::finalize_session`] under this guard.
+    pub fn finalize(&self) {
+        self.registry.finalize_session_locked(&self.session_id);
     }
 }
 
@@ -1556,6 +1705,132 @@ mod tests {
             vec!["new upload".to_string()],
             "the record after the truncation is in the new file"
         );
+    }
+
+    /// The descriptors this process holds open on an `events.ahr` under
+    /// `root`, read from `/proc/self/fd`: the observable the fleet-hub leak
+    /// was measured with (each cached writer keeps one open).
+    #[cfg(target_os = "linux")]
+    fn open_events_ahr_descriptors(root: &Path) -> usize {
+        let root = root.canonicalize().expect("canonicalize the recordings root");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .flatten()
+            .filter(|entry| {
+                std::fs::read_link(entry.path()).is_ok_and(|target| {
+                    target.starts_with(&root)
+                        && target.file_name() == Some(std::ffi::OsStr::new("events.ahr"))
+                })
+            })
+            .count()
+    }
+
+    fn log_messages(path: &Path) -> Vec<String> {
+        reconstruct_session_events(path)
+            .expect("read the recording")
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::Log(log) => Some(String::from_utf8_lossy(&log.message).into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn log_event(message: &str, ts: u64) -> SessionEvent {
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            message.to_string(),
+            None,
+            ts,
+        )
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": the registry keeps
+    /// at most `MAX_CACHED_WRITERS` writers open, so sessions that are never
+    /// finalized (abandoned, or whose terminal status never arrived) cannot
+    /// accumulate `events.ahr` descriptors until `RLIMIT_NOFILE`. Eviction
+    /// loses no record, and an evicted session's next write reopens its file
+    /// in append mode after what it already holds.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_writer_cache_is_bounded_and_eviction_loses_no_record() {
+        let mut log = FailureLog::new("writer-cache-bounded");
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let sessions = MAX_CACHED_WRITERS * 3;
+        for index in 0..sessions {
+            let session_id = format!("abandoned-{index}");
+            registry
+                .write_event(&session_id, &log_event(&format!("first {index}"), 1), 0)
+                .expect("write the first event");
+        }
+        let cached = registry.writers.lock().expect("registry lock").map.len();
+        let _ = writeln!(log.file, "sessions={sessions} cached={cached}");
+        assert!(
+            cached <= MAX_CACHED_WRITERS,
+            "{cached} writers cached for {sessions} sessions; the cap is {MAX_CACHED_WRITERS}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let open = open_events_ahr_descriptors(tmp.path());
+            let _ = writeln!(log.file, "open_events_ahr_descriptors={open}");
+            assert!(
+                open <= MAX_CACHED_WRITERS,
+                "{open} events.ahr descriptors open for {sessions} sessions; the cap is \
+                 {MAX_CACHED_WRITERS}"
+            );
+        }
+
+        // The first session was evicted long ago: a later write reopens it and
+        // appends after the record it already holds.
+        registry
+            .write_event("abandoned-0", &log_event("second 0", 2), 1)
+            .expect("write to an evicted session");
+        registry.finalize_session("abandoned-0");
+        for index in 0..sessions {
+            let session_id = format!("abandoned-{index}");
+            let messages = log_messages(&events_ahr_path(tmp.path(), &session_id));
+            let mut expected = vec![format!("first {index}")];
+            if index == 0 {
+                expected.push("second 0".to_string());
+            }
+            let _ = writeln!(log.file, "{session_id}: {messages:?}");
+            assert_eq!(
+                messages, expected,
+                "{session_id} lost or duplicated a record"
+            );
+        }
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": finalizing a
+    /// session closes its `events.ahr`, and an event that arrives afterwards
+    /// (a post-completion status transition) still lands after the earlier
+    /// records, in a file every reader decodes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn finalize_closes_the_writer_and_a_later_write_appends() {
+        let mut log = FailureLog::new("finalize-then-append");
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        registry
+            .write_event("done", &log_event("before", 1), 0)
+            .expect("write before finalize");
+        registry.finalize_session("done");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            open_events_ahr_descriptors(tmp.path()),
+            0,
+            "a finalized session keeps no events.ahr descriptor"
+        );
+        registry
+            .write_event("done", &log_event("after", 2), 1)
+            .expect("write after finalize");
+        registry.finalize_session("done");
+        let messages = log_messages(&events_ahr_path(tmp.path(), "done"));
+        let _ = writeln!(log.file, "messages={messages:?}");
+        assert_eq!(messages, vec!["before".to_string(), "after".to_string()]);
     }
 
     #[test]

@@ -1750,6 +1750,8 @@ async fn record_vm_session_state(
                         .and_then(|selection| selection.fallback_reason.clone()),
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),

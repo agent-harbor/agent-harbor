@@ -53,6 +53,13 @@
 //! Shim channels are attached per capture session by the transport that
 //! carries them ([`SwitchCoordinator::attach`]; the device relay in remote
 //! mode). A session without one is substituted.
+//!
+//! The coordinator also keeps the switching counters of the admin surface
+//! (`specs/Remote-LLM-Proxy.md` § Switching counters): every switch runtime
+//! switching makes ([`SwitchCoordinator::record_switch`], by [`SwitchReason`])
+//! and every answer and verdict of its own ([`ShimOutcome`]), keyed by the
+//! session's agent and closed enums only, so their label sets are bounded and
+//! carry no account, session or device.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -96,7 +103,7 @@ pub(crate) enum SwitchAnswer {
 }
 
 /// Why a request that met a switch is served by substitution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum SubstituteReason {
     /// The session has no shim channel.
     NoShim,
@@ -143,6 +150,104 @@ impl SubstituteReason {
             Self::ShimChannel => "shim_channel_failed",
         }
     }
+}
+
+/// Why runtime switching moved a session to another account: the `reason`
+/// of its `account_switched` event and of the switch counter
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters). A closed set, so a
+/// metric labelled by it has a bounded number of series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SwitchReason {
+    /// A request met a time-bounded limit and an alternate was permitted.
+    RateLimit,
+    /// The limit book already held the account limited: moved before
+    /// anything was sent (decision Q94).
+    KnownLimited,
+    /// The account is unhealthy (decision Q95): moved before sending, or on
+    /// its `401`.
+    AccountUnhealthy,
+    /// Another account fault.
+    AuthFailure,
+}
+
+impl SwitchReason {
+    /// The event's and the metric label's spelling.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::KnownLimited => "known_limited",
+            Self::AccountUnhealthy => "account_unhealthy",
+            Self::AuthFailure => "auth_failure",
+        }
+    }
+}
+
+/// What the coordinator did with a switch, or saw after it: the `outcome`
+/// (and, for a substitution, the `reason`) of the shim outcome counter
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ShimOutcome {
+    /// The shim acknowledged an M1 or M1′ order; the pending request got the
+    /// agent's retryable answer or the `401`.
+    Ordered,
+    /// Another pending request met the same acknowledged switch and was
+    /// answered the same way, without a new order.
+    Answered,
+    /// The request was served by substitution, for this reason.
+    Substituted(SubstituteReason),
+    /// The first request judged after an order carried the new identity.
+    Adopted,
+    /// It carried another identity; the agent version was demoted.
+    NotAdopted,
+}
+
+impl ShimOutcome {
+    /// The `outcome` label.
+    pub(crate) fn outcome(self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered",
+            Self::Answered => "answered",
+            Self::Substituted(_) => "substituted",
+            Self::Adopted => "adopted",
+            Self::NotAdopted => "not_adopted",
+        }
+    }
+
+    /// The substitution reason of a substitution, `None` otherwise.
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Substituted(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The outcome of a coordinator answer.
+    fn of_answer(answer: &SwitchAnswer) -> Self {
+        match answer {
+            SwitchAnswer::Retryable(_) | SwitchAnswer::CredentialError(_) => Self::Ordered,
+            SwitchAnswer::Reanswer { .. } => Self::Answered,
+            SwitchAnswer::Substitute(reason) => Self::Substituted(*reason),
+        }
+    }
+}
+
+/// The switching counters: monotonic, in memory, since the process started.
+/// Keyed by the session's agent and closed enums only, never by an account,
+/// a capture session or a device.
+#[derive(Debug, Default)]
+struct SwitchCounters {
+    switches: std::collections::BTreeMap<(&'static str, SwitchReason), u64>,
+    outcomes: std::collections::BTreeMap<(&'static str, ShimOutcome), u64>,
+}
+
+/// A snapshot of the switching counters, sorted by agent then key; only the
+/// keys counted at least once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SwitchCounts {
+    /// `(session agent, reason) -> switches`.
+    pub(crate) switches: Vec<(&'static str, SwitchReason, u64)>,
+    /// `(session agent, outcome) -> count`.
+    pub(crate) outcomes: Vec<(&'static str, ShimOutcome, u64)>,
 }
 
 /// Whether the agent adopted an ordered switch.
@@ -204,13 +309,14 @@ struct ShimAttachment {
     order_turn: tokio::sync::Mutex<()>,
 }
 
-/// The coordinator: the attached shims and the agent versions that did not
-/// adopt a switch.
+/// The coordinator: the attached shims, the agent versions that did not
+/// adopt a switch, and the switching counters.
 pub(crate) struct SwitchCoordinator {
     table: &'static StrategyTable,
     deadline: Duration,
     shims: std::sync::Mutex<HashMap<String, Arc<ShimAttachment>>>,
     not_adopted: std::sync::Mutex<HashSet<(AgentSoftware, String)>>,
+    counters: std::sync::Mutex<SwitchCounters>,
 }
 
 impl Default for SwitchCoordinator {
@@ -238,6 +344,42 @@ impl SwitchCoordinator {
             deadline,
             shims: std::sync::Mutex::default(),
             not_adopted: std::sync::Mutex::default(),
+            counters: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Count one session of `agent` moved to another account for `reason`
+    /// (its `account_switched` event).
+    pub(crate) fn record_switch(&self, agent: AgentSoftware, reason: SwitchReason) {
+        *lock(&self.counters).switches.entry((agent.cli_arg(), reason)).or_default() += 1;
+    }
+
+    /// Count one shim outcome of a session of `agent`.
+    fn record_outcome(&self, agent: AgentSoftware, outcome: ShimOutcome) {
+        *lock(&self.counters).outcomes.entry((agent.cli_arg(), outcome)).or_default() += 1;
+    }
+
+    /// A switched session of `agent` has no shim: it is substituted without
+    /// asking the coordinator anything ([`Self::on_switch`] would answer the
+    /// same), and counted as such.
+    pub(crate) fn substitute_without_shim(&self, agent: AgentSoftware) {
+        self.record_outcome(agent, ShimOutcome::Substituted(SubstituteReason::NoShim));
+    }
+
+    /// The switching counters now.
+    pub(crate) fn counts(&self) -> SwitchCounts {
+        let counters = lock(&self.counters);
+        SwitchCounts {
+            switches: counters
+                .switches
+                .iter()
+                .map(|(&(agent, reason), &count)| (agent, reason, count))
+                .collect(),
+            outcomes: counters
+                .outcomes
+                .iter()
+                .map(|(&(agent, outcome), &count)| (agent, outcome, count))
+                .collect(),
         }
     }
 
@@ -302,7 +444,25 @@ impl SwitchCoordinator {
     /// placeholder login is `to_placeholder`, by a fault to a pending
     /// request whose [`retry_fingerprint`] is `retry_of`: decide how that
     /// request is answered, ordering the shim as the agent's strategy says.
+    /// Every answer is counted as a shim outcome.
     pub(crate) async fn on_switch(
+        &self,
+        session: &str,
+        agent: AgentSoftware,
+        to_account: &str,
+        to_placeholder: Option<&PlaceholderDescriptor>,
+        retry_of: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> SwitchAnswer {
+        let answer = self
+            .decide_switch(session, agent, to_account, to_placeholder, retry_of, now)
+            .await;
+        self.record_outcome(agent, ShimOutcome::of_answer(&answer));
+        answer
+    }
+
+    /// [`Self::on_switch`]'s decision, uncounted.
+    async fn decide_switch(
         &self,
         session: &str,
         agent: AgentSoftware,
@@ -496,10 +656,11 @@ impl SwitchCoordinator {
         let account = expected.account.clone();
         *pending = None;
         drop(pending);
+        let endpoint = shim.channel.endpoint();
         if adopted {
+            self.record_outcome(endpoint.agent, ShimOutcome::Adopted);
             return Some(Adoption::Adopted { account });
         }
-        let endpoint = shim.channel.endpoint();
         let version = endpoint.version.clone().unwrap_or_default();
         tracing::warn!(
             capture_session_id = %session,
@@ -509,6 +670,7 @@ impl SwitchCoordinator {
              until it is measured again"
         );
         lock(&self.not_adopted).insert((endpoint.agent, version.clone()));
+        self.record_outcome(endpoint.agent, ShimOutcome::NotAdopted);
         Some(Adoption::NotAdopted { account, version })
     }
 }
@@ -670,6 +832,15 @@ mod tests {
             coordinator.observe_request(SESSION, &headers("acct-b"), b"{}"),
             None
         );
+        // The order and its verdict are counted once each, under the
+        // session's agent.
+        assert_eq!(
+            coordinator.counts().outcomes,
+            vec![
+                ("opencode", ShimOutcome::Ordered, 1),
+                ("opencode", ShimOutcome::Adopted, 1),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -717,6 +888,66 @@ mod tests {
             SwitchAnswer::Substitute(SubstituteReason::NotAdoptedBefore)
         );
         assert_eq!(std::fs::read(&tokens).expect("tokens"), before);
+        assert_eq!(
+            coordinator.counts().outcomes,
+            vec![
+                ("goose", ShimOutcome::Ordered, 1),
+                (
+                    "goose",
+                    ShimOutcome::Substituted(SubstituteReason::NotAdoptedBefore),
+                    1
+                ),
+                ("goose", ShimOutcome::NotAdopted, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn switches_and_unshimmed_substitutions_are_counted_per_agent_and_reason() {
+        let coordinator = SwitchCoordinator::default();
+        assert_eq!(coordinator.counts(), SwitchCounts::default());
+        coordinator.record_switch(AgentSoftware::Goose, SwitchReason::RateLimit);
+        coordinator.record_switch(AgentSoftware::Goose, SwitchReason::RateLimit);
+        coordinator.record_switch(AgentSoftware::Claude, SwitchReason::AccountUnhealthy);
+        coordinator.record_switch(AgentSoftware::Goose, SwitchReason::KnownLimited);
+        coordinator.substitute_without_shim(AgentSoftware::Goose);
+        let counts = coordinator.counts();
+        assert_eq!(
+            counts.switches,
+            vec![
+                ("claude", SwitchReason::AccountUnhealthy, 1),
+                ("goose", SwitchReason::RateLimit, 2),
+                ("goose", SwitchReason::KnownLimited, 1),
+            ]
+        );
+        assert_eq!(
+            counts.outcomes,
+            vec![(
+                "goose",
+                ShimOutcome::Substituted(SubstituteReason::NoShim),
+                1
+            )]
+        );
+        let (_, outcome, _) = counts.outcomes[0];
+        assert_eq!(outcome.outcome(), "substituted");
+        assert_eq!(outcome.reason(), Some("no_shim"));
+        assert_eq!(ShimOutcome::Adopted.reason(), None);
+        // The event spellings the switch counter shares.
+        assert_eq!(
+            [
+                SwitchReason::RateLimit,
+                SwitchReason::KnownLimited,
+                SwitchReason::AccountUnhealthy,
+                SwitchReason::AuthFailure,
+            ]
+            .map(SwitchReason::as_str),
+            [
+                "rate_limit",
+                "known_limited",
+                "account_unhealthy",
+                "auth_failure"
+            ]
+        );
     }
 
     fn claude_placeholder() -> PlaceholderDescriptor {
@@ -954,6 +1185,15 @@ mod tests {
                 })
                 .count();
             assert_eq!((ordered, reanswered), (1, 1), "{agent:?}: {answers:?}");
+            // The second answer is counted apart from the order.
+            assert_eq!(
+                coordinator.counts().outcomes,
+                vec![
+                    (agent.cli_arg(), ShimOutcome::Ordered, 1),
+                    (agent.cli_arg(), ShimOutcome::Answered, 1),
+                ],
+                "{agent:?}"
+            );
             let token = written_token(agent, &root.path().join(file));
             // One write: the second request reused the first's.
             assert_eq!(

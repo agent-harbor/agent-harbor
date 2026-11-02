@@ -132,6 +132,14 @@ COMMON OPTIONS
   --executor <ID>         Run on this executor (as `ah executor list` names it)
   --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
                            repeatable; needs a server
+  --description <TEXT>    One-line description of the session (at most 200
+                           characters, no control characters), shown by
+                           `ah session list` and `show` here and on the servers
+                           this machine's daemon registers the session with,
+                           where it identifies the session in place of the
+                           working directory they never learn
+                           ([session.md](session.md#ah-session-new)). None by
+                           default; nothing derives one.
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is

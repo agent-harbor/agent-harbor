@@ -285,6 +285,16 @@ File-backed logging is bounded and private by default:
 - Size is checked continuously while a process is running, not only at startup.
 - Regular active and rotated files are created and repaired to mode `0600` on
   Unix. File creation does not inherit a permissive umask.
+- The retention passes run when a writer opens the log and whenever it
+  rotates, not on every record: rotation repairs every file it keeps to
+  `0600` and removes rotations beyond the retained count (which another
+  process configured with a larger count may have left). A record that does
+  not rotate repairs only the active file it is appended to, and still runs
+  the per-write checks below (directory and lock revalidation under the lock,
+  the descriptor-relative open of the active file). A rotation loosened or
+  planted by another local user is therefore repaired at the next rotation,
+  not at the next record; the log-writer thread does not scan the directory
+  and re-chmod every retained file once per log line.
 - Symlink and multiply linked active, rotation, and lock paths are rejected.
   On Unix, every log-directory component is opened or created relative to a
   trusted directory descriptor and is never followed implicitly as a symlink;

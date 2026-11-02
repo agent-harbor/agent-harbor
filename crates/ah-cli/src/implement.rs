@@ -336,6 +336,7 @@ impl ImplementArgs {
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
+            description: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(repo_root, config, ah_lib))
             .await

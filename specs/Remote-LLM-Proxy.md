@@ -332,8 +332,9 @@ authentication and the exposition writer), `crate::remote::observability`
 | `GET /.well-known/agent-harbor/metrics`, `GET /metrics` | as `--admin-auth` decides | well-known form only         | both forms                         |
 
 - **Liveness** answers `{"status":"ok", ...}`; on `serve-remote` it also
-  carries the CA's `sha256` and `not_after`, which `proxy-ca.json` already
-  publishes. Nothing else is public.
+  carries the CA's `sha256` and `not_after` (as `ca.sha256` and
+  `ca.not_after`, the names `proxy-ca.json` already publishes them under).
+  Nothing else is public.
 - **Status** answers the inner state as JSON (below).
 - **Metrics** answers the same state in the Prometheus text exposition format
   0.0.4 (`Content-Type: text/plain; version=0.0.4; charset=utf-8`,
@@ -388,6 +389,13 @@ mode: `--admin-listen` with the surface disabled is a start failure. The
 routes are served on the main listener too whenever the mode is not
 `disabled`.
 
+`--admin-listen` with `--admin-auth none` is the unauthenticated scrape
+target that a Prometheus server scraping plain HTTP without credentials
+needs: `GET /metrics` and `GET /health` on that socket answer without a
+token. There is no separate metrics-only listener flag; a scraper that can
+present a bearer token uses `token-file` or `token-hashes` on the same
+socket instead.
+
 ### The `serve-remote` status document
 
 | Field       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -396,8 +404,59 @@ routes are served on the main listener too whenever the mode is not
 | `traffic`   | Completed upstream exchanges (`requests_total`, by outcome), authenticated listener requests in flight (an open tunnel counts while open), summed latency, credential-rotation and rate-limit wait (ms)                                                                                                                                                                                                                    |
 | `sessions`  | Open, unexpired capture sessions; the live load per (session agent, account) within `LIVE_SESSION_WINDOW`; distinct live device tokens and the authenticated connections holding them (counted, never listed); attached credential shims                                                                                                                                                                                   |
 | `accounts`  | Per account the proxy holds state about: health (`healthy`/`suspect`/`unhealthy`, decision Q95) with the latest episode's `failure_class`, `failures` and `second_channel`; `limited_until_ms` from the `LimitBook`; live sessions (mapped to the account itself, Q39); the latest reading of each limit window (`window_kind`, `scope`, `status`, `utilization` = used share as a ratio, `reset_at_ms`, `observed_at_ms`) |
-| `switching` | Attached shims and the `(agent, version)` pairs demoted to substitution (`not_adopted`)                                                                                                                                                                                                                                                                                                                                    |
+| `switching` | Attached shims; the `(agent, version)` pairs demoted to substitution (`not_adopted`); `switches`, the sessions moved to another account, per (session agent, `reason`); `shim_outcomes`, how the switch coordinator answered those switches and what it saw after, per (session agent, `outcome`, `reason`) ([§ Switching counters](#switching-counters))                                                                  |
 | `ingest`    | With a server link, the limit reporter's buffer: `buffered`, `capacity`, `dropped`, `rejected`; `null` otherwise                                                                                                                                                                                                                                                                                                           |
+
+### Switching counters
+
+Runtime switching (`crate::remote::injection`) decides when a session moves
+to another account; the switch coordinator
+(`crate::remote::switch_coordinator`,
+[Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md))
+decides how the new account reaches the agent. The coordinator counts both,
+in memory, from the start of the process (a restart resets them, which
+Prometheus' `rate()` absorbs):
+
+- **Switches**, one per `account_switched` event a session records, by the
+  session's agent and the event's `reason`: `rate_limit` (a request met a
+  time-bounded limit), `known_limited` (moved before sending, decision Q94),
+  `account_unhealthy` (decision Q95, before sending or on a `401`) or
+  `auth_failure` (another account fault).
+- **Shim outcomes**, by the session's agent, an `outcome` and a `reason`:
+
+  | `outcome`     | Counted when                                                                                                                                     | `reason`                        |
+  | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
+  | `ordered`     | the shim acknowledged an M1 or M1′ order, and the pending request was answered with the agent's retryable status or the `401`                    | `""`                            |
+  | `answered`    | another request pending on the old account met the same acknowledged switch and was answered the same way, with no new order (`switch_answered`) | `""`                            |
+  | `substituted` | the request was served by substitution; a switched session without a shim is counted here too                                                    | the substitution reason (below) |
+  | `adopted`     | the first request judged after an order carried the new account's identity (`switch_adopted`)                                                    | `""`                            |
+  | `not_adopted` | it carried another identity, and the agent version was demoted (`switch_not_adopted`)                                                            | `""`                            |
+
+  The substitution reasons are those of the session's `switch_substituted`
+  events: `no_shim`, `shim_agent_mismatch`, `strategy_substitution`,
+  `switch_not_adopted_before`, `no_native_login`, `no_distinct_identity`,
+  `no_credential_error_shape`, `next_turn` (M2: the order was acknowledged,
+  the next turn carries the login), `shim_failed`, `shim_deadline` and
+  `shim_channel_failed`. `ordered` and `next_turn` less `adopted` and
+  `not_adopted` bound the switches still awaiting a verdict from above, not
+  exactly: an order replaced by a later one, or whose shim detached first,
+  is never judged, and a second request meeting an acknowledged M2 order is
+  counted `next_turn` again without a new order. A switch made
+  before anything was sent (`known_limited`, and `account_unhealthy` before
+  sending) sends the request with the new account directly and asks the
+  coordinator nothing, so it has no shim outcome; only a switch on a
+  request's fault (`rate_limit`, `auth_failure`, `account_unhealthy` on a
+  `401`) has exactly one of `ordered`, `answered` and `substituted` (and,
+  once an order is judged, `adopted` or `not_adopted`). The agent version is not a label: the demoted
+  versions are listed in `switching.not_adopted`, and a version label would
+  grow with every release.
+
+Every label value comes from a closed set (agent names and the reasons and
+outcomes above), so the number of series is bounded. No account name, capture
+session id or device id labels these counters. The status document lists the
+same counts (`switching.switches`: `agent`, `reason`, `count`;
+`switching.shim_outcomes`: `agent`, `outcome`, `reason`, `count`; only the
+keys counted at least once).
 
 ### The `proxy` status document
 
@@ -410,25 +469,42 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 ### Metrics
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
-names, window kinds and scopes, request outcomes and backend names; no token,
-token digest, credential, device id or capture session id is exported.
+names, window kinds and scopes, request outcomes, health states, switch
+reasons and shim outcomes, and backend names; no token, token digest,
+credential, device id or capture session id is exported.
 
 | Metric                                                                                          | Type           | Served by    |
 | ----------------------------------------------------------------------------------------------- | -------------- | ------------ |
 | `requests_total{outcome}`                                                                       | counter        | both         |
 | `active_requests`                                                                               | gauge          | both         |
-| `request_duration_milliseconds_total`                                                           | counter        | both         |
-| `credential_wait_milliseconds_total`, `rate_limit_wait_milliseconds_total`                      | counter        | both         |
+| `request_duration_seconds` (`_sum`, `_count`)                                                   | summary        | both         |
+| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                | counter        | both         |
 | `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                   | gauge          | serve-remote |
 | `account_limited{agent,account}`                                                                | gauge          | serve-remote |
 | `account_window_utilization_ratio{agent,account,window,scope}`                                  | gauge          | serve-remote |
 | `account_window_reset_timestamp_seconds{agent,account,window,scope}`                            | gauge          | serve-remote |
 | `capture_sessions_active`, `account_live_sessions{agent,account}`                               | gauge          | serve-remote |
-| `live_tokens_active`, `open_connections`, `attached_shims`, `switch_not_adopted_versions`       | gauge          | serve-remote |
+| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`       | gauge          | serve-remote |
+| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`      | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                        | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                           | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}` | gauge          | proxy        |
+
+The names follow the Prometheus naming practice
+(<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
+milliseconds), the unit before the suffix, `_total` on counters. The names
+the operator's request used and the names first implemented were reconciled
+as follows; nothing scraped the first names, so they were replaced rather
+than kept beside the new ones:
+
+| Requested                                                    | First implemented                                                          | Exported                                                         | Why                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `request_duration_seconds`                                   | `request_duration_milliseconds_total`                                      | `request_duration_seconds` summary: `_sum` (seconds), `_count`   | The requested name, in base units. A summary without quantiles is the conventional form of a summed duration with its count (`rate(_sum) / rate(_count)` is the mean latency); `_count` counts the completed requests of `requests_total`. The proxy keeps no latency distribution for a histogram. |
+| `credential_wait_ms_total`, `rate_limit_wait_ms_total`       | `credential_wait_milliseconds_total`, `rate_limit_wait_milliseconds_total` | `credential_wait_seconds_total`, `rate_limit_wait_seconds_total` | Base units. The status documents keep their integer millisecond fields.                                                                                                                                                                                                                             |
+| `live_connections`                                           | `open_connections`                                                         | `live_connections`                                               | The requested name: the connections that hold the live tokens. The status document keeps `sessions.open_connections`.                                                                                                                                                                               |
+| `ingest_buffer_entries`, `…dropped_total`, `…rejected_total` | `ingest_buffer_entries`, `ingest_dropped_total`, `ingest_rejected_total`   | unchanged                                                        | What is dropped or refused is an observation, not a buffer entry.                                                                                                                                                                                                                                   |
+| `account_switches_total`                                     | none                                                                       | `account_switches_total{agent,reason}`                           | Added together with `switch_shim_outcomes_total` ([§ Switching counters](#switching-counters)).                                                                                                                                                                                                     |
 
 `account_healthy` is `1` only while the account is healthy (a suspect account
 is `0`; `account_health_state` tells suspect from unhealthy). A family with no
@@ -585,7 +661,14 @@ separate network namespaces, decision Q16):
   session, its live load, the exchange, the account's health and the
   provider's limit window; `--admin-auth none --admin-listen` serves only the
   admin routes on its socket; `--admin-listen` without a mode and a
-  group-readable admin token file refuse to start. Unit tests cover the
+  group-readable admin token file refuse to start. A session switched off a
+  limited account, through the real device relay's shim link and without a
+  shim, is counted in `switching.switches` and `switching.shim_outcomes` and
+  in `account_switches_total` and `switch_shim_outcomes_total` with its
+  agent, reason and outcome; every exposition parses (each family has
+  `# HELP` and `# TYPE`, each sample line is well formed), and neither
+  document carries a token, a token digest, a device id or a capture session
+  id of the test. Unit tests cover the
   parsing, the modes and the exposition format (`crates/llm-api-proxy/src/admin.rs`,
   `remote/observability.rs`, `proxy_admin.rs`).
 

@@ -512,9 +512,12 @@ impl RecordingAggregator {
             }
         };
 
-        // Flush any buffered events without finalizing — the recorder may
-        // reconnect (M9) and continue streaming for the same session.
-        self.inner.registry.flush_session(&session_id);
+        // Close the session's events writer: its recorder is gone, and an
+        // open writer per ended session would hold a descriptor for the
+        // daemon's lifetime (Auto-Daemonization.md § "Event writer lifetime").
+        // Closing seals nothing: a recorder that reconnects (M9) reopens the
+        // file in append mode and continues the same recording.
+        self.inner.registry.finalize_session(&session_id);
         self.sync_recordings_index(&session_id).await;
         if let Some(upstream) = self.direct_upstream.as_ref() {
             upstream.session_disconnected(&session_id);
@@ -768,7 +771,8 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(disconnected_status, ts);
         self.write_event(session_id, &event);
-        self.inner.registry.flush_session(session_id);
+        // The marker is terminal: the session has ended, so its writer closes.
+        self.inner.registry.finalize_session(session_id);
         self.sync_recordings_index(session_id).await;
     }
 
@@ -813,7 +817,8 @@ impl RecordingAggregator {
             let ts = chrono::Utc::now().timestamp_millis() as u64;
             let event = SessionEvent::status(SessionStatus::Stopped, ts);
             self.write_event(session_id, &event);
-            self.inner.registry.flush_session(session_id);
+            // A terminal marker for a session nobody records any more.
+            self.inner.registry.finalize_session(session_id);
             self.spawn_recordings_index_sync(session_id);
             marked += 1;
         }
@@ -3351,6 +3356,88 @@ mod tests {
             vec![SessionStatus::Running, SessionStatus::Stopped],
             "closing a recorder with no terminal status must not leave a forever-running legacy session"
         );
+    }
+
+    /// The descriptors this process holds open on `path`, from
+    /// `/proc/self/fd`.
+    #[cfg(target_os = "linux")]
+    fn open_descriptors_on(path: &std::path::Path) -> usize {
+        let target = path.canonicalize().expect("canonicalize the recording");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .flatten()
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+            .count()
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": when a recorder's
+    /// connection ends — after a terminal status, or with none and then the
+    /// disconnect marker — the daemon releases the session's `events.ahr`
+    /// writer instead of holding its descriptor for the daemon's lifetime.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_closed_recorder_connection_releases_the_events_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(10),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        for (session_id, statuses) in [
+            (
+                "sess-completed",
+                vec![SessionStatus::Running, SessionStatus::Completed],
+            ),
+            ("sess-abandoned", vec![SessionStatus::Running]),
+        ] {
+            let agg_clone = agg.clone();
+            let accept = listener.accept_with_peer();
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            let (stream, peer) = accept.await.unwrap();
+            let server =
+                tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            for (ts, status) in statuses.into_iter().enumerate() {
+                TaskManagerMessage::SessionEvent(SessionEvent::status(status, ts as u64 + 1))
+                    .write_to(&mut client)
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.ok();
+            drop(client);
+            server.await.unwrap().unwrap();
+        }
+        // Past the disconnect grace, so the abandoned session's marker is in.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for session_id in ["sess-completed", "sess-abandoned"] {
+            let path = events_ahr_path(tmp.path(), session_id);
+            let statuses: Vec<_> = reconstruct_session_events(&path)
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.last().is_some_and(is_terminal_status),
+                "{session_id} ends terminal: {statuses:?}"
+            );
+            assert_eq!(
+                open_descriptors_on(&path),
+                0,
+                "{session_id}'s events.ahr is still held open after its recorder left"
+            );
+        }
     }
 
     #[tokio::test]

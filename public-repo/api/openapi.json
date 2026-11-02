@@ -4633,6 +4633,24 @@
           }
         }
       },
+      "BoundClone": {
+        "type": "object",
+        "description": "A namespaced home clone bound over a session's workspace path\n([`WorkspaceInfo::bound_clone`]).",
+        "required": [
+          "clonePath",
+          "dataset"
+        ],
+        "properties": {
+          "clonePath": {
+            "type": "string",
+            "description": "The snapshot clone's own path (its dataset mountpoint / clone root),\nbefore it is bound over the canonical workspace path."
+          },
+          "dataset": {
+            "type": "string",
+            "description": "The underlying dataset identifier (e.g. the ZFS\n`zfs_root/root/home-ah_branch_branch-<id>` dataset), parsed from the\nprovider's clone path/cleanup token. Empty when it could not be parsed."
+          }
+        }
+      },
       "BranchFsConflictMetadata": {
         "type": "object",
         "description": "Current-vs-expected metadata used in stale BranchFS write failures.",
@@ -15034,6 +15052,13 @@
                 "format": "date-time",
                 "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
               },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The one-line label the operator gave the launch (`--description`,\n`specs/CLI/session.md`), shown by `ah session list` and `show`. For a\nsession another machine registered it is what identifies the session\nin place of the working directory this server never learns\n(`specs/Auto-Daemonization.md` AD-AREQ6)."
+              },
               "ended_at": {
                 "type": [
                   "string",
@@ -15155,6 +15180,13 @@
               },
               "vcs": {
                 "$ref": "#/components/schemas/VcsInfo"
+              },
+              "withheld": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The fields this server does not know because the machine running the\nsession withholds them ([`SESSION_WITHHELD_WORKSPACE`],\n[`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld\nfield is empty (`workspace.mountPath`, `task.prompt`) or `null`\n(`vcs`), never a placeholder; clients show it as withheld. Strings\nrather than an enum so a client reads a server that withholds more."
               },
               "workspace": {
                 "$ref": "#/components/schemas/WorkspaceInfo"
@@ -23082,6 +23114,17 @@
           "mountPath"
         ],
         "properties": {
+          "boundClone": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BoundClone",
+                "description": "The namespaced home clone this session's agent runs inside, when\nisolation is via a clone of `/home` mounted over the canonical workspace\npath (`--home-isolation`/`--working-copy auto` resolving to a snapshot\nprovider). Present only when a clone was actually bound: its absence,\ntogether with `snapshot_provider == UNRECORDED_PROVIDER`, is what tells\nan operator a run's isolation was never recorded rather than confirmed\nin-place. See `specs/CLI/README.md` (\"Session Workspace Recording\") and\n`specs/CLI/session.md`."
+              }
+            ]
+          },
           "devcontainerDetails": {
             "oneOf": [
               {

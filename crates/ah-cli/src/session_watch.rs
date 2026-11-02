@@ -43,6 +43,14 @@ pub struct SessionWatchArgs {
     /// The multiplexer to lay the panes out in; detected when omitted.
     #[arg(long, value_enum)]
     pub multiplexer: Option<crate::review::ReviewMultiplexer>,
+
+    /// The server the sessions are on: a `[servers.<name>]` catalog name or
+    /// a URL. Each pane runs `ah session logs --follow --server <it>`, which
+    /// resolves and authenticates it as every session command does
+    /// (`specs/Self-Hosted-Fleet.md` §3.5). Omitted, the panes ask the
+    /// configured / logged-in server, as before.
+    #[arg(long, value_name = "NAME|URL")]
+    pub server: Option<String>,
 }
 
 /// The multiplexer the panes go into: the one named, else the one this
@@ -66,21 +74,37 @@ pub(crate) fn watch_multiplexer(
         .map_err(|error| anyhow::anyhow!("failed to create a multiplexer: {error}"))
 }
 
-/// The command a pane runs to follow `session_id`.
-fn follow_command(session_id: &str) -> anyhow::Result<String> {
+/// The command a pane runs to follow `session_id`, on `server` when given.
+/// The pane gets the server's name or URL only, never a credential: the pane's
+/// own `ah` resolves the credential the way the watching command would.
+fn follow_command(session_id: &str, server: Option<&str>) -> anyhow::Result<String> {
     let ah = std::env::current_exe().context("resolve this ah binary for the panes")?;
-    Ok(format!(
-        "{} session logs --follow {}",
-        crate::review::invocation::shell_escape(&ah.to_string_lossy()),
-        crate::review::invocation::shell_escape(session_id)
+    Ok(follow_command_for(
+        &ah.to_string_lossy(),
+        session_id,
+        server,
     ))
 }
 
-/// Add one pane per session to the `title` window of `mux`.
+fn follow_command_for(ah: &str, session_id: &str, server: Option<&str>) -> String {
+    use crate::review::invocation::shell_escape;
+    let server = server
+        .map(|server| format!(" --server {}", shell_escape(server)))
+        .unwrap_or_default();
+    format!(
+        "{} session logs --follow{server} {}",
+        shell_escape(ah),
+        shell_escape(session_id)
+    )
+}
+
+/// Add one pane per session to the `title` window of `mux`, each following
+/// its session on `server` (the configured / logged-in server when `None`).
 pub(crate) fn watch_sessions(
     mux: &(dyn Multiplexer + Send + Sync),
     title: &str,
     session_ids: &[String],
+    server: Option<&str>,
     cwd: &Path,
 ) -> anyhow::Result<()> {
     let existing = mux.list_windows(Some(title)).unwrap_or_default().into_iter().next();
@@ -91,7 +115,7 @@ pub(crate) fn watch_sessions(
             let Some(first) = remaining.next() else {
                 return Ok(());
             };
-            let command = follow_command(first)?;
+            let command = follow_command(first, server)?;
             let window = mux
                 .open_window(&WindowOptions {
                     title: Some(title),
@@ -108,7 +132,7 @@ pub(crate) fn watch_sessions(
     };
     for session_id in remaining {
         let source = mux.list_panes(&window).ok().and_then(|panes| panes.into_iter().last());
-        let command = follow_command(session_id)?;
+        let command = follow_command(session_id, server)?;
         let pane = mux
             .split_pane(
                 Some(&window),
@@ -135,5 +159,56 @@ pub(crate) fn watch_sessions(
 pub fn run(args: SessionWatchArgs) -> anyhow::Result<()> {
     let mux = watch_multiplexer(args.multiplexer.as_ref())?;
     let cwd = std::env::current_dir().context("read the current directory")?;
-    watch_sessions(mux.as_ref(), &args.title, &args.session_ids, &cwd)
+    watch_sessions(
+        mux.as_ref(),
+        &args.title,
+        &args.session_ids,
+        args.server.as_deref(),
+        &cwd,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `ah session watch`'s arguments on their own, as clap parses them.
+    #[derive(Parser)]
+    struct WatchCli {
+        #[command(flatten)]
+        args: SessionWatchArgs,
+    }
+
+    #[test]
+    fn a_pane_follows_its_session_on_the_server_it_was_given() {
+        assert_eq!(
+            follow_command_for("/bin/ah", "s-1", Some("macbook-2012")),
+            "'/bin/ah' session logs --follow --server 'macbook-2012' 's-1'"
+        );
+        // A URL, and a value a shell would split, stay one argument.
+        assert_eq!(
+            follow_command_for("/bin/ah", "s-1", Some("http://hub.example:39030/a b")),
+            "'/bin/ah' session logs --follow --server 'http://hub.example:39030/a b' 's-1'"
+        );
+    }
+
+    #[test]
+    fn without_a_server_the_pane_command_is_unchanged() {
+        assert_eq!(
+            follow_command_for("/bin/ah", "s-1", None),
+            "'/bin/ah' session logs --follow 's-1'"
+        );
+    }
+
+    #[test]
+    fn watch_accepts_server_like_every_session_command() {
+        // Self-Hosted-Fleet.md §3.5: `session watch` takes --server.
+        let cli = WatchCli::try_parse_from(["watch", "--server", "lab", "s-1", "s-2"])
+            .expect("--server parses");
+        assert_eq!(cli.args.server.as_deref(), Some("lab"));
+        assert_eq!(cli.args.session_ids, ["s-1", "s-2"]);
+        let cli = WatchCli::try_parse_from(["watch", "s-1"]).expect("no --server parses");
+        assert_eq!(cli.args.server, None);
+    }
 }

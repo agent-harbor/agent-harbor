@@ -3511,6 +3511,14 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub remote_llm_proxy: Option<crate::agent::remote_llm_proxy::RemoteLlmProxyLaunch>,
 
+    /// The launch's `--description` (`specs/CLI/session.md`, "Which
+    /// description"), from the launcher that built these arguments
+    /// (`ah code`, `ah acp client`, an unrecorded `ah <agent>`), for the
+    /// session row this launch registers itself
+    /// ([`Self::settle_local_session_priority`]). Not an `ah agent start` flag.
+    #[arg(skip)]
+    pub description: Option<String>,
+
     /// The arguments a direct launcher received after `--`
     /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
     /// and in order (`specs/CLI/direct-launchers.md`).
@@ -7314,6 +7322,7 @@ impl AgentStartArgs {
             agent: Some(self.agent),
             branch: self.branch.clone(),
             priority: resolved.level,
+            description: self.description.clone(),
         };
         Ok(crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,

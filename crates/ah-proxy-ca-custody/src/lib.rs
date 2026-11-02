@@ -19,7 +19,10 @@
 //!   without a dialog only inside that partition, so the device CA key is
 //!   read by `ah` alone and handed to the proxy ([`HandedOverCaKey`],
 //!   decision Q108). A new ad-hoc-signed build is outside both lists until
-//!   the user approves it once.
+//!   the user approves it once; builds signed with the team's Apple identity
+//!   share the team's partition and match each other's access-list entries
+//!   by code requirement, so they need no approval after the first
+//!   ([`BuildPartition`], [`KeyAccess::compare_listed`]).
 //! - **Linux (and the other Unix systems):** the Secret Service
 //!   (`keyring_core` with `dbus-secret-service-keyring-store`, installed by
 //!   [`ah_vault::ensure_keystore_installed`]). When no Secret Service exists
@@ -267,12 +270,39 @@ impl KeyAccess {
     /// Compare the applications an access list trusts with the expected
     /// ones, by canonical path.
     pub fn compare(expected: &[PathBuf], listed: &[PathBuf]) -> Self {
+        let listed: Vec<ListedApplication> = listed
+            .iter()
+            .map(|path| ListedApplication {
+                path: path.clone(),
+                admits: Vec::new(),
+            })
+            .collect();
+        Self::compare_listed(expected, &listed)
+    }
+
+    /// Compare the applications an access list trusts with the expected
+    /// ones, as the Keychain matches them: an entry stands for an expected
+    /// binary when it names that binary's path, or when its code
+    /// requirement admits that binary ([`ListedApplication::admits`]). The
+    /// second is how an entry of a build signed by an Apple team stays this
+    /// installation's after an upgrade moved the binaries to new paths
+    /// (decision Q108).
+    pub fn compare_listed(expected: &[PathBuf], listed: &[ListedApplication]) -> Self {
         let expected: Vec<PathBuf> = expected.iter().map(|path| canonical(path)).collect();
-        let listed: Vec<PathBuf> = listed.iter().map(|path| canonical(path)).collect();
-        let missing: Vec<PathBuf> =
-            expected.iter().filter(|path| !listed.contains(path)).cloned().collect();
-        let unexpected: Vec<PathBuf> =
-            listed.iter().filter(|path| !expected.contains(path)).cloned().collect();
+        let stands_for = |entry: &ListedApplication, binary: &Path| {
+            canonical(&entry.path) == binary
+                || entry.admits.iter().any(|admitted| canonical(admitted) == binary)
+        };
+        let missing: Vec<PathBuf> = expected
+            .iter()
+            .filter(|binary| !listed.iter().any(|entry| stands_for(entry, binary)))
+            .cloned()
+            .collect();
+        let unexpected: Vec<PathBuf> = listed
+            .iter()
+            .filter(|entry| !expected.iter().any(|binary| stands_for(entry, binary)))
+            .map(|entry| canonical(&entry.path))
+            .collect();
         if missing.is_empty() && unexpected.is_empty() {
             Self::Restricted
         } else {
@@ -282,6 +312,37 @@ impl KeyAccess {
             }
         }
     }
+}
+
+/// One application on a stored key's access list
+/// ([`KeyAccess::compare_listed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedApplication {
+    /// The path recorded with it.
+    pub path: PathBuf,
+    /// The expected binaries whose code satisfies the entry's code
+    /// requirement, wherever they are: the Keychain admits them by it.
+    pub admits: Vec<PathBuf>,
+}
+
+/// The Keychain partition in which the running build creates items, and so
+/// which builds may later read them without a dialog (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildPartition {
+    /// The store does not bind items to builds (the Secret Service, the
+    /// Windows Credential Manager, a handed-over key).
+    NotApplicable,
+    /// `teamid:<team>`: the build is signed with an Apple development or
+    /// Developer ID identity of this team, and every later build signed by
+    /// the team shares the partition.
+    Team(String),
+    /// A partition of this build alone (`cdhash:`): it is unsigned, signed
+    /// ad hoc (every Nix build) or with a self-signed certificate, so the
+    /// next build is outside it.
+    ThisBuildOnly,
+    /// The build's signature could not be read.
+    Unknown(String),
 }
 
 /// `path` with symlinks resolved, or as given when it cannot be resolved.
@@ -312,6 +373,13 @@ pub trait CaKeyStore: Send + Sync + fmt::Debug {
 
     /// Who may read the key of `fingerprint` without a prompt.
     fn access(&self, fingerprint: &str) -> Result<KeyAccess, CaKeyStoreError>;
+
+    /// The partition in which this build creates items, for a store that
+    /// binds items to builds (the macOS Keychain); every other store binds
+    /// nothing.
+    fn build_partition(&self) -> BuildPartition {
+        BuildPartition::NotApplicable
+    }
 }
 
 /// Run `call` on a keystore worker thread and wait at most the mode's bound
@@ -823,6 +891,63 @@ mod tests {
         );
         assert!(KeyAccess::AnyApplication.problem().is_some());
         assert!(KeyAccess::Restricted.problem().is_none());
+    }
+
+    /// Decision Q108's signing follow-up: after an upgrade of a team-signed
+    /// build, the access list still names the previous build's paths, and
+    /// their entries admit the new binaries by code requirement. That is
+    /// this installation's list, not a foreign one; an entry that admits
+    /// nothing expected still is.
+    #[test]
+    fn an_entry_that_admits_the_new_build_by_requirement_is_this_installations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, b"").expect("write");
+            path
+        };
+        let old_ah = path("old/bin/ah");
+        let old_proxy = path("old/bin/llm-api-proxy");
+        let new_ah = path("new/bin/ah");
+        let new_proxy = path("new/bin/llm-api-proxy");
+        let other = path("other");
+        let expected = [new_ah.clone(), new_proxy.clone()];
+        let entry = |path: &Path, admits: &[&Path]| ListedApplication {
+            path: path.to_path_buf(),
+            admits: admits.iter().map(|path| path.to_path_buf()).collect(),
+        };
+        assert_eq!(
+            KeyAccess::compare_listed(
+                &expected,
+                &[entry(&old_ah, &[&new_ah]), entry(&old_proxy, &[&new_proxy])]
+            ),
+            KeyAccess::Restricted
+        );
+        // Ad-hoc entries admit only their own build: by path, the old
+        // binaries are foreign and the new ones missing.
+        let KeyAccess::OtherApplications {
+            missing,
+            unexpected,
+        } = KeyAccess::compare_listed(&expected, &[entry(&old_ah, &[]), entry(&old_proxy, &[])])
+        else {
+            panic!("ad-hoc entries of another build");
+        };
+        assert_eq!(missing, vec![canonical(&new_ah), canonical(&new_proxy)]);
+        assert_eq!(unexpected, vec![canonical(&old_ah), canonical(&old_proxy)]);
+        // A foreign entry stays foreign beside a matching one.
+        let KeyAccess::OtherApplications {
+            missing,
+            unexpected,
+        } = KeyAccess::compare_listed(
+            &expected,
+            &[entry(&old_ah, &[&new_ah, &new_proxy]), entry(&other, &[])],
+        )
+        else {
+            panic!("a foreign entry");
+        };
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(unexpected, vec![canonical(&other)]);
     }
 
     #[test]

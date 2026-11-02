@@ -649,6 +649,9 @@ pub struct DetachableWork {
     /// detached launcher registers. `None` for a command that takes no
     /// `--priority`; the row then starts at `normal`.
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The launch's `--description`, recorded on the session row the
+    /// detached launcher registers. `None` for a command that takes none.
+    pub description: Option<String>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -758,6 +761,9 @@ pub struct LaunchSession {
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
+    /// The launch's `--description` (`specs/CLI/session.md`), for the row's
+    /// runtime configuration.
+    pub description: Option<String>,
 }
 
 impl DetachableWork {
@@ -771,6 +777,7 @@ impl DetachableWork {
             agent: self.agent,
             branch: self.branch.clone(),
             priority: self.priority.unwrap_or_default(),
+            description: self.description.clone(),
         }
     }
 }
@@ -858,6 +865,7 @@ pub async fn register_launch_session(
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
+                description: launch.description.as_deref(),
             })
             .await;
     }
@@ -2801,6 +2809,7 @@ mod tests {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                description: None,
             })
             .await;
         let database =

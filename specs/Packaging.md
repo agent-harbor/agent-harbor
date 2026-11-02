@@ -939,6 +939,13 @@ These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
 byte-for-byte traceable to a flake revision.
 
+The standalone `ah` package (`packages.aarch64-darwin.ah`) has its own
+post-build step, `just sign-macos-cli <output>`: on the Mac, with the
+developer's `CODESIGN_IDENTITY`, it installs a signed copy outside the store,
+so that the macOS Keychain keeps the device CA key in the team's partition
+across upgrades
+([Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)).
+
 **Installation.** The app is installed by copying it to `/Applications`. A
 symlink is not enough, because system extension activation and Launch
 Services expect a real bundle there ([Design Constraints](#design-constraints)):

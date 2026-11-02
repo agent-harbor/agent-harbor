@@ -146,6 +146,10 @@ pub struct LaunchRunDescriptor<'a> {
     /// The priority the run's session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
+    /// The launch's `--description`, stored in the row's runtime
+    /// configuration (`description`), where `ah session list` and `show` read
+    /// it and the daemon finds it to register with its servers.
+    pub description: Option<&'a str>,
 }
 
 impl RunSessions {
@@ -268,6 +272,7 @@ impl RunSessions {
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
             priority: ah_domain_types::SessionPriority::default(),
+            description: None,
         })
         .await;
     }
@@ -1171,6 +1176,12 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
                 .collect(),
         ),
     );
+    if let Some(description) = descriptor.description {
+        map.insert(
+            "description".to_string(),
+            serde_json::Value::String(description.to_string()),
+        );
+    }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
         // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).

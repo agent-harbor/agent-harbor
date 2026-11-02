@@ -267,11 +267,18 @@ impl ManagedLog {
         Ok(())
     }
 
+    /// Append one record, rotating first when it would not fit.
+    ///
+    /// Runs once per log line on the log-writer thread, so it does only what
+    /// one record needs: the lock and directory revalidation of
+    /// [`Self::with_exclusive_lock`], and the private open of the active file,
+    /// which also repairs the active file's mode. The retention passes
+    /// ([`Self::prune_extra_rotations_locked`] and the repair of every
+    /// retained rotation) run in [`Self::prepare_locked`] and
+    /// [`Self::rotate_locked`] only, the two places the retained set changes
+    /// (Logging-Guidelines.md § "File Security and Retention").
     fn write_record_bounded(&self, record: &[u8]) -> io::Result<()> {
         self.with_exclusive_lock(|| {
-            self.prune_extra_rotations_locked()?;
-            self.harden_retained_files_locked()?;
-
             let record_size = u64::try_from(record.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "log record size exceeds u64")
             })?;
@@ -299,7 +306,16 @@ impl ManagedLog {
         })
     }
 
+    /// Shift the retained files up by one and start an empty active file.
+    ///
+    /// Also the retention pass for a long-running writer: it removes
+    /// rotations beyond the configured count (another process sharing the
+    /// log may retain more), and every file it keeps is opened through
+    /// [`ManagedDirectory::open_private_regular`] before and after its rename,
+    /// which repairs it to `0600` and refuses a symlinked or multiply linked
+    /// one. After a rotation every retained file is therefore hardened.
     fn rotate_locked(&self) -> io::Result<()> {
+        self.prune_extra_rotations_locked()?;
         let oldest = rotated_name(&self.file_name, self.config.retained_files - 1);
         self.directory.remove_file_if_present(&oldest)?;
 
@@ -1406,6 +1422,108 @@ mod tests {
             rotation_index(distinct_sibling, base),
             None,
             "see {}",
+            output_path.display()
+        );
+    }
+
+    /// A plain (non-rotating) write does only the work one record needs: it
+    /// does not scan the directory for out-of-policy rotations nor re-harden
+    /// every retained file, which made the log-writer thread the busiest
+    /// thread of a long-running daemon. Those passes run when the log is
+    /// prepared and when it rotates, so the retained set still converges to
+    /// the policy: the rotation hardens every file it keeps to `0600` and
+    /// removes rotations beyond `retained_files`. The active file itself is
+    /// still hardened by every write, which opens it through the same
+    /// private open.
+    ///
+    /// The pass counts are observed through the files themselves: a retained
+    /// rotation loosened to `0644` and a stray `.9` rotation planted after
+    /// initialization survive plain writes, and are repaired by the next
+    /// rotation.
+    #[test]
+    fn plain_writes_skip_the_retention_passes_that_rotation_runs() {
+        use super::{FileLoggingConfig, SecureFileWriter};
+        use crate::LogFormat;
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock predates Unix epoch")
+            .as_nanos();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-logging")
+            .join(format!("retention-passes-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).expect("create test log directory");
+        let output_path = root.join("test-output.log");
+        let mut output = fs::File::create(&output_path).expect("create unique test log");
+        let log_path = root.join("managed").join("application.log");
+        let rotated = |index: usize| root.join("managed").join(format!("application.log.{index}"));
+        let mode = |path: &PathBuf| {
+            fs::metadata(path).expect("stat log file").permissions().mode() & 0o7777
+        };
+
+        let config = FileLoggingConfig {
+            max_file_size_bytes: 256,
+            retained_files: 3,
+        };
+        let mut writer = SecureFileWriter::new(&log_path, config, LogFormat::Plaintext)
+            .expect("create the managed log");
+        // 100-byte records: two fit in 256 bytes, the third rotates.
+        let record = [b'x'; 99].iter().copied().chain([b'\n']).collect::<Vec<u8>>();
+        writer.write_all(&record).expect("first record");
+        writer.write_all(&record).expect("second record");
+        writer.write_all(&record).expect("third record rotates");
+        assert!(rotated(1).is_file(), "see {}", output_path.display());
+
+        fs::set_permissions(rotated(1), fs::Permissions::from_mode(0o644))
+            .expect("loosen the retained rotation");
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644))
+            .expect("loosen the active file");
+        fs::write(rotated(9), b"stray").expect("plant an out-of-policy rotation");
+
+        writer.write_all(&record).expect("plain write");
+        let after_plain = (mode(&log_path), mode(&rotated(1)), rotated(9).exists());
+        writeln!(
+            output,
+            "after plain write: active={:o} .1={:o} .9 exists={}",
+            after_plain.0, after_plain.1, after_plain.2
+        )
+        .expect("write observation");
+        assert_eq!(
+            after_plain.0,
+            0o600,
+            "the active file is hardened by every write; see {}",
+            output_path.display()
+        );
+        assert_eq!(
+            after_plain.1,
+            0o644,
+            "a plain write must not re-harden retained rotations; see {}",
+            output_path.display()
+        );
+        assert!(
+            after_plain.2,
+            "a plain write must not scan for out-of-policy rotations; see {}",
+            output_path.display()
+        );
+
+        writer.write_all(&record).expect("this record rotates");
+        let after_rotation = (mode(&rotated(1)), mode(&rotated(2)), rotated(9).exists());
+        writeln!(
+            output,
+            "after rotation: .1={:o} .2={:o} .9 exists={}",
+            after_rotation.0, after_rotation.1, after_rotation.2
+        )
+        .expect("write observation");
+        assert_eq!(
+            (after_rotation.0, after_rotation.1),
+            (0o600, 0o600),
+            "rotation hardens every retained file; see {}",
+            output_path.display()
+        );
+        assert!(
+            !after_rotation.2,
+            "rotation removes out-of-policy rotations; see {}",
             output_path.display()
         );
     }

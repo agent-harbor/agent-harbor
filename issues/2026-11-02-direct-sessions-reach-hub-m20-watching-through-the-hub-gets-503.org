@@ -1,0 +1,77 @@
+#+TITLE: =direct_sessions_reach_hub_m20::participants_and_snapshots_of_a_watched_session_without_snapshots= fails on =agents=: every attach through the hub to the direct session gets =503= from the hub's terminal WebSocket
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ bfbb39a92 (agents, plus issue-only commits), nixos-ci-bare-003
+  :area: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs, the hub's terminal WebSocket for direct sessions (Self-Hosted-Fleet M20)
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ just test-rust-package-focused ah-cli participants_and_snapshots_of_a_watched_session_without_snapshots
+  …
+  Error: watching through the hub must replay the agent's screen; log=…/target/test-logs/ah-cli/direct-sessions-reach-hub-m20/participants_and_snapshots-….log
+       Summary [  69.727s] 1 test run: 0 passed, 1 failed
+  #+end_example
+
+  The test's log holds 115 lines of:
+
+  #+begin_example
+  attach failed: open the hub's terminal WebSocket: HTTP error: 503 Service Unavailable
+  #+end_example
+
+  The hub's own log shows the requests authenticated (=auth_success=) and
+  then failing (=tower_http::trace::on_failure=). It fails the same way with
+  and without an unrelated working-tree change (both runs on this host,
+  2026-11-02), so it is on =agents= as it stands.
+
+* Expected
+
+  Not yet investigated. The test's own claim is that watching a direct
+  session through the hub replays the agent's screen (Self-Hosted-Fleet.md
+  §3.5; M20 "register direct launches with every connected server and
+  stream them there").
+
+* Evidence
+
+  The command above, run twice on nixos-ci-bare-003 against the checkout at
+  =bfbb39a92= (once with uncommitted changes to =session_watch.rs=,
+  =session_cmd.rs= and =in_vm_local_services.rs=, once with them stashed).
+  Test logs under =crates/ah-cli/target/test-logs/ah-cli/direct-sessions-reach-hub-m20/=.
+
+* Cause (found 2026-11-02, not fixed)
+
+  The host's daemon never opens its reverse stream to the hub, so the hub
+  answers every relayed request for the session =503 origin_unreachable=.
+  75385edbaa (=fix(direct-upstream): back off reverse-stream reopens, one
+  per server=) made only the machine's primary daemon hold the stream:
+  =holds_reverse_stream= in =crates/ah-cli/src/daemon/runtime.rs= refuses it
+  when =daemon_is_isolated()=, which is true whenever =AH_HOME= or
+  =AH_SOCKET_DIR= is set or a dev-worktree suffix applies. Every
+  =direct_sessions_reach_hub_m20= test runs its host under its own =AH_HOME=,
+  so its daemon logs "this daemon is not the machine's primary daemon; it
+  does not hold the reverse stream to connected servers", and the hub's log
+  shows no =GET /api/v1/daemon-channel= at all.
+
+  It is wider than the watched-session test. On =agents= at bfbb39a928
+  with 6b292044f5 applied, the same cause fails four of the seven tests in the binary:
+  =direct_launch_files_file_and_file_diff_are_answered_through_the_hub=
+  (=ah session files --server hub= gets =503 origin_unreachable=),
+  =a_slow_first_capture_says_so_through_the_hub_and_on_the_host=,
+  =direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub=
+  and this one. The three that only list and show the session pass.
+
+  It may also reach production: a fleet host whose daemon runs under an
+  explicit =AH_HOME= (as an =ai --ah-lite= launch or a service unit may set)
+  would register its sessions but never serve attach, diff, logs or files
+  through the hub. Whether =AH_HOME= alone should make a daemon secondary is
+  a decision for the owner of 75385edbaa; the tests could instead give the
+  harness a way to mark its daemon primary.
+
+* Related
+
+  issues/2026-11-02-ah-session-prompt-cannot-reach-a-placed-session-that-attach-reaches.org
+  (another hub-relayed path to a session on another machine).

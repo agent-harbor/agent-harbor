@@ -95,9 +95,7 @@ async fn state_with_direct_session(dir: &std::path::Path) -> AppState {
         headers,
         Json(DirectSessionRegistration {
             agent: Some("claude-code".to_string()),
-            status: SessionStatus::Running,
-            started_at: None,
-            ended_at: None,
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
         }),
     )
     .await
