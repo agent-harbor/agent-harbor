@@ -142,13 +142,29 @@ const LAYOUTS: [Layout; 4] = [
     },
 ];
 
+/// The placeholder line of a list without accounts, under the headers.
+pub const NO_ACCOUNTS_LINE: &str = "No accounts.";
+
 /// The dense table of `list` at `now_ms`, fitted to `width` columns when
 /// given (a terminal), else whole. A table that does not fit even in the
 /// narrowest layout is printed in it and wraps as the terminal wraps it.
+///
+/// One adaptive layout (`specs/Account-Limits-Dashboard.md` § WebUI
+/// dashboard, "One adaptive layout"; the operator's principle of
+/// 2026-11-02): a list without accounts is the same table, its header line
+/// printed and [`NO_ACCOUNTS_LINE`] in the rows' place, as the WebUI and the
+/// `ah tui` page draw it; never a different output.
 pub fn render(list: &AccountLimitsList, now_ms: i64, width: Option<usize>) -> String {
+    let mut text = fitted(list, now_ms, width);
     if list.accounts.is_empty() {
-        return "No accounts.\n".to_string();
+        text.push_str(NO_ACCOUNTS_LINE);
+        text.push('\n');
     }
+    text
+}
+
+/// The table in the widest layout that fits `width` (see [`render`]).
+fn fitted(list: &AccountLimitsList, now_ms: i64, width: Option<usize>) -> String {
     let Some(width) = width else {
         return render_layout(list, now_ms, LAYOUTS[0]);
     };
@@ -458,6 +474,23 @@ mod tests {
         for kept in ["5% under", "40% under", "4h40m · 3d6h", NO_DATA_CELL] {
             assert!(narrowest.contains(kept), "{kept}: {narrowest}");
         }
+    }
+
+    /// One adaptive layout (AL44 addendum): a list without accounts keeps
+    /// the header line, at every width, with the placeholder under it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al44_an_empty_list_keeps_the_header_line() {
+        let empty = list(Vec::new());
+        assert_eq!(
+            render(&empty, NOW, None),
+            "ACCOUNT  5H  WEEKLY  RESETS IN  RESETS  DATA\nNo accounts.\n"
+        );
+        let narrow = render(&empty, NOW, Some(40));
+        assert_eq!(
+            narrow,
+            "ACCOUNT  5H  WEEKLY  RESETS IN  RESETS\nNo accounts.\n"
+        );
     }
 
     /// The other orders: nearest reset (none last), alphabetical, age

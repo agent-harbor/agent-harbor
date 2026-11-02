@@ -1817,6 +1817,14 @@ export interface DashboardModel {
   /** Where the accounts come from (AL41): the hub's view, or a local copy as a warning banner. */
   viewLine: ViewLineModel;
   /**
+   * Why the table has no rows, said in its body under the column headers
+   * (spec § WebUI dashboard, "One adaptive layout"): the list is being read,
+   * could not be read, holds no account, or no account matches the filters.
+   * `null` while there are rows to show. The table and its headers are drawn
+   * in every case; only this placeholder takes the rows' place.
+   */
+  placeholder: TablePlaceholderModel | null;
+  /**
    * The second header line (AL16, narrowed by AL41). Under a `view`, only
    * when this device's own readings are not reaching the hub
    * ({@link toPushLine}); from a daemon older than AL40, which sends no
@@ -1824,6 +1832,63 @@ export interface DashboardModel {
    * nothing to say.
    */
   syncLine: SyncLineModel | null;
+}
+
+/**
+ * Why the dense table has no rows (spec § WebUI dashboard, "One adaptive
+ * layout"): `loading` before the first list arrives, `unavailable` when the
+ * first read failed (the page keeps trying), `empty` for a list without
+ * accounts, `filtered` when the filters hide every account.
+ */
+export type TablePlaceholderKind = 'loading' | 'unavailable' | 'empty' | 'filtered';
+
+/** The table body's placeholder: one full-width row in place of the accounts. */
+export interface TablePlaceholderModel {
+  kind: TablePlaceholderKind;
+  title: string;
+  /** A second, quieter line saying what to do or what happens next; `null` for none. */
+  hint: string | null;
+}
+
+const TABLE_PLACEHOLDERS: Record<TablePlaceholderKind, TablePlaceholderModel> = {
+  loading: { kind: 'loading', title: 'Loading account limits…', hint: null },
+  unavailable: {
+    kind: 'unavailable',
+    title: 'No account limits to show yet',
+    hint: 'The list could not be read; the page keeps trying.',
+  },
+  empty: {
+    kind: 'empty',
+    title: 'No accounts yet',
+    hint: 'Add an agent account on the Credentials page to see its limits here.',
+  },
+  filtered: { kind: 'filtered', title: 'No account matches these filters.', hint: null },
+};
+
+/** The placeholder of `kind` (a fresh copy). */
+export function tablePlaceholder(kind: TablePlaceholderKind): TablePlaceholderModel {
+  return { ...TABLE_PLACEHOLDERS[kind] };
+}
+
+/**
+ * The page before it has a list to show (spec § WebUI dashboard, "One
+ * adaptive layout"): the same dashboard, toolbar, view line region and
+ * table headers as with accounts, its table body the `loading` or
+ * `unavailable` placeholder. There is no `view` yet, so the view line is
+ * a quiet, empty line (origin `pending`): saying "local copy" before the
+ * daemon has answered would be a guess. The region is still drawn, so the
+ * first answer's line is announced in place.
+ */
+export function toPendingDashboardModel(phase: 'loading' | 'unavailable'): DashboardModel {
+  return {
+    groups: [],
+    totalAccounts: 0,
+    shownAccounts: 0,
+    providers: [],
+    viewLine: { origin: 'pending', tone: 'info', banner: false, text: '' },
+    placeholder: tablePlaceholder(phase),
+    syncLine: null,
+  };
 }
 
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
@@ -2770,6 +2835,12 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+    placeholder:
+      accounts.length === 0
+        ? tablePlaceholder('empty')
+        : shown.length === 0
+          ? tablePlaceholder('filtered')
+          : null,
     viewLine: toViewLine(options.view, nowMs, {
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.live ? { live: options.live } : {}),
