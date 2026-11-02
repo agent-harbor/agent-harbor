@@ -462,7 +462,12 @@ equivalent of the WebUI task-details page, and offers the same means to decide
   operator, between Prev and Next. They walk the server's inbox order with the user's
   default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
   the count takes the blocked accent while any item's agent is stopped. Keys:
-  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`).
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `‹` and `›` are
+  click targets doing what the keys do, and in the live recorder's native view
+  these two keys are the only Agent Harbor keys that need no leader; the
+  segment, its keys and its buttons are present only while inbox navigation is
+  available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+  LRK-AREQ7).
 - **Progress trackers.** For a session working on a plan, `M4/9` with the current
   milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
   Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
@@ -512,7 +517,11 @@ runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), `F6`
 sourced from the live keymap so user overrides are reflected. `?` opens the
 modal from the timeline/control focus (while the Instructions input is focused,
 `?` is a literal character); any key dismisses it. The same `?` help modal is
-available in both the native SessionViewer view and the Agent Activity view.
+available in both the native SessionViewer view and the Agent Activity view,
+except in the **live recorder's native view**, where a bare `?` is the agent's
+and leader `?` opens the command palette instead
+([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder),
+LRK-AREQ1 and LRK-AREQ4).
 
 ### Context-Specific Bindings
 
