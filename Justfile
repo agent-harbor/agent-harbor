@@ -4581,6 +4581,10 @@ test-stage-windows-cli:
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
 
+# Exercise a production Background Process binary on private X11 and D-Bus.
+test-background-linux-dbus binary:
+    python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"

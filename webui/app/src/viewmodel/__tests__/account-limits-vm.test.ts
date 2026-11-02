@@ -88,6 +88,7 @@ import {
   toCredentialDeviceModel,
   toCredentialSummaryModel,
   toDashboardModel,
+  toPendingDashboardModel,
   toLimitBarModel,
   toLimitEtaModel,
   toLimitsSummaryModel,
@@ -3340,5 +3341,46 @@ describe('account-limits view model follows other devices and the hub acknowledg
       { awaitPush: true },
     );
     expect(button(nothing).status).toBe('No refresh source yet for this account');
+  });
+});
+
+// One adaptive layout (AL44 addendum, 2026-11-02; spec § WebUI dashboard,
+// "One adaptive layout"): the model says why the table has no rows; the
+// component draws the same table either way.
+describe('the table placeholder (one adaptive layout)', () => {
+  it('is null with rows, empty without accounts, filtered when the filters hide all', () => {
+    const accounts = [account('claude:work-a'), account('codex:work-b')];
+    expect(toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW).placeholder).toBe(
+      null,
+    );
+    expect(toDashboardModel([], 'underutilization', DEFAULT_FILTERS, NOW).placeholder).toEqual({
+      kind: 'empty',
+      title: 'No accounts yet',
+      hint: 'Add an agent account on the Credentials page to see its limits here.',
+    });
+    for (const sort of ['underutilization', 'provider'] as const) {
+      const filtered = toDashboardModel(
+        accounts,
+        sort,
+        { ...DEFAULT_FILTERS, state: 'signed_out' },
+        NOW,
+      );
+      expect(filtered.shownAccounts).toBe(0);
+      expect(filtered.placeholder?.kind).toBe('filtered');
+    }
+  });
+
+  it('builds the pending page with an empty, quiet view line, never a guessed origin', () => {
+    for (const phase of ['loading', 'unavailable'] as const) {
+      const model = toPendingDashboardModel(phase);
+      expect(model.placeholder?.kind).toBe(phase);
+      expect(model.groups).toEqual([]);
+      expect(model.totalAccounts).toBe(0);
+      expect(model.syncLine).toBeNull();
+      expect(model.viewLine).toEqual({ origin: 'pending', tone: 'info', banner: false, text: '' });
+    }
+    expect(toPendingDashboardModel('unavailable').placeholder?.hint).toBe(
+      'The list could not be read; the page keeps trying.',
+    );
   });
 });

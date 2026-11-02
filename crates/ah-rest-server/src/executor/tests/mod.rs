@@ -14356,3 +14356,327 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
     )?;
     Ok(())
 }
+
+/// What a stop or cancel after a restart must release.
+#[derive(Clone, Copy, Debug)]
+enum WorkspaceRelease {
+    Stop,
+    Cancel,
+}
+
+/// The Git worktrees `cache_root` still holds, and how many worktrees `repo`
+/// registers (`git worktree list --porcelain`): the main one counts, so a
+/// repository whose session worktree was removed registers exactly one.
+fn git_worktree_footprint(cache_root: &Path, repo: &Path) -> anyhow::Result<(Vec<PathBuf>, usize)> {
+    let left = std::fs::read_dir(cache_root.join("ah").join("git-worktrees"))
+        .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
+        .unwrap_or_default();
+    let registered = m64_git(repo, &["worktree", "list", "--porcelain"])?
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    Ok((left, registered))
+}
+
+/// A scratch repository under scratch roots, for the whole test: `HOME`,
+/// `AH_HOME`, `AH_CACHE_HOME` and `XDG_CACHE_HOME` point into it (the Git
+/// provider keeps worktrees under the cache root, and the cleanup subprocess
+/// resolves them from the same root; never the real one), and a launcher's
+/// session variables are removed so the cleanup does not think it runs
+/// inside a session of its own. Puts the environment back when dropped.
+#[cfg(unix)]
+struct ScratchGitRepository {
+    _env: crate::test_env::EnvSnapshot,
+    _scratch: tempfile::TempDir,
+    cache: PathBuf,
+    source: PathBuf,
+}
+
+#[cfg(unix)]
+impl ScratchGitRepository {
+    fn new() -> anyhow::Result<Self> {
+        let env = crate::test_env::EnvSnapshot::take();
+        let scratch = tempfile::tempdir()?;
+        let home = scratch.path().join("home");
+        let cache = scratch.path().join("cache");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&cache)?;
+        for (name, value) in [
+            ("HOME", &home),
+            ("AH_HOME", &home.join(".ah")),
+            ("AH_CACHE_HOME", &cache),
+            ("XDG_CACHE_HOME", &cache),
+        ] {
+            std::env::set_var(name, value);
+        }
+        for name in ["TMUX", "AH_SESSION_ID", "AH_AGENT_LAUNCHED_BY"] {
+            std::env::remove_var(name);
+        }
+
+        let source = scratch.path().join("source");
+        std::fs::create_dir_all(&source)?;
+        m64_git(&source, &["init", "--quiet"])?;
+        m64_git(&source, &["checkout", "-b", "main"])?;
+        m64_git(&source, &["config", "user.email", "wtleak@example.test"])?;
+        m64_git(&source, &["config", "user.name", "WTLEAK Test"])?;
+        std::fs::write(source.join("a.txt"), "original\n")?;
+        m64_git(&source, &["add", "a.txt"])?;
+        m64_git(&source, &["commit", "--quiet", "-m", "initial"])?;
+        Ok(Self {
+            _env: env,
+            _scratch: scratch,
+            cache,
+            source,
+        })
+    }
+
+    /// A session of `status` in `store` whose Git worktree `executor`
+    /// provisioned: a real worktree, made by the Git provider as `ah branch
+    /// create --working-copy worktree --fs-snapshots git` makes it, held as
+    /// `start_task_inner` holds a provisioned workspace. Returns the session
+    /// id and the worktree.
+    async fn session_in_a_worktree(
+        &self,
+        executor: &TaskExecutor,
+        store: &DatabaseSessionStore,
+        status: SessionStatus,
+    ) -> anyhow::Result<(String, PathBuf)> {
+        let provider = ah_fs_snapshots::GitProvider::new();
+        let prepared = ah_fs_snapshots::FsSnapshotProvider::prepare_writable_workspace(
+            &provider,
+            &self.source,
+            ah_fs_snapshots::WorkingCopyMode::Worktree,
+        )?;
+        let cleanup = ProvisionedWorkspaceCleanup {
+            exec_path: prepared.exec_path.clone(),
+            cleanup_token: prepared.cleanup_token.clone(),
+            provider: "git".to_string(),
+            workspace_cache_home: None,
+        };
+        let mut request = make_request();
+        request.workspace_path = Some(self.source.to_string_lossy().to_string());
+        request.working_copy_mode = Some("git_worktree".to_string());
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let mut internal = store.get_session(&session_id).await?.expect("session");
+        internal.session.workspace.snapshot_provider = "git_worktree".to_string();
+        internal.session.workspace.mount_path = prepared.exec_path.to_string_lossy().to_string();
+        internal.session.status = status;
+        executor.hold_provisioned_workspace(&session_id, &mut internal, cleanup).await;
+        store.update_session(&session_id, &internal).await?;
+        Ok((session_id, prepared.exec_path))
+    }
+
+    fn footprint(&self) -> anyhow::Result<(Vec<PathBuf>, usize)> {
+        git_worktree_footprint(&self.cache, &self.source)
+    }
+}
+
+/// A completed session whose Git worktree the executor provisioned, released
+/// by `release` — by the executor that provisioned it, or, when `restart`,
+/// by a NEW executor over a NEW session store on the same database, as a
+/// daemon restart leaves it: its in-memory map of cleanup handles is empty,
+/// and only what the session record says survives.
+///
+/// The worktree is a real one, made by the Git provider in a scratch
+/// repository under a scratch cache root (`AH_CACHE_HOME`), and the release
+/// runs the production cleanup (`ah agent workspace cleanup`). Afterwards the
+/// scratch cache holds no worktree and the repository registers only its
+/// main one.
+#[cfg(unix)]
+async fn a_git_workspace_is_released(
+    test_name: &str,
+    release: WorkspaceRelease,
+    restart: bool,
+) -> anyhow::Result<()> {
+    let log_path = m64_log_path(test_name)?;
+    let repo = ScratchGitRepository::new()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    // As the reaper leaves a session whose agent exited: completed, its
+    // workspace kept for inspection.
+    let (session_id, worktree) =
+        repo.session_in_a_worktree(&executor, &store, SessionStatus::Completed).await?;
+    let (left, registered) = repo.footprint()?;
+    assert_eq!(left.len(), 1, "the session's worktree exists: {left:?}");
+    assert_eq!(
+        registered, 2,
+        "the repository registers the session's worktree"
+    );
+
+    let releasing = if restart {
+        let restarted_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let restarted = TaskExecutor::new(Arc::clone(&db), restarted_store, None);
+        assert!(
+            restarted.provisioned_workspace_cleanups.lock().await.is_empty(),
+            "a restarted executor remembers no cleanup handle"
+        );
+        restarted
+    } else {
+        executor
+    };
+    match release {
+        WorkspaceRelease::Stop => releasing.stop_task(&session_id).await?,
+        WorkspaceRelease::Cancel => releasing.cancel_task(&session_id).await?,
+    }
+
+    let (left, registered) = repo.footprint()?;
+    std::fs::write(
+        &log_path,
+        format!(
+            "release={release:?}\nrestart={restart}\nsession_id={session_id}\nworktree={}\nleft={left:?}\nregistered_worktrees={registered}\nlog_path={}\n",
+            worktree.display(),
+            log_path.display()
+        ),
+    )?;
+    assert!(
+        left.is_empty() && registered == 1,
+        "a {release:?} {} must release the session's Git worktree: left={left:?} registered_worktrees={registered}",
+        if restart {
+            "after the executor restarted"
+        } else {
+            "by the executor that provisioned it"
+        }
+    );
+    Ok(())
+}
+
+/// A stop after a restart releases the Git worktree a previous executor
+/// provisioned: the cleanup handle survives on the session record
+/// (issue `2026-10-31-the-rest-executor-forgets-the-git-workspaces-it-provisioned-when-the-daemon-restarts`).
+///
+/// @tag session-lifecycle
+/// @tag ah-rest-server
+/// @spec specs/REST-Service/API.md
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_restarted_executor_releases_a_persisted_git_workspace_on_stop() -> anyhow::Result<()> {
+    a_git_workspace_is_released(
+        "a_restarted_executor_releases_a_persisted_git_workspace_on_stop",
+        WorkspaceRelease::Stop,
+        true,
+    )
+    .await
+}
+
+/// As above, for a cancel (`DELETE /api/v1/sessions/{id}`).
+///
+/// @tag session-lifecycle
+/// @tag ah-rest-server
+/// @spec specs/REST-Service/API.md
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_restarted_executor_releases_a_persisted_git_workspace_on_cancel() -> anyhow::Result<()> {
+    a_git_workspace_is_released(
+        "a_restarted_executor_releases_a_persisted_git_workspace_on_cancel",
+        WorkspaceRelease::Cancel,
+        true,
+    )
+    .await
+}
+
+/// The control case: without a restart the executor that provisioned the
+/// worktree releases it from its own memory, which pins the restart as the
+/// cause of the leak the two tests above cover.
+///
+/// @tag session-lifecycle
+/// @tag ah-rest-server
+/// @spec specs/REST-Service/API.md
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_executor_releases_the_git_workspace_it_provisioned_on_stop() -> anyhow::Result<()> {
+    a_git_workspace_is_released(
+        "the_executor_releases_the_git_workspace_it_provisioned_on_stop",
+        WorkspaceRelease::Stop,
+        false,
+    )
+    .await
+}
+
+/// The executor's start finishes the releases a restart interrupted and
+/// keeps the rest: of two sessions whose worktrees a previous executor
+/// provisioned, the one already `stopped` (its release interrupted between
+/// the status write and the cleanup) has its worktree removed and its record
+/// cleared, the `completed` one keeps its worktree, held again in memory, and
+/// a second reconciliation has nothing left to do.
+///
+/// @tag session-lifecycle
+/// @tag ah-rest-server
+/// @spec specs/REST-Service/API.md
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_executor_start_finishes_the_workspace_releases_a_restart_interrupted()
+-> anyhow::Result<()> {
+    let log_path =
+        m64_log_path("the_executor_start_finishes_the_workspace_releases_a_restart_interrupted")?;
+    let repo = ScratchGitRepository::new()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let (stopped, stopped_worktree) =
+        repo.session_in_a_worktree(&executor, &store, SessionStatus::Stopped).await?;
+    let (completed, completed_worktree) =
+        repo.session_in_a_worktree(&executor, &store, SessionStatus::Completed).await?;
+    let (left, registered) = repo.footprint()?;
+    assert_eq!(left.len(), 2, "both worktrees exist: {left:?}");
+    assert_eq!(registered, 3);
+
+    let restarted_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let restarted = TaskExecutor::new(Arc::clone(&db), Arc::clone(&restarted_store), None);
+    let released = restarted.reconcile_provisioned_workspaces().await?;
+    let (left, registered) = repo.footprint()?;
+    std::fs::write(
+        &log_path,
+        format!(
+            "stopped={stopped} ({})\ncompleted={completed} ({})\nreleased={released}\nleft={left:?}\nregistered_worktrees={registered}\nlog_path={}\n",
+            stopped_worktree.display(),
+            completed_worktree.display(),
+            log_path.display()
+        ),
+    )?;
+    assert_eq!(released, 1, "the stopped session's worktree is released");
+    assert_eq!(
+        (left.clone(), registered),
+        (vec![completed_worktree.clone()], 2),
+        "the completed session keeps its worktree; the stopped one's is gone"
+    );
+    assert_eq!(
+        restarted_store
+            .get_session(&stopped)
+            .await?
+            .expect("session")
+            .provisioned_workspace_cleanup,
+        None,
+        "a released workspace leaves the session record"
+    );
+    assert_eq!(
+        restarted
+            .held_provisioned_workspace(&completed)
+            .await
+            .map(|cleanup| cleanup.exec_path),
+        Some(completed_worktree.clone()),
+        "the completed session's handle is held in memory again"
+    );
+    assert!(
+        restarted.held_provisioned_workspace(&stopped).await.is_none(),
+        "nothing is held for the released session"
+    );
+    assert_eq!(
+        restarted.reconcile_provisioned_workspaces().await?,
+        0,
+        "a second reconciliation has nothing left to release"
+    );
+
+    // The kept worktree is still released by the lifecycle action, as before.
+    restarted.stop_task(&completed).await?;
+    let (left, registered) = repo.footprint()?;
+    assert!(
+        left.is_empty() && registered == 1,
+        "a stop releases the kept worktree: left={left:?} registered_worktrees={registered}"
+    );
+    Ok(())
+}
