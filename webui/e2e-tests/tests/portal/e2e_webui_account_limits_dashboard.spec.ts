@@ -703,15 +703,18 @@ test.describe('Account limits dashboard', () => {
     expect(answer.status()).toBe(409);
     const body = (await answer.json()) as { reason: string; until_ms: number };
     expect(body).toEqual({ reason: 'backoff', until_ms: backoffUntil });
-    const clock = await page.evaluate(
-      at =>
-        new Intl.DateTimeFormat(undefined, {
-          hour: '2-digit',
-          minute: '2-digit',
-          hourCycle: 'h23',
-        }).format(at),
-      backoffUntil,
-    );
+    // The page's friendly time (AL44, `formatClockTime`): the clock alone on
+    // today's date, with the short weekday once it is another day, which a
+    // backoff two hours ahead is from 22:00 local time on.
+    const clock = await page.evaluate(at => {
+      const otherDay = new Date(at).toDateString() !== new Date().toDateString();
+      return new Intl.DateTimeFormat(undefined, {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        ...(otherDay ? { weekday: 'short' as const } : {}),
+      }).format(at);
+    }, backoffUntil);
     const workBStatus = page.getByTestId('account-limits-refresh-status-claude-work-b');
     await expect(workBStatus).toHaveText(`Backing off until ${clock}`);
     await expect(workBStatus).toHaveAttribute('data-tone', 'warning');
